@@ -47,6 +47,9 @@ function resolveAssetPath(urlPath: string): string | null {
   if (clean.startsWith('/core/transports/')) {
     return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
   }
+  if (clean.startsWith('/core/webmcp/')) {
+    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+  }
   if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice('/core/'.length).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/components/')) {
     const rest = clean.slice('/components/'.length);
@@ -279,123 +282,6 @@ function makeMockDashboard(
   };
 }
 
-function makeMockTriageItems() {
-  const now = 1_700_000_000_000;
-  return [
-    {
-      binding_id: 'fw-bind-pr-42',
-      source_name: 'github',
-      source_label: 'GitHub',
-      source_item_id: 'org/repo#42',
-      dedup_key: 'github:org/repo#42',
-      item_kind: 'pull_request',
-      kind_badge: 'github_pr',
-      kind_label: 'PR',
-      author: 'external-contrib',
-      trusted_author: false,
-      title: 'Fix race in flywheel triage sync',
-      body: 'Adds CAS check when promoting bindings.',
-      body_preview: 'Adds CAS check when promoting bindings.',
-      url: 'https://github.com/org/repo/pull/42',
-      labels: ['bug', 'flywheel'],
-      file_scopes: ['plugins/flywheel/src/triage.rs'],
-      priority: 1,
-      revision_fingerprint: 'pr:42:sha-abc1234',
-      head_sha: 'abc1234def56789012345678901234567890abcd',
-      snapshot_id: null,
-      triage_status: 'pending',
-      re_triage_reason: 'revision_changed',
-      prior_revision: 'pr:42:sha-0000000',
-      triaged_by: null,
-      triaged_at: null,
-      accepted_revision: null,
-      reason: null,
-      defer_until_ms: null,
-      executor_name: 'impromptu',
-      execution_id: null,
-      execution_url: null,
-      execution_phase: 'none',
-      triage_audit: [],
-      created_at_ms: now - 300_000,
-      updated_at_ms: now - 60_000,
-    },
-    {
-      binding_id: 'fw-bind-issue-9',
-      source_name: 'github',
-      source_label: 'GitHub',
-      source_item_id: 'org/repo#9',
-      dedup_key: 'github:org/repo#9',
-      item_kind: 'issue',
-      kind_badge: 'github_issue',
-      kind_label: 'Issue',
-      author: 'alice',
-      trusted_author: true,
-      title: 'Audit XSS URL filtering in triage card',
-      body: 'Verify javascript: links never render as anchors.',
-      body_preview: 'Verify javascript: links never render as anchors.',
-      url: 'javascript:alert(1)',
-      labels: ['security'],
-      file_scopes: ['plugins/flywheel/ui/index.ts'],
-      priority: 0,
-      revision_fingerprint: 'issue:9:rev-1',
-      head_sha: null,
-      snapshot_id: null,
-      triage_status: 'pending',
-      re_triage_reason: null,
-      prior_revision: null,
-      triaged_by: null,
-      triaged_at: null,
-      accepted_revision: null,
-      reason: null,
-      defer_until_ms: null,
-      executor_name: null,
-      execution_id: null,
-      execution_url: null,
-      execution_phase: 'none',
-      triage_audit: [],
-      created_at_ms: now - 600_000,
-      updated_at_ms: now - 120_000,
-    },
-    {
-      binding_id: 'fw-bind-patch-105',
-      source_name: 'patch_stack',
-      source_label: 'Patch Stack',
-      source_item_id: 'rev-105000001',
-      dedup_key: 'patch_stack:rev-105000001',
-      item_kind: 'inbound_cl',
-      kind_badge: 'inbound_cl',
-      kind_label: 'Patch',
-      author: 'alice',
-      trusted_author: true,
-      title: 'Accepted patch for triage backend',
-      body: 'Pre-accepted binding.',
-      body_preview: 'Pre-accepted binding.',
-      url: null,
-      labels: ['patch'],
-      file_scopes: [],
-      priority: 2,
-      revision_fingerprint: 'patch:105000001:snap-1',
-      head_sha: null,
-      snapshot_id: 'snap-1',
-      triage_status: 'accepted',
-      re_triage_reason: null,
-      prior_revision: null,
-      triaged_by: 'alice',
-      triaged_at: now - 900_000,
-      accepted_revision: 'patch:105000001:snap-1',
-      reason: 'Ready',
-      defer_until_ms: null,
-      executor_name: 'impromptu',
-      execution_id: 'task-999',
-      execution_url: '/?view=tasks&task=task-999',
-      execution_phase: 'working',
-      triage_audit: [{ action: 'accept', actor: 'alice', at_ms: now - 900_000, revision: 'patch:105000001:snap-1', executor: 'impromptu', note: 'Ready' }],
-      created_at_ms: now - 1_200_000,
-      updated_at_ms: now - 900_000,
-    },
-  ];
-}
-
 const HARNESS_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -429,7 +315,6 @@ const HARNESS_HTML = `<!doctype html>
   <link rel="stylesheet" href="/components/icon.css" />
   <link rel="stylesheet" href="/components/plot.css" />
   <link rel="stylesheet" href="/components/popover.css" />
-  <link rel="stylesheet" href="/components/select.css" />
   <link rel="stylesheet" href="/components/state_card.css" />
   <style>
     html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
@@ -563,8 +448,11 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
   let wsUrl = '';
   let userDataDir = '';
   let mockScenario = 'normal';
-  let mockTriageConflict = false;
-  let mockTriageItems = makeMockTriageItems();
+  let triageRequests = 0;
+  let mockHealthHandler: ((detailFull: boolean) => unknown) | null = null;
+  let mockHealthRequests = 0;
+  let mockHealthFullRequests = 0;
+  let mockDashboardHandler: ((win: string, ex: string, src: string, res: ServerResponse) => void) | null = null;
 
   before(async () => {
     if (!CHROME) {
@@ -582,100 +470,30 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         const win = u.searchParams.get('window') ?? '24h';
         const ex = u.searchParams.get('executor') ?? 'all';
         const src = u.searchParams.get('source') ?? 'all';
-        const pendingCnt = mockScenario === 'empty'
-          ? 0
-          : mockTriageItems.filter((it) => it.triage_status === 'pending').length;
+        if (mockDashboardHandler) {
+          mockDashboardHandler(win, ex, src, res);
+          return;
+        }
+        const pendingCnt = mockScenario === 'empty' ? 0 : 2;
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
         res.end(JSON.stringify(makeMockDashboard(win, ex, src, mockScenario, pendingCnt)));
         return;
       }
-      if (u.pathname === '/api/flywheel/triage' && req.method === 'GET') {
-        const status = u.searchParams.get('status') ?? 'pending';
-        const src = u.searchParams.get('source') ?? 'all';
-        const bySrc = mockScenario === 'empty'
-          ? []
-          : src === 'all'
-            ? mockTriageItems
-            : mockTriageItems.filter((it) => it.source_name === src);
-        const counts = {
-          pending: bySrc.filter((it) => it.triage_status === 'pending').length,
-          accepted: bySrc.filter((it) => it.triage_status === 'accepted').length,
-          rejected: bySrc.filter((it) => it.triage_status === 'rejected').length,
-          deferred: bySrc.filter((it) => it.triage_status === 'deferred').length,
-          all: bySrc.length,
-        };
-        const items = status === 'all' ? bySrc : bySrc.filter((it) => it.triage_status === status);
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify({
-          status,
-          source: src,
-          now_ms: 1_700_000_000_000,
-          counts,
-          executors: [
-            { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', available: true },
-            { id: 'alpha', label: 'Alpha', kind: 'alpha', available: true },
-          ],
-          sources: [
-            { id: 'github', label: 'GitHub', kind: 'github', pending_count: mockTriageItems.filter((i) => i.source_name === 'github' && i.triage_status === 'pending').length },
-            { id: 'patch_stack', label: 'Patch Stack', kind: 'patch_stack', pending_count: mockTriageItems.filter((i) => i.source_name === 'patch_stack' && i.triage_status === 'pending').length },
-          ],
-          items,
-        }));
-        return;
-      }
-      if (u.pathname.startsWith('/api/flywheel/triage/') && req.method === 'POST') {
-        const bindingId = decodeURIComponent(u.pathname.slice('/api/flywheel/triage/'.length));
-        const chunks: Buffer[] = [];
-        req.on('data', (c: Buffer) => chunks.push(c));
-        req.on('end', () => {
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
-            action?: string;
-            expected_revision?: string;
-            executor?: string;
-            note?: string;
-          };
-          const idx = mockTriageItems.findIndex((it) => it.binding_id === bindingId);
-          if (idx < 0) {
-            res.writeHead(404, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Not found' }));
-            return;
-          }
-          const cur = mockTriageItems[idx]!;
-          if (mockTriageConflict || (body.expected_revision && body.expected_revision !== cur.revision_fingerprint)) {
-            res.writeHead(409, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({
-              error: 'Item revision changed before triage could be committed; refresh and review latest revision.',
-              current_revision: cur.revision_fingerprint,
-            }));
-            return;
-          }
-          const nextStatus =
-            body.action === 'accept' ? 'accepted'
-              : body.action === 'reject' ? 'rejected'
-                : 'deferred';
-          const updated = {
-            ...cur,
-            triage_status: nextStatus,
-            re_triage_reason: null,
-            triaged_by: 'alice',
-            triaged_at: 1_700_000_010_000,
-            accepted_revision: nextStatus === 'accepted' ? cur.revision_fingerprint : cur.accepted_revision,
-            reason: body.note ?? cur.reason,
-            executor_name: body.executor ?? cur.executor_name,
-            execution_id: nextStatus === 'accepted' ? 'task-6555' : cur.execution_id,
-            execution_url: nextStatus === 'accepted' ? '/?view=tasks&task=task-6555' : cur.execution_url,
-            execution_phase: nextStatus === 'accepted' ? 'queued' : cur.execution_phase,
-            updated_at_ms: 1_700_000_010_000,
-          };
-          mockTriageItems[idx] = updated;
-          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-          res.end(JSON.stringify({ ok: true, binding_id: bindingId, item: updated }));
-        });
+      if (u.pathname === '/api/flywheel/triage' || u.pathname.startsWith('/api/flywheel/triage/')) {
+        triageRequests += 1;
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unexpected triage request from flywheel view' }));
         return;
       }
       if (u.pathname === '/api/flywheel/health') {
+        mockHealthRequests += 1;
+        const detailFull = u.searchParams.get('detail') === 'full';
+        if (detailFull) mockHealthFullRequests += 1;
+        const payload = mockHealthHandler
+          ? mockHealthHandler(detailFull)
+          : { enabled: true, detail_full: detailFull, now_ms: 1_700_000_000_000, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] };
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify({ enabled: true, now_ms: 1_700_000_000_000, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] }));
+        res.end(JSON.stringify(payload));
         return;
       }
       if (u.pathname === '/api/tasks/summary') {
@@ -697,6 +515,8 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         res.end(JSON.stringify({
           enabled: [{
             name: 'flywheel',
+            trust: 'first-party',
+            ring: 'ring1a',
             entryUrl: '/plugin-assets/flywheel/test123/ui/dist/index.js',
             styleUrls: ['/plugin-assets/flywheel/test123/ui/flywheel.css'],
             omnibox: { enabled: true },
@@ -867,132 +687,25 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       assert.ok(tasksIdx >= 0 && fwIdx === tasksIdx + 1, `flywheel must appear right after tasks (${JSON.stringify(initial.slotOrder)})`);
       assert.deepEqual(initial.errors, [], 'zero runtime errors on load');
 
-      // Verify Human Triage Queue rendering, strict HTTPS link gating, CAS conflict, and Accept round-trip.
-      const triageDeadline = Date.now() + 5_000;
-      while (Date.now() < triageDeadline) {
-        const ready = await evalJs<boolean>(cdp, 'return document.querySelectorAll("imp-flywheel-view .fw-triage-item").length >= 2');
-        if (ready) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      const triageInitial = await evalJs<{
-        pendingText: string;
-        itemIds: string[];
-        prLinkHref: string | null;
-        prLinkRel: string | null;
-        prLinkTarget: string | null;
-        unsafeLinkCount: number;
-        retriageText: string;
-        trustedText: string;
-        fwBadgeText: string;
-      }>(cdp, `
-        const card = document.querySelector('imp-flywheel-view .fw-triage-card');
-        const pendingText = card?.querySelector('[data-part="triage-pending"]')?.textContent ?? '';
-        const items = Array.from(card?.querySelectorAll('.fw-triage-item') ?? []);
-        const prItem = items.find((e) => e.getAttribute('data-binding-id') === 'fw-bind-pr-42');
-        const issueItem = items.find((e) => e.getAttribute('data-binding-id') === 'fw-bind-issue-9');
-        const prLink = prItem?.querySelector('.fw-triage-ext-link');
-        const fwBadge = document.querySelector('[data-widget="workbench.nav"] [data-slot-id="flywheel"] imp-badge');
-        return {
-          pendingText,
-          itemIds: items.map((e) => e.getAttribute('data-binding-id') ?? ''),
-          prLinkHref: prLink?.getAttribute('href') ?? null,
-          prLinkRel: prLink?.getAttribute('rel') ?? null,
-          prLinkTarget: prLink?.getAttribute('target') ?? null,
-          unsafeLinkCount: issueItem?.querySelectorAll('a').length ?? -1,
-          retriageText: prItem?.querySelector('.fw-triage-retriage')?.textContent ?? '',
-          trustedText: issueItem?.textContent ?? '',
-          fwBadgeText: fwBadge?.textContent ?? '',
-        };
-      `);
-      assert.equal(triageInitial.pendingText, '2 pending', 'triage pending chip shows 2 pending');
-      assert.deepEqual(triageInitial.itemIds, ['fw-bind-pr-42', 'fw-bind-issue-9']);
-      assert.equal(triageInitial.prLinkHref, 'https://github.com/org/repo/pull/42', 'safe HTTPS PR link rendered');
-      assert.equal(triageInitial.prLinkTarget, '_blank');
-      assert.equal(triageInitial.prLinkRel, 'noopener noreferrer');
-      assert.equal(triageInitial.unsafeLinkCount, 0, 'javascript: URL must NOT render an anchor');
-      assert.equal(triageInitial.retriageText, 'Updated since review');
-      assert.ok(triageInitial.trustedText.includes('trusted'), 'trusted_author chip rendered');
-
-      // Triage executor picker uses <imp-select> (0 raw <select>) and stays open across live setState refreshes.
-      const triageSelectOk = await evalJs<{
-        rawCount: number;
-        impCount: number;
-        stayedOpen: boolean;
-        keptDraft: string;
+      // Verify Flywheel omits the duplicate Triage Queue (owned by Tasks -> Needs You -> Triage)
+      // even when pending_triage_count > 0, issues zero /api/flywheel/triage requests, and renders
+      // zero raw <select> elements.
+      const noTriage = await evalJs<{
+        hasTriageCard: boolean;
+        hasTriageRegion: boolean;
+        rawSelectCount: number;
       }>(cdp, `
         const view = document.querySelector('imp-flywheel-view');
-        const card = view.querySelector('.fw-triage-card');
-        const rawCount = view.querySelectorAll('select').length;
-        const sels = card.querySelectorAll('imp-select.fw-triage-select');
-        const sel = sels[0];
-        sel.show();
-        view.setState({ triageLoading: true });
-        view.setState({ triageLoading: false });
-        const stayedOpen = sel.open && card.querySelectorAll('imp-select.fw-triage-select')[0] === sel;
-        sel.hide();
-        sel.selectValue('alpha');
-        return Promise.resolve().then(() => Promise.resolve()).then(() => ({
-          rawCount,
-          impCount: sels.length,
-          stayedOpen,
-          keptDraft: card.querySelectorAll('imp-select.fw-triage-select')[0]?.value ?? '',
-        }));
-      `);
-      assert.equal(triageSelectOk.rawCount, 0, 'flywheel view renders zero raw <select> elements');
-      assert.equal(triageSelectOk.impCount, 2, 'each pending triage item renders an <imp-select> executor picker');
-      assert.equal(triageSelectOk.stayedOpen, true, 'open triage <imp-select> survives live refresh');
-      assert.equal(triageSelectOk.keptDraft, 'alpha', 'selected executor draft persists after deferred re-render');
-
-      // Test 409 CAS conflict preserves draft note and surfaces inline conflict banner.
-      mockTriageConflict = true;
-      await evalJs(cdp, `
-        const prItem = document.querySelector('imp-flywheel-view .fw-triage-item[data-binding-id="fw-bind-pr-42"]');
-        const note = prItem.querySelector('input.fw-triage-note');
-        note.value = 'LGTM ship it';
-        note.dispatchEvent(new Event('input', { bubbles: true }));
-        prItem.querySelector('imp-button[data-triage-action="accept"]')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 150));
-      const conflictState = await evalJs<{ bannerText: string; noteValue: string }>(cdp, `
-        const prItem = document.querySelector('imp-flywheel-view .fw-triage-item[data-binding-id="fw-bind-pr-42"]');
         return {
-          bannerText: prItem?.querySelector('[role="alert"].fw-triage-conflict')?.textContent ?? '',
-          noteValue: prItem?.querySelector('input.fw-triage-note')?.value ?? '',
+          hasTriageCard: Boolean(view?.querySelector('.fw-triage-card')),
+          hasTriageRegion: Boolean(view?.querySelector('[aria-label="Triage Queue"]')),
+          rawSelectCount: view?.querySelectorAll('select').length ?? -1,
         };
       `);
-      assert.ok(conflictState.bannerText.includes('revision changed'), `409 CAS conflict banner rendered (${conflictState.bannerText})`);
-      assert.equal(conflictState.noteValue, 'LGTM ship it', 'draft note preserved across 409 conflict');
-
-      // Test successful Accept transitions binding to Accepted and updates counts.
-      mockTriageConflict = false;
-      await evalJs(cdp, `
-        const prItem = document.querySelector('imp-flywheel-view .fw-triage-item[data-binding-id="fw-bind-pr-42"]');
-        prItem.querySelector('imp-button[data-triage-action="accept"]')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 180));
-      const afterAccept = await evalJs<{ pendingText: string; itemIds: string[] }>(cdp, `
-        const card = document.querySelector('imp-flywheel-view .fw-triage-card');
-        return {
-          pendingText: card?.querySelector('[data-part="triage-pending"]')?.textContent ?? '',
-          itemIds: Array.from(card?.querySelectorAll('.fw-triage-item') ?? []).map((e) => e.getAttribute('data-binding-id') ?? ''),
-        };
-      `);
-      assert.equal(afterAccept.pendingText, '1 pending', 'Accept decrements pending count to 1');
-      assert.deepEqual(afterAccept.itemIds, ['fw-bind-issue-9']);
-
-      // Switch to Accepted tab to verify accepted item & execution link appear, then return to Pending.
-      await evalJs(cdp, `
-        document.querySelector('imp-flywheel-view [data-triage-tab="accepted"]')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 150));
-      const acceptedTabIds = await evalJs<string[]>(cdp, `
-        return Array.from(document.querySelectorAll('imp-flywheel-view .fw-triage-item')).map((e) => e.getAttribute('data-binding-id') ?? '');
-      `);
-      assert.ok(acceptedTabIds.includes('fw-bind-pr-42'), 'Accepted tab includes newly accepted PR');
-      await evalJs(cdp, `
-        document.querySelector('imp-flywheel-view [data-triage-tab="pending"]')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(noTriage.hasTriageCard, false, 'flywheel view must not render .fw-triage-card');
+      assert.equal(noTriage.hasTriageRegion, false, 'flywheel view must not render Triage Queue section');
+      assert.equal(noTriage.rawSelectCount, 0, 'flywheel view renders zero raw <select> elements');
+      assert.equal(triageRequests, 0, 'flywheel view must not request /api/flywheel/triage');
 
       // Test Pressure By-Executor toggle + 7d + All Executors filter -> URL sync.
       await evalJs(cdp, `
@@ -1045,7 +758,7 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       assert.equal(circuitText.pulseTone, 'danger', 'circuit_open promotes danger tone on top pulse bar');
       assert.ok(circuitText.text.includes('3 parked'), `circuit_open text includes parked count (${circuitText.text})`);
 
-      // Test empty-window zero-state (no false bottleneck warning for 'none', collapsed idle/triage/health).
+      // Test empty-window zero-state (no false bottleneck warning for 'none', collapsed idle/health).
       mockScenario = 'empty';
       await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
       await new Promise((r) => setTimeout(r, 150));
@@ -1071,7 +784,6 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
 
       // Restore normal state and test preserveDom + 4d plot axis integrity + all 4 viewports x 2 themes.
       mockScenario = 'normal';
-      mockTriageItems = makeMockTriageItems();
       await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
       await new Promise((r) => setTimeout(r, 180));
 
@@ -1112,10 +824,10 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         sameChip: true, samePlot: true, sameStage: true, sameItem: true, stillSelected: true, sameScroll: true,
       }, 'live refresh must preserve DOM identity, stage selection, and scroll position');
 
-      // Verify large-payload (500 triage / 250 queue) sync-render budget, pagination, keyed DOM
-      // identity, focus/selection/disclosure preservation, warming hint, and zero redundant plot redraws.
+      // Verify large-payload (250 queue) sync-render budget, pagination, keyed DOM
+      // identity, disclosure preservation, warming hint, and zero redundant plot redraws.
       const perf = await evalJs<{
-        visibleTriage: number;
+        hasTriageRegion: boolean;
         visibleQueue: number;
         domNodes: number;
         footText: string;
@@ -1123,16 +835,13 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         warmingMeta: string;
         syncLoadMs: number;
         syncSameMs: number;
-        syncOneTriageMs: number;
+        syncOneHealthMs: number;
         plotCallsOnNoop: number;
         plotCallsOnChange: number;
-        sameFirstTriage: boolean;
-        sameSecondTriage: boolean;
+        sameFirstQueue: boolean;
         sameHealthSuite: boolean;
-        keptFocusAndSel: boolean;
         keptHealthCollapsed: boolean;
         healthErrShown: boolean;
-        afterMoreTriage: number;
       }>(cdp, `
         const v = document.querySelector('imp-flywheel-view');
         const now = 1_700_000_000_000;
@@ -1207,50 +916,6 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
             url: '/?view=tasks&task=task-b-' + i,
           })),
         };
-        const bigTriage = {
-          status: 'pending',
-          source: 'all',
-          now_ms: now,
-          truncated: true,
-          counts: { pending: 1200, accepted: 0, rejected: 0, deferred: 0, all: 1200 },
-          executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'impromptu', available: true }],
-          sources: [{ id: 'feedback', label: 'Feedback', kind: 'store_channel', pending_count: 1200 }],
-          items: Array.from({ length: 500 }, (_, i) => ({
-            binding_id: 'fw-flood-' + i,
-            source_name: 'feedback',
-            source_label: 'Feedback',
-            source_item_id: 'fb-' + i,
-            dedup_key: 'fb-' + i,
-            item_kind: 'feedback',
-            kind_badge: 'feedback',
-            kind_label: 'Feedback',
-            author: 'reporter',
-            trusted_author: true,
-            title: 'Triage item ' + i,
-            body_preview: 'Compact preview ' + i,
-            url: null,
-            labels: ['ui', 'perf'],
-            file_scopes: ['plugins/flywheel/**'],
-            priority: 1,
-            revision_fingerprint: 'sha256:abcdef0123456789' + i,
-            head_sha: null,
-            snapshot_id: null,
-            triage_status: 'pending',
-            re_triage_reason: null,
-            prior_revision: null,
-            triaged_by: null,
-            triaged_at: null,
-            accepted_revision: null,
-            reason: null,
-            defer_until_ms: null,
-            executor_name: 'impromptu',
-            execution_id: null,
-            execution_url: null,
-            execution_phase: 'awaiting_triage',
-            created_at_ms: now - 60_000,
-            updated_at_ms: now - 60_000,
-          })),
-        };
         const bigHealth = {
           enabled: true,
           now_ms: now,
@@ -1270,22 +935,16 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
             history: [{ ts_ms: now - 120_000, status: 'warn', ratchet_ok: true, violation_count: 1, duration_ms: 50 }],
           }],
         };
-        v.setState({ data: bigDash, triage: bigTriage, healthData: bigHealth, healthError: 'transient warning', loading: false, triageLoading: false, window: '4d' });
-        const visibleTriage = v.querySelectorAll('.fw-triage-item').length;
+        v.setState({ data: bigDash, healthData: bigHealth, healthError: 'transient warning', loading: false, window: '4d' });
+        const hasTriageRegion = Boolean(v.querySelector('.fw-triage-card, [aria-label="Triage Queue"]'));
         const visibleQueue = v.querySelectorAll('.fw-item-row').length;
         const domNodes = v.querySelectorAll('*').length;
-        const footText = v.querySelector('.fw-triage-foot .fw-inline-meta')?.textContent ?? '';
+        const footText = v.querySelector('.fw-items-foot .fw-inline-meta')?.textContent ?? '';
         const warmingAttr = v.querySelector('.fw-dashboard-root')?.getAttribute('data-warming') ?? null;
         const warmingMeta = v.querySelector('.fw-bottleneck-meta')?.textContent ?? '';
         const healthErrShown = (v.querySelector('.fw-health-err')?.textContent ?? '').includes('transient warning');
-        const firstTriage = v.querySelectorAll('.fw-triage-item')[0];
-        const secondTriage = v.querySelectorAll('.fw-triage-item')[1];
+        const firstQueue = v.querySelectorAll('.fw-item-row')[0];
         const healthSuite = v.querySelector('.fw-health-suite[data-suite-id="arch-static"]');
-        const note1 = secondTriage.querySelector('input.fw-triage-note');
-        note1.value = 'keep cursor';
-        note1.dispatchEvent(new Event('input', { bubbles: true }));
-        note1.focus();
-        note1.setSelectionRange(2, 6);
 
         const plots = Array.from(v.querySelectorAll('imp-plot'));
         const origs = plots.map((p) => p.setProps);
@@ -1294,32 +953,28 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
 
         const d2 = JSON.parse(JSON.stringify(bigDash));
         d2.warming = false;
-        const t2 = JSON.parse(JSON.stringify(bigTriage));
         const h2 = JSON.parse(JSON.stringify(bigHealth));
-        const t3 = JSON.parse(JSON.stringify(bigTriage));
-        t3.items[0].title = 'Triage item 0 updated';
-        t3.items[0].revision_fingerprint = 'sha256:9999999999999999';
+        const h3 = JSON.parse(JSON.stringify(bigHealth));
+        h3.suites[0].open_violations_count = 114;
 
         const s0 = performance.now();
         v.setState({ loading: true });
         const syncLoadMs = performance.now() - s0;
 
         const s1 = performance.now();
-        v.setState({ data: d2, triage: t2, healthData: h2, loading: false });
+        v.setState({ data: d2, healthData: h2, loading: false });
         const syncSameMs = performance.now() - s1;
 
         const s2 = performance.now();
-        v.setState({ triage: t3 });
-        const syncOneTriageMs = performance.now() - s2;
+        v.setState({ healthData: h3 });
+        const syncOneHealthMs = performance.now() - s2;
 
         const plotCallsOnNoop = plotCalls;
-        const sameFirstTriage = v.querySelectorAll('.fw-triage-item')[0] === firstTriage;
-        const sameSecondTriage = v.querySelectorAll('.fw-triage-item')[1] === secondTriage;
+        const sameFirstQueue = v.querySelectorAll('.fw-item-row')[0] === firstQueue;
         const sameHealthSuite = v.querySelector('.fw-health-suite[data-suite-id="arch-static"]') === healthSuite;
-        const keptFocusAndSel = document.activeElement === note1 && note1.selectionStart === 2 && note1.selectionEnd === 6;
 
         // Collapse health card and verify disclosure survives a subsequent refresh.
-        v.querySelector('.fw-health-card .fw-triage-toggle')?.click();
+        v.querySelector('.fw-health-card .fw-health-toggle')?.click();
         v.setState({ healthData: JSON.parse(JSON.stringify(bigHealth)) });
         const keptHealthCollapsed = v.querySelector('.fw-health-card')?.getAttribute('data-collapsed') === 'true';
 
@@ -1333,34 +988,27 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         const plotCallsOnChange = plotCalls - plotCallsOnNoop;
         plots.forEach((p, idx) => { p.setProps = origs[idx]; });
 
-        // Progressive pagination expands triage by 20 items at a time.
-        v.querySelector('[data-triage-more="true"]')?.click();
-        const afterMoreTriage = v.querySelectorAll('.fw-triage-item').length;
         return {
-          visibleTriage, visibleQueue, domNodes, footText, warmingAttr, warmingMeta,
-          syncLoadMs, syncSameMs, syncOneTriageMs, plotCallsOnNoop, plotCallsOnChange,
-          sameFirstTriage, sameSecondTriage, sameHealthSuite, keptFocusAndSel,
-          keptHealthCollapsed, healthErrShown, afterMoreTriage,
+          hasTriageRegion, visibleQueue, domNodes, footText, warmingAttr, warmingMeta,
+          syncLoadMs, syncSameMs, syncOneHealthMs, plotCallsOnNoop, plotCallsOnChange,
+          sameFirstQueue, sameHealthSuite, keptHealthCollapsed, healthErrShown,
         };
       `);
-      assert.equal(perf.visibleTriage, 20, 'triage list caps initial render to 20 cards');
+      assert.equal(perf.hasTriageRegion, false, 'triage queue stays absent even with pending_triage_count=500');
       assert.equal(perf.visibleQueue, 25, 'queue list caps initial render to 25 rows');
-      assert.ok(perf.domNodes < 3_000, `500-triage/250-queue DOM must stay bounded (got ${perf.domNodes})`);
-      assert.equal(perf.footText, 'Showing 20 of 1200 (latest 500 loaded)');
+      assert.ok(perf.domNodes < 3_000, `250-queue DOM must stay bounded (got ${perf.domNodes})`);
+      assert.equal(perf.footText, 'Showing 25 of 120');
       assert.equal(perf.warmingAttr, 'true');
       assert.ok(perf.warmingMeta.includes('indexing history'), `warming hint visible (${perf.warmingMeta})`);
       assert.equal(perf.healthErrShown, true, 'healthError remains visible alongside populated suites');
-      assert.equal(perf.plotCallsOnNoop, 0, 'loading/identical-clone/triage-only updates skip plot.setProps');
+      assert.equal(perf.plotCallsOnNoop, 0, 'loading/identical-clone/health-only updates skip plot.setProps');
       assert.equal(perf.plotCallsOnChange, 1, 'pressure-only edit updates only the pressure plot');
-      assert.equal(perf.sameFirstTriage, true, 'updated triage card keeps DOM identity');
-      assert.equal(perf.sameSecondTriage, true, 'sibling triage card keeps DOM identity');
+      assert.equal(perf.sameFirstQueue, true, 'queue row keeps DOM identity');
       assert.equal(perf.sameHealthSuite, true, 'health suite card keeps DOM identity');
-      assert.equal(perf.keptFocusAndSel, true, 'triage note focus and selection survive live refresh');
       assert.equal(perf.keptHealthCollapsed, true, 'health disclosure state survives live refresh');
-      assert.equal(perf.afterMoreTriage, 40, 'Show 20 more reveals next 20 triage cards');
       assert.ok(perf.syncLoadMs <= 16.6, `loading-flag sync render exceeded 16.6ms: ${perf.syncLoadMs.toFixed(2)}ms`);
       assert.ok(perf.syncSameMs <= 16.6, `identical-refresh sync render exceeded 16.6ms: ${perf.syncSameMs.toFixed(2)}ms`);
-      assert.ok(perf.syncOneTriageMs <= 16.6, `single-triage-edit sync render exceeded 16.6ms: ${perf.syncOneTriageMs.toFixed(2)}ms`);
+      assert.ok(perf.syncOneHealthMs <= 16.6, `single-health-edit sync render exceeded 16.6ms: ${perf.syncOneHealthMs.toFixed(2)}ms`);
 
       // Verify 4d multi-day, 4-digit chip counts, sparse 1-bucket, and all-zero plot axes never clip or overlap at 375px/443px.
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
@@ -1813,7 +1461,6 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
     try {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
-      mockTriageItems = makeMockTriageItems();
       mockScenario = 'many_sources_single_exec';
 
       // 1. Mobile 443x862 (terminal-one-dark) with ?view=flywheel&thread=... and 7 sources + 1 executor.
@@ -1821,9 +1468,14 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
       const threadId = 'msg-test-thread-42';
       await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&thread=${threadId}&executor=all&source=all&window=24h` });
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-filter-toggle') && document.querySelectorAll('imp-flywheel-view .fw-triage-item').length >= 1`, 'mobile flywheel + triage ready');
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-filter-toggle') && document.querySelectorAll('imp-flywheel-view .fw-item-row').length >= 1`, 'mobile flywheel ready');
       await evalJs(cdp, `window.__fwCdp.themeMod.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' });`);
       await new Promise((r) => setTimeout(r, 80));
+
+      const fwNavBadge = await evalJs<string>(cdp, `
+        return (document.querySelector('[data-widget="workbench.nav"] [data-slot-id="flywheel"] imp-badge')?.textContent ?? '').trim();
+      `);
+      assert.equal(fwNavBadge, '9', 'unfiltered Flywheel nav badge shows active_wip (9), not pending_triage_count (2)');
 
       const before = await measureFilterGeom();
       assert.equal(before.toggleHidden, false);
@@ -2085,6 +1737,753 @@ describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       assert.deepEqual(await evalJs<unknown[]>(cdp, 'return window.__fwCdpErrors || [];'), [], 'zero runtime errors');
     } finally {
       mockScenario = 'normal';
+      await cdp.close();
+    }
+  });
+
+  it('renders self-explanatory Project Health scorecard, lazy detail=full, preserveDom, touch targets, and 0px overflow', async () => {
+    if (!CHROME) return;
+    const now = 1_700_000_000_000;
+    const makeViolations = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        fingerprint: `fp-${i}`,
+        gate_id: i < 4 ? 'G12' : 'G9',
+        severity: i < 4 ? 'error' : i < 10 ? 'warning' : 'info',
+        summary: i < 4
+          ? `[export-leak] docs/spec_${i}.md:${100 + i}: forbidden token in exported doc`
+          : `finding item ${i} with long_identifier_path_segment_for_wrapping_check`,
+        path: i < 4 ? 'vendor' : `plugins/mod_${i}/src/lib.rs`,
+        line: i < 4 ? null : 10 + i,
+        detail: i < 4 ? null : 'Keep adapter modules clean and small.',
+        first_seen_ms: now - 3_600_000,
+        occurrence: i === 0 ? 2 : 1,
+      }));
+    const allVendorViolations = makeViolations(32);
+    const buildHealth = (detailFull: boolean) => ({
+      enabled: true,
+      detail_full: detailFull,
+      now_ms: now,
+      ratchet_warn_pct: 80,
+      current_promoted_rev: 1050,
+      open_triage_count: 0,
+      suites: [
+        {
+          suite_id: 'arch-oss',
+          label: 'Arch (OSS)',
+          kind: 'static',
+          gate: 'advisory',
+          enabled: true,
+          configured: true,
+          trigger_paths: ['Cargo.toml', 'core/**', 'plugins/**', 'ui/**'],
+          timeout_secs: 30,
+          last_run_at_ms: now - 360_000,
+          last_duration_ms: 896,
+          last_trigger: 'path_change',
+          last_promoted_rev: 1050,
+          last_status: 'warn',
+          ratchet_ok: true,
+          ratchet_failures: [],
+          open_triage_count: 0,
+          open_violations_count: 2,
+          violation_counts: { error: 1, warning: 1, info: 0 },
+          violation_gates: [
+            { gate_id: 'G1', total: 1, error: 1, warning: 0, info: 0 },
+            { gate_id: 'G10', total: 1, error: 0, warning: 1, info: 0 },
+          ],
+          metrics: [
+            { id: 'l2_sibling_dep_edges', label: 'L2 sibling edges (G1)', value: 6, unit: 'edges', direction: 'down', baseline: 6, target: 0 },
+            { id: 'empty_plugin_groups', label: 'Empty groups (G2)', value: 2, unit: 'plugins', direction: 'down', baseline: 2, target: 0 },
+            { id: 'undeclared_or_colliding_tools', label: 'Undeclared tools (G3)', value: 12, unit: 'findings', direction: 'down', baseline: 12, target: 0 },
+            { id: 'ui_manifest_drift', label: 'UI manifest drift (G8)', value: 10, unit: 'findings', direction: 'down', baseline: 10, target: 0 },
+            { id: 'ui_domain_api_loc', label: 'UI API LOC (G10)', value: 23182, unit: 'loc', direction: 'down', baseline: 24772, target: 1500 },
+            { id: 'missing_manifests_or_unbundled', label: 'Missing manifests (G2)', value: 0, unit: 'plugins', direction: 'down', baseline: 0, target: 0 },
+          ],
+          open_violations: [
+            { fingerprint: 'o1', gate_id: 'G1', severity: 'error', summary: 'disallowed sibling edge a -> b', path: 'plugins/a/Cargo.toml', line: 12, detail: 'Depend only on core and substrate.' },
+            { fingerprint: 'o2', gate_id: 'G10', severity: 'warning', summary: 'production file has 2600 LOC', path: 'plugins/a/src/lib.rs', line: 1 },
+          ],
+          history_count: 4,
+          history: [
+            { ts_ms: now - 1_800_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 810, trigger: 'schedule', promoted_rev: 1048 },
+            { ts_ms: now - 1_200_000, status: 'warn', ratchet_ok: true, violation_count: 2, duration_ms: 850, trigger: 'path_change', promoted_rev: 1049 },
+            { ts_ms: now - 720_000, status: 'error', ratchet_ok: false, violation_count: 2, duration_ms: 400, trigger: 'path_change', promoted_rev: 1049, error_summary: 'timed out after 30s' },
+            { ts_ms: now - 360_000, status: 'warn', ratchet_ok: true, violation_count: 2, duration_ms: 896, trigger: 'path_change', promoted_rev: 1050 },
+          ],
+        },
+        {
+          suite_id: 'arch-vendor',
+          label: 'Arch (Vendor)',
+          kind: 'static',
+          gate: 'advisory',
+          enabled: true,
+          configured: true,
+          trigger_paths: ['vendor/**'],
+          timeout_secs: 90,
+          last_run_at_ms: now - 420_000,
+          last_duration_ms: 49_634,
+          last_trigger: 'manual',
+          last_promoted_rev: 1042,
+          last_status: 'error',
+          last_error: 'check command exited 2: scanner interrupted\nline 2 full diagnostic output',
+          ratchet_ok: false,
+          ratchet_failures: ['check command exited 2: scanner interrupted\nline 2 full diagnostic output'],
+          open_triage_count: 0,
+          open_violations_count: 32,
+          violation_counts: { error: 4, warning: 6, info: 22 },
+          violation_gates: [
+            { gate_id: 'G12', total: 4, error: 4, warning: 0, info: 0 },
+            { gate_id: 'G9', total: 28, error: 0, warning: 6, info: 22 },
+          ],
+          metrics: [
+            { id: 'vendor_build_cycles', label: 'Vendor BUILD cycles (G12)', value: 0, unit: 'cycles', direction: 'down', baseline: 0, target: 0 },
+            { id: 'vendor_deploy_loc', label: 'Vendor deploy LOC (G12)', value: 29097, unit: 'loc', direction: 'down', baseline: 29110, target: 4000 },
+          ],
+          open_violations: detailFull ? allVendorViolations : allVendorViolations.slice(0, 10),
+          history_count: 15,
+          history: Array.from({ length: detailFull ? 15 : 12 }, (_, i) => ({
+            ts_ms: now - (15 - i) * 300_000,
+            status: i === 0 ? 'pass' : i === 1 ? 'warn' : i === (detailFull ? 14 : 11) ? 'error' : 'fail',
+            ratchet_ok: i < 2,
+            violation_count: 32,
+            duration_ms: 49_634,
+            trigger: 'path_change',
+            promoted_rev: 1042,
+          })),
+        },
+        {
+          suite_id: 'clean-suite',
+          label: 'Clean Policy',
+          kind: 'static',
+          gate: 'blocking',
+          enabled: true,
+          configured: true,
+          last_run_at_ms: now - 180_000,
+          last_duration_ms: 210,
+          last_trigger: 'initial',
+          last_promoted_rev: 1050,
+          last_status: 'pass',
+          ratchet_ok: true,
+          metrics: [{ id: 'arch_doc_drift', label: 'Doc drift (G11)', value: 0, unit: 'findings', direction: 'down', baseline: 0, target: 0 }],
+          open_violations: [],
+          history: [{ ts_ms: now - 180_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 210 }],
+        },
+        {
+          suite_id: 'runtime-efficiency',
+          label: 'Runtime Efficiency (KV-Cache, Landing Time, Quota)',
+          kind: 'runtime',
+          gate: 'triage',
+          enabled: true,
+          configured: true,
+          schedule_cron: '0 */6 * * *',
+          timeout_secs: 60,
+          last_run_at_ms: null,
+          last_status: 'pending',
+          ratchet_ok: true,
+          metrics: [],
+          open_violations: [],
+          history: [],
+        },
+        {
+          suite_id: 'arch-static',
+          label: 'OSS Architecture Gates (G1-G11)',
+          kind: 'static',
+          gate: 'triage',
+          enabled: false,
+          configured: false,
+          last_run_at_ms: now - 8 * 3_600_000,
+          last_status: 'fail',
+          ratchet_ok: false,
+          metrics: [],
+          open_violations: [],
+          history: [],
+        },
+        {
+          suite_id: 'paused-suite',
+          label: 'Paused Audit',
+          kind: 'semantic',
+          gate: 'advisory',
+          enabled: false,
+          configured: true,
+          last_run_at_ms: now - 6 * 3_600_000,
+          last_status: 'warn',
+          ratchet_ok: true,
+          metrics: [],
+          open_violations: [],
+          history: [],
+        },
+      ],
+    });
+
+    mockHealthHandler = buildHealth;
+    mockHealthFullRequests = 0;
+    const cdp = await openCdp(wsUrl);
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await evalJs(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ healthData: ${JSON.stringify(buildHealth(false))}, healthError: null });
+        const card = v.querySelector('.fw-health-card');
+        if (card?.getAttribute('data-collapsed') === 'true') {
+          card.querySelector('.fw-health-toggle')?.click();
+        }
+      `);
+
+      const summary = await evalJs<{
+        badge: string;
+        verdict: string;
+        legend: string;
+        key: string;
+        attentionIds: string[];
+        passingIds: string[];
+        pendingIds: string[];
+        inactiveVisibleBefore: number;
+        vendorErrPreview: string;
+        vendorFindingsHead: string;
+        vendorFresh: string;
+        vendorLoc: string;
+        uniformBarHeights: boolean;
+        meterCount: number;
+        danglingControls: string[];
+      }>(cdp, `
+        const card = document.querySelector('imp-flywheel-view .fw-health-card');
+        const ids = (g) => Array.from(card.querySelectorAll('.fw-health-group[data-group="' + g + '"] .fw-health-suite')).map((e) => e.dataset.suiteId);
+        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
+        const bars = Array.from(card.querySelectorAll('.fw-health-suite[data-suite-id="arch-oss"] .fw-health-bar')).map((b) => Math.round(b.getBoundingClientRect().height));
+        const danglingControls = Array.from(card.querySelectorAll('[aria-controls]'))
+          .map((el) => el.getAttribute('aria-controls'))
+          .filter((id) => id && !document.getElementById(id));
+        return {
+          badge: card.querySelector('.fw-health-verdict-chip')?.textContent ?? '',
+          verdict: card.querySelector('.fw-health-verdict')?.textContent ?? '',
+          legend: card.querySelector('.fw-health-legend')?.textContent ?? '',
+          key: card.querySelector('.fw-health-key')?.textContent ?? '',
+          attentionIds: ids('attention'),
+          passingIds: ids('passing'),
+          pendingIds: ids('pending'),
+          inactiveVisibleBefore: ids('inactive').length,
+          vendorErrPreview: vendor?.querySelector('.fw-health-err-preview')?.textContent ?? '',
+          vendorFindingsHead: vendor?.querySelector('.fw-health-violations .fw-health-sec-head')?.textContent ?? '',
+          vendorFresh: vendor?.querySelector('.fw-health-badges')?.textContent ?? '',
+          vendorLoc: vendor?.querySelector('.fw-health-loc')?.textContent ?? '',
+          uniformBarHeights: bars.length === 4 && bars.every((h) => h === bars[0] && h > 0),
+          meterCount: card.querySelectorAll('[role="meter"]').length,
+          danglingControls,
+        };
+      `);
+      assert.equal(summary.badge, '1 failed · non-blocking');
+      assert.match(summary.verdict, /none block landing/);
+      assert.match(summary.legend, /1 run error.*1 warning.*1 passing.*1 not run.*4 active suites/);
+      assert.match(summary.key, /≥80%.*Limit = ratchet cap.*Goal = long-term target/);
+      assert.deepEqual(summary.attentionIds, ['arch-vendor', 'arch-oss']);
+      assert.deepEqual(summary.passingIds, ['clean-suite']);
+      assert.deepEqual(summary.pendingIds, ['runtime-efficiency']);
+      assert.equal(summary.inactiveVisibleBefore, 0, 'retired/disabled suites start collapsed');
+      assert.match(summary.vendorErrPreview, /check command exited 2/);
+      assert.match(summary.vendorFindingsHead, /32 open \(4 errors · 6 warnings · 22 info\)/);
+      assert.match(summary.vendorFresh, /Stale/);
+      assert.equal(summary.vendorLoc, 'docs/spec_0.md:100');
+      assert.equal(summary.uniformBarHeights, true, 'recent-run status cells use uniform height');
+      assert.ok(summary.meterCount >= 5, `expected >= 5 role=meter bars, got ${summary.meterCount}`);
+      assert.deepEqual(summary.danglingControls, []);
+
+      // Expand findings (triggers ?detail=full), error output, checks, run log, passing details, and retired group.
+      await evalJs(cdp, `
+        const card = document.querySelector('imp-flywheel-view .fw-health-card');
+        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
+        const oss = card.querySelector('.fw-health-suite[data-suite-id="arch-oss"]');
+        window.__fwVendorRef = vendor;
+        vendor.querySelector('[data-health-toggle="error"]')?.click();
+        vendor.querySelector('[data-health-toggle="findings"]')?.click();
+        vendor.querySelector('[data-health-toggle="pass-checks"]')?.click();
+        oss.querySelector('[data-health-toggle="warn-checks"]')?.click();
+        oss.querySelector('[data-health-toggle="runs"]')?.click();
+        card.querySelector('.fw-health-suite[data-suite-id="clean-suite"] [data-health-toggle="details"]')?.click();
+        card.querySelector('[data-health-toggle="inactive"]')?.click();
+      `);
+      const fullDeadline = Date.now() + 4_000;
+      while (Date.now() < fullDeadline) {
+        const cnt = await evalJs<number>(cdp, `
+          return document.querySelectorAll('.fw-health-suite[data-suite-id="arch-vendor"] .fw-health-finding').length;
+        `);
+        if (cnt === 25) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(mockHealthFullRequests >= 1, 'expanding truncated findings requests ?detail=full');
+
+      const expanded = await evalJs<{
+        page1Count: number;
+        afterMoreCount: number;
+        sameVendorNode: boolean;
+        keptAfterRefresh: number;
+        rawErrVisible: boolean;
+        ossChecks: number;
+        ossRunRows: number;
+        retiredRunHidden: boolean;
+        pausedRunLabel: string;
+        danglingControls: string[];
+      }>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        const card = v.querySelector('.fw-health-card');
+        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
+        const page1Count = vendor.querySelectorAll('.fw-health-finding').length;
+        vendor.querySelector('[data-health-more="findings"]')?.click();
+        const afterMoreCount = vendor.querySelectorAll('.fw-health-finding').length;
+        // Simulate live SSE refresh with fresh cloned full payload.
+        v.setState({ healthData: ${JSON.stringify(buildHealth(true))} });
+        const vendorAfter = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
+        const oss = card.querySelector('.fw-health-suite[data-suite-id="arch-oss"]');
+        const retiredBtn = card.querySelector('.fw-health-suite[data-suite-id="arch-static"] .fw-health-foot imp-button');
+        const pausedBtn = card.querySelector('.fw-health-suite[data-suite-id="paused-suite"] .fw-health-foot imp-button');
+        const danglingControls = Array.from(card.querySelectorAll('[aria-controls]'))
+          .map((el) => el.getAttribute('aria-controls'))
+          .filter((id) => id && !document.getElementById(id));
+        return {
+          page1Count,
+          afterMoreCount,
+          sameVendorNode: vendorAfter === window.__fwVendorRef,
+          keptAfterRefresh: vendorAfter.querySelectorAll('.fw-health-finding').length,
+          rawErrVisible: (vendorAfter.querySelector('.fw-health-raw')?.textContent ?? '').includes('line 2 full diagnostic output'),
+          ossChecks: oss.querySelectorAll('.fw-health-metric').length,
+          ossRunRows: oss.querySelectorAll('.fw-health-run-row').length,
+          retiredRunHidden: Boolean(retiredBtn?.hidden),
+          pausedRunLabel: (pausedBtn?.textContent ?? '').trim(),
+          danglingControls,
+        };
+      `);
+      assert.equal(expanded.page1Count, 25);
+      assert.equal(expanded.afterMoreCount, 32);
+      assert.equal(expanded.sameVendorNode, true, 'suite DOM identity preserved across detail=full + refresh');
+      assert.equal(expanded.keptAfterRefresh, 32, 'expanded findings survive live refresh');
+      assert.equal(expanded.rawErrVisible, true);
+      assert.equal(expanded.ossChecks, 5, 'all 5 warning checks revealed on expand');
+      assert.equal(expanded.ossRunRows, 4, 'run history log renders all 4 runs');
+      assert.equal(expanded.retiredRunHidden, true, 'unconfigured retired suite hides Run button');
+      assert.equal(expanded.pausedRunLabel, 'Run once');
+      assert.deepEqual(expanded.danglingControls, []);
+
+      // Verify 0px overflow and >= 44px mobile touch targets across 375x812, 443x862, and 1440x900.
+      for (const vp of [
+        { width: 375, height: 812, mobile: true },
+        { width: 443, height: 862, mobile: true },
+        { width: 1440, height: 900, mobile: false },
+      ]) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: vp.mobile ? 2 : 1,
+          mobile: vp.mobile,
+        });
+        await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
+        await new Promise((r) => setTimeout(r, 100));
+        const geom = await evalJs<{
+          scrollOverflow: number;
+          cardOverflow: number;
+          coarse: boolean;
+          smallTargets: string[];
+        }>(cdp, `
+          const scroller = document.querySelector('imp-flywheel-view .fw-scroll');
+          const card = document.querySelector('imp-flywheel-view .fw-health-card');
+          const cardRect = card.getBoundingClientRect();
+          let maxRight = cardRect.right;
+          for (const el of card.querySelectorAll('*')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.right > maxRight) maxRight = r.right;
+          }
+          const coarse = window.matchMedia('(any-pointer: coarse)').matches;
+          const smallTargets = [];
+          if (coarse) {
+            for (const btn of card.querySelectorAll('button, imp-button')) {
+              if (btn.closest('[hidden]')) continue;
+              const r = btn.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.height < 43.5 || r.width < 43.5) {
+                smallTargets.push((btn.textContent || btn.tagName).trim().slice(0, 30) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+              }
+            }
+          }
+          return {
+            scrollOverflow: scroller.scrollWidth - scroller.clientWidth,
+            cardOverflow: Math.max(0, Math.round(maxRight - cardRect.right)),
+            coarse,
+            smallTargets,
+          };
+        `);
+        assert.ok(geom.scrollOverflow <= 0, `${vp.width}x${vp.height} scrollOverflow=${geom.scrollOverflow}`);
+        assert.ok(geom.cardOverflow <= 0, `${vp.width}x${vp.height} cardOverflow=${geom.cardOverflow}`);
+        if (vp.mobile) {
+          assert.equal(geom.coarse, true, `${vp.width}x${vp.height} should match any-pointer: coarse`);
+          assert.deepEqual(geom.smallTargets, [], `${vp.width}x${vp.height} touch targets < 44px: ${geom.smallTargets.join(', ')}`);
+        }
+      }
+      assert.equal(triageRequests, 0, 'flywheel view must never request /api/flywheel/triage across interactions');
+    } finally {
+      mockHealthHandler = null;
+      await cdp.close();
+    }
+  });
+
+  it('groups duration chips inside Pipeline Activity, drives every windowed label/metric, and handles truncation, pending/error, and reload', async () => {
+    if (!CHROME) return;
+    const now = 1_700_000_000_000;
+    const HOUR = 3_600_000;
+    const mkItem = (i: number, active: boolean) => ({
+      id: active ? `task-a-${i}` : `task-l-${i}`,
+      title: active ? `Active item ${i}` : `Landed item ${i}`,
+      executor_id: 'impromptu',
+      executor_label: 'Impromptu',
+      source_id: 'feedback',
+      source_label: 'Feedback',
+      stage: active ? 'working' : 'landed',
+      stage_label: active ? 'Working' : 'Landed',
+      is_active: active,
+      raw_status: active ? 'in_progress' : 'done',
+      priority: 1,
+      stage_age_ms: 60_000 * (i + 1),
+      total_age_ms: 300_000 * (i + 1),
+      batch_tier: 'ui',
+      change_ref: String(5000 + i),
+      url: `/?view=tasks&task=task-${active ? 'a' : 'l'}-${i}`,
+    });
+    const mkWinDash = (win: string, ex: string, src: string) => {
+      const cfg = win === '6h'
+        ? { landed: 33, avg: 5.5, rolling: 4.7, bms: HOUR, p50: 3_000_000, p90: 7_200_000, mt: { batches_assembled: 0, batches_submitted: 0, batches_promoted: 0, peeled_conflicts: 0 }, tiers: { docs: 1, ui: 6, binary: 26, other: 0 }, peak: 12, active: 2, loadedLanded: 2, total: 4, trunc: false }
+        : win === '4d'
+          ? { landed: 263, avg: 2.7, rolling: 5.5, bms: 2 * HOUR, p50: 7_200_000, p90: 28_800_000, mt: { batches_assembled: 108, batches_submitted: 41, batches_promoted: 46, peeled_conflicts: 115 }, tiers: { docs: 14, ui: 92, binary: 141, other: 16 }, peak: 53, active: 32, loadedLanded: 218, total: 295, trunc: true }
+          : { landed: 104, avg: 4.3, rolling: 4.7, bms: HOUR, p50: 10_800_000, p90: 54_000_000, mt: { batches_assembled: 79, batches_submitted: 34, batches_promoted: 34, peeled_conflicts: 46 }, tiers: { docs: 0, ui: 7, binary: 97, other: 0 }, peak: 30, active: 2, loadedLanded: 2, total: 4, trunc: false };
+      const items = [
+        ...Array.from({ length: cfg.active }, (_, i) => mkItem(i, true)),
+        ...Array.from({ length: cfg.loadedLanded }, (_, i) => mkItem(i, false)),
+      ];
+      return {
+        window: win,
+        executor: ex,
+        source: src,
+        now_ms: now,
+        compute_ms: 2,
+        executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'store', active_count: cfg.active, landed_count: cfg.landed, changes_per_hr: cfg.avg, available: true, updated_at_ms: now, stale: false }],
+        sources: [
+          { id: 'feedback', label: 'Feedback', kind: 'store_channel', active_count: cfg.active, landed_count: cfg.landed },
+          { id: 'github', label: 'GitHub', kind: 'github', active_count: 0, landed_count: 0 },
+        ],
+        summary: {
+          active_wip: cfg.active, queued: 1, todo_count: 1, blocked_count: 0,
+          working: Math.max(0, cfg.active - 2), in_review: 0, in_flight: Math.max(0, cfg.active - 2),
+          workers_active: Math.max(0, cfg.active - 2), workers_max: 20, reviewers_active: 0,
+          approved: 1, submitted: 0, promoting_refs: null,
+          landed_in_window: cfg.landed, landed_by_tier: cfg.tiers,
+          landed_today: 61, landed_last_1h: 5,
+          changes_per_hr: cfg.avg, rolling_changes_per_hr: cfg.rolling,
+          bottleneck_stage: 'queued', bottleneck_reason: '1 item(s) in Queued (oldest 90m)',
+          median_cycle_ms: cfg.p50, p90_cycle_ms: cfg.p90,
+        },
+        stages: [
+          { id: 'queued', label: 'Queued', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 12_000, p90_dwell_ms: 60_000, oldest_age_ms: 5_400_000, oldest_item_id: 'task-a-0', is_bottleneck: true },
+          { id: 'approved', label: 'Approved', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 600_000, p90_dwell_ms: 900_000, oldest_age_ms: 180_000, oldest_item_id: 'task-a-1', is_bottleneck: false },
+          { id: 'landed', label: 'Landed', is_active: false, count: cfg.landed, by_executor: { impromptu: cfg.landed }, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
+        ],
+        pressure_series: {
+          bucket_ms: cfg.bms,
+          buckets: [0, 1, 2, 3].map((i) => ({
+            ts_ms: now - (4 - i) * cfg.bms,
+            label: '',
+            by_stage: { queued: 0, working: i === 2 ? cfg.peak : 2, in_review: 0, approved: 0, submitted: 0 },
+            total: i === 2 ? cfg.peak : 2,
+          })),
+        },
+        throughput_series: {
+          bucket_ms: cfg.bms,
+          buckets: [0, 1, 2, 3].map((i) => ({
+            ts_ms: now - (4 - i) * cfg.bms,
+            label: '',
+            partial: i === 3,
+            elapsed_fraction: i === 3 ? 0.5 : 1,
+            total: 4,
+            rate_per_hr: 4,
+            rolling_avg_per_hr: cfg.rolling,
+            by_executor: { impromptu: 4 },
+            // Deliberately inflate bucket 0 docs to prove summary.landed_by_tier wins over floored bucket sums.
+            by_tier: { docs: i === 0 ? 99 : 0, ui: 0, binary: 0, other: 0 },
+          })),
+        },
+        lane_health: {
+          submit_lane: { state: 'draining', queued: 1, active: 0 },
+          promote_lane: { state: 'idle', promoting: 0, last_promoted_rev: 1050 },
+          merge_train: cfg.mt,
+          circuit_breaker: { state: 'closed', parked_count: 0 },
+        },
+        items_total: cfg.total,
+        items_truncated: cfg.trunc,
+        items,
+      };
+    };
+    const mkHealth = (status: 'fail' | 'pass') => ({
+      enabled: true,
+      detail_full: false,
+      now_ms: now,
+      ratchet_warn_pct: 80,
+      current_promoted_rev: 1050,
+      open_triage_count: status === 'fail' ? 1 : 0,
+      suites: [{
+        suite_id: 'arch-oss',
+        label: 'Arch (OSS)',
+        kind: 'static',
+        gate: 'advisory',
+        enabled: true,
+        configured: true,
+        last_run_at_ms: now - 120_000,
+        last_promoted_rev: 1050,
+        last_status: status,
+        ratchet_ok: status === 'pass',
+        open_violations_count: status === 'fail' ? 1 : 0,
+        metrics: [],
+        open_violations: status === 'fail' ? [{ fingerprint: 'f1', summary: 'sample issue', severity: 'error' }] : [],
+        history: [{ ts_ms: now - 120_000, status, ratchet_ok: status === 'pass', violation_count: status === 'fail' ? 1 : 0 }],
+      }],
+    });
+
+    let pending7d: ServerResponse | null = null;
+    mockHealthHandler = () => mkHealth('fail');
+    mockDashboardHandler = (win, ex, src, res) => {
+      if (win === '7d') {
+        pending7d = res;
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(mkWinDash(win, ex, src)));
+    };
+    const cdp = await openCdp(wsUrl);
+    const waitFor = async (expr: string, label: string, timeoutMs = 6_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await evalJs<boolean>(cdp, `return Boolean(${expr});`)) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`timed out waiting for: ${label}`);
+    };
+    const readSnapshot = () => evalJs<Record<string, unknown>>(cdp, `
+      const v = document.querySelector('imp-flywheel-view');
+      const ws = v.querySelector('.fw-window-section');
+      const pulse = v.querySelector('.fw-pulse-card');
+      const health = v.querySelector('.fw-health-card');
+      const queue = v.querySelector('.fw-items-card');
+      const metas = Array.from(v.querySelectorAll('.fw-card-meta')).map((e) => e.textContent ?? '');
+      const wsR = ws.getBoundingClientRect();
+      const hR = health.getBoundingClientRect();
+      const qR = queue.getBoundingClientRect();
+      const trainChip = ws.querySelector('[data-lane="train"] .fw-chip');
+      return {
+        wsContainsControls: ws.contains(v.querySelector('.fw-controls')),
+        wsContainsCharts: ws.contains(v.querySelector('.fw-charts-grid')),
+        wsContainsMid: ws.contains(v.querySelector('.fw-mid-grid')),
+        wsContainsHealth: ws.contains(health),
+        pulseHasTrain: Boolean(pulse.querySelector('[data-lane="train"]')),
+        pulseMeta: v.querySelector('.fw-bottleneck-meta')?.textContent ?? '',
+        healthPriority: health.getAttribute('data-priority'),
+        healthBelowWin: hR.top >= wsR.bottom - 0.5,
+        healthAboveQueue: hR.bottom <= qR.top + 0.5,
+        healthBelowQueue: hR.top >= qR.bottom - 0.5,
+        healthScopeTag: health.querySelector('.fw-health-scope-tag')?.textContent ?? '',
+        healthScopeText: health.querySelector('.fw-health-scope')?.textContent ?? '',
+        tileScopes: Array.from(v.querySelectorAll('.fw-status-tile')).map((e) => e.getAttribute('data-scope')),
+        queuedSub: v.querySelector('.fw-status-tile[data-stage="queued"] .fw-tile-sub')?.textContent ?? '',
+        approvedSub: v.querySelector('.fw-status-tile[data-stage="approved"] .fw-tile-sub')?.textContent ?? '',
+        landedScope: v.querySelector('.fw-tile-scope')?.textContent ?? '',
+        landedVal: v.querySelector('.fw-status-tile[data-stage="landed"] .fw-tile-value')?.textContent ?? '',
+        landedSub: v.querySelector('.fw-status-tile[data-stage="landed"] .fw-tile-sub')?.textContent ?? '',
+        winBadge: v.querySelector('.fw-win-badge')?.textContent ?? '',
+        winCycle: v.querySelector('.fw-win-cycle')?.textContent ?? '',
+        winStatus: v.querySelector('.fw-win-status')?.textContent ?? '',
+        winPending: ws.getAttribute('data-window-pending'),
+        winBusy: ws.getAttribute('aria-busy'),
+        trainName: ws.querySelector('[data-lane="train"] .fw-lane-name')?.textContent ?? '',
+        trainText: trainChip?.textContent ?? '',
+        trainTone: trainChip?.getAttribute('data-tone') ?? null,
+        pMeta: metas[0] ?? '',
+        tMeta: metas[1] ?? '',
+        fMeta: metas[2] ?? '',
+        eMeta: metas[3] ?? '',
+        pFoot: v.querySelector('.fw-plot-foot')?.textContent ?? '',
+        tierText: v.querySelector('.fw-tier-strip')?.textContent ?? '',
+        landedStageName: v.querySelector('.fw-stage-card[data-stage="landed"] .fw-stage-name')?.textContent ?? '',
+        sourcesText: v.querySelector('.fw-sources-strip')?.textContent ?? '',
+        itemsScope: v.querySelector('.fw-items-scope')?.textContent ?? '',
+        landedTab: v.querySelector('[data-queue-tab="landed"]')?.textContent ?? '',
+        allTab: v.querySelector('[data-queue-tab="all"]')?.textContent ?? '',
+        staleErr: v.querySelector('.fw-stale-err')?.hidden ? '' : (v.querySelector('.fw-stale-err')?.textContent ?? ''),
+        pressedWin: v.querySelector('.fw-win-group [aria-pressed="true"]')?.textContent ?? '',
+      };
+    `);
+    try {
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&window=24h&thread=msg-keep` });
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-health-scope-tag') && document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '24h'`, '24h + health ready');
+      const healthReqAfterInit = mockHealthRequests;
+
+      const s24 = await readSnapshot();
+      assert.equal(s24['wsContainsControls'], true);
+      assert.equal(s24['wsContainsCharts'], true);
+      assert.equal(s24['wsContainsMid'], true);
+      assert.equal(s24['wsContainsHealth'], false);
+      assert.equal(s24['pulseHasTrain'], false);
+      assert.equal(s24['pulseMeta'], '2 active WIP now');
+      assert.equal(s24['healthPriority'], 'high');
+      assert.equal(s24['healthBelowWin'], true, 'promoted Project Health must sit below Pipeline Activity, never splitting controls from charts');
+      assert.equal(s24['healthAboveQueue'], true, 'promoted Project Health stays above Queue');
+      assert.equal(s24['healthScopeTag'], 'Latest runs');
+      assert.match(String(s24['healthScopeText']), /not affected by the pipeline time window or filters/);
+      assert.deepEqual(s24['tileScopes'], ['live', 'live', 'live', 'live', 'window']);
+      assert.equal(s24['queuedSub'], '1 todo · 0 tasks blocked');
+      assert.equal(s24['approvedSub'], 'oldest 3m');
+      assert.equal(s24['landedScope'], '24h');
+      assert.equal(s24['landedSub'], '4.3/hr avg · 61 today · +5/1h');
+      assert.equal(s24['winBadge'], 'Last 24h');
+      assert.equal(s24['winCycle'], 'Cycle (24h): p50 3h · p90 15h');
+      assert.equal(s24['trainName'], 'Train (24h)');
+      assert.equal(s24['trainText'], '34/79 sub · 34 prom · 46 peeled');
+      assert.equal(s24['trainTone'], 'warn');
+      assert.equal(s24['tMeta'], '4.3/hr 24h avg · 4.7/hr 3h rolling · current bar partial');
+      assert.equal(s24['tierText'], 'Batch mix (24h): Docs 0 · UI 7 · Binary 97 · 1h buckets');
+
+      // Switch to 6h: avg rate changes from 4.3 -> 5.5 even though rolling stays 4.7; empty train shows 0 batches.
+      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="6h"]').click();`);
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6h loaded');
+      const s6 = await readSnapshot();
+      assert.equal(s6['landedScope'], '6h');
+      assert.equal(s6['landedVal'], '33');
+      assert.equal(s6['landedSub'], '5.5/hr avg · 61 today · +5/1h');
+      assert.equal(s6['winBadge'], 'Last 6h');
+      assert.equal(s6['winCycle'], 'Cycle (6h): p50 50m · p90 2h');
+      assert.equal(s6['trainName'], 'Train (6h)');
+      assert.equal(s6['trainText'], '0 batches');
+      assert.equal(s6['trainTone'], null);
+      assert.equal(s6['pMeta'], '6h · 2 WIP now');
+      assert.equal(s6['pFoot'], 'Peak 12 items (6h) · 1h buckets · local time');
+      assert.equal(s6['fMeta'], 'p50/p90 6h · active N & oldest live');
+      assert.equal(s6['landedStageName'], 'Landed (6h)');
+      assert.equal(s6['eMeta'], '1 backend · WIP live · landed/rate 6h');
+      assert.match(String(s6['sourcesText']), /^Sources \(WIP live, landed 6h\):/);
+      assert.equal(s6['tierText'], 'Batch mix (6h): Docs 1 · UI 6 · Binary 26 · 1h buckets');
+
+      // Live empty blocked tab uses live phrasing, not "in this window".
+      const blockedEmpty = await evalJs<string>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.querySelector('[data-queue-tab="blocked"]').click();
+        return v.querySelector('.fw-items-list .fw-tile-sub')?.textContent ?? '';
+      `);
+      assert.equal(blockedEmpty, 'No blocked tasks right now.');
+
+      // Switch to 4d: 6h rolling span (3 * 2h buckets) + truncated Queue shows true summary totals.
+      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="4d"]').click();`);
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '4d'`, '4d loaded');
+      const s4d = await readSnapshot();
+      assert.equal(s4d['landedSub'], '2.7/hr avg · 61 today · +5/1h');
+      assert.equal(s4d['tMeta'], '2.7/hr 4d avg · 5.5/hr 6h rolling · current bar partial');
+      assert.equal(s4d['trainText'], '41/108 sub · 46 prom · 115 peeled');
+      assert.equal(s4d['itemsScope'], 'Active & blocked live · Landed 4d');
+      assert.equal(s4d['landedTab'], 'Landed 4d (263)');
+      assert.equal(s4d['allTab'], 'All (295)');
+      assert.equal(mockHealthRequests, healthReqAfterInit, 'window switches must not re-fetch Project Health');
+
+      const landedFoot = await evalJs<{ meta: string; btn: string }>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.querySelector('[data-queue-tab="landed"]').click();
+        return {
+          meta: v.querySelector('.fw-items-foot .fw-inline-meta')?.textContent ?? '',
+          btn: v.querySelector('.fw-items-foot .fw-link-btn')?.textContent ?? '',
+        };
+      `);
+      assert.equal(landedFoot.meta, 'Showing 25 of 218 loaded (263 total; capped at 250)');
+      assert.equal(landedFoot.btn, 'Show 218 loaded');
+
+      // Slow in-flight 4d -> 7d keeps labels anchored to 4d, then HTTP 500 surfaces 4d fallback cleanly.
+      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="7d"]').click();`);
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window-pending') === 'true'`, '7d pending');
+      const sPending = await readSnapshot();
+      assert.equal(sPending['pressedWin'], '7d');
+      assert.equal(sPending['winBusy'], 'true');
+      assert.equal(sPending['winStatus'], 'Loading 7d… (showing 4d)');
+      assert.equal(sPending['winBadge'], 'Last 4d');
+      assert.equal(sPending['landedScope'], '4d');
+      assert.equal(sPending['winCycle'], 'Cycle (4d): p50 2h · p90 8h');
+
+      assert.ok(pending7d, '7d request should be held');
+      pending7d.writeHead(500, { 'content-type': 'text/plain' });
+      pending7d.end('boom');
+      pending7d = null;
+      await waitFor(`!document.querySelector('imp-flywheel-view .fw-stale-err')?.hidden`, '7d error shown');
+      const sErr = await readSnapshot();
+      assert.equal(sErr['winPending'], null);
+      assert.equal(sErr['winBusy'], 'false');
+      assert.equal(sErr['winStatus'], 'Showing 4d (7d failed)');
+      assert.equal(sErr['winBadge'], 'Last 4d');
+      assert.equal(sErr['staleErr'], 'Refresh failed for 7d: HTTP 500 (showing last 4d snapshot)');
+
+      // 250 active items hiding all 12 landed rows reports the cap; all-passing health drops below Queue.
+      const allActive = mkWinDash('4d', 'all', 'all');
+      allActive.summary.active_wip = 250;
+      allActive.summary.landed_in_window = 12;
+      allActive.items_total = 262;
+      allActive.items_truncated = true;
+      allActive.items = Array.from({ length: 250 }, (_, i) => mkItem(i, true));
+      const cappedAndPass = await evalJs<{ empty: string; footHidden: boolean; healthBelowQueue: boolean }>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(allActive)}, healthData: ${JSON.stringify(mkHealth('pass'))}, window: '4d', error: null, loading: false });
+        const hR = v.querySelector('.fw-health-card').getBoundingClientRect();
+        const qR = v.querySelector('.fw-items-card').getBoundingClientRect();
+        return {
+          empty: v.querySelector('.fw-items-list .fw-tile-sub')?.textContent ?? '',
+          footHidden: Boolean(v.querySelector('.fw-items-foot')?.hidden),
+          healthBelowQueue: hR.top >= qR.bottom - 0.5,
+        };
+      `);
+      assert.equal(cappedAndPass.empty, '12 landed in the last 4d — omitted from this list (capped at first 250 items, active first).');
+      assert.equal(cappedAndPass.footHidden, true);
+      assert.equal(cappedAndPass.healthBelowQueue, true, 'all-passing Project Health drops below Queue');
+
+      // Case-insensitive URL deep-link + Page.reload parity preserving thread=.
+      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&window=6H&thread=msg-keep` });
+      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6H deep-link loaded');
+      await evalJs(cdp, `window.__fwReloadMarker = 'before';`);
+      await cdp.send('Page.reload');
+      await waitFor(`window.__fwReloadMarker !== 'before' && document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6H reload loaded');
+      const afterReload = await evalJs<{ pressed: string; badge: string; search: string }>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        return {
+          pressed: v.querySelector('.fw-win-group [aria-pressed="true"]')?.textContent ?? '',
+          badge: v.querySelector('.fw-win-badge')?.textContent ?? '',
+          search: location.search,
+        };
+      `);
+      assert.equal(afterReload.pressed, '6h');
+      assert.equal(afterReload.badge, 'Last 6h');
+      assert.ok(afterReload.search.includes('thread=msg-keep'), afterReload.search);
+
+      // Narrow 375x812 wraps direct card-header metadata and capped empty-state copy without clipping.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
+      await new Promise((r) => setTimeout(r, 80));
+      const narrowClip = await evalJs<{ scrollOv: number; metaClips: number[]; emptyClip: number }>(cdp, `
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(allActive)}, window: '4d', loading: false });
+        v.querySelector('[data-queue-tab="landed"]').click();
+        const clip = (el) => el ? el.scrollWidth - el.clientWidth : 0;
+        return {
+          scrollOv: clip(v.querySelector('.fw-scroll')),
+          metaClips: Array.from(v.querySelectorAll('.fw-card-head > .fw-card-meta')).map(clip),
+          emptyClip: clip(v.querySelector('.fw-items-list > .fw-tile-sub')),
+        };
+      `);
+      assert.ok(narrowClip.scrollOv <= 0, `375x812 scrollOv=${narrowClip.scrollOv}`);
+      assert.ok(narrowClip.metaClips.every((c) => c <= 0), `375x812 card meta clipped: ${JSON.stringify(narrowClip.metaClips)}`);
+      assert.ok(narrowClip.emptyClip <= 0, `375x812 empty queue copy clipped: ${narrowClip.emptyClip}`);
+    } finally {
+      if (pending7d && !pending7d.writableEnded) pending7d.end();
+      mockDashboardHandler = null;
+      mockHealthHandler = null;
       await cdp.close();
     }
   });

@@ -8,8 +8,9 @@ use crate::actors::{
     canonical_actor_id, is_ephemeral_actor, Actor, TAG_ACTOR, TAG_EPHEMERAL, TAG_RETIRED,
 };
 use crate::fast_track::{
-    extract_pending_change_id, fast_track_receipt_state_id, is_fast_track_invalidated_for,
-    is_fast_track_receipt_state_id, normalize_change_id, FastTrackReceipt, FastTrackStateCheck,
+    extract_change_value_token, extract_pending_change_id, extract_submitted_change_id,
+    fast_track_receipt_state_id, is_fast_track_invalidated_for, is_fast_track_receipt_state_id,
+    normalize_change_id, select_change_field, FastTrackReceipt, FastTrackStateCheck,
     FastTrackStateReceipt, ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL,
     BODY_FAST_TRACK_INVALIDATED,
 };
@@ -17,7 +18,9 @@ use crate::store_util::{
     has_tag, parse_after_event, parse_before_commit, project_batch_nodes, read_edges, read_node,
     read_nodes, read_state_typed, status_of, ProjectedNode,
 };
-use crate::task_dispatch::TaskDispatchConfig;
+use crate::task_dispatch::{
+    is_diff_amend_exemption_change, task_terminal_done_resolution, TaskDispatchConfig,
+};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
     opt_trimmed_str, CommitOp, Handle, Node, Precondition, Store, StoreAfterCommit, StoreEvent,
@@ -40,6 +43,20 @@ pub const DEFAULT_REQUIRED_APPROVALS: usize = 1;
 
 fn default_required_approvals() -> usize {
     DEFAULT_REQUIRED_APPROVALS
+}
+
+const TAG_ROLE_WORKER: &str = "role:worker";
+/// Coordinator role tags permitted to close tasks directly to `status:done` with an explicit
+/// terminal-done resolution (mirrors `plugins/tasks` `DEFAULT_FORCE_OVERRIDE_ROLES` without adding
+/// an L2 crate dependency).
+const TERMINAL_CLOSEOUT_ROLES: &[&str] =
+    &["role:lead", "role:pm", "role:program_manager", "role:owner", "role:admin"];
+
+pub(crate) fn is_terminal_closeout_coordinator(actor_node: &Node) -> bool {
+    !actor_node.deleted
+        && has_tag(&actor_node.tags, TAG_ACTOR)
+        && !has_tag(&actor_node.tags, TAG_ROLE_WORKER)
+        && TERMINAL_CLOSEOUT_ROLES.iter().any(|role| has_tag(&actor_node.tags, role))
 }
 
 pub const EDGE_APPROVES: &str = "approves";
@@ -395,6 +412,33 @@ impl ReviewGate {
                 continue;
             }
             proj.validate_single_status()?;
+            if proj.existed
+                && !is_human
+                && is_reviewable_task(&proj.prev_tags)
+                && is_diff_amend_exemption_change(
+                    &proj.prev_tags,
+                    &proj.prev_body,
+                    &proj.tags,
+                    &proj.body,
+                )
+            {
+                let nc = norm_actor(&caller);
+                let prev_meta = TaskMeta {
+                    tags: proj.prev_tags.clone(),
+                    owner: proj.owner.clone(),
+                    body: proj.body.clone(),
+                    prev_body: Some(proj.prev_body.clone()),
+                };
+                let authorized = !prev_meta.dispatched_workers().contains(&nc)
+                    && read_node(sf, &nc)
+                        .await?
+                        .is_some_and(|n| is_terminal_closeout_coordinator(&n));
+                if !authorized {
+                    return Err(format!(
+                        "caller '{caller}' cannot self-exempt or alter amend diff_context on existing task '{task_id}'"
+                    ));
+                }
+            }
             let next_sts = proj.statuses();
             let prev_sts = proj.prev_statuses();
             let gated_status = [STATUS_DONE_NAME, STATUS_APPROVED_NAME]
@@ -418,6 +462,12 @@ impl ReviewGate {
                 next_sts.contains(STATUS_APPROVED_NAME) || next_sts.contains(STATUS_DONE_NAME);
             let ft_modified = next_ft_raw.is_some() && next_ft_raw != prev_ft_raw;
             let ft_guarded_stay = prev_ft_raw.is_some() && in_gated_prev && in_gated_next;
+            let stripped_terminal_res = proj.existed
+                && !is_human
+                && prev_sts.contains(STATUS_DONE_NAME)
+                && next_sts.contains(STATUS_DONE_NAME)
+                && task_terminal_done_resolution(&proj.prev_body).is_some()
+                && task_terminal_done_resolution(&proj.body).is_none();
 
             // Prevent non-human callers from clearing/rewriting `fast_track_invalidated` while a
             // task remains `in_review` on the same `pending_cl`.
@@ -426,7 +476,9 @@ impl ReviewGate {
                 && next_inv_raw != prev_inv_raw
                 && next_sts.contains(STATUS_IN_REVIEW_NAME)
             {
-                if let Some(next_cl) = extract_pending_change_id(&proj.body) {
+                if let Some(next_cl) = extract_pending_change_id(&proj.body)
+                    .or_else(|| proj.body.get("pending_cl").and_then(extract_change_value_token))
+                {
                     if is_fast_track_invalidated_for(&proj.prev_body, &next_cl)
                         && !is_fast_track_invalidated_for(&proj.body, &next_cl)
                     {
@@ -437,12 +489,12 @@ impl ReviewGate {
                 }
             }
 
-            if gated_status.is_none() && !ft_modified && !ft_guarded_stay {
+            if gated_status.is_none() && !ft_modified && !ft_guarded_stay && !stripped_terminal_res {
                 continue;
             }
             if !ft_modified
                 && !ft_guarded_stay
-                && gated_status.is_some()
+                && (gated_status.is_some() || stripped_terminal_res)
                 && has_live_subtask_children(task_id, &ops, &projected, sf).await?
             {
                 continue;
@@ -484,15 +536,29 @@ impl ReviewGate {
                 freshly_verified_ft = true;
             }
 
+            let terminal_closeout_ok = (gated_status == Some(STATUS_DONE_NAME)
+                || (ft_guarded_stay && next_sts.contains(STATUS_DONE_NAME)))
+                && !ft_modified
+                && self.can_close_with_terminal_resolution(&ft_ctx, is_human).await?;
+
             // Preserve fast-track receipt and bound `pending_cl` while `approved`/`done` unless a
-            // real reviewer quorum (or human caller) is present.
-            if ft_guarded_stay && !is_human && !(tally.required > 0 && has_real_quorum) {
+            // real reviewer quorum (or human caller / authorized terminal closeout) is present.
+            if ft_guarded_stay
+                && !is_human
+                && !terminal_closeout_ok
+                && (tally.required == 0 || !has_real_quorum)
+            {
                 self.verify_fast_track_retained(&ft_ctx).await?;
             }
 
-            let Some(gated_status) = gated_status else {
+            let Some(gated_status) =
+                gated_status.or_else(|| stripped_terminal_res.then_some(STATUS_DONE_NAME))
+            else {
                 continue;
             };
+            if terminal_closeout_ok {
+                continue;
+            }
             if !tally.changes_by.is_empty() {
                 let who: Vec<&str> = tally.changes_by.iter().map(String::as_str).collect();
                 return Err(format!(
@@ -547,6 +613,45 @@ impl ReviewGate {
         Ok(Output::default())
     }
 
+    /// Allows direct `status:done` closeout (never `status:approved`) for explicit terminal-done
+    /// resolutions (`already_shipped`, `superseded`, `duplicate`) when `submitted_cl` /
+    /// `submitted_change` are neither stripped nor newly altered, strictly for `human:*` callers
+    /// or non-implementer actors carrying a pre-batch committed coordinator `role:*` tag.
+    async fn can_close_with_terminal_resolution(
+        &self,
+        ctx: &FastTrackCheckCtx<'_>,
+        is_human: bool,
+    ) -> Result<bool, String> {
+        if task_terminal_done_resolution(&ctx.proj.body).is_none() {
+            return Ok(false);
+        }
+        let next_sub = submitted_change_pair(&ctx.proj.body);
+        let prev_sub = if ctx.proj.existed {
+            submitted_change_pair(&ctx.proj.prev_body)
+        } else {
+            (None, None)
+        };
+        if next_sub != prev_sub {
+            return Ok(false);
+        }
+        if is_human {
+            return Ok(true);
+        }
+        let nc = norm_actor(ctx.caller);
+        if ctx.meta.dispatched_workers().contains(&nc)
+            || ctx.meta.assigned_body_owners().contains(&nc)
+            || collect_implementers(ctx.task_id, ctx.ops, ctx.sf).await?.contains(&nc)
+        {
+            return Ok(false);
+        }
+        // Read strictly from pre-batch committed Store state so a caller cannot self-grant a
+        // coordinator role in the same commit.
+        let Some(actor_node) = read_node(ctx.sf, &nc).await?.filter(|n| !n.deleted) else {
+            return Ok(false);
+        };
+        Ok(is_terminal_closeout_coordinator(&actor_node))
+    }
+
     async fn is_fast_track_implementer(&self, ctx: &FastTrackCheckCtx<'_>) -> Result<bool, String> {
         if !self.block_self_approve {
             return Ok(false);
@@ -590,12 +695,12 @@ impl ReviewGate {
         if FastTrackReceipt::from_task_body(&proj.prev_body).ok().flatten().is_none() {
             return false;
         }
-        let prev_sub = positive_submitted_cl(&proj.prev_body);
-        let next_sub = positive_submitted_cl(&proj.body);
+        let prev_sub = normalized_submitted_change(&proj.prev_body);
+        let next_sub = normalized_submitted_change(&proj.body);
         prev_sub.is_some()
             && prev_sub == next_sub
-            && extract_pending_change_id(&proj.prev_body).is_none()
-            && extract_pending_change_id(&proj.body).is_none()
+            && select_change_field(&proj.prev_body, "pending_change", "pending_cl").is_none()
+            && select_change_field(&proj.body, "pending_change", "pending_cl").is_none()
     }
 
     async fn verify_fast_track_entry(
@@ -630,9 +735,7 @@ impl ReviewGate {
                 "fast-track rejected on '{task_id}': implementer '{caller}' cannot fast-track its own task"
             ));
         }
-        if positive_submitted_cl(&proj.prev_body).is_some()
-            || positive_submitted_cl(&proj.body).is_some()
-        {
+        if has_submitted_change(&proj.prev_body) || has_submitted_change(&proj.body) {
             return Err(format!(
                 "fast-track rejected on '{task_id}': task already has submitted_cl"
             ));
@@ -842,19 +945,22 @@ impl ReviewGate {
         }
         let state_receipt = FastTrackStateReceipt::from_state_body(&state_node.body)?;
         state_receipt.verify_retained(task_id, &dispatcher, &prev_ft)?;
-        let next_pending_raw = proj.body.get("pending_cl").filter(|v| !v.is_null());
-        let next_pending = match next_pending_raw {
+        let next_pending = match select_change_field(&proj.body, "pending_change", "pending_cl") {
             None => None,
-            Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(_) => {
-                let raw = extract_pending_change_id(&proj.body).ok_or_else(|| {
+            Some((_, val)) => {
+                let raw = extract_change_value_token(val).ok_or_else(|| {
                     format!("invalid pending_cl on fast-tracked task '{task_id}'")
                 })?;
                 Some(normalize_change_id(&raw)?)
             }
         };
-        let prev_sub = positive_submitted_cl(&proj.prev_body);
-        let next_sub = positive_submitted_cl(&proj.body);
+        let prev_sub = normalized_submitted_change(&proj.prev_body);
+        let next_sub = normalized_submitted_change(&proj.body);
+        if select_change_field(&proj.body, "submitted_change", "submitted_cl").is_some()
+            && next_sub.is_none()
+        {
+            return Err(format!("invalid submitted_cl on fast-tracked task '{task_id}'"));
+        }
         if let Some(ref np) = next_pending {
             if np != &prev_ft.change_id {
                 return Err(format!(
@@ -1381,12 +1487,30 @@ fn explicit_required_approvals(body: &Value) -> Option<usize> {
     body.get("required_approvals").and_then(Value::as_u64).map(|n| n as usize)
 }
 
-fn positive_submitted_cl(body: &Value) -> Option<u64> {
-    match body.get("submitted_cl")? {
-        Value::Number(n) => n.as_u64().filter(|&v| v > 0),
-        Value::String(s) => s.trim().parse::<u64>().ok().filter(|&v| v > 0),
+fn normalized_submitted_change(body: &Value) -> Option<String> {
+    extract_submitted_change_id(body).and_then(|raw| normalize_change_id(&raw).ok())
+}
+
+fn has_submitted_change(body: &Value) -> bool {
+    select_change_field(body, "submitted_change", "submitted_cl").is_some()
+}
+
+fn submitted_change_token(body: &Value, key: &str) -> Option<String> {
+    match body.get(key)? {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty() && t != "0").then(|| t.to_string())
+        }
         _ => None,
     }
+}
+
+fn submitted_change_pair(body: &Value) -> (Option<String>, Option<String>) {
+    (
+        submitted_change_token(body, "submitted_cl"),
+        submitted_change_token(body, "submitted_change"),
+    )
 }
 
 /// Enforces the canonical [`ReviewGate`] self-approval veto directly against `store` (used by

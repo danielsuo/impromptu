@@ -257,11 +257,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         self.eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.owner = owner
 
+        let launchSurface = UIColor(named: "LaunchBackground") ?? .systemBackground
         self.containerView = UIView(frame: .zero)
-        self.containerView.backgroundColor = .systemBackground
+        self.containerView.backgroundColor = launchSurface
 
         self.loadingMask = UIView(frame: .zero)
-        self.loadingMask.backgroundColor = .systemBackground
+        self.loadingMask.backgroundColor = launchSurface
         self.loadingMask.isHidden = true
         self.loadingMask.translatesAutoresizingMaskIntoConstraints = false
 
@@ -295,7 +296,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.isOpaque = false
-        wv.backgroundColor = .systemBackground
+        wv.backgroundColor = launchSurface
+        wv.scrollView.backgroundColor = launchSurface
         #if DEBUG
         wv.isInspectable = true
         #endif

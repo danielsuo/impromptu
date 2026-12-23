@@ -5,6 +5,7 @@
 
 pub mod auto_update;
 pub mod blobs;
+pub mod blocks;
 pub mod contracts;
 pub mod elevations;
 pub mod inbox;
@@ -57,6 +58,7 @@ pub use rbac::{
 pub use inbox::{
     acknowledge_digest_inbox_node, canonical_inbox_tags, create_decision_inbox_node,
     create_typed_inbox_node_and_emit, inbox_subject_handle, register_inbox_graph_schemas,
+    register_services_graph_schemas,
     resolve_decision_inbox_node, resolve_review_inbox_node, validate_decision_answer,
     AttentionReason, DecisionInboxReq,
     DecisionPromptKind, InboxGraphSchemas, InboxItemKind, InboxItemStatus, InboxNode,
@@ -65,6 +67,7 @@ pub use inbox::{
     INBOX_KIND_DECISION_REQUEST, INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST,
     INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST,
     INBOX_NODE_KIND, INBOX_SUBJECT_NODE_KINDS, REVIEW_REQUESTED_EVENT, REVIEW_RESPONDED_EVENT,
+    TOOL_ACCESS_REQUESTED_EVENT, TOOL_ACCESS_RESOLVED_EVENT,
 };
 pub use input_bridge::{
     parse_inbox_input_response, store_get_input_handler, DEFAULT_INPUT_TIMEOUT_MS,

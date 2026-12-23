@@ -310,11 +310,13 @@ impl GitEngine {
             .unwrap_or_else(|| detect_mime(rel_posix, None));
         BinaryDiffMeta {
             mime_type,
-            safe_inline_image,
             old_size_bytes: old_blob.as_ref().map(|b| b.size_bytes),
             new_size_bytes: new_blob.as_ref().map(|b| b.size_bytes),
+            old_blob_ref: old_blob.as_ref().and_then(|b| b.blob_ref.clone()),
+            new_blob_ref: new_blob.as_ref().and_then(|b| b.blob_ref.clone()),
             old_sha256: old_blob.and_then(|b| b.sha256),
             new_sha256: new_blob.and_then(|b| b.sha256),
+            safe_inline_image,
         }
     }
 
@@ -407,6 +409,7 @@ impl GitEngine {
             stop
         };
 
+        let has_more = actual_end < total_lines;
         Ok(ContextLines {
             schema_version: SCHEMA_VERSION,
             change_ref: parsed_ref.canonical,
@@ -417,6 +420,7 @@ impl GitEngine {
             end: actual_end,
             total_lines,
             lines,
+            has_more,
         })
     }
 

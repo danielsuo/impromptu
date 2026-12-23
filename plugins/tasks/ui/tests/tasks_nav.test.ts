@@ -352,10 +352,30 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       count: 0,
       cap: 99,
       secondary: { tone: 'danger', count: 2, cap: 99 },
-      tooltip: 'Tasks · 2 blocked',
-      ariaLabel: 'Tasks · 2 blocked',
+      tooltip: 'Tasks · 2 tasks blocked',
+      ariaLabel: 'Tasks · 2 tasks blocked',
     });
-    assert.equal(tasksMod.resolveInitialTasksTab('', 'auto', blkSolo, 0), 'attention');
+    assert.equal(tasksMod.resolveInitialTasksTab('', 'auto', blkSolo), 'global');
+    assert.equal(tasksMod.resolveInitialTasksTab('attention', 'global', blkSolo), 'global');
+    assert.equal(tasksMod.resolveInitialTasksTab('pipeline', 'global', blkSolo), 'global');
+    assert.equal(tasksMod.resolveInitialTasksTab('', 'global', blkSolo, 'ws-1'), 'explore');
+    assert.equal(tasksMod.resolveInitialTasksTab('', 'global', blkSolo, 'batch:83'), 'global');
+
+    // Typed needs_you & waiting_on_me badge presets read needs_you_counts cleanly
+    const nySum = tasksMod.parseTasksSummaryPayload({
+      preset: 'needs_you',
+      count: 5,
+      needs_you_counts: { total: 5, decision: 1, review: 1, triage: 2, stalled: 1 },
+      running_count: 3,
+      done_30m_count: 2,
+      done_24h_count: 9,
+      merge_train: { in_train_count: 4, unbatched_count: 1, batches: [{ batch_id: '83', phase: 'verifying', task_ids: ['t-1', 't-2', 't-3'], count: 3, started_at_ms: 100 }] },
+    });
+    assert.equal(nySum?.done30mCount, 2);
+    assert.equal(nySum?.done24hCount, 9);
+    assert.equal(nySum?.mergeTrain?.batches[0]?.batch_id, '83');
+    assert.equal(tasksMod.buildTasksBadgeIndicator(nySum, { ...defaultCfg, preset: 'needs_you', hasExplicitPreset: true })?.count, 5);
+    assert.equal(tasksMod.buildTasksBadgeIndicator(nySum, { ...defaultCfg, preset: 'waiting_on_me', hasExplicitPreset: true })?.count, 4);
 
     // Both simultaneously with >99 values (exact counts preserved in ariaLabel, cap=99 on both)
     const both = tasksMod.parseTasksSummaryPayload({
@@ -369,8 +389,8 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
       count: 120,
       cap: 99,
       secondary: { tone: 'danger', count: 105, cap: 99 },
-      tooltip: 'Tasks · 120 in progress, 105 blocked',
-      ariaLabel: 'Tasks · 120 in progress, 105 blocked',
+      tooltip: 'Tasks · 120 in progress, 105 tasks blocked',
+      ariaLabel: 'Tasks · 120 in progress, 105 tasks blocked',
     });
 
     // Preset 'none' suppresses both primary and secondary badges.
@@ -434,7 +454,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     await new Promise((r) => setTimeout(r, 95));
     assert.equal(watcher.indicator.value?.count, 1);
     assert.deepEqual(watcher.indicator.value?.secondary, { tone: 'danger', count: 1, cap: 99 });
-    assert.equal(watcher.indicator.value?.ariaLabel, 'Tasks · 1 in progress, 1 blocked');
+    assert.equal(watcher.indicator.value?.ariaLabel, 'Tasks · 1 in progress, 1 task blocked');
 
     // SSE transition: 0 in_progress + 1 blocked, then both 0 (e.g. blocked task parked/cancelled).
     payload = { ...payload, count: 0, hidden: true, aria_label: 'Tasks', in_progress_count: 0, blocked_count: 1 };
@@ -442,7 +462,7 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     await new Promise((r) => setTimeout(r, 95));
     assert.equal(watcher.indicator.value?.count, 0);
     assert.deepEqual(watcher.indicator.value?.secondary, { tone: 'danger', count: 1, cap: 99 });
-    assert.equal(watcher.indicator.value?.ariaLabel, 'Tasks · 1 blocked');
+    assert.equal(watcher.indicator.value?.ariaLabel, 'Tasks · 1 task blocked');
 
     payload = { ...payload, blocked_count: 0 };
     sync.value = { ...sync.value, lastSeq: 13 };
@@ -452,5 +472,240 @@ describe('plugins/tasks/ui nav slot & badge watcher (M2.1)', () => {
     assert.equal(watcher.indicator.value?.ariaLabel, 'Tasks');
 
     watcher.dispose();
+  });
+
+  it('surfaces pending_tool_access_count on nav badge without double-counting attention presets', () => {
+    const snap = tasksMod.parseTasksSummaryPayload({
+      preset: 'in_progress',
+      count: 2,
+      hidden: false,
+      tone: 'accent',
+      cap: 99,
+      aria_label: 'Tasks · 2 in progress',
+      in_progress_count: 2,
+      blocked_count: 0,
+      needs_decision_count: 1,
+      attention_count: 1,
+      pending_tool_access_count: 1,
+      needs_you_counts: { decision: 1, review: 0, triage: 0, stalled: 0, total: 1 },
+    });
+    assert.ok(snap);
+    assert.equal(snap.pendingToolAccessCount, 1);
+
+    // Default in_progress shows pending approval in the secondary warn badge.
+    assert.deepEqual(tasksMod.buildTasksBadgeIndicator(snap, 'in_progress'), {
+      tone: 'accent',
+      count: 2,
+      cap: 99,
+      secondary: { tone: 'warn', count: 1, cap: 99 },
+      tooltip: 'Tasks · 2 in progress, 1 awaiting approval',
+      ariaLabel: 'Tasks · 2 in progress, 1 awaiting approval',
+    });
+
+    // Solo pending approval with zero active/blocked tasks uses the `Tasks · ...` prefix.
+    const approvalSolo = tasksMod.parseTasksSummaryPayload({
+      preset: 'in_progress',
+      count: 0,
+      hidden: true,
+      in_progress_count: 0,
+      blocked_count: 0,
+      pending_tool_access_count: 1,
+    })!;
+    assert.deepEqual(tasksMod.buildTasksBadgeIndicator(approvalSolo, 'in_progress'), {
+      tone: 'accent',
+      count: 0,
+      cap: 99,
+      secondary: { tone: 'warn', count: 1, cap: 99 },
+      tooltip: 'Tasks · 1 awaiting approval',
+      ariaLabel: 'Tasks · 1 awaiting approval',
+    });
+
+    // Combined with blocked tasks, secondary uses danger tone, sums both, and appends to the blocked label.
+    const blockedOnly = tasksMod.parseTasksSummaryPayload({
+      preset: 'in_progress',
+      count: 0,
+      hidden: true,
+      in_progress_count: 0,
+      blocked_count: 2,
+    })!;
+    const blockedOnlyLabel = tasksMod.buildTasksBadgeIndicator(blockedOnly, 'in_progress')!.ariaLabel;
+    assert.ok(blockedOnlyLabel);
+    const withBlocked = tasksMod.parseTasksSummaryPayload({
+      preset: 'in_progress',
+      count: 0,
+      hidden: true,
+      in_progress_count: 0,
+      blocked_count: 2,
+      pending_tool_access_count: 1,
+    })!;
+    assert.deepEqual(tasksMod.buildTasksBadgeIndicator(withBlocked, 'in_progress'), {
+      tone: 'accent',
+      count: 0,
+      cap: 99,
+      secondary: { tone: 'danger', count: 3, cap: 99 },
+      tooltip: `${blockedOnlyLabel}, 1 awaiting approval`,
+      ariaLabel: `${blockedOnlyLabel}, 1 awaiting approval`,
+    });
+
+    // Attention/decision presets already fold approvals into primary count (no secondary duplicate).
+    for (const preset of ['needs_decision', 'attention', 'needs_you', 'waiting_on_me'] as const) {
+      const ind = tasksMod.buildTasksBadgeIndicator(snap, preset);
+      assert.equal(ind?.count, 1, preset);
+      assert.equal(ind?.tone, 'warn', preset);
+      assert.equal(ind?.secondary, undefined, preset);
+    }
+
+    // Preset 'none' still hides everything.
+    assert.equal(tasksMod.buildTasksBadgeIndicator(snap, 'none')?.count, 0);
+    assert.equal(tasksMod.buildTasksBadgeIndicator(snap, 'none')?.secondary, undefined);
+  });
+
+  it('6. coalesces same-store in-flight summary refreshes without abort-starvation and aborts on store switch', async () => {
+    const sync = reactive.signal({
+      storeId: 'default',
+      phase: 'live' as const,
+      lastSeq: 1,
+      pendingCount: 0,
+      conflictCount: 0,
+      unknownCount: 0,
+      uiUpdateAvailable: null,
+    });
+    const calls: Array<{ url: string; signal?: AbortSignal; resolve: (count: number) => void }> = [];
+    const watcher = tasksMod.createTasksSummaryWatcher({
+      client: {
+        fetch(url, init) {
+          return new Promise<Response>((resolve) => {
+            calls.push({
+              url: String(url),
+              ...(init?.signal ? { signal: init.signal } : {}),
+              resolve: (count) => resolve(new Response(JSON.stringify({
+                count, hidden: false, preset: 'in_progress', tone: 'accent', cap: 99, in_progress_count: count,
+              }), { status: 200, headers: { 'content-type': 'application/json' } })),
+            });
+          });
+        },
+      },
+      state: { sync },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.length, 1);
+
+    // Burst of same-store SSE ticks + explicit refresh while call #1 is in flight: 0 aborts, 1 queued trailing call.
+    sync.value = { ...sync.value, lastSeq: 2 };
+    await new Promise((r) => setTimeout(r, 80));
+    sync.value = { ...sync.value, lastSeq: 3 };
+    await new Promise((r) => setTimeout(r, 80));
+    const trailing = watcher.refresh(false);
+    assert.equal(calls.length, 1, 'must not start overlapping same-store summary fetch');
+    assert.equal(calls[0]!.signal?.aborted, false, 'must not abort in-flight same-store summary fetch');
+
+    calls[0]!.resolve(2);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(watcher.indicator.value?.count, 2);
+    assert.equal(calls.length, 2, 'runs exactly one coalesced trailing refresh');
+
+    calls[1]!.resolve(5);
+    await trailing;
+    assert.equal(watcher.indicator.value?.count, 5);
+    assert.equal(calls.length, 2);
+
+    // Store switch while a request is in flight aborts the old store immediately.
+    void watcher.refresh(false);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.length, 3);
+    sync.value = { ...sync.value, storeId: 'secondary', lastSeq: 0 };
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls[2]!.signal?.aborted, true, 'store switch aborts stale in-flight summary fetch');
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3]!.url, '/api/tasks/summary?store_id=secondary');
+    calls[3]!.resolve(7);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(watcher.indicator.value?.count, 7);
+    watcher.dispose();
+  });
+
+  it('7. exposes opt-in tasks.omnibox.go (>) slices & top-level containers prioritized on Tasks view (task-311)', async () => {
+    const ac = new AbortController();
+    const view = reactive.signal('chat');
+    const navs: Array<Readonly<Record<string, unknown>>> = [];
+    let queryStarts = 0;
+    const taskNodes = reactive.signal({
+      items: [
+        { id: 'task-10', tags: ['task', 'task:container', 'status:in_progress'], body: { title: 'Plugin pages' }, updated_at: 200 },
+        { id: 'task-11', tags: ['task', 'task:container', 'status:todo'], body: { title: 'Nested container' }, updated_at: 190 },
+        { id: 'task-12', tags: ['task', 'status:todo'], body: { title: 'Leaf task' }, updated_at: 180 },
+        { id: 'task-13', tags: ['task', 'task:container', 'status:done'], body: { title: 'Shipped epic' }, updated_at: 170 },
+        { id: 'task-14', tags: ['task', 'task:container', 'status:archived'], body: { title: 'Archived epic' }, updated_at: 160 },
+        { id: 'task-15', tags: ['task', 'status:in_progress'], body: { title: 'Edge-only parent' }, updated_at: 150 },
+        { id: 'task-16', tags: ['task', 'task:container', 'status:todo'], body: { title: 'Deleted epic' }, deleted: true },
+      ],
+      total: 7,
+      loading: false,
+      completeness: 'complete',
+    });
+    const fakeState = {
+      query: () => { queryStarts += 1; return taskNodes; },
+      edges: (id: string, dir?: 'out' | 'in', kind?: string) => ({
+        peek: () => {
+          if (kind !== 'subtask_of') return [];
+          if (id === 'task-11' && dir === 'out') return [{ src: 'node:task-11', kind: 'subtask_of', dst: 'node:task-10' }];
+          if (id === 'task-15' && dir === 'in') return [{ src: 'node:task-12', kind: 'subtask_of', dst: 'node:task-15' }];
+          return [];
+        },
+        value: [],
+      }),
+    };
+
+    const disabled = tasksMod.createTasksGoProvider({ signal: ac.signal, view, omniboxConfig: { enabled: false } });
+    assert.deepEqual(disabled.triggers, ['>']);
+    assert.deepEqual(await disabled.query({ trigger: '>', query: 'explore', target: null, signal: ac.signal }), []);
+
+    const prov = tasksMod.createTasksGoProvider({
+      signal: ac.signal,
+      omniboxConfig: { enabled: true },
+      view,
+      state: fakeState as never,
+      navigate: (next) => navs.push(next),
+    });
+    assert.equal(prov.id, 'tasks.omnibox.go');
+    assert.deepEqual(prov.triggers, ['>']);
+    // Zero eager task query on cold Chat boot and uncluttered empty '>' outside Tasks.
+    assert.equal(queryStarts, 0);
+    assert.deepEqual(await prov.query({ trigger: '>', query: '', target: null, signal: ac.signal }), []);
+    assert.equal(queryStarts, 0);
+
+    // Typed '>' query from Chat surfaces slices + done (non-archived) containers at inactive boost.
+    const fromChat = await prov.query({ trigger: '>', query: 'shipped', target: null, signal: ac.signal });
+    assert.equal(queryStarts, 1);
+    assert.ok(fromChat.some((i) => i.id === 'tasks.go:container:task-13'));
+    assert.equal(fromChat.some((i) => i.id === 'tasks.go:container:task-14'), false);
+    assert.ok((fromChat.find((i) => i.id === 'tasks.go:explore')?.scoreBoost ?? 999) < 200);
+
+    // On Tasks view, empty '>' prioritizes Global/Explore/status queues + active top-level containers only.
+    view.value = 'tasks';
+    const onTasks = await prov.query({ trigger: '>', query: '', target: null, signal: ac.signal });
+    const ids = onTasks.map((i) => i.id);
+    for (const want of ['tasks.go:global', 'tasks.go:explore', 'tasks.go:needs_you', 'tasks.go:triage', 'tasks.go:blocked', 'tasks.go:in_review', 'tasks.go:in_progress', 'tasks.go:todo', 'tasks.go:done', 'tasks.go:container:task-10', 'tasks.go:container:task-15']) {
+      assert.ok(ids.includes(want), `missing ${want}`);
+    }
+    for (const drop of ['tasks.go:container:task-11', 'tasks.go:container:task-12', 'tasks.go:container:task-13', 'tasks.go:container:task-14', 'tasks.go:container:task-16']) {
+      assert.equal(ids.includes(drop), false, `unexpected ${drop}`);
+    }
+    assert.ok((onTasks.find((i) => i.id === 'tasks.go:global')?.scoreBoost ?? 0) >= 520);
+    assert.ok((onTasks.find((i) => i.id === 'tasks.go:container:task-10')?.scoreBoost ?? 0) >= 460);
+    assert.equal(onTasks.some((i) => i.label.startsWith('#')), false);
+
+    await onTasks.find((i) => i.id === 'tasks.go:explore')?.onSelect?.();
+    await onTasks.find((i) => i.id === 'tasks.go:blocked')?.onSelect?.();
+    await onTasks.find((i) => i.id === 'tasks.go:container:task-10')?.onSelect?.();
+    assert.deepEqual(navs, [
+      { view: 'tasks', tab: 'explore', status: 'all', filter: '', focus: '', task: '', q: '' },
+      { view: 'tasks', tab: 'global', status: 'blocked', filter: '', focus: '', task: '', q: '' },
+      { view: 'tasks', tab: 'explore', focus: 'task-10', task: '' },
+    ]);
+
+    ac.abort();
+    assert.deepEqual(await prov.query({ trigger: '>', query: '', target: null, signal: new AbortController().signal }), []);
   });
 });

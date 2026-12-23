@@ -1648,4 +1648,314 @@ describe('R2 Security, Correctness & SPEC Regression Oracles (Findings #1-#9 + P
       assert.throws(() => s.dismissOp!('op-msg'), (e: unknown) => e instanceof WidgetError && e.code === 'E_TAINT_BLOCKED');
     });
   });
+
+  it('M1c.1: gates DeclarativeCommand.call (exact plugin.action, taint, offline one-way, sealed confirm, proto-free args, command.upsert) & ActionBinding.open (ui.navigate)', async () => {
+    const doc = new FakeDocument();
+    const ac = new AbortController();
+    const syncSig = signal({
+      storeId: 'main', phase: 'live' as 'live' | 'offline', lastSeq: 1,
+      pendingCount: 0, conflictCount: 0, unknownCount: 0,
+    });
+    const { state, mutations, tableRows } = makeFakeState();
+    const stateWithSync: UiState = { ...state, sync: syncSig };
+    let sealApprove = true;
+    const confirmed: { commandId: string; title: string; summary: string; tone: string }[] = [];
+    const seal = createConfirmSeal();
+    seal.seal(async (intent) => {
+      confirmed.push({ commandId: intent.commandId, title: intent.title, summary: intent.summary, tone: intent.tone });
+      return sealApprove;
+    });
+    const disp = createDispatcher({ document: asDoc(doc), confirmSeal: seal });
+    const calls: { clientOpId: string; commandId: string; method: string; args: Record<string, unknown>; door: string; hasSignal: boolean }[] = [];
+    const opened: Record<string, unknown>[] = [];
+    const callAction = async (req: { clientOpId: string; commandId: string; method: string; args: Record<string, unknown>; door: string; signal?: AbortSignal }) => {
+      calls.push({ clientOpId: req.clientOpId, commandId: req.commandId, method: req.method, args: req.args, door: req.door, hasSignal: req.signal instanceof AbortSignal });
+      return { echoed: req.method, args: req.args };
+    };
+    const open = (intent: Record<string, unknown>) => { opened.push(intent); };
+
+    const grantedCaps = [
+      'ui.read', 'ui.navigate', 'state.read', 'state.write:notes',
+      'plugin.action:kb.viewer.get', 'plugin.action:kb.viewer.pin', 'plugin.action:kb.viewer.purge',
+    ] as const;
+    const hostMf = { capabilities: [...grantedCaps], reads: ['task', 'items'], writes: ['notes'] };
+
+    // Mount doc with read, two-way, and one-way call commands, an existing CommitOp command, and an open binding.
+    const box = doc.createElement('div');
+    const mounted = mountDocument(asEl(box), {
+      schemaVersion: 1, id: 'blocks.call',
+      capabilities: hostMf,
+      queries: { tasks: { kind: 'nodes', tags: ['task'] }, items: { kind: 'table', table: 'items' } },
+      form: { note: { default: 'hello' } },
+      commands: [
+        {
+          id: 'kb.get', title: 'Get', description: 'Read item', door: 'read',
+          capabilities: ['plugin.action:kb.viewer.get'],
+          op: { call: { method: 'kb.viewer.get', args: { id: { $ref: 'args.id' }, count: { $fn: 'count', args: [{ $ref: 'query.tasks' }] } } } },
+        },
+        {
+          id: 'kb.pin', title: 'Pin', description: 'Pin item', door: 'two-way',
+          capabilities: ['plugin.action:kb.viewer.pin'],
+          op: { call: { method: 'kb.viewer.pin', args: { id: { $ref: 'args.id' }, nested: { note: { $ref: 'form.note' }, phase: { $ref: 'sync.phase' } } } } },
+        },
+        {
+          id: 'kb.purge', title: 'Purge', description: 'Delete item', door: 'one-way',
+          capabilities: ['plugin.action:kb.viewer.purge'],
+          confirm: { title: 'Purge KB item', summary: 'Irreversible delete', tone: 'danger', actionLabel: 'Purge' },
+          op: { call: { method: 'kb.viewer.purge', args: { id: { $ref: 'args.id', fallback: 'none' } } } },
+        },
+        {
+          id: 'notes.put', title: 'Put', description: 'Save note', door: 'two-way',
+          capabilities: ['state.write:notes'],
+          op: { TablePut: { table: 'notes', row: { id: 'n1', text: { $ref: 'form.note' } } } },
+        },
+      ],
+      root: {
+        id: 'r', tag: 'imp-stack', children: [
+          { id: 'btn-pin', tag: 'imp-button', on: { 'imp-click': { command: 'kb.pin', args: { id: { $ref: 'event.id' } } } } },
+          { id: 'btn-open', tag: 'imp-button', on: { 'imp-click': { open: { kind: 'kb.detail', id: { $ref: 'event.id' }, note: { $ref: 'form.note' } } } } },
+        ],
+      },
+    }, { state: stateWithSync, manifest: hostMf, scopeId: 'm1c1', mode: 'widget', signal: ac.signal, dispatcher: disp, callAction, open });
+    assert.equal(mounted.ok, true);
+    if (!mounted.ok) return;
+
+    // 1. read call succeeds with exact caller cap and resolves BindingExpr args.
+    const rd = await disp.dispatch('kb.get', { id: 'k1' }, {
+      source: 'server', target: asEl(box), manifest: { capabilities: ['plugin.action:kb.viewer.get'] },
+    });
+    assert.equal(rd.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.door, 'read');
+    assert.equal(calls[0]!.method, 'kb.viewer.get');
+    assert.equal(calls[0]!.commandId, 'kb.get');
+    assert.equal(calls[0]!.hasSignal, true);
+    assert.ok(calls[0]!.clientOpId.length > 0);
+    assert.deepEqual(calls[0]!.args, { id: 'k1', count: 1 });
+    assert.equal(Object.hasOwn(calls[0]!.args, '__proto__'), false);
+
+    // 2. two-way call via ActionBinding + direct dispatch; CommitOp remains unchanged.
+    const tw = await disp.dispatch('kb.pin', { id: 'k2' }, {
+      source: 'server', target: asEl(box), manifest: { capabilities: ['plugin.action:kb.viewer.pin'] },
+    });
+    assert.equal(tw.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.door, 'two-way');
+    assert.deepEqual(calls[1]!.args, { id: 'k2', nested: { note: 'hello', phase: 'live' } });
+    assert.equal(mutations.length, 0);
+
+    const cm = await disp.dispatch('notes.put', {}, {
+      source: 'server', target: asEl(box), manifest: { capabilities: ['state.write:notes'], writes: ['notes'] },
+    });
+    assert.equal(cm.ok, true);
+    assert.equal(mutations.length, 1);
+
+    // 3. Confused-deputy & wildcard runtime caller denial (sibling, bare plugin.action, plugin.action:*, prefix:*).
+    for (const badCaller of [
+      { capabilities: ['plugin.action:kb.viewer.get'] },
+      { capabilities: ['plugin.action'] },
+      { capabilities: ['plugin.action:*'] },
+      { capabilities: ['plugin.action:kb.viewer:*'] },
+    ]) {
+      const denied = await disp.dispatch('kb.pin', { id: 'nope' }, { source: 'server', target: asEl(box), manifest: badCaller });
+      assert.equal(denied.ok, false);
+    }
+    assert.equal(calls.length, 2);
+
+    // 4. Tainted runtime caller -> E_TAINT_BLOCKED (including read/two-way/one-way plugin.action calls), callAction not invoked.
+    for (const [cid, cap] of [
+      ['kb.get', 'plugin.action:kb.viewer.get'],
+      ['kb.pin', 'plugin.action:kb.viewer.pin'],
+      ['kb.purge', 'plugin.action:kb.viewer.purge'],
+    ] as const) {
+      const taintCall = await disp.dispatch(cid, { id: 'k3' }, {
+        source: 'server', target: asEl(box), manifest: { capabilities: [cap], tainted: true },
+      });
+      assert.equal(taintCall.ok, false);
+      if (!taintCall.ok) assert.equal(taintCall.code, 'E_TAINT_BLOCKED');
+    }
+    assert.equal(calls.length, 2);
+
+    // 5. one-way call routes through sealed confirm (approved, denied, and offline E_OFFLINE_ONE_WAY).
+    const purgeCaller = { capabilities: ['plugin.action:kb.viewer.purge'] };
+    sealApprove = false;
+    const cancelled = await disp.dispatch('kb.purge', { id: 'k9' }, { source: 'pointer', target: asEl(box), manifest: purgeCaller });
+    assert.equal(cancelled.ok, false);
+    if (!cancelled.ok) assert.equal(cancelled.code, 'E_CANCELLED');
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0]!.title, 'Purge KB item');
+    assert.equal(confirmed[0]!.tone, 'danger');
+    assert.equal(calls.length, 2);
+
+    sealApprove = true;
+    const approved = await disp.dispatch('kb.purge', { id: 'k9' }, { source: 'pointer', target: asEl(box), manifest: purgeCaller });
+    assert.equal(approved.ok, true);
+    assert.equal(confirmed.length, 2);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2]!.door, 'one-way');
+    assert.deepEqual(calls[2]!.args, { id: 'k9' });
+
+    syncSig.value = { ...syncSig.value, phase: 'offline' };
+    const offRes = await disp.dispatch('kb.purge', { id: 'k10' }, { source: 'pointer', target: asEl(box), manifest: purgeCaller });
+    assert.equal(offRes.ok, false);
+    if (!offRes.ok) assert.equal(offRes.message, 'E_OFFLINE_ONE_WAY');
+    assert.equal(confirmed.length, 2); // rejected before prompting or invoking callAction
+    assert.equal(calls.length, 3);
+    syncSig.value = { ...syncSig.value, phase: 'live' };
+
+    // 6. Proto key in dispatch args OR resolved from nested BindingExpr lookup is rejected fail-closed without calling callAction.
+    const poisoned = Object.defineProperty({ safe: 1 }, '__proto__', { value: { admin: true }, enumerable: true, configurable: true });
+    const protoArg = await disp.dispatch('kb.pin', { id: poisoned }, {
+      source: 'server', target: asEl(box), manifest: { capabilities: ['plugin.action:kb.viewer.pin'] },
+    });
+    assert.equal(protoArg.ok, false);
+    assert.equal(calls.length, 3);
+    tableRows['items'] = [JSON.parse('{"id":"p","__proto__":{"polluted":true}}')];
+    assert.deepEqual(mounted.applyPatch([
+      { op: 'query.set', name: 'items', spec: { kind: 'table', table: 'items' } },
+      { op: 'command.upsert', command: { id: 'kb.from_query', title: 'FQ', description: 'From query', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin', args: { row: { $ref: 'query.items.0' } } } } } },
+    ]), []);
+    const protoLookup = await disp.dispatch('kb.from_query', {}, {
+      source: 'server', target: asEl(box), manifest: { capabilities: ['plugin.action:kb.viewer.pin'] },
+    });
+    assert.equal(protoLookup.ok, false);
+    if (!protoLookup.ok) assert.equal(protoLookup.message, 'E_PROTO_KEY');
+    assert.equal(calls.length, 3);
+
+    // 7. ActionBinding command & ActionBinding.open fire with resolved BindingExpr & never leak proto keys.
+    const pinBtn = (mounted.root as unknown as FakeElement).children[0]!;
+    pinBtn.dispatchEvent(new CustomEvent('imp-click', { detail: { id: 'ev-4' } }));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls[3]!.args, { id: 'ev-4', nested: { note: 'hello', phase: 'live' } });
+
+    const openBtn = (mounted.root as unknown as FakeElement).children[1]!;
+    openBtn.dispatchEvent(new CustomEvent('imp-click', { detail: { id: 'row-7' } }));
+    assert.equal(opened.length, 1);
+    assert.deepEqual(opened[0], { kind: 'kb.detail', id: 'row-7', note: 'hello' });
+    assert.equal(Object.hasOwn(opened[0]!, '__proto__'), false);
+    assert.equal(Object.hasOwn(opened[0]!, 'constructor'), false);
+    assert.equal(Object.hasOwn(opened[0]!, 'prototype'), false);
+    // Runtime proto keys in event detail are scrubbed before binding eval, and proto-keyed resolved query objects fail closed without invoking open.
+    openBtn.dispatchEvent(new CustomEvent('imp-click', { detail: JSON.parse('{"id":"evil","__proto__":{"x":1}}') }));
+    assert.equal(opened.length, 2);
+    assert.deepEqual(opened[1], { kind: 'kb.detail', id: null, note: 'hello' });
+    assert.equal(Object.hasOwn(opened[1]!, '__proto__'), false);
+    assert.deepEqual(mounted.applyPatch({
+      op: 'node.upsert',
+      node: { id: 'btn-open', tag: 'imp-button', on: { 'imp-click': { open: { row: { $ref: 'query.items.0' } } } } },
+    }), []);
+    const openBtnPoisoned = (mounted.root as unknown as FakeElement).children[1]!;
+    openBtnPoisoned.dispatchEvent(new CustomEvent('imp-click', { detail: {} }));
+    assert.equal(opened.length, 2);
+
+    // 8. Dynamic command.upsert patch: denies ungranted/wildcard/proto, succeeds for granted method, and stops after doc.init taint.
+    assert.equal(mounted.applyPatch({
+      op: 'command.upsert',
+      command: { id: 'kb.bad', title: 'Bad', description: 'Sibling', door: 'two-way', capabilities: ['plugin.action:kb.viewer.other'], op: { call: { method: 'kb.viewer.other' } } },
+    })[0]?.code, 'E_CAPABILITY_DENIED');
+    assert.equal(mounted.applyPatch({
+      op: 'command.upsert',
+      command: {
+        id: 'kb.proto', title: 'Proto', description: 'Proto', door: 'two-way',
+        capabilities: ['plugin.action:kb.viewer.pin'],
+        op: { call: { method: 'kb.viewer.pin', args: JSON.parse('{"__proto__":{"x":1}}') } },
+      },
+    })[0]?.code, 'E_PROTO_KEY');
+    assert.deepEqual(mounted.applyPatch({
+      op: 'command.upsert',
+      command: { id: 'kb.pin2', title: 'Pin2', description: 'Pin v2', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin', args: { v: 2 } } } },
+    }), []);
+    const upRes = await disp.dispatch('kb.pin2', {}, { source: 'pointer', target: asEl(box), manifest: FIRST_PARTY_MANIFEST });
+    assert.equal(upRes.ok, true);
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[4]!.args, { v: 2 });
+
+    // Dynamic doc.init removing ui.navigate / plugin.action without taint also blocks open and call at runtime.
+    const narrowBox = doc.createElement('div');
+    const narrowMount = mountDocument(asEl(narrowBox), {
+      schemaVersion: 1, id: 'blocks.narrow', capabilities: hostMf,
+      commands: [{ id: 'kb.narrow_pin', title: 'Pin', description: 'Pin', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }],
+      root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { open: { kind: 'kb.detail' } } } },
+    }, { state: stateWithSync, manifest: hostMf, scopeId: 'm1c1n', mode: 'widget', signal: ac.signal, dispatcher: disp, callAction, open });
+    assert.equal(narrowMount.ok, true);
+    if (narrowMount.ok) {
+      assert.deepEqual(narrowMount.applyPatch({ op: 'doc.init', id: 'blocks.narrow', rootId: 'r', capabilities: { capabilities: ['ui.read'] } }), []);
+      (narrowMount.root as unknown as FakeElement).dispatchEvent(new CustomEvent('imp-click', { detail: {} }));
+      assert.equal(opened.length, 2);
+      const narrowCall = await disp.dispatch('kb.narrow_pin', {}, { source: 'pointer', target: asEl(narrowBox), manifest: FIRST_PARTY_MANIFEST });
+      assert.equal(narrowCall.ok, false);
+      assert.equal(calls.length, 5);
+    }
+
+    // Tainting via doc.init blocks both open and call commands & subsequent command.upsert.
+    assert.deepEqual(mounted.applyPatch({ op: 'doc.init', id: 'blocks.call', rootId: 'r', capabilities: { ...hostMf, tainted: true } }), []);
+    openBtnPoisoned.dispatchEvent(new CustomEvent('imp-click', { detail: { id: 'row-8' } }));
+    assert.equal(opened.length, 2);
+    const postTaint = await disp.dispatch('kb.pin2', {}, { source: 'pointer', target: asEl(box), manifest: FIRST_PARTY_MANIFEST });
+    assert.equal(postTaint.ok, false);
+    assert.equal(calls.length, 5);
+    assert.equal(mounted.applyPatch({
+      op: 'command.upsert',
+      command: { id: 'kb.pin3', title: 'Pin3', description: 'Pin v3', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } },
+    })[0]?.code, 'E_TAINT_BLOCKED');
+
+    // 9. Mount-time fail-closed rejections: ungranted/sibling/bare/wildcard plugin.action, tainted doc, missing callAction,
+    //    mixed op keys, proto keys (constructor/prototype/__proto__), and ActionBinding.open gating.
+    const tryMount = (
+      d: Partial<UiDocument>,
+      mf: { capabilities: readonly string[]; reads?: readonly string[]; writes?: readonly string[]; tainted?: boolean } = hostMf,
+      extra: { callAction?: typeof callAction; open?: typeof open } = { callAction, open },
+    ) => mountDocument(
+      asEl(doc.createElement('div')),
+      { schemaVersion: 1, id: 'm1c1.chk', root: { id: 'r', tag: 'imp-badge' }, ...d } as UiDocument,
+      { state: stateWithSync, manifest: mf, scopeId: 'chk', mode: 'widget', signal: ac.signal, dispatcher: disp, ...extra },
+    );
+
+    const expectFail = (res: ReturnType<typeof tryMount>, code: string) => {
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.diagnostics[0]?.code, code);
+    };
+
+    // Missing/sibling/bare/wildcard plugin.action -> E_CAPABILITY_DENIED.
+    expectFail(tryMount({ commands: [{ id: 'c1', title: 'T', description: 'D', door: 'two-way', capabilities: [], op: { call: { method: 'kb.viewer.pin' } } }] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c2', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.get'], op: { call: { method: 'kb.viewer.pin' } } }] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c3', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.other'], op: { call: { method: 'kb.viewer.other' } } }] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c4', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action'], op: { call: { method: 'kb.viewer.pin' } } }] }, FIRST_PARTY_MANIFEST), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c5', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:*'], op: { call: { method: 'kb.viewer.pin' } } }] }, FIRST_PARTY_MANIFEST), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c6', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }] }, { capabilities: ['plugin.action'] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ commands: [{ id: 'c7', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }] }, { capabilities: ['plugin.action:*'] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({
+      capabilities: { capabilities: ['plugin.action:*'] },
+      commands: [{ id: 'c8', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }],
+    }, FIRST_PARTY_MANIFEST), 'E_CAPABILITY_DENIED');
+    // Tainted manifest -> E_TAINT_BLOCKED.
+    expectFail(tryMount({
+      commands: [{ id: 'c9', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }],
+    }, { ...hostMf, tainted: true }), 'E_TAINT_BLOCKED');
+    // Missing callAction -> E_MOUNT_FAILED.
+    expectFail(tryMount({
+      commands: [{ id: 'c10', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' } } }],
+    }, hostMf, { open }), 'E_MOUNT_FAILED');
+    // Mixed CommitOp + call or invalid method -> E_INVALID_DOC; proto keys -> E_PROTO_KEY.
+    expectFail(tryMount({
+      commands: [{ id: 'c11', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin' }, TablePut: { table: 'notes' } } as unknown as { call: { method: string } } }],
+    }), 'E_INVALID_DOC');
+    expectFail(tryMount({
+      commands: [{ id: 'c12', title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:bare'], op: { call: { method: 'bare' } } }],
+    }, FIRST_PARTY_MANIFEST), 'E_INVALID_DOC');
+    for (const pk of ['__proto__', 'constructor', 'prototype']) {
+      expectFail(tryMount({
+        commands: [{ id: `cp-${pk}`, title: 'T', description: 'D', door: 'two-way', capabilities: ['plugin.action:kb.viewer.pin'], op: { call: { method: 'kb.viewer.pin', args: JSON.parse(`{"${pk}":"x"}`) } } }],
+      }), 'E_PROTO_KEY');
+    }
+    // ActionBinding.open: missing ui.navigate -> E_CAPABILITY_DENIED; tainted -> E_TAINT_BLOCKED; missing open -> E_MOUNT_FAILED; mixed command+open -> E_INVALID_BINDING; proto key -> E_PROTO_KEY.
+    expectFail(tryMount({ root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { open: { kind: 'x' } } } } }, { capabilities: ['ui.read'] }), 'E_CAPABILITY_DENIED');
+    expectFail(tryMount({ root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { open: { kind: 'x' } } } } }, { capabilities: ['ui.navigate'], tainted: true }), 'E_TAINT_BLOCKED');
+    expectFail(tryMount({ root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { open: { kind: 'x' } } } } }, { capabilities: ['ui.navigate'] }, { callAction }), 'E_MOUNT_FAILED');
+    expectFail(tryMount({ root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { command: 'x', open: { kind: 'x' } } as unknown as { open: { kind: string } } } } }), 'E_INVALID_BINDING');
+    expectFail(tryMount({ root: { id: 'r', tag: 'imp-button', on: { 'imp-click': { open: JSON.parse('{"constructor":1}') } } } }), 'E_PROTO_KEY');
+
+    ac.abort();
+  });
 });

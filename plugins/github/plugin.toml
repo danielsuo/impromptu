@@ -6,6 +6,7 @@ default_enabled = false
 cmd = ["impromptu-github"]
 handshake = true
 handshake_timeout_ms = 5000
+reads_edges = ["replies_to"]
 emits = [
     "github.issue.synced",
     "github.comment.synced",

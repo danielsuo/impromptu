@@ -4,18 +4,22 @@ import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import type { UiState as MountUiState } from '@imp/core/mount.js';
 import { effect, untrack } from '@imp/core/reactive.js';
-import type {
-  CommitOp,
-  EditQueuedPatch,
-  EditQueuedResult,
-  JsonObject,
-  JsonValue,
-  MutateInput,
-  NodeRecord,
-  OutboxActionExecutor,
-  OutboxEntry,
-  TransportCommitResult,
-  UiState as FullUiState,
+import {
+  type CancelQueuedOptions,
+  type CancelQueuedResult,
+  type CommitOp,
+  type ConflictChoice,
+  type EditQueuedPatch,
+  type EditQueuedResult,
+  type JsonObject,
+  type JsonValue,
+  type MutateInput,
+  type NodeRecord,
+  type OutboxActionExecutor,
+  type OutboxEntry,
+  type TransportCommitResult,
+  type UiState as FullUiState,
+  putEdge,
 } from '@imp/core/state.js';
 import type {
   ChannelApiRecord,
@@ -25,8 +29,27 @@ import type {
   ChannelsApiResult,
 } from './channel_crud.js';
 import { normalizeChannelParam } from './channel_mute.js';
+import {
+  type InlineOutboxHooks,
+  type InlineOutboxState,
+  UNAVAILABLE_OFFLINE,
+  collectSwarmDependents,
+  formatPendingBadge,
+  isSwarmSyncOffline,
+  syncInlineOutboxBar,
+} from './history_cache.js';
 import type { PersistedThreadReadState, ThreadReadStore } from './message_status.js';
 import { formatHumanPrincipal } from './tokens.js';
+
+export {
+  type InlineOutboxHooks,
+  type InlineOutboxState,
+  UNAVAILABLE_OFFLINE,
+  collectSwarmDependents,
+  formatPendingBadge,
+  isSwarmSyncOffline,
+  syncInlineOutboxBar,
+};
 
 export const ACTION_BLOB_UPLOAD = 'blob.upload' as const;
 export const ACTION_CHANNEL_CREATE = 'channel.create' as const;
@@ -56,6 +79,11 @@ export interface SwarmOutboxState {
   enqueue(tx: MutateInput): Promise<OutboxEntry>;
   mutate(tx: MutateInput): Promise<OutboxEntry>;
   editQueued?(clientOpId: string, patch: EditQueuedPatch): Promise<EditQueuedResult>;
+  cancelQueued?(clientOpId: string, opts?: CancelQueuedOptions): Promise<CancelQueuedResult>;
+  resolveConflict?(clientOpId: string, choice: ConflictChoice): Promise<void>;
+  checkUnknown?(clientOpId: string): Promise<OutboxEntry | undefined>;
+  retryUnknown?(clientOpId: string): Promise<OutboxEntry | undefined>;
+  dismissOp?(clientOpId: string): void;
   registerActionExecutor?(kind: string, fn: OutboxActionExecutor, signal?: AbortSignal): () => void;
   local: FullUiState['local'];
   node?: FullUiState['node'];
@@ -114,6 +142,130 @@ export function isPolicyDenial(err: unknown): boolean {
   if (typeof code === 'string' && POLICY_CODES.has(code)) return true;
   const msg = err['message'];
   return typeof msg === 'string' && [...POLICY_CODES].some((c) => msg.includes(c));
+}
+
+const LEGACY_REPLY_EDGE = 'reply_to';
+const CANONICAL_REPLY_EDGE = 'replies_to';
+const SWARM_MESSAGE_WRITE_SCOPES = new Set([
+  'message',
+  CANONICAL_REPLY_EDGE,
+  'mentions',
+  'cites',
+  'about',
+  'message_reactions',
+]);
+
+function hasErrorCode(err: unknown, code: string): boolean {
+  if (!isObj(err)) return false;
+  return err['code'] === code || (typeof err['message'] === 'string' && err['message'].includes(code));
+}
+
+function isLegacyReplyEdgeKind(kind: unknown): boolean {
+  return typeof kind === 'string' && kind.trim().toLowerCase() === LEGACY_REPLY_EDGE;
+}
+
+/** Rewrites retired `PutEdge.kind` (`reply_to`) to typed canonical `replies_to`, preserving `DeleteEdge` and body metadata. */
+export function canonicalizeReplyEdgeOps(ops: readonly CommitOp[]): readonly CommitOp[] {
+  let changed = false;
+  const next = ops.map((op): CommitOp => {
+    if (!('PutEdge' in op) || !isLegacyReplyEdgeKind((op.PutEdge as { readonly kind?: unknown }).kind)) return op;
+    changed = true;
+    return putEdge(op.PutEdge.src, op.PutEdge.dst, CANONICAL_REPLY_EDGE);
+  });
+  return changed ? next : ops;
+}
+
+function isLegacyReplyOnlySwarmEntry(entry: OutboxEntry): boolean {
+  if (!entry.ops.length || (entry.status !== 'failed' && entry.status !== 'unknown')) return false;
+  let sawLegacy = false;
+  for (const op of entry.ops) {
+    if ('PutEdge' in op) {
+      if (isLegacyReplyEdgeKind(op.PutEdge.kind)) { sawLegacy = true; continue; }
+      if (!op.PutEdge.kind || !SWARM_MESSAGE_WRITE_SCOPES.has(op.PutEdge.kind)) return false;
+    } else if ('DeleteEdge' in op) {
+      if (!op.DeleteEdge.kind || !SWARM_MESSAGE_WRITE_SCOPES.has(op.DeleteEdge.kind)) return false;
+    } else if ('EmitEvent' in op) {
+      if (!SWARM_MESSAGE_WRITE_SCOPES.has(op.EmitEvent.kind)) return false;
+    } else if ('PutNode' in op) {
+      const tags = op.PutNode.tags;
+      if (!tags?.length || !tags.every((t) => SWARM_MESSAGE_WRITE_SCOPES.has(t) || (t.startsWith('channel:') && t.length > 8))) return false;
+    } else {
+      return false;
+    }
+  }
+  return sawLegacy;
+}
+
+/**
+ * Clears a stale failed/unknown legacy `reply_to` message entry from the bound host outbox
+ * when `guardState.dismissOp` rejects solely because manifests now declare `replies_to`.
+ */
+export function dismissLegacyReplyOutboxOp(state: AnyState, bus: object, clientOpId: string): boolean {
+  const bound = busOutboxStates.get(bus) as (SwarmOutboxState & Partial<Pick<FullUiState, 'dismissOp'>>) | undefined;
+  if (!bound || bound === state || typeof bound.dismissOp !== 'function') return false;
+  try {
+    const entry = bound.outbox.peek().find((e) => e.clientOpId === clientOpId);
+    if (!entry || !isLegacyReplyOnlySwarmEntry(entry)) return false;
+    bound.dismissOp(clientOpId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dismisses `clientOpId` via `state.dismissOp`, rethrowing `E_TAINT_BLOCKED`.
+ * Returns `true` when `deferLegacy` is set and a legacy `reply_to` fallback dismiss is deferred.
+ */
+export function tryDismissSwarmOutboxOp(
+  state: AnyState,
+  bus: object,
+  clientOpId: string,
+  deferLegacy = false,
+): boolean {
+  const dismiss = (state as Partial<FullUiState>).dismissOp;
+  if (typeof dismiss !== 'function') return false;
+  try {
+    dismiss.call(state, clientOpId);
+  } catch (err) {
+    if (hasErrorCode(err, 'E_TAINT_BLOCKED')) throw err;
+    if (hasErrorCode(err, 'E_CAPABILITY_DENIED')) {
+      if (deferLegacy) return true;
+      dismissLegacyReplyOutboxOp(state, bus, clientOpId);
+    }
+  }
+  return false;
+}
+
+/** Recovers canonical `replyTo`, topic `tags`, and `role:` mentions when retrying a persisted outbox message. */
+export function extractRetryMessageExtras(
+  state: AnyState,
+  bus: object,
+  clientOpId: string,
+  msg: { readonly id: string; readonly replyTo: string | null; readonly tags: readonly string[]; readonly mentions: readonly string[] },
+): { readonly replyTo: string | null; readonly tags?: readonly string[]; readonly knownRoles?: ReadonlySet<string> } {
+  const stale = peekOutboxSafe(state, bus).find((e) => e.clientOpId === clientOpId);
+  const staleOps = stale ? canonicalizeReplyEdgeOps(stale.ops) : [];
+  const stalePut = staleOps.find((o) => 'PutNode' in o && o.PutNode.id === msg.id);
+  const tags = stalePut && 'PutNode' in stalePut && Array.isArray(stalePut.PutNode.body['tags'])
+    ? stalePut.PutNode.body['tags'].filter((t): t is string => typeof t === 'string')
+    : msg.tags.filter((t) => t !== 'message' && !t.startsWith('channel:'));
+  const roles = new Set<string>();
+  for (const mn of msg.mentions) if (mn.startsWith('role:')) roles.add(mn.slice(5).toLowerCase());
+  let replyTo = msg.replyTo;
+  for (const op of staleOps) {
+    if (!('PutEdge' in op) || op.PutEdge.src !== msg.id) continue;
+    if (op.PutEdge.kind === 'mentions' && op.PutEdge.dst.startsWith('role:')) {
+      roles.add(op.PutEdge.dst.slice(5).toLowerCase());
+    } else if (!replyTo && op.PutEdge.kind === CANONICAL_REPLY_EDGE && op.PutEdge.dst.startsWith('node:')) {
+      replyTo = op.PutEdge.dst.slice(5);
+    }
+  }
+  return {
+    replyTo,
+    ...(tags.length ? { tags } : {}),
+    ...(roles.size ? { knownRoles: roles } : {}),
+  };
 }
 
 export function parseRetryAfterMs(raw: string | null | undefined, nowMs = Date.now()): number | undefined {
@@ -263,7 +415,9 @@ export async function submitSwarmMessageTx(opts: {
   readonly onSettled: (entry: OutboxEntry, removed?: boolean) => void;
   readonly onRollback: () => void;
 }): Promise<OutboxEntry> {
-  const { state, bus, tx, placeholder, onSettled, onRollback } = opts;
+  const { state, bus, placeholder, onSettled, onRollback } = opts;
+  const canonOps = canonicalizeReplyEdgeOps(opts.tx.ops);
+  const tx = canonOps === opts.tx.ops ? opts.tx : { ...opts.tx, ops: canonOps };
   const full = state as FullUiState;
   const isOffline = state.sync !== undefined && state.sync.peek().phase !== 'live';
   const onReject = (err: unknown): OutboxEntry => {
@@ -580,7 +734,7 @@ export async function enqueueChannelCreate(
       kind: ACTION_CHANNEL_CREATE,
       payload: { name, description, ...(opts?.attemptedLive ? { attempted: true } : {}) },
     },
-    label: `Create #${name}`.slice(0, 60),
+    label: `Create > ${name}`.slice(0, 60),
   });
   return { entry, record };
 }
@@ -629,7 +783,7 @@ export async function enqueueChannelUpdate(
         ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
       },
     },
-    label: `Update #${normId}`.slice(0, 60),
+    label: `Update > ${normId}`.slice(0, 60),
   });
   return { entry, record: makeOptimisticChannel(normId, patch.description, now, expectedVersion ?? 1) };
 }
@@ -649,7 +803,7 @@ async function editUnsentChannelCreate(
   const edited = await state.editQueued(createOp.clientOpId, {
     payload: { name: newId, description },
     ops: node ? [{ PutNode: { id: node.id, tags: node.tags, body: node.body } }] : [],
-    label: `Create #${newId}`.slice(0, 60),
+    label: `Create > ${newId}`.slice(0, 60),
   });
   if (!edited.ok) return null;
   if (newId !== oldId) {
@@ -693,7 +847,10 @@ export function wrapChannelsApiWithOutbox(
   toNode: (rec: ChannelApiRecord) => NodeRecord | null,
 ): ChannelsApiClient {
   if (!state) return base;
-  const isLive = (): boolean => state.sync.peek().phase === 'live';
+  const isLive = (): boolean => {
+    const s = state.sync.peek();
+    return s.phase === 'live' && s.authRequired !== true;
+  };
   const mkUpd = (channel: ChannelApiRecord, previous_id: string, renamed: boolean): ChannelsApiResult<ChannelUpdatePayload> => ({
     ok: true,
     status: 202,
@@ -701,7 +858,9 @@ export function wrapChannelsApiWithOutbox(
   });
   return {
     getChannel: (id, sig) => base.getChannel(id, sig),
-    deleteChannel: (id, sig) => base.deleteChannel(id, sig),
+    deleteChannel: (id, sig) => isLive()
+      ? base.deleteChannel(id, sig)
+      : Promise.resolve({ ok: false, status: 0, error: UNAVAILABLE_OFFLINE, code: 'E_OFFLINE_ONE_WAY' }),
     async createChannel(input, sig) {
       const client_op_id = input.client_op_id || mintClientOpId();
       const withId: ChannelCreateInput = {
@@ -736,7 +895,7 @@ export function wrapChannelsApiWithOutbox(
       }
       const client_op_id = patch.client_op_id || mintClientOpId();
       if (isRename) {
-        if (!isLive()) return { ok: false, status: 0, error: 'Renaming a channel is unavailable offline.' };
+        if (!isLive()) return { ok: false, status: 0, error: 'Renaming a channel is unavailable offline.', code: 'E_OFFLINE_ONE_WAY' };
         return base.updateChannel(id, { ...patch, client_op_id }, sig);
       }
       const description = patch.description ?? '';
@@ -1011,3 +1170,38 @@ export function attachReadMarkerSync(opts: {
   watch(opts.channelRead, true);
   watch(opts.threadRead, false);
 }
+
+export function isUnsentQueuedChannel(state: SwarmOutboxState | null, channelId: string): boolean {
+  if (!state) return false;
+  const id = normalizeChannelParam(channelId);
+  return peekOutboxSafe(state).some((e) => isUnsent(e) && e.action?.payload['attempted'] !== true && entryCreatesChannel(e, id));
+}
+
+export function getChannelPendingLabel(state: SwarmOutboxState | null, channelId: string): string {
+  if (!state) return '';
+  const id = normalizeChannelParam(channelId);
+  let hit: OutboxEntry | null = null;
+  for (const e of peekOutboxSafe(state)) {
+    if (e.status === 'acked') continue;
+    if (entryCreatesChannel(e, id) || (e.action?.kind === ACTION_CHANNEL_UPDATE && normalizeChannelParam(asStr(e.action.payload['id'])) === id)) {
+      hit = e;
+      if (e.status === 'conflict' || e.status === 'unknown' || e.status === 'failed') break;
+    }
+  }
+  return hit ? formatPendingBadge(hit.status).label : '';
+}
+
+export function collectPendingReactionKeys(state: AnyState, track: boolean): ReadonlySet<string> {
+  const out = new Set<string>();
+  try {
+    const sig = (state as Partial<FullUiState>).outbox;
+    const list = sig ? (track ? sig.value : sig.peek()) : null;
+    if (Array.isArray(list)) {
+      for (const e of list) {
+        if (e.status !== 'acked' && e.coalesceKey?.startsWith('rx:')) out.add(e.coalesceKey);
+      }
+    }
+  } catch { /* guarded state */ }
+  return out;
+}
+

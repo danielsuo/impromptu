@@ -1067,22 +1067,42 @@ class CreatePluginSkillTest(unittest.TestCase):
       )
       self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
 
-      # Verify structural compatibility with `@imp/sdk` WidgetMount contract.
+      # Verify structural compatibility with the `widget_sandbox.d.ts` ambient
+      # `window.impFrame` contract (no legacy `@imp/sdk`, `IMP_WIDGET`, or
+      # guest-initiated `confirmOneWay`).
       sandbox_dts = REPO_ROOT / "ui" / "src" / "widget_sandbox.d.ts"
       if os.environ.get("REQUIRE_TSC") == "1":
         self.assertTrue(sandbox_dts.is_file(), f"missing {sandbox_dts}")
       if sandbox_dts.is_file():
+        dts_text = sandbox_dts.read_text(encoding="utf-8")
+        self.assertNotIn("'@imp/sdk'", dts_text)
+        self.assertNotIn("IMP_WIDGET", dts_text)
+        self.assertNotIn("confirmOneWay", dts_text)
+        self.assertIn("impFrame", dts_text)
         probe_dir = self.tmp / "ui_contract_probe"
         probe_dir.mkdir()
         shutil.copy2(sandbox_dts, probe_dir / "widget_sandbox.d.ts")
         shutil.copy2(out_dir / "ui" / "widget.ts", probe_dir / "widget.ts")
         (probe_dir / "probe.ts").write_text(
-            "import type { WidgetMount, WidgetMountHandle } from '@imp/sdk';\n"
+            "import type { DoorClass } from '@imp/core/doors';\n"
+            "import type { ResolvedTheme } from '@imp/theme';\n"
             "import { mount, type MyNotesWidgetHandle } from './widget.ts';\n"
-            "export const checkedMount: WidgetMount = mount;\n"
+            "type MountHandle = { update?: (data: unknown) => void;"
+            " destroy?: () => void };\n"
+            "type MountFn = (root: HTMLElement, env?: unknown) =>"
+            " void | (() => void) | MountHandle;\n"
+            "export const checkedMount: MountFn = mount;\n"
             "export type CheckedHandle = MyNotesWidgetHandle extends"
-            " WidgetMountHandle ? true : never;\n"
-            "export const handleOk: CheckedHandle = true;\n",
+            " MountHandle ? true : never;\n"
+            "export const handleOk: CheckedHandle = true;\n"
+            "export const frameBridge: ImpFrameBridge | undefined ="
+            " window.impFrame;\n"
+            "export const noLegacyBridge: 'IMP_WIDGET' extends keyof Window"
+            " ? never : true = true;\n"
+            "export const noGuestConfirm: 'confirmOneWay' extends keyof"
+            " ImpFrameBridge ? never : true = true;\n"
+            "export const doorOk: DoorClass = 'two-way';\n"
+            "export type ThemeOk = ResolvedTheme['scheme'];\n",
             encoding="utf-8",
         )
         (probe_dir / "tsconfig.json").write_text(

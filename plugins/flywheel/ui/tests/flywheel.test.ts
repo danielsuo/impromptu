@@ -62,6 +62,9 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     assert.equal(fwMod.normalizeFlywheelWindow('24h'), '24h');
     assert.equal(fwMod.normalizeFlywheelWindow('4d'), '4d');
     assert.equal(fwMod.normalizeFlywheelWindow('7d'), '7d');
+    assert.equal(fwMod.normalizeFlywheelWindow(' 7D '), '7d');
+    assert.equal(fwMod.normalizeFlywheelWindow('6H'), '6h');
+    assert.equal(fwMod.normalizeFlywheelWindow(' 4D'), '4d');
     assert.equal(fwMod.normalizeFlywheelWindow('invalid'), '24h');
 
     assert.equal(
@@ -117,46 +120,42 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     cleanup();
   });
 
-  it('normalizes triage status, builds triage API URLs, and strictly gates HTTPS external URLs', () => {
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('pending'), 'pending');
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('accepted'), 'accepted');
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('rejected'), 'rejected');
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('deferred'), 'deferred');
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('all'), 'all');
-    assert.equal(fwMod.normalizeFlywheelTriageStatus('bogus'), 'pending');
+  it('computes nav badge indicator from active WIP only and ignores pending_triage_count', () => {
+    const mkBadgeDash = (
+      activeWip: number,
+      pendingTriage: number | undefined,
+      bottleneckStage: string | null = null,
+    ) => ({
+      summary: {
+        ...(pendingTriage !== undefined ? { pending_triage_count: pendingTriage } : {}),
+        active_wip: activeWip,
+        bottleneck_stage: bottleneckStage,
+      },
+    }) as Parameters<typeof fwMod.computeFlywheelBadgeIndicator>[0];
 
-    assert.equal(
-      fwMod.buildFlywheelTriageUrl('pending', 'all'),
-      '/api/flywheel/triage?status=pending',
-    );
-    assert.equal(
-      fwMod.buildFlywheelTriageUrl('accepted', 'github'),
-      '/api/flywheel/triage?status=accepted&source=github',
-    );
-    assert.equal(
-      fwMod.buildFlywheelTriageUrl('pending', 'ALL'),
-      '/api/flywheel/triage?status=pending',
-    );
-    assert.equal(
-      fwMod.buildFlywheelTriageUrl('pending', ' GitHub_PRs '),
-      '/api/flywheel/triage?status=pending&source=github_prs',
-    );
-    assert.equal(
-      fwMod.buildFlywheelTriageActionUrl('fw-bind-pr:1/2'),
-      '/api/flywheel/triage/fw-bind-pr%3A1%2F2',
-    );
-
-    assert.equal(
-      fwMod.isSafeHttpsUrl('https://github.com/org/repo/pull/42'),
-      'https://github.com/org/repo/pull/42',
-    );
-    assert.equal(fwMod.isSafeHttpsUrl('http://github.com/org/repo/pull/42'), null);
-    assert.equal(fwMod.isSafeHttpsUrl('javascript:alert(1)'), null);
-    assert.equal(fwMod.isSafeHttpsUrl('data:text/html,<script>alert(1)</script>'), null);
-    assert.equal(fwMod.isSafeHttpsUrl('https://user:pass@github.com/org/repo'), null);
-    assert.equal(fwMod.isSafeHttpsUrl('https://github.com/org/repo\nX-Evil: 1'), null);
-    assert.equal(fwMod.isSafeHttpsUrl(''), null);
-    assert.equal(fwMod.isSafeHttpsUrl(null), null);
+    assert.equal(fwMod.computeFlywheelBadgeIndicator(mkBadgeDash(0, 0)), null);
+    assert.equal(fwMod.computeFlywheelBadgeIndicator(mkBadgeDash(0, 5)), null);
+    assert.deepEqual(fwMod.computeFlywheelBadgeIndicator(mkBadgeDash(4, 5, 'working')), {
+      tone: 'accent',
+      count: 4,
+      cap: 99,
+      tooltip: 'Flywheel · 4 active',
+      ariaLabel: 'Flywheel (4 active)',
+    });
+    assert.deepEqual(fwMod.computeFlywheelBadgeIndicator(mkBadgeDash(3, 5, 'approved')), {
+      tone: 'warn',
+      count: 3,
+      cap: 99,
+      tooltip: 'Flywheel · 3 active',
+      ariaLabel: 'Flywheel (3 active)',
+    });
+    assert.deepEqual(fwMod.computeFlywheelBadgeIndicator(mkBadgeDash(2, undefined, null)), {
+      tone: 'accent',
+      count: 2,
+      cap: 99,
+      tooltip: 'Flywheel · 2 active',
+      ariaLabel: 'Flywheel (2 active)',
+    });
   });
 
   it('computes zero-anchored Y domains, shared X domains, and clean monotonic ticks across windows and edge cases', () => {
@@ -344,11 +343,10 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     clone.throughput_series.buckets[0]!.rate_by_executor!.impromptu = 2;
     assert.notEqual(fwMod.computePressureSeriesSig(sample, 'stage', dom), fwMod.computePressureSeriesSig(clone, 'stage', dom));
     assert.notEqual(fwMod.computeThroughputSeriesSig(sample, dom), fwMod.computeThroughputSeriesSig(clone, dom));
-    assert.equal(fwMod.FLYWHEEL_TRIAGE_PAGE_SIZE, 20);
     assert.equal(fwMod.FLYWHEEL_QUEUE_PAGE_SIZE, 25);
   });
 
-  it('paints dashboard before slow triage/health, skips secondary fetches on window switch, and reuses ETag/304', async () => {
+  it('paints dashboard before slow health, never fetches triage, skips health on filter switch, and reuses ETag/304', async () => {
     const mkDash = (win: '6h' | '24h' | '4d' | '7d', warming = false) => ({
       window: win,
       executor: 'all',
@@ -359,7 +357,7 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
       executors: [],
       sources: [],
       summary: {
-        pending_triage_count: 1, active_wip: 2, queued: 1, todo_count: 1, blocked_count: 0,
+        pending_triage_count: 5, active_wip: 2, queued: 1, todo_count: 1, blocked_count: 0,
         working: 1, in_review: 0, in_flight: 1, workers_active: 1, workers_max: 4,
         reviewers_active: 0, approved: 0, submitted: 0, promoting_refs: null,
         landed_in_window: 3, landed_today: 3, landed_last_1h: 1, changes_per_hr: 1,
@@ -382,8 +380,8 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
         headers: { 'content-type': 'application/json', ...(etag ? { etag } : {}) },
       });
 
-    let releaseTriage!: (r: Response) => void;
     let releaseHealth!: (r: Response) => void;
+    let healthCalls = 0;
     const calls: Array<{ url: string; inm: string | null }> = [];
     const client = {
       fetch: async (url: string, init?: RequestInit): Promise<Response> => {
@@ -395,11 +393,11 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
           if (win === '4d' && inm === '"etag-4d"') return new Response(null, { status: 304 });
           return jsonResp(mkDash(win), `"etag-${win}"`);
         }
-        if (url.startsWith('/api/flywheel/triage')) {
-          return new Promise<Response>((r) => { releaseTriage = r; });
-        }
         if (url === '/api/flywheel/health') {
-          return new Promise<Response>((r) => { releaseHealth = r; });
+          healthCalls += 1;
+          if (healthCalls === 1) return new Promise<Response>((r) => { releaseHealth = r; });
+          if (inm === '"etag-h"') return new Response(null, { status: 304 });
+          return jsonResp({ enabled: true, now_ms: 2, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] }, '"etag-h"');
         }
         return new Response('not found', { status: 404 });
       },
@@ -414,7 +412,10 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     const patches: Array<Record<string, unknown>> = [];
     const navCalls: Array<Record<string, string>> = [];
     let closeFiltersCalls = 0;
-    let cbs: { onFilterChange?: (p: { window?: '6h' | '24h' | '4d' | '7d'; executor?: string; source?: string }) => void } = {};
+    let cbs: {
+      onFilterChange?: (p: { window?: '6h' | '24h' | '4d' | '7d'; executor?: string; source?: string }) => void;
+      onRefresh?: () => void;
+    } = {};
     const fakeView = {
       setCallbacks(next: typeof cbs) { cbs = next; },
       setState(p: Record<string, unknown>) { patches.push(p); },
@@ -440,30 +441,32 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     const ac = new AbortController();
     let onParams: ((p: Record<string, unknown>) => void) | null = null;
     const params = {
-      peek: (): Record<string, unknown> => ({ view: 'flywheel', window: '4d', executor: 'ALL', source: '*' }),
+      peek: (): Record<string, unknown> => ({ view: 'flywheel', window: '4d', executor: 'ALL', source: '*', triage: 'pending' }),
       subscribe: (fn: (p: Record<string, unknown>) => void) => { onParams = fn; return () => { onParams = null; }; },
     };
     const sync = reactiveMod.signal({ lastSeq: 10 });
     factory(fakeRoot, { params, state: { sync }, signal: ac.signal });
 
     await flushRaf();
-    // Primary dashboard already painted in ONE rAF-coalesced patch while triage & health are still pending.
+    // Primary dashboard already painted in ONE rAF-coalesced patch while health is still pending.
     assert.equal(patches.length, 1, 'init loading + fast dashboard coalesce into 1 rAF patch');
     const firstDash = patches[0]!['data'] as { window: string };
     assert.equal(firstDash.window, '4d');
     assert.equal(patches[0]!['loading'], false);
-    assert.equal(patches[0]!['triage'], undefined);
+    assert.equal('triage' in patches[0]!, false);
     assert.equal(patches[0]!['healthData'], undefined);
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ['/api/flywheel/dashboard?window=4d', '/api/flywheel/health'],
+    );
 
-    // Resolve both secondary endpoints; they coalesce into a single rAF patch.
-    releaseTriage(jsonResp({ status: 'pending', source: 'all', now_ms: 1, counts: { pending: 0, accepted: 0, rejected: 0, deferred: 0, all: 0 }, executors: [], sources: [], items: [] }, '"etag-t"'));
+    // Resolve secondary health endpoint in a single rAF patch.
     releaseHealth(jsonResp({ enabled: true, now_ms: 1, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] }, '"etag-h"'));
     await flushRaf();
     assert.equal(patches.length, 2);
-    assert.ok(patches[1]!['triage']);
     assert.ok(patches[1]!['healthData']);
 
-    // Window switch fetches ONLY dashboard (not triage/health).
+    // Window switch fetches ONLY dashboard (not health or triage).
     const beforeSwitch = calls.length;
     cbs.onFilterChange?.({ window: '7d' });
     await flushRaf();
@@ -492,17 +495,164 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     assert.equal(closeFiltersCalls, 0);
     assert.deepEqual(
       calls.slice(beforeScope).map((c) => c.url),
-      ['/api/flywheel/dashboard?window=24h&source=github_prs', '/api/flywheel/triage?status=pending&source=github_prs'],
+      ['/api/flywheel/dashboard?window=24h&source=github_prs'],
+    );
+    const beforeRefresh = calls.length;
+    cbs.onRefresh?.();
+    await flushRaf();
+    assert.deepEqual(
+      calls.slice(beforeRefresh).map((c) => c.url),
+      ['/api/flywheel/dashboard?window=24h&source=github_prs', '/api/flywheel/health'],
+    );
+    assert.equal(
+      calls.some((c) => c.url.startsWith('/api/flywheel/triage')),
+      false,
+      'flywheel view must never fetch /api/flywheel/triage',
     );
     onParams?.({ view: 'tasks', source: 'github_prs' });
     assert.equal(closeFiltersCalls, 1, 'navigating away from flywheel closes any open filter popover');
     ac.abort();
   });
 
+  it('guards window switches against same-rAF cached churn, late responses, and inactive-view params', async () => {
+    const mkDash = (win: '6h' | '24h' | '4d' | '7d', landed: number) => ({
+      window: win,
+      executor: 'all',
+      source: 'all',
+      now_ms: 1_700_000_000_000,
+      compute_ms: 1,
+      executors: [],
+      sources: [],
+      summary: {
+        active_wip: 1, queued: 1, todo_count: 1, blocked_count: 0,
+        working: 0, in_review: 0, in_flight: 0, workers_active: 0, workers_max: 4,
+        reviewers_active: 0, approved: 0, submitted: 0, promoting_refs: null,
+        landed_in_window: landed, landed_today: 5, landed_last_1h: 1,
+        changes_per_hr: landed / 6, rolling_changes_per_hr: 1,
+        bottleneck_stage: null, bottleneck_reason: null,
+        median_cycle_ms: null, p90_cycle_ms: null,
+      },
+      stages: [],
+      pressure_series: { bucket_ms: 3_600_000, buckets: [] },
+      throughput_series: { bucket_ms: 3_600_000, buckets: [] },
+      lane_health: {
+        submit_lane: { state: 'idle', queued: 0, active: 0 },
+        promote_lane: { state: 'idle', promoting: 0, last_promoted_rev: null },
+        circuit_breaker: { state: 'closed', parked_count: 0 },
+      },
+      items: [],
+    });
+    const jsonResp = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+
+    const deferred = new Map<string, Array<(r: Response) => void>>();
+    let hold = false;
+    const urls: string[] = [];
+    const client = {
+      fetch: async (url: string): Promise<Response> => {
+        urls.push(url);
+        if (url === '/api/flywheel/health') {
+          return jsonResp({ enabled: true, now_ms: 1, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] });
+        }
+        const win = (new URLSearchParams(url.split('?')[1]).get('window') ?? '24h') as '6h' | '24h' | '4d' | '7d';
+        if (hold) {
+          return new Promise<Response>((res) => {
+            const list = deferred.get(win) ?? [];
+            list.push(res);
+            deferred.set(win, list);
+          });
+        }
+        return jsonResp(mkDash(win, win === '7d' ? 70 : 24));
+      },
+    };
+    const rafQueue: Array<() => void> = [];
+    const flushRaf = async (): Promise<void> => {
+      await new Promise<void>((r) => setImmediate(r));
+      for (const fn of rafQueue.splice(0)) fn();
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    let closeCount = 0;
+    let cbs: { onFilterChange?: (p: { window?: '6h' | '24h' | '4d' | '7d' }) => void } = {};
+    const fakeView = {
+      setCallbacks(next: typeof cbs) { cbs = next; },
+      setState(p: Record<string, unknown>) { patches.push(p); },
+      closeFilters() { closeCount += 1; },
+      remove() {},
+    };
+    const fakeDoc = {
+      visibilityState: 'visible',
+      defaultView: {
+        requestAnimationFrame(fn: () => void) { rafQueue.push(fn); return rafQueue.length; },
+        cancelAnimationFrame() {},
+      },
+      createElement: () => fakeView,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    let factory!: (root: unknown, ctx: unknown) => void;
+    fwMod.registerWidgets(
+      { register: (_m: unknown, opts: { factory: typeof factory }) => { factory = opts.factory; } } as never,
+      { client },
+    );
+    const ac = new AbortController();
+    let onParams: ((p: Record<string, unknown>) => void) | null = null;
+    const sync = reactiveMod.signal({ lastSeq: 1 });
+    factory(
+      { ownerDocument: fakeDoc, replaceChildren() {} },
+      {
+        params: {
+          peek: () => ({ view: 'flywheel', window: '7D' }),
+          subscribe: (fn: (p: Record<string, unknown>) => void) => { onParams = fn; return () => { onParams = null; }; },
+        },
+        state: { sync },
+        signal: ac.signal,
+      },
+    );
+    await flushRaf();
+    assert.equal(urls[0], '/api/flywheel/dashboard?window=7d', 'uppercase ?window=7D normalizes on init');
+
+    // Move to 24h so both 7d and 24h are cached while 6h is uncached.
+    cbs.onFilterChange?.({ window: '24h' });
+    await flushRaf();
+    patches.length = 0;
+
+    // Rapid same-rAF 24h -> cached 7d -> uncached 6h must NOT flash cached 7d data.
+    hold = true;
+    cbs.onFilterChange?.({ window: '7d' });
+    cbs.onFilterChange?.({ window: '6h' });
+    await flushRaf();
+    assert.equal(patches.length, 1);
+    assert.equal(patches[0]!['window'], '6h');
+    assert.equal(patches[0]!['loading'], true);
+    assert.equal('data' in patches[0]!, false, 'superseded cached 7d snapshot must not flush into 6h patch');
+
+    // Late 7d response (ignoring AbortSignal) must be dropped; 6h commits cleanly.
+    deferred.get('7d')?.shift()?.(jsonResp(mkDash('7d', 777)));
+    await flushRaf();
+    assert.equal(patches.length, 1, 'late 7d response must not commit');
+
+    deferred.get('6h')?.shift()?.(jsonResp(mkDash('6h', 6)));
+    await flushRaf();
+    assert.equal(patches.length, 2);
+    assert.equal((patches[1]!['data'] as { window: string }).window, '6h');
+    assert.equal(patches[1]!['loading'], false);
+
+    // Non-flywheel params with another view's window must close popover without fetching.
+    const beforeLeave = urls.length;
+    onParams?.({ view: 'quota', window: '5m' });
+    await flushRaf();
+    assert.equal(closeCount, 1);
+    assert.equal(urls.length, beforeLeave, 'inactive view params must not trigger a flywheel fetch');
+    ac.abort();
+  });
+
   it('keeps flywheel.css 100% defined --imp-* tokens with zero hex/rgb/100vw and zero HTML/eval sinks or raw <select>', () => {
     const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     const indexTs = readFileSync(resolve(FW_UI, 'index.ts'), 'utf8');
-    const renderTs = readFileSync(resolve(FW_UI, 'flywheel_render.ts'), 'utf8');
+    const renderTs = [
+      readFileSync(resolve(FW_UI, 'flywheel_render.ts'), 'utf8'),
+      readFileSync(resolve(FW_UI, 'flywheel_health_render.ts'), 'utf8'),
+    ].join('\n');
     const ts = `${indexTs}\n${renderTs}`;
     const themeDir = resolve(REPO_ROOT, 'ui/theme');
     const themeFiles = [
@@ -528,6 +678,7 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
     assert.ok(renderTs.includes('fw-health-err'), 'healthError banner must render even when healthData is present');
     assert.equal(/if\s*\(this\._healthError\s*&&\s*!h\)/.test(renderTs), false, 'must never swallow _healthError when healthData is populated');
     assert.equal(/fw-filter-drawer/.test(`${css}\n${ts}`), false, 'legacy inline .fw-filter-drawer must be removed');
+    assert.equal(/fw-triage-/.test(`${css}\n${ts}`), false, 'duplicate Flywheel triage queue classes must be removed');
     assert.equal(/setAttribute\(\s*['"]name['"]\s*,\s*['"]filter['"]\s*\)/.test(ts), false, 'flywheel UI must not use retired funnel filter icon');
 
     // Guard against responsive flex-direction: column inheriting flex-wrap: wrap (widens flex line past viewport).
@@ -548,5 +699,90 @@ describe('plugins/flywheel/ui — Flywheel dashboard & Workbench integration', (
       }
     }
     assert.deepEqual(colWrapSels, [], `flywheel.css column flex rules must reset flex-wrap: nowrap: ${colWrapSels.join(', ')}`);
+  });
+
+  it('disambiguates blocked task counts and resolves typed queue-row blocker reasons', () => {
+    assert.equal(fwMod.formatFlywheelTasksBlocked(0), '0 tasks blocked');
+    assert.equal(fwMod.formatFlywheelTasksBlocked(1), '1 task blocked');
+    assert.equal(fwMod.formatFlywheelTasksBlocked(3), '3 tasks blocked');
+    assert.equal(fwMod.formatFlywheelBlockedTabLabel(0), 'Blocked tasks (0)');
+    assert.equal(fwMod.formatFlywheelBlockedTabLabel(3), 'Blocked tasks (3)');
+
+    const base = {
+      id: 'task-1',
+      title: 'Sample',
+      executor_id: 'impromptu',
+      executor_label: 'Impromptu',
+      source_id: 'store',
+      source_label: 'Store',
+      stage: 'queued',
+      stage_label: 'Queued',
+      is_active: true,
+      raw_status: 'blocked',
+      priority: 1,
+      stage_age_ms: 60_000,
+      total_age_ms: 60_000,
+      batch_tier: 'ui',
+      change_ref: null,
+      url: '/?view=tasks&task=task-1',
+    };
+    assert.deepEqual(
+      fwMod.resolveFlywheelItemBlocker({
+        ...base,
+        blocker: { category: 'failure', label: 'Promote failed', summary: 'Promote failed: GET /api/models returned HTTP 404' },
+      }),
+      { category: 'failure', label: 'Promote failed', summary: 'Promote failed: GET /api/models returned HTTP 404', tone: 'danger' },
+    );
+    assert.deepEqual(
+      fwMod.resolveFlywheelItemBlocker({
+        ...base,
+        raw_status: 'todo',
+        blocker: { category: 'dependency', label: 'Dependency', summary: 'Blocked by 2 tasks: Schema, Host', dependency_count: 2 },
+      }),
+      { category: 'dependency', label: 'Dependency', summary: 'Blocked by 2 tasks: Schema, Host', tone: 'info' },
+    );
+    assert.equal(fwMod.resolveFlywheelItemBlocker({ ...base, raw_status: 'awaiting_trust' })?.summary, 'Waiting on owner: trust approval needed');
+    assert.equal(fwMod.resolveFlywheelItemBlocker(base)?.summary, 'Blocked — no reason recorded');
+    assert.equal(fwMod.resolveFlywheelItemBlocker({ ...base, is_active: false, stage: 'landed', raw_status: 'done' }), null);
+
+    const renderTs = readFileSync(resolve(FW_UI, 'flywheel_render.ts'), 'utf8');
+    assert.equal(/\$\{[^}]*blocked[^}]*\}\s+blocked\b/.test(renderTs), false, 'no bare `N blocked` template in flywheel_render.ts');
+    assert.equal(/`Blocked \(\$\{/.test(renderTs), false, 'no bare `Blocked (N)` tab label in flywheel_render.ts');
+  });
+
+  it('declares Flywheel # search tags and collects stage/blocked/executor/source tags (task-317)', async () => {
+    const renderMod = await import('../flywheel_render.ts');
+    assert.deepEqual(
+      renderMod.FLYWHEEL_SEARCH_TAGS.map((t) => t.tag),
+      ['queued', 'in_flight', 'approved', 'submitted', 'landed', 'blocked'],
+    );
+    const sample = {
+      id: 'task-99',
+      title: 'Verify tag trigger',
+      executor_id: 'Impromptu',
+      executor_label: 'Impromptu',
+      source_id: 'local',
+      source_label: 'Local',
+      stage: 'in_review',
+      stage_label: 'In Review',
+      is_active: true,
+      raw_status: 'blocked',
+      priority: 1,
+      stage_age_ms: 1000,
+      total_age_ms: 2000,
+      batch_tier: 'ui',
+      change_ref: null,
+      url: null,
+    };
+    assert.deepEqual(renderMod.collectFlywheelItemSearchTags(sample), [
+      'in_flight',
+      'blocked',
+      'executor:impromptu',
+      'source:local',
+    ]);
+    assert.deepEqual(
+      renderMod.collectFlywheelItemSearchTags({ ...sample, stage: 'landed', is_active: false, raw_status: 'done' }),
+      ['landed', 'executor:impromptu', 'source:local'],
+    );
   });
 });

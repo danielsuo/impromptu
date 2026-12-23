@@ -17,8 +17,12 @@ intake (no fixed-cadence batching; `plugins/feedback` only persists/lists
 3.  **Fail-closed `LandingGate` (`store.commit.before`)**: Pure in-Store `O(1)`
     gate (Axiom 2) blocking `status:done` on failing cached health/landing state
     — unresolved pending change (unless `hold_pending` or resolution in
-    `already_shipped | no_code | duplicate | wontfix`) or active
-    `require_dev_gate` lacking `dev_verified`.
+    `already_shipped | superseded | no_code | duplicate | wontfix`) or active
+    `require_dev_gate` lacking `dev_verified`. Close superseded,
+    already-shipped, and duplicate tasks as `status:done` with their explicit
+    `resolution` (plus optional `superseded_by` replacement task link) — never
+    park them in `status:blocked` (workers still submit `already_shipped` claims
+    through `status:in_review`).
 4.  **Eval harvest**: On `status:done` with a landed revision after `>= 1`
     reviewer `changes` round, user correction, or non-trivial debugging loop,
     invoke `[flywheel.landing].eval_extract_cmd` when configured.
@@ -80,8 +84,15 @@ Primitive (`core/`)       | Contract                                            
     [`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md),
     `../SKILL.md` §§2–3, and [`kernel.md`](kernel.md) §6; confirm
     `[plugins.<name_or_group>].enabled = false` and `[ui].enabled = false`
-    preserve capabilities with zero dead controls/`404`/`500`; attach one
-    post-final-edit verbatim `exit 0` receipt per required stage.
+    preserve capabilities with zero dead controls/`404`/`500`; for
+    external-CLI/sync/diff adapters (paired with `doctor.sh` `#14a`/`#14b` and
+    `eval/suites/correctness/`), verify (1) every `--json` deserializer against
+    real producer source or read-only output (never guessed shapes alone), (2)
+    multi-page sync cursors fail closed, commit digests only for delivered
+    items, and advance the terminal cursor only on `!has_more`, and (3)
+    committed-only reads use a verified committed base revision separate from
+    display/pending parent metadata; attach one post-final-edit verbatim
+    `exit 0` receipt per required stage.
 -   **§5b `dev -> main` Promotion (Self-Hosted Only)**: Skip on unrelated repos
     and doc/test/offline-CLI diffs; never touch live `main` directly.
     1.  *Stage `dev`*: Run `stage_dev_cmd` under

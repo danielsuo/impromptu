@@ -895,8 +895,9 @@ const BUILTIN_MAP = new Map([
     ],
 ]);
 /** Default built-in theme and color scheme applied when no explicit preference is stored. */
-const DEFAULT_THEME_ID = 'terminal-one-dark';
-const DEFAULT_COLOR_SCHEME = 'dark';
+export const DEFAULT_THEME_ID = 'terminal-one-dark';
+/** Default color-scheme preference paired with `DEFAULT_THEME_ID`. */
+export const DEFAULT_COLOR_SCHEME = 'dark';
 /** Ordered IDs of the 4 verified built-in themes shipped in `ui/theme/themes/`. */
 export const BUILTIN_THEME_IDS = Object.freeze([
     'default',

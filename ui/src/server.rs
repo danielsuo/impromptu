@@ -181,6 +181,7 @@ impl ServerStores {
 pub struct ServerHandle {
     addr: SocketAddr,
     ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
+    frames: Arc<crate::frame::FrameRegistry>,
     stop: CancellationToken,
     stores: ServerStores,
     restart_target: Arc<StdMutex<Option<PathBuf>>>,
@@ -189,6 +190,9 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+    pub fn frame_registry(&self) -> &crate::frame::FrameRegistry {
+        &self.frames
     }
     pub fn mint_turn_token(
         &self,
@@ -855,6 +859,7 @@ pub async fn start_server_with(
     }
 
     let ui_drive = Arc::new(crate::api_ui_drive::UiDriveHub::default());
+    let frames = Arc::new(crate::frame::FrameRegistry::default());
     let settings_state = crate::api_settings::init_settings_runtime_state(&cfg, &plugin_host);
     let transcribe_backend: Arc<dyn impromptu_speech2text::TranscribeBackend> = cfg
         .transcribe_backend
@@ -891,7 +896,7 @@ pub async fn start_server_with(
         plugin_host: Arc::clone(&plugin_host),
         plugin_bridge: Arc::clone(&plugin_bridge),
         presence: Arc::new(crate::api_presence::PresenceRegistry::default()),
-        frames: Arc::new(crate::frame::FrameRegistry::default()),
+        frames: Arc::clone(&frames),
         ui_drive: Arc::clone(&ui_drive),
         store_opener,
         read_cache,
@@ -1049,6 +1054,13 @@ pub async fn start_server_with(
             state.clone(),
             auth_middleware,
         ))
+        // Serve `/plugin-assets/<plugin>/<sha16>/<cap>/{*rest}` and
+        // `/user-assets/<sha16>/<cap>/{*rest}` outside `auth_middleware` only when `<cap>` is
+        // 32-hex so `matchit` never shadows authenticated `/plugin-assets/<plugin>/<sha16>/*`.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::frame::cap_asset_middleware,
+        ))
         .merge(crate::frame::cap_routes(state.clone()))
         .merge(
             axum::Router::new()
@@ -1116,6 +1128,7 @@ pub async fn start_server_with(
     Ok(ServerHandle {
         addr,
         ui_drive,
+        frames,
         stop,
         stores,
         restart_target,

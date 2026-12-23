@@ -2,7 +2,13 @@
 //! `@imp/*` ESM `WidgetSpec` v2 (Tier 3) surfaces.
 
 use impromptu_core::child::ChildProcessGroup;
+use impromptu_services::blocks::is_proto_segment;
+pub use impromptu_services::blocks::{
+    clamp_tainted_manifest, has_proto_key, is_taint_safe_capability, is_valid_ui_capability,
+    CapabilityManifest,
+};
 use impromptu_store::{validate_identifier, StoreRead};
+pub use impromptu_turn::DoorClass;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -14,6 +20,7 @@ use std::time::{Duration, Instant};
 pub const MAX_VIEW_SPEC_BYTES: usize = 32 * 1024;
 pub const MAX_VIEW_ATOMS: usize = 64;
 pub const MAX_VIEW_DEPTH: usize = 5;
+pub const MAX_VIEW_SOURCES: usize = 1;
 pub const MAX_WIDGET_SOURCE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TSC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TSC_OUTPUT_BYTES: usize = 64 * 1024;
@@ -21,7 +28,7 @@ pub const MAX_TSC_OUTPUT_BYTES: usize = 64 * 1024;
 const WIDGET_SANDBOX_DTS: &str = include_str!("widget_sandbox.d.ts");
 
 fn is_allowed_sdk_import(spec: &str) -> bool {
-    if matches!(spec, "@imp/sdk" | "@imp/theme") {
+    if spec == "@imp/theme" {
         return true;
     }
     if let Some(rest) = spec.strip_prefix("@imp/theme/") {
@@ -52,14 +59,6 @@ fn is_clean_rel_import(rel: &str) -> bool {
                 && !seg.starts_with('.')
                 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DoorClass {
-    #[serde(rename = "two_way", alias = "two-way")]
-    TwoWay,
-    #[serde(rename = "one_way", alias = "one-way")]
-    OneWay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,139 +637,24 @@ pub struct VerifiedWidgetSpec {
     pub tsc_checked: bool,
 }
 
-/// Canonical `ui/SPEC.md` v2.0 three-door action class (`read | two-way | one-way`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UiDoorClass {
-    #[serde(rename = "read")]
-    Read,
-    #[serde(rename = "two-way", alias = "two_way")]
-    TwoWay,
-    #[serde(rename = "one-way", alias = "one_way")]
-    OneWay,
-}
-
-impl UiDoorClass {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "read" => Some(Self::Read),
-            "two-way" | "two_way" => Some(Self::TwoWay),
-            "one-way" | "one_way" => Some(Self::OneWay),
-            _ => None,
-        }
-    }
-
-    pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::Read)
+/// Parses a strict TypeScript `kebab-case` door class (`read | two-way | one-way`)
+/// into canonical [`DoorClass`] at the UI/WebMCP boundary (`specs/blocks.md` `OD-6(A)`).
+pub fn parse_ts_door_class(raw: &str) -> Option<DoorClass> {
+    match raw {
+        "read" => Some(DoorClass::Read),
+        "two-way" => Some(DoorClass::TwoWay),
+        "one-way" => Some(DoorClass::OneWay),
+        _ => None,
     }
 }
 
-/// Canonical `ui/SPEC.md` v2.0 `CapabilityManifest` shared by `ui/core/doors.ts`,
-/// `ui/src/api_ui_drive.rs`, and `surface_verify.rs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilityManifest {
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reads: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tainted: Option<bool>,
-}
-
-fn is_proto_segment(seg: &str) -> bool {
-    matches!(
-        seg,
-        "__proto__"
-            | "prototype"
-            | "constructor"
-            | "toString"
-            | "valueOf"
-            | "hasOwnProperty"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "toLocaleString"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-    )
-}
-
-fn is_valid_capability_scope(scope: &str) -> bool {
-    let body = scope.strip_suffix(":*").unwrap_or(scope);
-    !body.is_empty()
-        && body.len() <= 96
-        && body.split([':', '.']).all(|s| !s.is_empty() && !is_proto_segment(s))
-        && body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-}
-
-/// Validates a canonical `ui/SPEC.md` v2.0 `Capability` string.
-pub fn is_valid_ui_capability(raw: &str) -> bool {
-    if matches!(
-        raw,
-        "ui.read"
-            | "ui.navigate"
-            | "ui.select"
-            | "ui.layout"
-            | "ui.clipboard"
-            | "state.read"
-            | "state.write"
-            | "plugin.action"
-            | "agent.spawn"
-            | "shell"
-    ) {
-        return true;
-    }
-    raw.split_once(':').is_some_and(|(base, scope)| {
-        matches!(base, "state.read" | "state.write" | "plugin.action")
-            && is_valid_capability_scope(scope)
-    })
-}
-
-/// Strict v2.0 taint-survival predicate (`ui/core/doors.ts::isReadOnlyCapability`):
-/// only `ui.read` and `state.read[:<scope>]` survive `surfaceTainted` (strips `ui.navigate`,
-/// `ui.select`, `ui.layout`, `ui.clipboard`, `state.write[:*]`, `plugin.action[:*]`,
-/// `agent.spawn`, and `shell`).
-pub fn is_taint_safe_capability(cap: &str) -> bool {
-    cap == "ui.read"
-        || cap == "state.read"
-        || (cap.starts_with("state.read:") && is_valid_ui_capability(cap))
-}
-
-/// Clamps a [`CapabilityManifest`] to strict read-only when `surface_tainted` or
-/// `manifest.tainted == Some(true)` (`ui/SPEC.md` §3.5, §5.3).
-pub fn clamp_tainted_manifest(
-    manifest: &CapabilityManifest,
-    surface_tainted: bool,
-) -> CapabilityManifest {
-    let tainted = surface_tainted || manifest.tainted == Some(true);
-    if !tainted {
-        return CapabilityManifest {
-            capabilities: manifest
-                .capabilities
-                .iter()
-                .filter(|c| is_valid_ui_capability(c))
-                .cloned()
-                .collect(),
-            reads: manifest.reads.clone(),
-            writes: manifest.writes.clone(),
-            tainted: manifest.tainted,
-        };
-    }
-    CapabilityManifest {
-        capabilities: manifest
-            .capabilities
-            .iter()
-            .filter(|c| is_taint_safe_capability(c))
-            .cloned()
-            .collect(),
-        reads: manifest.reads.clone(),
-        writes: None,
-        tainted: Some(true),
+/// Formats canonical [`DoorClass`] as the TypeScript `kebab-case` wire slug
+/// (`read | two-way | one-way`, `specs/blocks.md` `OD-6(A)`).
+pub const fn door_class_to_ts(door: DoorClass) -> &'static str {
+    match door {
+        DoorClass::Read => "read",
+        DoorClass::TwoWay => "two-way",
+        DoorClass::OneWay => "one-way",
     }
 }
 
@@ -799,9 +683,9 @@ pub fn detect_surface_tainted(val: &Value) -> bool {
         || obj.get("tree").and_then(Value::as_array).is_some_and(|t| walk_tree(t, 0))
 }
 
-/// Inspects a serialized WebMCP `ProjectedTool` JSON value and returns its validated
-/// `(name, UiDoorClass, all_caps_taint_safe)` tuple.
-pub fn classify_projected_tool(tool: &Value) -> Option<(&str, UiDoorClass, bool)> {
+/// Inspects a serialized WebMCP `ProjectedTool` JSON value (strict `kebab-case` TS `door`)
+/// and returns its validated `(name, DoorClass, all_caps_taint_safe)` tuple.
+pub fn classify_projected_tool(tool: &Value) -> Option<(&str, DoorClass, bool)> {
     let obj = tool.as_object()?;
     let name = obj.get("name").and_then(Value::as_str)?.trim();
     if name.is_empty() {
@@ -812,7 +696,7 @@ pub fn classify_projected_tool(tool: &Value) -> Option<(&str, UiDoorClass, bool)
         .and_then(|a| a.get("door"))
         .or_else(|| obj.get("door"))
         .and_then(Value::as_str)?;
-    let door = UiDoorClass::parse(door_raw)?;
+    let door = parse_ts_door_class(door_raw)?;
     let destructive = ann
         .and_then(|a| a.get("destructiveHint"))
         .and_then(Value::as_bool)
@@ -826,7 +710,7 @@ pub fn classify_projected_tool(tool: &Value) -> Option<(&str, UiDoorClass, bool)
         Some(_) => false,
     };
     let ro_hint_ok = ann.and_then(|a| a.get("readOnlyHint")).and_then(Value::as_bool) != Some(false);
-    Some((name, door, door.is_read_only() && !destructive && ro_hint_ok && caps_safe))
+    Some((name, door, door == DoorClass::Read && !destructive && ro_hint_ok && caps_safe))
 }
 
 /// Bounds a projected WebMCP tool list to `<= max_tools` and clamps to strict read-only tools
@@ -837,7 +721,7 @@ pub fn clamp_projected_tools(tools: &[Value], surface_tainted: bool, max_tools: 
         .filter(|t| {
             !surface_tainted
                 || classify_projected_tool(t)
-                    .is_some_and(|(_, door, safe)| door.is_read_only() && safe)
+                    .is_some_and(|(_, door, safe)| door == DoorClass::Read && safe)
         })
         .take(max_tools)
         .cloned()
@@ -852,18 +736,6 @@ pub fn is_valid_drive_id(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-}
-
-/// Returns `true` if `val` contains any prototype-pollution key or exceeds nesting depth 24.
-pub fn has_proto_key(val: &Value, depth: usize) -> bool {
-    depth > 24
-        || match val {
-            Value::Object(m) => {
-                m.iter().any(|(k, v)| is_proto_segment(k) || has_proto_key(v, depth + 1))
-            }
-            Value::Array(a) => a.iter().any(|v| has_proto_key(v, depth + 1)),
-            _ => false,
-        }
 }
 
 pub fn is_read_only_capability(cap: &str) -> bool {
@@ -1001,7 +873,7 @@ fn scan_untrusted_text(raw: &str, path: &str, diags: &mut Vec<VerifyDiagnostic>)
             path,
             "raw_hex_color",
             "raw hex color literals are forbidden; use semantic tones/tokens",
-            Some("Use tone: 'accent' | 'ok' | 'warn' | 'bad' instead of #hex."),
+            Some("Use tone: 'accent' | 'ok' | 'warn' | 'danger' instead of #hex."),
         ));
     }
 }
@@ -1250,6 +1122,17 @@ fn validate_view_sources_and_actions(
     tainted: bool,
     diags: &mut Vec<VerifyDiagnostic>,
 ) {
+    if spec.sources.len() > MAX_VIEW_SOURCES {
+        diags.push(VerifyDiagnostic::new(
+            "$.sources",
+            "too_many_sources",
+            format!(
+                "ViewSpec declares {} sources; maximum is {MAX_VIEW_SOURCES}",
+                spec.sources.len()
+            ),
+            Some("Use a single source per ViewSpec, or introduce an aggregator block for multi-source fan-in."),
+        ));
+    }
     for (name, src) in &spec.sources {
         let p = format!("$.sources.{name}");
         if let Err(e) = validate_identifier("source", name) {
@@ -1681,7 +1564,7 @@ fn validate_control_atom(
                 Some(act) if act.door != DoorClass::OneWay => diags.push(VerifyDiagnostic::new(
                     format!("{p}.action_id"),
                     "door_mismatch",
-                    format!("confirm_gate action '{action_id}' must be tagged door: 'one_way'"),
+                    format!("confirm_gate action '{action_id}' must be one_way"),
                     None,
                 )),
                 _ => {}
@@ -1937,7 +1820,7 @@ fn scan_widget_source(src: &str, diags: &mut Vec<VerifyDiagnostic>) {
         diags.push(VerifyDiagnostic::new(
             "$.module_ts",
             "missing_mount_export",
-            "widget module must export `mount` (`export const mount: WidgetMount = ...` or `export function mount(...)`)",
+            "widget module must export `mount` (`export const mount = ...` or `export function mount(...)`)",
             None,
         ));
     }
@@ -1948,30 +1831,33 @@ fn scan_widget_source(src: &str, diags: &mut Vec<VerifyDiagnostic>) {
                 format!("$.module_ts:{line_no}"),
                 "forbidden_import",
                 format!("import '{spec}' is not allowed in sandboxed widgets"),
-                Some("Only @imp/{sdk,theme,theme/*,components/*.js,core/*} imports are permitted."),
+                Some("Only @imp/{theme,theme/*,components/*.js,core/*} imports are permitted."),
             ));
         }
     }
 
     const FORBIDDEN_TOKENS: &[(&str, &str, &str)] = &[
         ("import(", "forbidden_dynamic_import", "dynamic import() is forbidden in sandboxed widgets"),
-        ("fetch(", "forbidden_network", "fetch() is forbidden; use IMP_WIDGET"),
-        ("WebSocket", "forbidden_network", "WebSocket is forbidden; use IMP_WIDGET"),
-        ("XMLHttpRequest", "forbidden_network", "XMLHttpRequest is forbidden; use IMP_WIDGET"),
-        ("EventSource", "forbidden_network", "EventSource is forbidden; use IMP_WIDGET.onUpdate()"),
+        ("fetch(", "forbidden_network", "fetch() is forbidden; use window.impFrame"),
+        ("WebSocket", "forbidden_network", "WebSocket is forbidden; use window.impFrame"),
+        ("XMLHttpRequest", "forbidden_network", "XMLHttpRequest is forbidden; use window.impFrame"),
+        ("EventSource", "forbidden_network", "EventSource is forbidden; use window.impFrame.onSync()"),
         ("eval(", "forbidden_eval", "eval() is forbidden"),
         ("new Function", "forbidden_eval", "new Function() is forbidden"),
         ("Function(", "forbidden_eval", "Function() constructor is forbidden"),
         ("innerHTML", "forbidden_dom_sink", "innerHTML is forbidden; construct DOM via @imp/components/*.js or textContent"),
         ("outerHTML", "forbidden_dom_sink", "outerHTML is forbidden"),
         ("document.write", "forbidden_dom_sink", "document.write is forbidden"),
-        ("window.parent", "forbidden_escape", "direct window.parent access is forbidden; use IMP_WIDGET"),
+        ("window.parent", "forbidden_escape", "direct window.parent access is forbidden; use window.impFrame"),
         ("window.top", "forbidden_escape", "direct window.top access is forbidden"),
         ("parent.document", "forbidden_escape", "parent.document access is forbidden"),
         ("top.document", "forbidden_escape", "top.document access is forbidden"),
         ("document.cookie", "forbidden_escape", "document.cookie access is forbidden"),
-        ("localStorage", "forbidden_storage", "localStorage is forbidden; use IMP_WIDGET.getState()/setState()"),
-        ("sessionStorage", "forbidden_storage", "sessionStorage is forbidden; use IMP_WIDGET.getState()/setState()"),
+        ("localStorage", "forbidden_storage", "localStorage is forbidden; use window.impFrame.state('local', ...)"),
+        ("sessionStorage", "forbidden_storage", "sessionStorage is forbidden; use window.impFrame.state('local', ...)"),
+        // Split literal: JS global (not an IMP_* env var) until imp/src/cli/ui/check.rs retires it.
+        (concat!("IMP", "_WIDGET"), "forbidden_legacy_bridge", "legacy widget bridge is forbidden; use window.impFrame"),
+        ("confirmOneWay", "forbidden_confirm", "guest-initiated confirmOneWay is forbidden; dispatch a one-way command via window.impFrame.dispatch()"),
         ("createObjectURL", "forbidden_blob_url", "URL.createObjectURL is forbidden in sandboxed widgets"),
         ("new Worker", "forbidden_worker", "Web Workers are forbidden in sandboxed widgets"),
         ("SharedWorker", "forbidden_worker", "SharedWorker is forbidden in sandboxed widgets"),

@@ -6,6 +6,145 @@
 
 use super::*;
 
+pub(crate) const MAX_MERGE_TRAIN_EVENTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeTrainEventKind {
+    Assembled {
+        prep_ms: Option<u64>,
+        overlap_ms: Option<u64>,
+    },
+    Peeled,
+    Verified {
+        verify_ms: Option<u64>,
+        overlap_ms: Option<u64>,
+    },
+    Submitted {
+        submit_ms: Option<u64>,
+        overlap_ms: Option<u64>,
+    },
+    Promoted {
+        promote_ms: Option<u64>,
+    },
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MergeTrainEvent {
+    pub(crate) at_ms: i64,
+    pub(crate) batch_id: Option<u64>,
+    pub(crate) kind: MergeTrainEventKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MergeTrainMetrics {
+    pub(crate) batches_assembled: usize,
+    pub(crate) batches_submitted: usize,
+    pub(crate) batches_promoted: usize,
+    pub(crate) peeled_conflicts: usize,
+    pub(crate) last_batch_id: Option<u64>,
+    pub(crate) last_prep_ms: Option<u64>,
+    pub(crate) last_verify_ms: Option<u64>,
+    pub(crate) last_submit_ms: Option<u64>,
+    pub(crate) last_promote_ms: Option<u64>,
+    pub(crate) last_overlap_ms: Option<u64>,
+    pub(crate) total_overlap_ms: u64,
+}
+
+/// Appends a timestamped merge-train batch event, amortizing peak-size drains
+/// during large backfills before [`prune_merge_train_events`] trims the tail.
+pub(super) fn record_merge_train_event(
+    events: &mut Vec<MergeTrainEvent>,
+    kind: &str,
+    at_ms: i64,
+    payload: &Value,
+) {
+    let batch_id = payload.get("batch_id").and_then(Value::as_u64);
+    let overlap_ms = || payload.get("overlap_ms").and_then(Value::as_u64);
+    let ev_kind = match kind {
+        "flywheel.batch.assembled" => MergeTrainEventKind::Assembled {
+            prep_ms: payload.get("prep_ms").and_then(Value::as_u64),
+            overlap_ms: overlap_ms(),
+        },
+        EVENT_BATCH_PEELED => MergeTrainEventKind::Peeled,
+        "flywheel.batch.verified" => MergeTrainEventKind::Verified {
+            verify_ms: payload.get("verify_ms").and_then(Value::as_u64),
+            overlap_ms: overlap_ms(),
+        },
+        "flywheel.batch.submitted" => MergeTrainEventKind::Submitted {
+            submit_ms: payload.get("submit_ms").and_then(Value::as_u64),
+            overlap_ms: overlap_ms(),
+        },
+        "flywheel.batch.promoted" => MergeTrainEventKind::Promoted {
+            promote_ms: payload.get("promote_ms").and_then(Value::as_u64),
+        },
+        _ if batch_id.is_some() => MergeTrainEventKind::Other,
+        _ => return,
+    };
+    events.push(MergeTrainEvent {
+        at_ms,
+        batch_id,
+        kind: ev_kind,
+    });
+    if events.len() >= MAX_MERGE_TRAIN_EVENTS * 2 {
+        events.drain(..events.len() - MAX_MERGE_TRAIN_EVENTS);
+    }
+}
+
+/// Drops merge-train events older than [`MAX_HISTORY_WINDOW_MS`] and caps
+/// retained history at the newest [`MAX_MERGE_TRAIN_EVENTS`] entries.
+pub(crate) fn prune_merge_train_events(events: &mut Vec<MergeTrainEvent>, now_ms: i64) {
+    let cutoff = now_ms.saturating_sub(MAX_HISTORY_WINDOW_MS);
+    events.retain(|ev| ev.at_ms >= cutoff);
+    if events.len() > MAX_MERGE_TRAIN_EVENTS {
+        events.drain(..events.len() - MAX_MERGE_TRAIN_EVENTS);
+    }
+}
+
+/// Projects merge-train batch metrics strictly within `[start_ms, end_ms]`
+/// in sequence order with zero I/O.
+pub(crate) fn project_merge_train_metrics(
+    events: &[MergeTrainEvent],
+    start_ms: i64,
+    end_ms: i64,
+) -> MergeTrainMetrics {
+    let mut out = MergeTrainMetrics::default();
+    for ev in events {
+        if ev.at_ms < start_ms || ev.at_ms > end_ms {
+            continue;
+        }
+        if let Some(bid) = ev.batch_id {
+            out.last_batch_id = Some(bid);
+        }
+        match ev.kind {
+            MergeTrainEventKind::Assembled { prep_ms, overlap_ms } => {
+                out.batches_assembled += 1;
+                out.last_prep_ms = prep_ms.or(out.last_prep_ms);
+                out.last_overlap_ms = overlap_ms.or(out.last_overlap_ms);
+            }
+            MergeTrainEventKind::Peeled => out.peeled_conflicts += 1,
+            MergeTrainEventKind::Verified { verify_ms, overlap_ms } => {
+                out.last_verify_ms = verify_ms.or(out.last_verify_ms);
+                out.last_overlap_ms = overlap_ms.or(out.last_overlap_ms);
+            }
+            MergeTrainEventKind::Submitted { submit_ms, overlap_ms } => {
+                out.batches_submitted += 1;
+                out.last_submit_ms = submit_ms.or(out.last_submit_ms);
+                if let Some(ms) = overlap_ms {
+                    out.last_overlap_ms = Some(ms);
+                    out.total_overlap_ms = out.total_overlap_ms.saturating_add(ms);
+                }
+            }
+            MergeTrainEventKind::Promoted { promote_ms } => {
+                out.batches_promoted += 1;
+                out.last_promote_ms = promote_ms.or(out.last_promote_ms);
+            }
+            MergeTrainEventKind::Other => {}
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct SnapshotPayload {
     #[serde(default = "default_schema_v1")]
@@ -78,6 +217,12 @@ struct SnapshotItem {
     url: Option<String>,
     #[serde(default)]
     handoff_key: Option<String>,
+    #[serde(default)]
+    blocked_reason: Option<String>,
+    #[serde(default)]
+    parked_reason: Option<String>,
+    #[serde(default)]
+    blocker: Option<impromptu_tasks::TaskBlocker>,
     #[serde(default)]
     transitions: Vec<SnapshotTransition>,
 }
@@ -164,16 +309,6 @@ fn parse_ms_field(body: &Value, keys: &[&str]) -> Option<i64> {
         .find_map(|k| body.get(*k).and_then(Value::as_i64).filter(|&x| x > 0))
 }
 
-fn extract_cl_string(body: &Value, key: &str) -> Option<String> {
-    body.get(key)
-        .and_then(|v| {
-            v.as_u64()
-                .map(|n| n.to_string())
-                .or_else(|| v.as_str().map(|s| s.trim().to_string()))
-        })
-        .filter(|s| !s.is_empty())
-}
-
 fn normalize_transitions(
     mut raw: Vec<TransitionPoint>,
     created_ms: i64,
@@ -208,6 +343,149 @@ fn normalize_transitions(
     deduped
 }
 
+fn is_task_stopped(node: &Node, status_raw: &str) -> bool {
+    super::is_task_stopped_node(node, status_raw)
+}
+
+fn task_node_is_terminal(node: &Node) -> bool {
+    if node.deleted {
+        return true;
+    }
+    let status = node
+        .tag_value("status:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| node.body.get("status").and_then(Value::as_str))
+        .unwrap_or("todo");
+    is_task_hard_terminal(status)
+        || matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "resolved" | "superseded" | "wontfix" | "duplicate"
+        )
+}
+
+fn classify_store_queued_bucket(
+    node: &Node,
+    status_raw: &str,
+    has_active_typed_dep: bool,
+    dispatch_parked: bool,
+    blocker: Option<&impromptu_tasks::TaskBlocker>,
+) -> QueuedBucket {
+    use impromptu_tasks::BlockerCategory;
+    if is_task_stopped(node, status_raw) {
+        return QueuedBucket::Stopped;
+    }
+    let task_marked_parked = dispatch_parked
+        || node
+            .body
+            .get("circuit_open")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || node
+            .tags
+            .iter()
+            .any(|t| t == "parked" || t == "circuit-open");
+    if task_marked_parked || status_raw.eq_ignore_ascii_case("awaiting_trust") {
+        return QueuedBucket::AttentionBlocked;
+    }
+    if let Some(b) = blocker {
+        match b.category {
+            BlockerCategory::Waiting
+            | BlockerCategory::Failure
+            | BlockerCategory::Parked
+            | BlockerCategory::Other => return QueuedBucket::AttentionBlocked,
+            // Typed `depends_on` waits are healthy `dag_waiting`; prose-only task blockers
+            // lacking an active typed `depends_on` edge are stranded (`specs/flywheel.md` §2.2).
+            BlockerCategory::Dependency if !has_active_typed_dep => {
+                return QueuedBucket::AttentionBlocked;
+            }
+            BlockerCategory::Dependency => return QueuedBucket::DagWaiting,
+        }
+    }
+    if has_active_typed_dep {
+        return QueuedBucket::DagWaiting;
+    }
+    if status_raw.eq_ignore_ascii_case("blocked") {
+        return QueuedBucket::AttentionBlocked;
+    }
+    QueuedBucket::Ready
+}
+
+fn classify_snapshot_queued_bucket(
+    raw_status: &str,
+    blocker: Option<&impromptu_tasks::TaskBlocker>,
+) -> QueuedBucket {
+    use impromptu_tasks::BlockerCategory;
+    if raw_status.eq_ignore_ascii_case("stopped") {
+        return QueuedBucket::Stopped;
+    }
+    if raw_status.eq_ignore_ascii_case("awaiting_trust") {
+        return QueuedBucket::AttentionBlocked;
+    }
+    if let Some(b) = blocker {
+        return match b.category {
+            BlockerCategory::Dependency => QueuedBucket::DagWaiting,
+            BlockerCategory::Waiting
+            | BlockerCategory::Failure
+            | BlockerCategory::Parked
+            | BlockerCategory::Other => QueuedBucket::AttentionBlocked,
+        };
+    }
+    if raw_status.eq_ignore_ascii_case("blocked") {
+        return QueuedBucket::AttentionBlocked;
+    }
+    QueuedBucket::Ready
+}
+
+fn build_active_health_alerts(
+    cfg: &ParsedFlywheelConfig,
+    snapshots: &BTreeMap<String, Value>,
+) -> (Vec<HealthSuiteAlert>, usize, usize) {
+    let mut alerts = Vec::new();
+    let mut active_count = 0usize;
+    let mut clean_count = 0usize;
+    for cs in &cfg.health_suites {
+        if !cs.enabled {
+            continue;
+        }
+        active_count += 1;
+        let Some(snap) = snapshots.get(&cs.id) else {
+            continue;
+        };
+        let status = non_empty_str(snap, "last_status").unwrap_or("pending");
+        let last_error = non_empty_str(snap, "last_error");
+        let last_run_at_ms = snap
+            .get("last_run_at_ms")
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 0);
+        let is_blocking_gate = cs.gate.eq_ignore_ascii_case("blocking");
+        let is_run_error = status.eq_ignore_ascii_case("error")
+            || status.eq_ignore_ascii_case("run_error")
+            || (status.eq_ignore_ascii_case("timeout"));
+        let is_blocking_fail = is_blocking_gate
+            && (status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("failed"));
+        if is_run_error || is_blocking_fail {
+            let reason = last_error.map(str::to_string).unwrap_or_else(|| {
+                if is_run_error {
+                    format!("Health suite '{}' failed to execute ({status})", cs.label)
+                } else {
+                    format!("Blocking health gate '{}' failed", cs.label)
+                }
+            });
+            alerts.push(HealthSuiteAlert {
+                suite_id: cs.id.clone(),
+                label: cs.label.clone(),
+                blocking: true,
+                reason,
+                last_run_at_ms,
+            });
+        } else if status.eq_ignore_ascii_case("pass") || status.eq_ignore_ascii_case("passed") {
+            clean_count += 1;
+        }
+    }
+    (alerts, active_count, clean_count)
+}
+
 pub(super) fn assemble_base_snapshot(
     cfg: &ParsedFlywheelConfig,
     nodes: &CachedStoreNodes,
@@ -218,15 +496,48 @@ pub(super) fn assemble_base_snapshot(
 ) -> FlywheelBaseSnapshot {
     let mut bound_task_ids = HashSet::new();
     let mut binding_by_task: HashMap<String, (String, String, Option<String>)> = HashMap::new();
-    let mut pending_bindings = Vec::new();
+    let mut bindings = Vec::with_capacity(nodes.bindings.len());
     for b in nodes.bindings.values() {
-        if b.triage != BindingTriageKind::Other {
-            pending_bindings.push((b.source_id.clone(), b.triage));
-        }
+        let execution_terminal = b
+            .execution_id
+            .as_deref()
+            .and_then(|tid| nodes.binding_tasks.get(tid))
+            .is_some_and(|t| t.terminal);
+        bindings.push(BindingSnapshotEntry {
+            binding_id: b.binding_id.clone(),
+            title: b.title.clone(),
+            source_id: b.source_id.clone(),
+            suite_id: b.health_suite.clone(),
+            executor_id: b.executor_id.clone(),
+            execution_id: b.execution_id.clone(),
+            execution_terminal,
+            priority: b.priority,
+            created_at_ms: b.created_at_ms,
+            updated_at_ms: b.updated_at_ms,
+            triage: b.triage,
+        });
         if let Some(ref tid) = b.execution_id {
             bound_task_ids.insert(tid.clone());
             if let (Some(ref e), Some(ref s)) = (&b.executor_id, &b.source_id) {
                 binding_by_task.insert(tid.clone(), (e.clone(), s.clone(), b.dedup_key.clone()));
+            }
+        }
+    }
+    let next_defer_expiry_ms = next_binding_defer_expiry_ms(&nodes.bindings, now_ms);
+
+    // Reverse dependency fan-out: count non-terminal downstream tasks blocked by each task ID.
+    let mut blocks_count_by_task: HashMap<&str, usize> = HashMap::new();
+    for (src_id, deps) in &nodes.task_deps {
+        if nodes
+            .tasks
+            .get(src_id)
+            .is_none_or(task_node_is_terminal)
+        {
+            continue;
+        }
+        for dep_id in deps {
+            if dep_id != src_id {
+                *blocks_count_by_task.entry(dep_id.as_str()).or_insert(0) += 1;
             }
         }
     }
@@ -334,7 +645,7 @@ pub(super) fn assemble_base_snapshot(
             .unwrap_or("todo");
         let tag_refs: Vec<&str> = node.tags.iter().map(String::as_str).collect();
         let resolution = extract_resolution(&node.body, &tag_refs);
-        let has_submitted = node.body.get("submitted_cl").is_some_and(extract_cl_present);
+        let has_submitted = impromptu_swarm::extract_submitted_change_id(&node.body).is_some();
         let final_stage = classify_store_stage(status_raw, has_submitted, resolution.as_deref());
 
         let created_ms =
@@ -373,8 +684,8 @@ pub(super) fn assemble_base_snapshot(
             .copied()
             .or_else(|| ev_hist.and_then(|h| h.batch_tier))
             .unwrap_or_else(|| infer_batch_tier_from_tags_or_scopes(&node.tags, &node.body));
-        let change_ref = extract_cl_string(&node.body, "submitted_cl")
-            .or_else(|| extract_cl_string(&node.body, "pending_cl"));
+        let change_ref = impromptu_swarm::extract_submitted_change_id(&node.body)
+            .or_else(|| impromptu_swarm::extract_pending_change_id(&node.body));
         let title = node
             .body
             .get("title")
@@ -389,10 +700,96 @@ pub(super) fn assemble_base_snapshot(
             .or_else(|| node.body.get("priority").and_then(Value::as_i64))
             .unwrap_or(2);
 
+        let raw_dep_ids = nodes
+            .task_deps
+            .get(&node.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let filtered_dep_ids: Vec<String>;
+        let dep_ids = if nodes.tasks_truncated && !raw_dep_ids.is_empty() {
+            filtered_dep_ids = raw_dep_ids
+                .iter()
+                .filter(|id| nodes.tasks.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            filtered_dep_ids.as_slice()
+        } else {
+            raw_dep_ids
+        };
+        let blocker = if final_stage.is_active() {
+            crate::api_tasks::project_node_blocker(
+                node,
+                status_raw.eq_ignore_ascii_case("awaiting_trust"),
+                dep_ids,
+                &nodes.tasks,
+                false,
+            )
+        } else {
+            None
+        };
+
+        let owner = node
+            .body
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_done_status = matches!(
+            status_raw.trim().to_ascii_lowercase().as_str(),
+            "done" | "resolved"
+        );
+        let (closed_no_change_reason, closed_no_change_ms) =
+            if is_done_status && final_stage == PipelineStage::Cancelled {
+                let reason = resolution
+                    .clone()
+                    .unwrap_or_else(|| "no_code".to_string());
+                let closed_ms =
+                    parse_ms_field(&node.body, &["closed_at_ms", "resolved_at_ms", "landed_at_ms"])
+                        .unwrap_or(updated_at_ms);
+                (Some(reason), Some(closed_ms))
+            } else {
+                (None, None)
+            };
+        let has_active_typed_dep = dep_ids.iter().any(|did| {
+            nodes
+                .tasks
+                .get(did)
+                .is_some_and(|dn| !task_node_is_terminal(dn))
+        });
+        let dispatch_parked = final_stage.is_active()
+            && super::is_task_actively_dispatch_parked(node, &nodes.state.dispatch_parked_ids);
+        let queued_bucket = (final_stage == PipelineStage::Queued).then(|| {
+            classify_store_queued_bucket(
+                node,
+                status_raw,
+                has_active_typed_dep,
+                dispatch_parked,
+                blocker.as_ref(),
+            )
+        });
+        let conflict_peeled = matches!(
+            final_stage,
+            PipelineStage::Queued | PipelineStage::Working | PipelineStage::InReview
+        ) && queued_bucket != Some(QueuedBucket::Stopped)
+            && event_index
+                .peeled_task_at_ms
+                .get(&node.id)
+                .is_some_and(|&peeled_ms| {
+                    !transitions.iter().any(|tp| {
+                        tp.at_ms > peeled_ms && super::is_post_peel_clearing_stage(tp.stage)
+                    })
+                });
+        let blocks_count = blocks_count_by_task
+            .get(node.id.as_str())
+            .copied()
+            .unwrap_or(0);
+
         seen_item_keys.insert((exec_id.clone(), node.id.clone()));
         items.push(CanonicalItem {
             id: node.id.clone(),
             title,
+            owner,
             executor_id: exec_id,
             executor_label: exec_label,
             source_id: src_id,
@@ -404,10 +801,17 @@ pub(super) fn assemble_base_snapshot(
             stage_entered_ms,
             updated_at_ms,
             landed_ms,
+            closed_no_change_reason,
+            closed_no_change_ms,
+            queued_bucket,
+            dispatch_parked,
+            conflict_peeled,
+            blocks_count,
             batch_tier,
             change_ref,
             url: Some(format!("/?view=tasks&task={}", node.id)),
             dedup_key: binding.and_then(|b| b.2.clone()),
+            blocker,
             transitions,
         });
     }
@@ -520,25 +924,77 @@ pub(super) fn assemble_base_snapshot(
                 .or_else(|| transitions.last().map(|t| t.at_ms))
                 .unwrap_or(updated_ms);
             let batch_tier = si.batch_tier.as_deref().map_or(BatchTier::Other, BatchTier::parse);
+            let raw_status = si.raw_status.unwrap_or_else(|| stage.as_str().to_string());
+            let blocker = si.blocker.or_else(|| {
+                let is_blk = raw_status.eq_ignore_ascii_case("blocked");
+                let is_trust = raw_status.eq_ignore_ascii_case("awaiting_trust");
+                if !stage.is_active() || (!is_blk && !is_trust) {
+                    return None;
+                }
+                impromptu_tasks::resolve_task_blocker(&impromptu_tasks::BlockerInput {
+                    status: if is_blk {
+                        impromptu_tasks::TaskStatus::Blocked
+                    } else {
+                        impromptu_tasks::TaskStatus::Todo
+                    },
+                    awaiting_trust: is_trust,
+                    blocked_reason: si.blocked_reason.as_deref(),
+                    parked_reason: si.parked_reason.as_deref(),
+                    ..Default::default()
+                })
+            });
             seen_item_keys.insert((exec_id.clone(), id.to_string()));
+            let raw_lc = raw_status.trim().to_ascii_lowercase();
+            let (closed_no_change_reason, closed_no_change_ms) = if stage
+                == PipelineStage::Cancelled
+                && matches!(
+                    raw_lc.as_str(),
+                    "done"
+                        | "resolved"
+                        | "already_shipped"
+                        | "no_code"
+                        | "no_change"
+                        | "duplicate"
+                        | "superseded"
+                        | "wontfix"
+                )
+            {
+                let reason = match raw_lc.as_str() {
+                    "done" | "resolved" => "no_code".to_string(),
+                    other => other.to_string(),
+                };
+                (Some(reason), Some(updated_ms))
+            } else {
+                (None, None)
+            };
+            let queued_bucket = (stage == PipelineStage::Queued)
+                .then(|| classify_snapshot_queued_bucket(&raw_status, blocker.as_ref()));
             items.push(CanonicalItem {
                 id: id.to_string(),
                 title: if si.title.trim().is_empty() { id.to_string() } else { si.title },
+                owner: None,
                 executor_id: exec_id.clone(),
                 executor_label: exec_label.clone(),
                 source_id: src_id,
                 source_label: src_label,
                 stage,
-                raw_status: si.raw_status.unwrap_or_else(|| stage.as_str().to_string()),
+                raw_status,
                 priority: si.priority,
                 created_ms,
                 stage_entered_ms,
                 updated_at_ms: updated_ms,
                 landed_ms,
+                closed_no_change_reason,
+                closed_no_change_ms,
+                queued_bucket,
+                dispatch_parked: false,
+                conflict_peeled: false,
+                blocks_count: 0,
                 batch_tier,
                 change_ref: si.change_ref,
                 url: si.url,
                 dedup_key: si.handoff_key,
+                blocker,
                 transitions,
             });
         }
@@ -576,6 +1032,12 @@ pub(super) fn assemble_base_snapshot(
         .merge_active_prep
         .clone()
         .or_else(|| nodes.state.promote_active_prep.clone());
+    let (health_alerts, active_suites_count, clean_suites_count) =
+        build_active_health_alerts(cfg, &nodes.health_snapshots);
+    let mut recovery_timestamps_ms = event_index.recovery_timestamps_ms.clone();
+    if let Some(reset_ms) = nodes.state.dispatch.last_reset_at_ms {
+        push_recovery_timestamp(&mut recovery_timestamps_ms, reset_ms);
+    }
     FlywheelBaseSnapshot {
         generation,
         warming,
@@ -586,52 +1048,321 @@ pub(super) fn assemble_base_snapshot(
         executor_capacity,
         source_meta,
         items,
-        pending_bindings,
-        pending_triage_floor: nodes.pending_triage_floor,
-        dispatch: nodes.state.dispatch,
+        bindings,
+        triage_floors: nodes.triage_floors,
+        next_defer_expiry_ms,
+        dispatch: nodes.state.dispatch.clone(),
         last_promoted_rev: nodes.state.promote_rev.or(event_index.last_promoted_rev),
+        last_promoted_binary_rev: nodes.state.promote_binary_rev,
         active_prep,
-        merge_train: event_index.merge_train.clone(),
+        train_health: nodes.state.train_health.clone(),
+        health_alerts,
+        active_suites_count,
+        clean_suites_count,
+        recovery_timestamps_ms,
+        merge_train_events: event_index.merge_train_events.clone(),
     }
 }
+
+const MAX_HEALTH_GATE_SUMMARIES: usize = 24;
 
 struct SuiteHeader<'a> {
     sid: &'a str,
     label: &'a str,
+    description: Option<&'a str>,
     kind: Value,
     gate: Value,
     enabled: bool,
+    configured: bool,
+    schedule_cron: Option<&'a str>,
+    trigger_paths: &'a [String],
+    ratchet_file: Option<&'a str>,
+    timeout_secs: Option<u64>,
+}
+
+fn violation_severity_rank(v: &Value) -> u8 {
+    match v.get("severity").and_then(Value::as_str).map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("error") => 0,
+        Some(s) if s.eq_ignore_ascii_case("warning") || s.eq_ignore_ascii_case("warn") => 1,
+        Some(s) if s.eq_ignore_ascii_case("info") => 2,
+        _ => 3,
+    }
+}
+
+#[derive(Default)]
+struct SuiteResolutionIndex<'a> {
+    by_id: HashMap<&'a str, &'a BindingSummary>,
+    by_fingerprint: HashMap<&'a str, &'a BindingSummary>,
+    by_rule: HashMap<&'a str, &'a BindingSummary>,
+    ratchet: Option<&'a BindingSummary>,
+}
+
+fn prefer_binding<'a>(cur: Option<&'a BindingSummary>, cand: &'a BindingSummary) -> &'a BindingSummary {
+    match cur {
+        Some(prev) if (prev.updated_at_ms, prev.binding_id.as_str()) >= (cand.updated_at_ms, cand.binding_id.as_str()) => prev,
+        _ => cand,
+    }
+}
+
+fn project_binding_resolution(
+    b: &BindingSummary,
+    binding_tasks: &HashMap<String, LinkedTaskSummary>,
+    now_ms: i64,
+) -> Option<Value> {
+    let (triage_status, deferred_until_ms) = match b.triage {
+        BindingTriageKind::Pending => ("pending", None),
+        BindingTriageKind::DeferredUntil(until) if now_ms >= until => ("pending", Some(until)),
+        BindingTriageKind::DeferredUntil(until) => ("deferred", Some(until)),
+        BindingTriageKind::DeferredOpen => ("deferred", None),
+        BindingTriageKind::Fixing => ("accepted", None),
+        BindingTriageKind::Dismissed => ("rejected", None),
+        BindingTriageKind::Resolved => return None,
+    };
+    let mut obj = serde_json::Map::with_capacity(10);
+    obj.insert("binding_id".into(), Value::String(b.binding_id.clone()));
+    obj.insert("triage_status".into(), Value::String(triage_status.to_string()));
+    if !b.expected_revision.is_empty() {
+        obj.insert(
+            "expected_revision".into(),
+            Value::String(b.expected_revision.clone()),
+        );
+    }
+    if let Some(ref tid) = b.execution_id {
+        obj.insert("task_id".into(), Value::String(tid.clone()));
+        if let Some(task) = binding_tasks.get(tid) {
+            obj.insert("task_status".into(), Value::String(task.status.clone()));
+            if let Some(ref owner) = task.owner {
+                obj.insert("task_owner".into(), Value::String(owner.clone()));
+            }
+            if let Some(ref cref) = task.change_ref {
+                obj.insert("change_ref".into(), Value::String(cref.clone()));
+            }
+        }
+    }
+    if let Some(until) = deferred_until_ms {
+        obj.insert("deferred_until_ms".into(), Value::from(until));
+    }
+    if let Some(ref reason) = b.reason {
+        obj.insert("reason".into(), Value::String(reason.clone()));
+    }
+    if let Some(ref by) = b.triaged_by {
+        obj.insert("triaged_by".into(), Value::String(by.clone()));
+    }
+    Some(Value::Object(obj))
+}
+
+fn resolve_violation_binding<'a>(
+    sid: &str,
+    v: &Value,
+    idx: &SuiteResolutionIndex<'a>,
+) -> Option<&'a BindingSummary> {
+    if let Some(bid) = non_empty_str(v, "binding_id") {
+        if let Some(&b) = idx.by_id.get(bid) {
+            return Some(b);
+        }
+    }
+    if let Some(fp) = non_empty_str(v, "fingerprint") {
+        if let Some(&b) = idx.by_fingerprint.get(fp) {
+            return Some(b);
+        }
+    }
+    if violation_severity_rank(v) == 0 {
+        let rule_key = non_empty_str(v, "gate_id").unwrap_or(sid);
+        if let Some(&b) = idx.by_rule.get(rule_key) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn summarize_violations(
+    sid: &str,
+    raw: &[Value],
+    res_idx: Option<&SuiteResolutionIndex<'_>>,
+    binding_tasks: &HashMap<String, LinkedTaskSummary>,
+    now_ms: i64,
+    detail_full: bool,
+) -> (Value, Value, Value) {
+    let mut totals = [0usize; 3];
+    let mut by_gate: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+    for v in raw {
+        let rank = violation_severity_rank(v);
+        if (rank as usize) < 3 {
+            totals[rank as usize] += 1;
+        }
+        let gate = v
+            .get("gate_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("general");
+        let entry = by_gate.entry(gate.to_string()).or_default();
+        entry[0] += 1;
+        if (rank as usize) < 3 {
+            entry[rank as usize + 1] += 1;
+        }
+    }
+    let mut gate_rows: Vec<(String, [usize; 4])> = by_gate.into_iter().collect();
+    gate_rows.sort_by(|a, b| {
+        b.1[1]
+            .cmp(&a.1[1])
+            .then_with(|| b.1[2].cmp(&a.1[2]))
+            .then_with(|| b.1[0].cmp(&a.1[0]))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if !detail_full && gate_rows.len() > MAX_HEALTH_GATE_SUMMARIES {
+        gate_rows.truncate(MAX_HEALTH_GATE_SUMMARIES);
+    }
+    let gates = Value::Array(
+        gate_rows
+            .into_iter()
+            .map(|(gate_id, c)| {
+                let rule_lookup = if gate_id == "general" { sid } else { gate_id.as_str() };
+                let resolution = (c[1] > 0)
+                    .then(|| {
+                        res_idx
+                            .and_then(|ix| {
+                                ix.by_rule
+                                    .get(gate_id.as_str())
+                                    .or_else(|| ix.by_rule.get(rule_lookup))
+                                    .copied()
+                            })
+                            .and_then(|b| project_binding_resolution(b, binding_tasks, now_ms))
+                    })
+                    .flatten();
+                let mut row = json!({
+                    "gate_id": gate_id,
+                    "total": c[0],
+                    "error": c[1],
+                    "warning": c[2],
+                    "info": c[3],
+                });
+                if let (Some(res), Some(obj)) = (resolution, row.as_object_mut()) {
+                    obj.insert("resolution".into(), res);
+                }
+                row
+            })
+            .collect(),
+    );
+    let mut ordered: Vec<&Value> = raw.iter().collect();
+    ordered.sort_by_key(|v| violation_severity_rank(v));
+    let limit = if detail_full {
+        ordered.len()
+    } else {
+        MAX_HEALTH_VIOLATIONS_PREVIEW
+    };
+    let preview = Value::Array(
+        ordered
+            .into_iter()
+            .take(limit)
+            .map(|v| {
+                let mut out = v.clone();
+                if let Some(res) = res_idx
+                    .and_then(|ix| resolve_violation_binding(sid, v, ix))
+                    .and_then(|b| project_binding_resolution(b, binding_tasks, now_ms))
+                {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("resolution".into(), res);
+                    }
+                }
+                out
+            })
+            .collect(),
+    );
+    let counts = json!({
+        "error": totals[0],
+        "warning": totals[1],
+        "info": totals[2],
+    });
+    (preview, counts, gates)
+}
+
+fn non_empty_str<'a>(snap: &'a Value, key: &str) -> Option<&'a str> {
+    snap.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn slim_history_point(pt: &Value) -> Value {
+    let Some(obj) = pt.as_object() else {
+        return pt.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k != "metric_values" {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 fn format_suite_snapshot(
     hdr: SuiteHeader<'_>,
     snap: &Value,
-    open_triage: usize,
+    triage_counts: FlywheelTriageCounts,
+    res_idx: Option<&SuiteResolutionIndex<'_>>,
+    binding_tasks: &HashMap<String, LinkedTaskSummary>,
+    now_ms: i64,
     detail_full: bool,
 ) -> Value {
-    let raw_violations = snap.get("open_violations").and_then(Value::as_array);
-    let violations_count = raw_violations.map_or(0, Vec::len);
-    let open_violations = match raw_violations {
-        None => Value::Array(Vec::new()),
-        Some(arr) if detail_full || arr.len() <= MAX_HEALTH_VIOLATIONS_PREVIEW => {
-            Value::Array(arr.clone())
-        }
-        Some(arr) => Value::Array(arr[..MAX_HEALTH_VIOLATIONS_PREVIEW].to_vec()),
+    let raw_violations = snap
+        .get("open_violations")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let violations_count = raw_violations.len();
+    let (open_violations, violation_counts, violation_gates) = summarize_violations(
+        hdr.sid,
+        raw_violations,
+        res_idx,
+        binding_tasks,
+        now_ms,
+        detail_full,
+    );
+    let ratchet_resolution = res_idx
+        .and_then(|ix| {
+            non_empty_str(snap, "ratchet_binding_id")
+                .and_then(|bid| ix.by_id.get(bid).copied())
+                .or(ix.ratchet)
+        })
+        .and_then(|b| project_binding_resolution(b, binding_tasks, now_ms));
+    let raw_history = snap
+        .get("history")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let history_count = raw_history.len();
+    let last_duration_ms = snap
+        .get("last_duration_ms")
+        .and_then(Value::as_u64)
+        .or_else(|| raw_history.last().and_then(|h| h.get("duration_ms")).and_then(Value::as_u64));
+    let history = if detail_full {
+        Value::Array(raw_history.to_vec())
+    } else {
+        let start = raw_history.len().saturating_sub(MAX_HEALTH_HISTORY_POINTS);
+        Value::Array(raw_history[start..].iter().map(slim_history_point).collect())
     };
-    let history = match snap.get("history").and_then(Value::as_array) {
-        None => Value::Array(Vec::new()),
-        Some(arr) if detail_full || arr.len() <= MAX_HEALTH_HISTORY_POINTS => {
-            Value::Array(arr.clone())
-        }
-        Some(arr) => Value::Array(arr[arr.len() - MAX_HEALTH_HISTORY_POINTS..].to_vec()),
-    };
-    json!({
+    let description = hdr.description.or_else(|| non_empty_str(snap, "description"));
+    let last_promoted_rev = snap
+        .get("last_promoted_rev")
+        .and_then(Value::as_u64)
+        .filter(|&r| r > 0);
+    let mut out = json!({
         "suite_id": hdr.sid,
         "label": hdr.label,
+        "description": description,
         "kind": hdr.kind,
         "gate": hdr.gate,
         "enabled": hdr.enabled,
+        "configured": hdr.configured,
+        "schedule_cron": hdr.schedule_cron,
+        "trigger_paths": hdr.trigger_paths,
+        "ratchet_file": hdr.ratchet_file,
+        "timeout_secs": hdr.timeout_secs,
         "last_run_at_ms": snap.get("last_run_at_ms").cloned().unwrap_or(Value::Null),
+        "last_duration_ms": last_duration_ms,
+        "last_trigger": non_empty_str(snap, "last_trigger"),
+        "last_revision": non_empty_str(snap, "last_revision"),
+        "last_promoted_rev": last_promoted_rev,
         "last_status": snap.get("last_status").cloned().unwrap_or_else(|| json!("pending")),
         "last_error": snap.get("last_error").cloned().unwrap_or(Value::Null),
         "ratchet_ok": snap.get("ratchet_ok").and_then(Value::as_bool).unwrap_or(true),
@@ -639,50 +1370,114 @@ fn format_suite_snapshot(
         "metrics": snap.get("metrics").cloned().unwrap_or_else(|| json!([])),
         "open_violations": open_violations,
         "open_violations_count": violations_count,
-        "open_triage_count": open_triage,
+        "violation_counts": violation_counts,
+        "violation_gates": violation_gates,
+        "open_triage_count": triage_counts.pending,
+        "triage_counts": triage_counts,
+        "history_count": history_count,
         "history": history,
-    })
+    });
+    if let (Some(res), Some(obj)) = (ratchet_resolution, out.as_object_mut()) {
+        obj.insert("ratchet_resolution".into(), res);
+    }
+    out
 }
 
 pub(super) fn assemble_health_json(
     cfg: &ParsedFlywheelConfig,
     snapshots: &BTreeMap<String, Value>,
     bindings: &BTreeMap<String, BindingSummary>,
+    binding_tasks: &HashMap<String, LinkedTaskSummary>,
+    current_promoted_rev: Option<u64>,
     now_ms: i64,
     detail_full: bool,
 ) -> Value {
-    let mut open_triage_by_suite: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut triage_counts = FlywheelTriageCounts::default();
+    let mut suite_triage: BTreeMap<&str, FlywheelTriageCounts> = BTreeMap::new();
+    let mut suite_res: HashMap<&str, SuiteResolutionIndex<'_>> = HashMap::new();
     for b in bindings.values() {
-        if let Some(ref sid) = b.health_suite_open {
-            *open_triage_by_suite.entry(sid.as_str()).or_insert(0) += 1;
+        let is_health = b.health_suite.is_some()
+            || b.source_id
+                .as_deref()
+                .is_some_and(|s| s == "health" || s.starts_with("health:"));
+        if !is_health {
+            continue;
+        }
+        let execution_terminal = b
+            .execution_id
+            .as_deref()
+            .and_then(|tid| binding_tasks.get(tid))
+            .is_some_and(|t| t.terminal);
+        triage_counts.record(b.triage, execution_terminal, now_ms);
+        if let Some(ref sid) = b.health_suite {
+            suite_triage
+                .entry(sid.as_str())
+                .or_default()
+                .record(b.triage, execution_terminal, now_ms);
+            if b.triage != BindingTriageKind::Resolved {
+                let ix = suite_res.entry(sid.as_str()).or_default();
+                ix.by_id.insert(b.binding_id.as_str(), b);
+                if b.is_ratchet {
+                    ix.ratchet = Some(prefer_binding(ix.ratchet, b));
+                } else {
+                    for fp in &b.fingerprints {
+                        let slot = ix.by_fingerprint.get(fp.as_str()).copied();
+                        ix.by_fingerprint
+                            .insert(fp.as_str(), prefer_binding(slot, b));
+                    }
+                    if let Some(ref rid) = b.rule_id {
+                        let slot = ix.by_rule.get(rid.as_str()).copied();
+                        ix.by_rule.insert(rid.as_str(), prefer_binding(slot, b));
+                    }
+                }
+            }
         }
     }
     let mut seen = HashSet::with_capacity(cfg.health_suites.len());
     let mut suites = Vec::with_capacity(cfg.health_suites.len() + snapshots.len());
     for cs in &cfg.health_suites {
         seen.insert(cs.id.as_str());
-        let open_triage = open_triage_by_suite.get(cs.id.as_str()).copied().unwrap_or(0);
+        let sc = suite_triage.get(cs.id.as_str()).copied().unwrap_or_default();
         if let Some(snap) = snapshots.get(&cs.id) {
             suites.push(format_suite_snapshot(
                 SuiteHeader {
                     sid: &cs.id,
                     label: &cs.label,
+                    description: cs.description.as_deref(),
                     kind: json!(cs.kind),
                     gate: json!(cs.gate),
                     enabled: cs.enabled,
+                    configured: true,
+                    schedule_cron: cs.schedule_cron.as_deref(),
+                    trigger_paths: &cs.trigger_paths,
+                    ratchet_file: cs.ratchet_file.as_deref(),
+                    timeout_secs: cs.timeout_secs,
                 },
                 snap,
-                open_triage,
+                sc,
+                suite_res.get(cs.id.as_str()),
+                binding_tasks,
+                now_ms,
                 detail_full,
             ));
         } else {
             suites.push(json!({
                 "suite_id": cs.id,
                 "label": cs.label,
+                "description": cs.description,
                 "kind": cs.kind,
                 "gate": cs.gate,
                 "enabled": cs.enabled,
+                "configured": true,
+                "schedule_cron": cs.schedule_cron,
+                "trigger_paths": cs.trigger_paths,
+                "ratchet_file": cs.ratchet_file,
+                "timeout_secs": cs.timeout_secs,
                 "last_run_at_ms": Value::Null,
+                "last_duration_ms": Value::Null,
+                "last_trigger": Value::Null,
+                "last_revision": Value::Null,
+                "last_promoted_rev": Value::Null,
                 "last_status": "pending",
                 "last_error": Value::Null,
                 "ratchet_ok": true,
@@ -690,7 +1485,11 @@ pub(super) fn assemble_health_json(
                 "metrics": [],
                 "open_violations": [],
                 "open_violations_count": 0,
-                "open_triage_count": open_triage,
+                "violation_counts": { "error": 0, "warning": 0, "info": 0 },
+                "violation_gates": [],
+                "open_triage_count": sc.pending,
+                "triage_counts": sc,
+                "history_count": 0,
                 "history": [],
             }));
         }
@@ -699,31 +1498,38 @@ pub(super) fn assemble_health_json(
         if seen.contains(sid.as_str()) {
             continue;
         }
-        let open_triage = open_triage_by_suite.get(sid.as_str()).copied().unwrap_or(0);
-        let label = snap
-            .get("label")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(sid);
+        let sc = suite_triage.get(sid.as_str()).copied().unwrap_or_default();
+        let label = non_empty_str(snap, "label").unwrap_or(sid);
         suites.push(format_suite_snapshot(
             SuiteHeader {
                 sid,
                 label,
+                description: None,
                 kind: snap.get("kind").cloned().unwrap_or_else(|| json!("static")),
                 gate: snap.get("gate").cloned().unwrap_or_else(|| json!("triage")),
                 enabled: false,
+                configured: false,
+                schedule_cron: None,
+                trigger_paths: &[],
+                ratchet_file: None,
+                timeout_secs: None,
             },
             snap,
-            open_triage,
+            sc,
+            suite_res.get(sid.as_str()),
+            binding_tasks,
+            now_ms,
             detail_full,
         ));
     }
-    let open_triage_count: usize = open_triage_by_suite.values().sum();
     json!({
         "now_ms": now_ms,
         "enabled": cfg.health_enabled,
+        "detail_full": detail_full,
         "ratchet_warn_pct": cfg.health_warn_pct,
-        "open_triage_count": open_triage_count,
+        "current_promoted_rev": current_promoted_rev.filter(|&r| r > 0),
+        "open_triage_count": triage_counts.pending,
+        "triage_counts": triage_counts,
         "suites": suites,
     })
 }

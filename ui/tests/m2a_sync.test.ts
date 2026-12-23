@@ -38,19 +38,23 @@ import {
   registerServiceWorker,
   versionCacheName,
 } from '../core/dist/sw.js';
+import type { FrameAvailability, FramePortOptions, FrameSelectionRef } from '../core/transports/frame.ts';
 import {
   DEFAULT_FRAME_BURST,
   DEFAULT_FRAME_MAX_BYTES,
   DEFAULT_FRAME_RATE,
-  FRAME_PROTOCOL,
-  attachFrameHost,
+  ESCAPE_FOCUS_DIRS,
+  FRAME_READ_KINDS,
+  FRAME_VERSION,
+  bindFramePort,
   createFrameChannel,
   createFrameTransport,
+  verifyFrameMessage,
 } from '../core/transports/dist/frame.js';
 import { createMemoryTransport } from '../core/transports/dist/memory.js';
 import type { EventSourceLike, MuxPort, SseClientMsg, SseWorkerMsg } from '../core/transports/sse_worker.ts';
 import { buildEventsUrl, createSseMuxHub, formatCursorVector, probeAuthStatus } from '../core/transports/dist/sse_worker.js';
-import type { InboundSyncEvent, SyncTransport } from '../core/transports/store.ts';
+import type { InboundSyncEvent, SyncCursor, SyncTransport, TransportCommitRequest, TransportReadQuery } from '../core/transports/store.ts';
 import { createStoreTransport, isValidClientOpId, sqlLike } from '../core/transports/dist/store.js';
 
 const CORE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'core');
@@ -966,46 +970,142 @@ describe('ui/core/transports/memory.ts', () => {
   });
 });
 
+// Minimal { v: 1, type } test peer built directly on bindFramePort (production host is <imp-frame>).
+function attachTestFramePeer(port: MessagePort, o: FramePortOptions & {
+  readonly transport?: SyncTransport;
+  readonly canRead?: (sid: string, q: TransportReadQuery) => boolean;
+  readonly canWrite?: (req: TransportCommitRequest) => boolean;
+  readonly canProbe?: (sid: string, opId: string) => boolean;
+  readonly canSubscribe?: (cur: SyncCursor) => boolean;
+  readonly filterEvent?: (ev: InboundSyncEvent, cur: SyncCursor) => InboundSyncEvent | null;
+  readonly onDispatch?: (cmd: string, args: Record<string, unknown> | undefined, sig: AbortSignal) => Promise<unknown> | unknown;
+  readonly onOpen?: (intent: Record<string, unknown>) => unknown;
+  readonly onSelection?: (sel: readonly FrameSelectionRef[]) => void;
+  readonly onResize?: (h: number) => void;
+  readonly onEscapeFocus?: (d: string) => void;
+  readonly onUnsub?: (subId: string) => void;
+} = {}) {
+  const inf = new Map<string, AbortController>(), subs = new Map<string, AbortController>();
+  const okRead = (sid: string, q: unknown, top = true): q is TransportReadQuery => {
+    if (!o.canRead || !q || typeof q !== 'object') return false;
+    const r = q as Record<string, unknown>;
+    if (typeof r.kind !== 'string' || !FRAME_READ_KINDS.has(r.kind) || (!top && r.kind === 'snapshot')) return false;
+    if (r.kind === 'snapshot' && (!Array.isArray(r.reads) || !r.reads.every((x) => okRead(sid, x, false)))) return false;
+    return o.canRead(sid, q as TransportReadQuery) === true;
+  };
+  const ep = bindFramePort(port, o, (m, bad) => {
+    const t = m.type, id = m.reqId, tr = o.transport;
+    const rErr = (reqId: string, code: string, message = code) => ep.send({ type: 'host.rpc_result', reqId, ok: false, error: { code, message } });
+    const rOk = (reqId: string, data: unknown) => { if (ep.send({ type: 'host.rpc_result', reqId, ok: true, data })) rErr(reqId, 'E_OVERSIZE'); };
+    if (t === 'frame.cancel' && typeof id === 'string') { inf.get(id)?.abort(); inf.delete(id); }
+    else if (t === 'frame.resize' && typeof m.height === 'number') o.onResize?.(m.height);
+    else if (t === 'frame.escape_focus' && typeof m.dir === 'string' && ESCAPE_FOCUS_DIRS.has(m.dir)) o.onEscapeFocus?.(m.dir);
+    else if (t === 'frame.open' && typeof id === 'string') rOk(id, o.onOpen?.(m.intent as Record<string, unknown>) ?? null);
+    else if (t === 'frame.selection' && typeof id === 'string') { o.onSelection?.(m.selection as readonly FrameSelectionRef[]); rOk(id, true); }
+    else if (t === 'frame.dispatch' && typeof id === 'string' && typeof m.command === 'string') {
+      const ac = new AbortController(); inf.set(id, ac);
+      Promise.resolve().then(() => o.onDispatch?.(m.command as string, m.args as Record<string, unknown> | undefined, ac.signal))
+        .then((v) => { if (inf.delete(id) && !ac.signal.aborted) rOk(id, v); }, (e: unknown) => { if (inf.delete(id) && !ac.signal.aborted) rErr(id, 'E_HANDLER_FAILED', e instanceof Error ? e.message : 'err'); });
+    } else if (t === 'frame.state' && typeof id === 'string' && typeof m.method === 'string' && m.payload && typeof m.payload === 'object') {
+      const p = m.payload as Record<string, unknown>, md = m.method;
+      if (md === 'sub') {
+        const subId = String(p.subId ?? id), cur = { storeId: String(p.storeId), sinceSeq: Number(p.sinceSeq), storeUid: p.storeUid as string | undefined };
+        if (!tr || o.canSubscribe?.(cur) !== true) { rErr(id, 'E_CAP_DENIED', 'Permission denied'); return; }
+        const sac = new AbortController(); subs.set(subId, sac);
+        tr.connect(cur, (raw) => {
+          if (!subs.has(subId)) return;
+          const v = o.filterEvent ? o.filterEvent(raw, cur) : raw;
+          if (!v) return;
+          const err = ep.send({ type: 'host.sync', subId, event: v });
+          if (err && err !== 'closed') {
+            o.onViolation?.(`outbound_${err}`);
+            if (v.kind === 'delta') ep.send({ type: 'host.sync', subId, event: { kind: 'resync', storeId: v.storeId, reason: 'gap_exceeded', headSeq: v.lastSeq } });
+          }
+        }, sac.signal);
+        rOk(id, { subId });
+      } else if (md === 'unsub') {
+        const subId = String(p.subId); subs.get(subId)?.abort(); subs.delete(subId); o.onUnsub?.(subId); rOk(id, true);
+      } else {
+        const ac = new AbortController(); inf.set(id, ac);
+        void (async () => {
+          if (md === 'read') {
+            if (!tr || !okRead(String(p.storeId), p.query)) { rErr(id, 'E_CAP_DENIED', 'Permission denied'); return; }
+            const v = await tr.read(String(p.storeId), p.query, ac.signal); if (!ac.signal.aborted) rOk(id, v);
+          } else if (md === 'commit') {
+            const req = p as unknown as TransportCommitRequest;
+            if (!tr || o.canWrite?.(req) !== true) { rErr(id, 'E_CAP_DENIED', 'Permission denied'); return; }
+            const v = await tr.commit(req, ac.signal); if (!ac.signal.aborted) rOk(id, v);
+          } else if (md === 'probeOp') {
+            if (!tr?.probeOp || o.canProbe?.(String(p.storeId), String(p.clientOpId)) !== true) { rErr(id, 'E_CAP_DENIED', 'Permission denied'); return; }
+            const v = await tr.probeOp(String(p.storeId), String(p.clientOpId), ac.signal); if (!ac.signal.aborted) rOk(id, v);
+          } else rErr(id, 'E_INVALID_ARGS');
+        })().catch((e: unknown) => { if (!ac.signal.aborted) rErr(id, 'E_HANDLER_FAILED', e instanceof Error ? e.message : 'err'); }).finally(() => inf.delete(id));
+      }
+    } else bad('unknown_type');
+  }, () => { for (const c of inf.values()) c.abort(); for (const c of subs.values()) c.abort(); inf.clear(); subs.clear(); });
+  return {
+    get closed() { return ep.closed; },
+    send: ep.send,
+    close: ep.close,
+  };
+}
+
 describe('ui/core/transports/frame.ts', () => {
-  it('bridges typed RPC/streams over private MessageChannel and rejects spoofed, oversized, non-finite, and flooded messages', async () => {
+  it('bridges unified { v: 1, type } RPC/streams over MessageChannel & impFrame bridge and rejects adversarial/flooded messages', async () => {
+    assert.equal(FRAME_VERSION, 1);
     assert.equal(DEFAULT_FRAME_MAX_BYTES, 65_536);
     assert.equal(DEFAULT_FRAME_RATE, 60);
     assert.equal(DEFAULT_FRAME_BURST, 120);
     assert.throws(() => createFrameTransport(globalThis as unknown as MessagePort), TypeError);
+    assert.equal(readFileSync(resolve(CORE_DIR, 'transports/frame.ts'), 'utf8').includes('imp-frame-v1'), false);
 
     const backing = createMemoryTransport({ storeUid: 'f-uid' });
     const ch = createFrameChannel();
     const ac = new AbortController();
     const resized: number[] = [];
     const escaped: string[] = [];
+    const unsubs: string[] = [];
+    const selections: Array<readonly FrameSelectionRef[]> = [];
     let cancelledOnHost = false;
 
-    const host = attachFrameHost(ch.port1, {
+    const host = attachTestFramePeer(ch.port1, {
       transport: backing,
       signal: ac.signal,
       canRead: (sid) => sid === 'default',
       canWrite: (req) => req.clientOpId !== 'op-denied',
       canProbe: (sid) => sid === 'default',
       canSubscribe: (cur) => cur.storeId === 'default',
-      onDispatch: (action, payload, sig) => {
-        if (action === 'slow') return new Promise((_r, rej) => sig.addEventListener('abort', () => { cancelledOnHost = true; rej(new Error('aborted')); }));
-        return { echoed: action, payload };
+      onDispatch: (command, args, sig) => {
+        if (command === 'slow') return new Promise((_r, rej) => sig.addEventListener('abort', () => { cancelledOnHost = true; rej(new Error('aborted')); }));
+        return { echoed: command, args };
       },
+      onOpen: (intent) => ({ opened: intent.uri }),
+      onSelection: (sel) => selections.push(sel),
       onResize: (h) => resized.push(h),
       onEscapeFocus: (d) => escaped.push(d),
+      onUnsub: (id) => unsubs.push(id),
     });
     const leaf = createFrameTransport(ch.port2, { timeoutMs: 60, signal: ac.signal });
 
     const themes: Record<string, unknown>[] = [];
+    const params: Record<string, unknown>[] = [];
+    const avails: FrameAvailability[] = [];
     leaf.onTheme((t) => themes.push(t));
-    assert.equal(host.sendTheme({ mode: 'dark' }), true);
+    leaf.onParams((p) => params.push(p));
+    leaf.onAvailability((a) => avails.push(a));
+    assert.equal(host.send({ type: 'host.theme', theme: { mode: 'dark' } }), null);
+    assert.equal(host.send({ type: 'host.params', params: { q: 'hi' } }), null);
+    const av: FrameAvailability = { status: 'degraded', reason: 'retry', reload_pending: false, host_message: 'Retrying' };
+    assert.equal(host.send({ type: 'host.availability', availability: av }), null);
+    assert.equal(host.send({ type: 'host.tool_call', callId: 'c1', name: 'noop', args: {} }), null);
     assert.equal(leaf.resize(12), true); // clamped to 48
     assert.equal(leaf.resize(200), false); // debounced < 100ms
     assert.equal(leaf.resize(Number.NaN), false);
     assert.equal(leaf.escapeFocus('next'), true);
 
     const live: InboundSyncEvent[] = [];
-    leaf.connect({ storeId: 'default', storeUid: 'f-uid', sinceSeq: 0 }, (e) => live.push(e), ac.signal);
+    const subAc = new AbortController();
+    leaf.connect({ storeId: 'default', storeUid: 'f-uid', sinceSeq: 0 }, (e) => live.push(e), subAc.signal);
     const ok = await leaf.commit({ storeId: 'default', clientOpId: 'op-ok', preconditions: [], ops: [{ PutNode: { id: 'f1', body: { v: 1 } } }] }, ac.signal);
     assert.equal(ok.ok && ok.headSeq, 1);
     const denied = await leaf.commit({ storeId: 'default', clientOpId: 'op-denied', preconditions: [], ops: [] }, ac.signal);
@@ -1014,13 +1114,20 @@ describe('ui/core/transports/frame.ts', () => {
     const rd = await leaf.read('default', { kind: 'node', id: 'f1' }, ac.signal);
     assert.equal(rd.kind === 'node' && rd.node?.id, 'f1');
     assert.equal((await leaf.probeOp!('default', 'op-ok', ac.signal)).committed, true);
-    assert.deepEqual(await leaf.dispatch('ping', { x: 1 }), { echoed: 'ping', payload: { x: 1 } });
+    assert.deepEqual(await leaf.dispatch('ping', { x: 1 }), { echoed: 'ping', args: { x: 1 } });
+    assert.deepEqual(await leaf.open({ uri: 'aux://kn-1' }), { opened: 'aux://kn-1' });
+    assert.equal(await leaf.setSelection([{ ref: 'node:f1', kind: 'node', label: 'F1' }]), true);
 
-    // Timeout cancels in-flight host handler cleanly.
+    // Timeout cancels in-flight host handler cleanly; sub abort sends frame.state unsub.
     await assert.rejects(leaf.dispatch('slow'), /timeout/);
+    subAc.abort();
     await sleep(15);
     assert.equal(cancelledOnHost, true);
+    assert.equal(unsubs.length, 1);
     assert.deepEqual(themes, [{ mode: 'dark' }]);
+    assert.deepEqual(params, [{ q: 'hi' }]);
+    assert.deepEqual(avails, [av]);
+    assert.deepEqual(selections, [[{ ref: 'node:f1', kind: 'node', label: 'F1' }]]);
     assert.deepEqual(resized, [48]);
     assert.deepEqual(escaped, ['next']);
     assert.ok(live.some((e) => e.kind === 'delta' && e.txSeq === 1));
@@ -1030,17 +1137,49 @@ describe('ui/core/transports/frame.ts', () => {
     assert.equal(host.closed, true);
     assert.equal(leaf.closed, true);
 
-    // Adversarial frames: spoofed protocol, oversize > maxBytes, NaN, __proto__, and burst flood -> clean violation + disconnect, zero throws.
+    // window.impFrame-shaped FrameBridgeLike wrapper emits { v: 1, type } with non-colliding t* reqIds and unsubs on close.
+    const listeners = new Set<(m: unknown) => void>();
+    const sent: Record<string, unknown>[] = [];
+    const bridgeTr = createFrameTransport({
+      send: (m) => { sent.push(m); return true; },
+      onMessage: (fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    });
+    const bAc = new AbortController();
+    bridgeTr.connect({ storeId: 'default', sinceSeq: 0 }, () => {}, bAc.signal);
+    const readP = bridgeTr.read('default', { kind: 'sync_meta' }, bAc.signal);
+    assert.equal(sent[0]?.v, 1);
+    assert.equal(sent[0]?.type, 'frame.state');
+    assert.equal(sent[0]?.method, 'sub');
+    assert.match(String(sent[1]?.reqId), /^t\d+$/);
+    // Unrelated window.impFrame r* reply is ignored without error.
+    for (const fn of listeners) fn({ v: 1, type: 'host.rpc_result', reqId: 'r1', ok: true, data: 'other' });
+    for (const fn of listeners) fn({ v: 1, type: 'host.rpc_result', reqId: sent[1]?.reqId, ok: true, data: { kind: 'sync_meta', storeUid: 'u', schemaVersion: 1, asOfSeq: 0, eventsFloorSeq: 0 } });
+    assert.equal((await readP).storeUid, 'u');
+    bridgeTr.close();
+    assert.equal(sent[2]?.method, 'unsub');
+    assert.equal(listeners.size, 0);
+
+    // Adversarial frames: legacy/spoofed envelope, frame.confirm, jsonrpc mismatch, oversize, depth, NaN, __proto__, SAB, and burst flood.
+    let deep: Record<string, unknown> = { x: 1 };
+    for (let i = 0; i < 26; i++) deep = { n: deep };
+    const sab = new SharedArrayBuffer(16);
+    assert.equal(verifyFrameMessage({ v: 1, type: 'frame.error', detail: 's', buf: sab }), 'shared_buffer');
+    assert.equal(verifyFrameMessage({ v: 1, type: 'frame.error', detail: 's', view: new Uint8Array(sab) }), 'shared_buffer');
+    assert.equal(verifyFrameMessage({ v: 1, type: 'frame.error', detail: 'v', view: new Uint8Array(new ArrayBuffer(1024), 0, 1) }, 512), 'max_bytes');
     for (const [payload, expected, opts] of [
-      [{ p: 'wrong', t: 'req', id: 1, op: 'read', a: {} }, 'bad_envelope', {}],
-      [{ p: FRAME_PROTOCOL, t: 'unknown' }, 'unknown_type', {}],
-      [{ p: FRAME_PROTOCOL, t: 'frame.resize', h: Number.POSITIVE_INFINITY }, 'non_finite', {}],
-      [{ p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: 'z'.repeat(2_048) } }, 'max_bytes', { maxBytes: 512 }],
-      [{ p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: JSON.parse('{"__proto__":{"polluted":1}}') }, 'forbidden_key', {}],
+      [{ p: 'legacy', t: 'req', id: 1, op: 'read', a: {} }, 'bad_envelope', {}],
+      [{ v: FRAME_VERSION, type: 'frame.confirm', reqId: '1' }, 'forbidden_confirm', {}],
+      [{ jsonrpc: '2.0', id: 1, method: 'ui/initialize' }, 'protocol_mismatch', {}],
+      [{ v: FRAME_VERSION, type: 'unknown' }, 'unknown_type', {}],
+      [{ v: FRAME_VERSION, type: 'frame.resize', height: Number.POSITIVE_INFINITY }, 'non_finite', {}],
+      [{ v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: { payload: 'z'.repeat(2_048) } }, 'max_bytes', { maxBytes: 512 }],
+      [{ v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: deep }, 'max_depth', {}],
+      [{ v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: JSON.parse('{"__proto__":{"polluted":1}}') }, 'forbidden_key', {}],
+      [{ v: FRAME_VERSION, type: 'frame.error', detail: 'sab', buf: sab }, 'shared_buffer', {}],
     ] as const) {
       const c = createFrameChannel();
       const violations: string[] = [];
-      const h = attachFrameHost(c.port1, { ...opts, onViolation: (r) => violations.push(r) });
+      const h = attachTestFramePeer(c.port1, { ...opts, onViolation: (r) => violations.push(r) });
       c.port2.postMessage(payload);
       await sleep(15);
       assert.deepEqual(violations, [expected]);
@@ -1051,8 +1190,8 @@ describe('ui/core/transports/frame.ts', () => {
     // Token-bucket flood rejection.
     const flood = createFrameChannel();
     const floodReasons: string[] = [];
-    const fh = attachFrameHost(flood.port1, { burst: 4, ratePerSec: 1, onViolation: (r) => floodReasons.push(r) });
-    for (let i = 0; i < 10; i++) flood.port2.postMessage({ p: FRAME_PROTOCOL, t: 'frame.escape_focus', dir: 'prev' });
+    const fh = attachTestFramePeer(flood.port1, { burst: 4, ratePerSec: 1, onViolation: (r) => floodReasons.push(r) });
+    for (let i = 0; i < 10; i++) flood.port2.postMessage({ v: FRAME_VERSION, type: 'frame.escape_focus', dir: 'prev' });
     await sleep(20);
     assert.deepEqual(floodReasons, ['rate_limit']);
     assert.equal(fh.closed, true);
@@ -1333,7 +1472,7 @@ describe('M2a cross-module boundary regressions', () => {
     // 3. FrameTransport commit: pre-aborted -> sent:false; mid-flight abort -> sent:true (prevents one-way double-fire!).
     const ch = createFrameChannel();
     mem.setFaults({ latencyMs: 60 });
-    const host = attachFrameHost(ch.port1, { transport: mem, maxPending: 2, canWrite: () => true });
+    const host = attachTestFramePeer(ch.port1, { transport: mem, canWrite: () => true });
     const ft = createFrameTransport(ch.port2, { maxPending: 2 });
     const preAc = new AbortController();
     preAc.abort();
@@ -1345,6 +1484,13 @@ describe('M2a cross-module boundary regressions', () => {
     midAc.abort();
     const midRes = await midP;
     assert.equal(!midRes.ok && midRes.sent, true);
+    const pendAc = new AbortController();
+    const p1 = ft.commit({ storeId: 'default', clientOpId: 'op-p1', preconditions: [], ops: [] }, pendAc.signal);
+    const p2 = ft.commit({ storeId: 'default', clientOpId: 'op-p2', preconditions: [], ops: [] }, pendAc.signal);
+    const p3 = await ft.commit({ storeId: 'default', clientOpId: 'op-p3', preconditions: [], ops: [] }, pendAc.signal);
+    assert.equal(!p3.ok && p3.sent === false && /max_pending/.test(p3.message), true);
+    pendAc.abort();
+    await Promise.all([p1, p2]);
     ft.close();
     host.close();
   });
@@ -1676,7 +1822,7 @@ describe('M2a cross-module boundary regressions', () => {
 
     // Fail-closed default host denies read, commit (sent:false), probeOp, and sub when callbacks omitted.
     const fc0 = createFrameChannel();
-    const fh0 = attachFrameHost(fc0.port1, { transport: fMem });
+    const fh0 = attachTestFramePeer(fc0.port1, { transport: fMem });
     const fl0 = createFrameTransport(fc0.port2, { timeoutMs: 80 });
     const sub0: InboundSyncEvent[] = [];
     fl0.connect({ storeId: 'default', storeUid: 'fm-uid', sinceSeq: 0 }, (e) => sub0.push(e), fa.signal);
@@ -1700,7 +1846,7 @@ describe('M2a cross-module boundary regressions', () => {
         return fMem.commit(req, sig);
       },
     };
-    const fh1 = attachFrameHost(fc1.port1, {
+    const fh1 = attachTestFramePeer(fc1.port1, {
       transport: customTr,
       maxBytes: 4_096,
       onViolation: (r) => hostViols.push(r),
@@ -1736,13 +1882,13 @@ describe('M2a cross-module boundary regressions', () => {
     // Exact multibyte UTF-8 enforcement: 48,000 CJK chars (144,000 UTF-8 bytes), multibyte key, and 2 MiB ASCII rejected.
     const cjkChunks = ['中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(8_000)];
     for (const bad of [
-      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: cjkChunks } },
-      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { ['中'.repeat(25_000)]: 1 } },
-      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: 'A'.repeat(2_000_000) } },
+      { v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: { payload: cjkChunks } },
+      { v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: { ['中'.repeat(25_000)]: 1 } },
+      { v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'x', args: { payload: 'A'.repeat(2_000_000) } },
     ]) {
       const c = createFrameChannel();
       const vs: string[] = [];
-      const h = attachFrameHost(c.port1, { onViolation: (r) => vs.push(r) });
+      const h = attachTestFramePeer(c.port1, { onViolation: (r) => vs.push(r) });
       c.port2.postMessage(bad);
       await sleep(15);
       assert.deepEqual(vs, ['max_bytes']);

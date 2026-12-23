@@ -12,7 +12,9 @@ pub const DEFAULT_STALE_TTL_SECS: u64 = 86_400;
 pub const DEFAULT_TMP_GRACE_SECS: u64 = 300;
 pub const DEFAULT_TMP_PREFIXES: &[&str] = &["/tmp/imp-task-", "/tmp/impromptu-task-"];
 pub const DEFAULT_MAX_CONCURRENT_SUBMITS: u32 = 4;
+pub const MAX_BATCH_SIZE: u32 = 64;
 pub const DEFAULT_SUBMIT_TIMEOUT_SECS: u64 = 300;
+pub const MAX_VERIFY_TIMEOUT_SECS: u64 = 3_600;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 30_000;
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const DEFAULT_CANARY_TIMEOUT_SECS: u64 = 1_200;
@@ -140,8 +142,10 @@ pub struct LandingConfig {
     pub pre_submit_verify_cmds: Vec<Vec<String>>,
     #[serde(default = "default_max_concurrent_submits")]
     pub max_concurrent_submits: u32,
+    pub max_batch_size: Option<u32>,
     #[serde(default = "default_submit_timeout_secs")]
     pub submit_timeout_secs: u64,
+    pub verify_timeout_secs: Option<u64>,
     #[serde(default = "default_retry_backoff_ms")]
     pub retry_backoff_ms: u64,
     #[serde(default = "default_max_consecutive_failures")]
@@ -163,7 +167,9 @@ impl Default for LandingConfig {
             integration_rebase_cmd: None,
             pre_submit_verify_cmds: Vec::new(),
             max_concurrent_submits: DEFAULT_MAX_CONCURRENT_SUBMITS,
+            max_batch_size: None,
             submit_timeout_secs: DEFAULT_SUBMIT_TIMEOUT_SECS,
+            verify_timeout_secs: None,
             retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
         }
@@ -178,6 +184,20 @@ impl LandingConfig {
             || self.integration_stack_cmd.is_some()
             || self.integration_rebase_cmd.is_some()
             || !self.pre_submit_verify_cmds.is_empty()
+    }
+
+    /// Effective per-command wall-clock timeout (seconds) for parallel `pre_submit_verify_cmds`
+    /// runs: defaults to `submit_timeout_secs` when `verify_timeout_secs` is unset, and stays
+    /// bounded and at least `submit_timeout_secs` when configured.
+    pub fn effective_verify_timeout_secs(&self) -> u64 {
+        let submit = self.submit_timeout_secs.max(1);
+        self.verify_timeout_secs
+            .map_or(submit, |secs| secs.clamp(1, MAX_VERIFY_TIMEOUT_SECS).max(submit))
+    }
+
+    pub(crate) fn effective_max_batch_size(&self) -> Option<usize> {
+        self.max_batch_size
+            .map(|limit| limit.clamp(1, MAX_BATCH_SIZE) as usize)
     }
 }
 
@@ -584,6 +604,9 @@ impl HealthGateMode {
 pub struct HealthSuiteConfig {
     pub id: String,
     pub label: Option<String>,
+    /// Optional concise plain-English description of what this suite checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub kind: HealthSuiteKind,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -606,6 +629,7 @@ impl Default for HealthSuiteConfig {
         Self {
             id: String::new(),
             label: None,
+            description: None,
             kind: HealthSuiteKind::Static,
             enabled: true,
             check_cmd: Vec::new(),
@@ -627,6 +651,13 @@ impl HealthSuiteConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(self.id.as_str())
+    }
+
+    pub fn display_description(&self) -> Option<&str> {
+        self.description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1158,8 +1189,28 @@ impl FlywheelConfig {
                 "invalid flywheel.landing.max_concurrent_submits: must be in 1..=32".to_string(),
             );
         }
+        if let Some(max_batch) = self.landing.max_batch_size {
+            if !(1..=MAX_BATCH_SIZE).contains(&max_batch) {
+                return Err(format!(
+                    "invalid flywheel.landing.max_batch_size: must be in 1..={MAX_BATCH_SIZE}"
+                ));
+            }
+        }
         if self.landing.submit_timeout_secs == 0 {
             return Err("invalid flywheel.landing.submit_timeout_secs: must be >= 1".to_string());
+        }
+        if let Some(verify_timeout) = self.landing.verify_timeout_secs {
+            if !(1..=MAX_VERIFY_TIMEOUT_SECS).contains(&verify_timeout) {
+                return Err(format!(
+                    "invalid flywheel.landing.verify_timeout_secs: must be in 1..={MAX_VERIFY_TIMEOUT_SECS}"
+                ));
+            }
+            if verify_timeout < self.landing.submit_timeout_secs {
+                return Err(format!(
+                    "invalid flywheel.landing.verify_timeout_secs ({verify_timeout}): must be >= flywheel.landing.submit_timeout_secs ({})",
+                    self.landing.submit_timeout_secs
+                ));
+            }
         }
         if self.landing.max_consecutive_failures == 0 {
             return Err(

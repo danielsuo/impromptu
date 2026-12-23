@@ -41,16 +41,16 @@ Custom Elements reference.
 :                         :                     : `@starting-style` `200ms`/`140ms`     :
 :                         :                     : enter/exit, anchor origin via         :
 :                         :                     : `setPopoverOrigin(pop, trigger)`.     :
-| `<imp-row>`,            | `item_row.ts`       | Semantic `<article                    |
-: `createItemRow`         :                     : class="imp-row-surface">` with        :
-:                         :                     : `<button type="button"                :
-:                         :                     : class="imp-row-trigger">` wrapping    :
-:                         :                     : only non-interactive leading+title    :
-:                         :                     : (`0` nested interactives).            :
-:                         :                     : `\:\:after` full-row hit overlay      :
-:                         :                     : keeps trailing/tag controls clickable :
-:                         :                     : (`z-index\: 1`); `impRow.click()`     :
-:                         :                     : forwards to `.imp-row-trigger`.       :
+| `<imp-row>`,            | `row.ts`,           | Dense Light-DOM row with 0-reparent   |
+: `defineRow`,            : `row_helpers.ts`,   : `leading`/`trailing` slots, plus      :
+: `attachRowDisclosure`,  : `row.css`           : incremental disclosure (`<imp-row     :
+: `createDisclosureState` :                     : data-disclosure>`): non-interactive   :
+:                         :                     : host with sibling `<button            :
+:                         :                     : aria-expanded>` toggle, `<a href>`    :
+:                         :                     : open target, and `presence()`         :
+:                         :                     : `role="region"` detail panel (`0`     :
+:                         :                     : nested interactives, `>= 44px` coarse :
+:                         :                     : hit targets, text selection preserved).|
 | `<imp-toolbar>`,        | `toolbar.ts`        | `role="toolbar"`, `aria-label`        |
 : `createToolbar`         :                     : (default `"Toolbar"`), left/right     :
 :                         :                     : spacer layout.                        :
@@ -177,10 +177,22 @@ Custom Elements reference.
 :                         :                     : in-flight dedup, retry & fallback     :
 :                         :                     : button for non-overflowing views).    :
 
+## Incremental-Disclosure Row Pattern (`row_helpers.ts` + `row.css`)
+
+Use `attachRowDisclosure` (with `createDisclosureBody`, `createDisclosureState`, `hasActiveTextSelection`,
+and `reconcileDisclosureChildren` from `@imp/components/row_helpers.js`) whenever
+a compact list row needs both inline expandable detail and optional click-through
+navigation (for example, Agent Detail `Working on` and `Recent activity`):
+
+1. **Zero nested interactives & non-overlapping targets:** Keep `<imp-row data-disclosure>` non-interactive (`interactive = false`). Column 1 holds the sibling `<button type="button" data-part="disclosure-toggle" aria-expanded aria-controls>` (`Enter`/`Space`), columns `2 / -1` hold the sibling `<a data-part="disclosure-open" href>` (`isSafeUrl`-gated, `Enter`/`Space`, drag/selection-safe), and row 2 holds the `presence()`-driven `<div data-part="disclosure-panel" role="region" aria-labelledby>`. Both controls and `[data-part="disclosure-link"]` actions meet `>= 44px` (`--imp-touch-min`) under `@media (any-pointer: coarse)`.
+2. **Honest sparse & unlinked states:** Pass `expandable: false` when a row has no extra detail (omits both chevron toggle and panel) and `href: null` when a row has no live route or its target plugin is disabled (omits the open link and trailing arrow cue).
+3. **Structured drawer parts (zero `innerHTML`, `--imp-*` tokens, logical CSS):** Populate `handle.body` lazily on expand via `createDisclosureBody(doc, handle.body, opts)` (or directly using `data-part` primitives styled inside `ui/components/row.css`): `disclosure-banner` (`data-tone="warn|danger|info|neutral"`), `disclosure-prose`, `disclosure-kv` (`<dl>` with `dt`/`dd`, `data-mono`), `disclosure-group` + `disclosure-label` + `disclosure-list` (`li[data-state="done|active|todo|more"]`, `disclosure-marker`, `disclosure-item-link`, `disclosure-item-meta`), and `disclosure-actions` + `disclosure-link`.
+4. **Live SSE stability:** Track expanded keys in `createDisclosureState()`, patch keyed rows and drawer slots in place, call `reconcileDisclosureChildren()` (preserving descendant focus) and `handle.ensureOrder()`, `prune(activeKeys)` removed rows, and `reset(nextScope)` when switching entities.
+
 ## Motion & Accessibility Rules
 
 1. **Instant autocomplete (`0ms`):** `.imp-cmp-ac-popup` (`data-motion-gate="instant"`) never animates.
 2. **Dialogs, Popovers & Linear Motion (`<= 220ms`):** Use `ui/core/motion.ts` (`spring`, `presence`, `glide`, `animateScroll`, `isReducedMotion`) alongside `@starting-style` / popover origin positioning.
 3. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse to instant under `@media (prefers-reduced-motion: reduce)` while preserving synchronous dismiss cleanup.
 4. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
-5. **UI Skill Suite:** Layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,web-ui-design}/SKILL.md`.
+5. **UI Skill Suite:** Views authoring/data-modeling, layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,views,web-ui-design}/SKILL.md`.

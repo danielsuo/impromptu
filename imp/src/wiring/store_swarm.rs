@@ -216,7 +216,7 @@ pub fn wire_store_agent_context(
         if ws.store.hooks().is_some() {
             ws.store
                 .mutate_hook_context(|hctx| impromptu_core::Plugin::register(&store_rbac, hctx))?;
-            crate::builtins::register_builtin_store_schemas(&ws.store)?;
+            crate::builtins::configure_builtin_store_schemas(&ws.store, cfg_p.as_deref())?;
         }
         AgentServices::ensure_store_tables(&ws.store)?;
     }

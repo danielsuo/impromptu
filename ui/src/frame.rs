@@ -4,23 +4,27 @@
 //! nonced private `MessageChannel` bootstrap.
 
 use crate::asset_pack::{
-    fill_os_csprng, is_sha16, load_asset_manifest_for_overlay, AssetManifest, CspNonce,
-    UiAssetOverlay,
+    build_cached_asset_response, fill_os_csprng, is_sha16, load_asset_manifest_for_overlay,
+    lookup_plugin_asset_for_frame, parse_strict_prefixed_path, resolve_user_asset_cached,
+    stamp_public_cors_headers, strict_asset_mime, AssetManifest, CachedAsset, CspNonce,
+    PluginAssetLookupError, UiAssetOverlay, IMMUTABLE_PRIVATE_CC, SANDBOX_ASSET_CSP,
 };
-use crate::auth::{is_https_request, TrustedProxy};
+use crate::auth::{is_https_request, resolve_http_caller, TrustedProxy};
 use crate::server::{blocking, hdr, json_ok, ApiErr, AppState};
 use crate::settings::strip_base_path;
+use crate::ui_construct::ui_assets_dir_for_config;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, OriginalUri, Path, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::is_valid_plugin_ident;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const MAX_FRAME_SOURCE_BYTES: usize = 256 * 1024;
@@ -29,6 +33,8 @@ const MAX_FRAME_TITLE_BYTES: usize = 256;
 const MAX_FRAME_URL_BYTES: usize = 1024;
 const MAX_PENDING_CAPS: usize = 256;
 const FRAME_CAP_TTL: Duration = Duration::from_secs(60);
+const MAX_ASSET_CAPS: usize = 512;
+const FRAME_ASSET_CAP_TTL: Duration = Duration::from_secs(15 * 60);
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 
 /// Core modules withheld from sandboxed `<imp-frame>` importmaps (no direct network/SW/host/relay).
@@ -97,8 +103,37 @@ pub(crate) struct FrameMintResponse {
     protocol: FrameProtocol,
 }
 
+/// Immutable asset namespace bound to a per-frame 128-bit CORS asset capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameAssetScope {
+    Plugin { plugin: String, sha16: String },
+    User { sha16: String },
+}
+
+impl FrameAssetScope {
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = match self {
+            Self::Plugin { plugin, sha16 } => is_valid_plugin_ident(plugin) && is_sha16(sha16),
+            Self::User { sha16 } => is_sha16(sha16),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("invalid frame asset scope".into())
+        }
+    }
+
+    pub fn cap_prefix(&self, cap: &str) -> String {
+        match self {
+            Self::Plugin { plugin, sha16 } => format!("/plugin-assets/{plugin}/{sha16}/{cap}/"),
+            Self::User { sha16 } => format!("/user-assets/{sha16}/{cap}/"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingFrame {
+    principal: String,
     origin: String,
     title: String,
     protocol: FrameProtocol,
@@ -110,19 +145,40 @@ struct PendingFrame {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct FrameAssetCap {
+    principal: String,
+    origin: String,
+    scope: FrameAssetScope,
+    expires_at: Instant,
+    last_seq: u64,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     entries: HashMap<String, PendingFrame>,
     order: VecDeque<String>,
+    assets: HashMap<String, FrameAssetCap>,
+    asset_lru: BTreeMap<u64, String>,
+    asset_expiry: BTreeSet<(Instant, String)>,
+    asset_seq: u64,
 }
 
-/// Bounded in-memory registry of single-use 128-bit `/api/frame/{cap}` document capabilities.
+/// Bounded in-memory registry of single-use 128-bit `/api/frame/{cap}` document capabilities and
+/// TTL/LRU-bounded per-frame 128-bit asset capabilities, both bound to `(principal, origin)`.
 #[derive(Default)]
 pub struct FrameRegistry {
     inner: std::sync::Mutex<RegistryInner>,
 }
 
 impl FrameRegistry {
+    fn remove_asset(inner: &mut RegistryInner, cap: &str) {
+        if let Some(old) = inner.assets.remove(cap) {
+            inner.asset_lru.remove(&old.last_seq);
+            inner.asset_expiry.remove(&(old.expires_at, cap.to_string()));
+        }
+    }
+
     fn purge_expired(inner: &mut RegistryInner, now: Instant) {
         while let Some(front) = inner.order.front() {
             let expired = inner.entries.get(front).is_none_or(|e| e.expires_at <= now);
@@ -136,6 +192,16 @@ impl FrameRegistry {
         }
         if inner.order.len() > MAX_PENDING_CAPS * 2 {
             inner.order.retain(|k| inner.entries.contains_key(k));
+        }
+        while inner.asset_expiry.first().is_some_and(|(exp, _)| *exp <= now) {
+            let Some((_, cap)) = inner.asset_expiry.pop_first() else {
+                break;
+            };
+            if inner.assets.get(&cap).is_some_and(|e| e.expires_at <= now) {
+                if let Some(old) = inner.assets.remove(&cap) {
+                    inner.asset_lru.remove(&old.last_seq);
+                }
+            }
         }
     }
 
@@ -157,6 +223,129 @@ impl FrameRegistry {
         let mut inner = lock_or_recover(&self.inner);
         Self::purge_expired(&mut inner, now);
         inner.entries.remove(cap).filter(|e| e.expires_at > now)
+    }
+
+    fn insert_asset_at(&self, cap: String, mut entry: FrameAssetCap, now: Instant) {
+        let mut inner = lock_or_recover(&self.inner);
+        Self::purge_expired(&mut inner, now);
+        Self::remove_asset(&mut inner, &cap);
+        if entry.expires_at <= now {
+            return;
+        }
+        while inner.assets.len() >= MAX_ASSET_CAPS {
+            let Some((_, oldest)) = inner.asset_lru.pop_first() else {
+                break;
+            };
+            if let Some(old) = inner.assets.remove(&oldest) {
+                inner.asset_expiry.remove(&(old.expires_at, oldest));
+            }
+        }
+        inner.asset_seq = inner.asset_seq.saturating_add(1);
+        entry.last_seq = inner.asset_seq;
+        inner.asset_lru.insert(entry.last_seq, cap.clone());
+        inner.asset_expiry.insert((entry.expires_at, cap.clone()));
+        inner.assets.insert(cap, entry);
+    }
+
+    /// Mints a fresh 128-bit asset capability bound to `(principal, origin, scope)`.
+    pub fn mint_asset_cap(
+        &self,
+        principal: &str,
+        origin: &str,
+        scope: FrameAssetScope,
+    ) -> Result<String, String> {
+        if principal.trim().is_empty() {
+            return Err("frame asset capability requires a principal".into());
+        }
+        if origin.trim().is_empty() {
+            return Err("frame asset capability requires an origin".into());
+        }
+        scope.validate()?;
+        let cap = mint_hex128()?;
+        let now = Instant::now();
+        self.insert_asset_at(
+            cap.clone(),
+            FrameAssetCap {
+                principal: principal.to_string(),
+                origin: origin.to_string(),
+                scope,
+                expires_at: now + FRAME_ASSET_CAP_TTL,
+                last_seq: 0,
+            },
+            now,
+        );
+        Ok(cap)
+    }
+
+    fn verify_asset_cap_at(
+        &self,
+        cap: &str,
+        principal: Option<&str>,
+        origin: &str,
+        scope: &FrameAssetScope,
+        now: Instant,
+    ) -> bool {
+        if !is_hex128(cap) {
+            return false;
+        }
+        let mut inner = lock_or_recover(&self.inner);
+        Self::purge_expired(&mut inner, now);
+        let Some(old_seq) = inner.assets.get(cap).and_then(|e| {
+            (e.expires_at > now
+                && e.origin == origin
+                && &e.scope == scope
+                && principal.is_none_or(|p| e.principal == p))
+            .then_some(e.last_seq)
+        }) else {
+            return false;
+        };
+        inner.asset_lru.remove(&old_seq);
+        inner.asset_seq = inner.asset_seq.saturating_add(1);
+        let seq = inner.asset_seq;
+        if let Some(entry) = inner.assets.get_mut(cap) {
+            entry.last_seq = seq;
+        }
+        inner.asset_lru.insert(seq, cap.to_string());
+        true
+    }
+
+    /// Checks whether `cap` is a live capability for `(origin, scope)`, refreshing its LRU rank.
+    pub fn verify_asset_cap(&self, cap: &str, origin: &str, scope: &FrameAssetScope) -> bool {
+        self.verify_asset_cap_at(cap, None, origin, scope, Instant::now())
+    }
+
+    fn verify_asset_cap_for_principal(
+        &self,
+        cap: &str,
+        principal: &str,
+        origin: &str,
+        scope: &FrameAssetScope,
+    ) -> bool {
+        self.verify_asset_cap_at(cap, Some(principal), origin, scope, Instant::now())
+    }
+
+    /// Revokes all pending frame document and scoped asset capabilities minted by `principal`,
+    /// returning the number of removed entries.
+    pub fn revoke_principal(&self, principal: &str) -> usize {
+        let mut guard = lock_or_recover(&self.inner);
+        let inner = &mut *guard;
+        let before_docs = inner.entries.len();
+        inner.entries.retain(|_, e| e.principal != principal);
+        let removed_docs = before_docs - inner.entries.len();
+        if removed_docs > 0 {
+            inner.order.retain(|k| inner.entries.contains_key(k));
+        }
+        let revoked_assets: Vec<String> = inner
+            .assets
+            .iter()
+            .filter(|(_, e)| e.principal == principal)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let removed_assets = revoked_assets.len();
+        for cap in revoked_assets {
+            Self::remove_asset(inner, &cap);
+        }
+        removed_docs + removed_assets
     }
 }
 
@@ -264,14 +453,49 @@ fn is_clean_rel_path(rel: &str) -> bool {
         })
 }
 
-/// Validates a frame `srcUrl`, returning `(full_module_url, optional_cap_prefix)`.
+fn is_module_ext(path: &str) -> bool {
+    path.ends_with(".js") || path.ends_with(".mjs")
+}
+
+fn normalize_origin_header(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_suffix(":80")
+        .filter(|p| p.len() > 7 && p[..7].eq_ignore_ascii_case("http://"))
+        .or_else(|| {
+            trimmed
+                .strip_suffix(":443")
+                .filter(|p| p.len() > 8 && p[..8].eq_ignore_ascii_case("https://"))
+        })
+        .unwrap_or(trimmed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedFrameSrcUrl {
+    Core(String),
+    Scoped {
+        scope: FrameAssetScope,
+        existing_cap: Option<String>,
+        rel: String,
+    },
+}
+
+fn split_optional_cap_rel(tail: &str) -> Option<(Option<String>, String)> {
+    let (existing_cap, rel) = match tail.split_once('/') {
+        Some((first, after)) if is_hex128(first) => (Some(first.to_string()), after),
+        _ => (None, tail),
+    };
+    (is_module_ext(rel) && is_clean_rel_path(rel)).then(|| (existing_cap, rel.to_string()))
+}
+
+/// Parses and syntactically validates a frame `srcUrl` (`.js`/`.mjs`).
 /// Rejects `blob:`, `data:`, `javascript:`, external origins, traversal, and unmapped `ui://`.
-fn resolve_frame_src_url(
+fn parse_frame_src_url(
     raw: &str,
     origin: &str,
     base_path: &str,
     manifest: &AssetManifest,
-) -> Result<(String, Option<String>), String> {
+) -> Result<ParsedFrameSrcUrl, String> {
     let u = raw.trim();
     if u.is_empty() || u.len() > MAX_FRAME_URL_BYTES || u.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err("invalid srcUrl".into());
@@ -284,36 +508,134 @@ fn resolve_frame_src_url(
         if sha16 != manifest.asset_manifest_hash
             || !logical.starts_with("ui/")
             || logical.starts_with("ui/gallery/")
-            || !logical.ends_with(".js")
+            || !is_module_ext(logical)
             || !is_clean_rel_path(logical)
             || OMITTED_CORE_IMPORTS.contains(&logical)
             || !manifest.assets.contains_key(logical)
         {
             return Err("srcUrl is not a permitted immutable UI module".into());
         }
-        return Ok((format!("{origin}{base_path}/assets/{sha16}/{logical}"), None));
+        return Ok(ParsedFrameSrcUrl::Core(format!(
+            "{origin}{base_path}/assets/{sha16}/{logical}"
+        )));
     }
     if let Some(rest) = rel_u.strip_prefix("/plugin-assets/") {
-        let parts: Vec<&str> = rest.splitn(4, '/').collect();
-        if let [plugin, sha16, cap, tail] = parts.as_slice() {
-            let prefix = format!("/plugin-assets/{plugin}/{sha16}/{cap}/");
-            if validate_cap_prefix(&prefix).is_ok() && tail.ends_with(".js") && is_clean_rel_path(tail) {
-                return Ok((format!("{origin}{base_path}{prefix}{tail}"), Some(prefix)));
+        let parts: Vec<&str> = rest.splitn(3, '/').collect();
+        if let [plugin, sha16, tail] = parts.as_slice() {
+            let scope = FrameAssetScope::Plugin {
+                plugin: (*plugin).to_string(),
+                sha16: (*sha16).to_string(),
+            };
+            if scope.validate().is_ok() {
+                if let Some((existing_cap, rel)) = split_optional_cap_rel(tail) {
+                    return Ok(ParsedFrameSrcUrl::Scoped {
+                        scope,
+                        existing_cap,
+                        rel,
+                    });
+                }
             }
         }
-        return Err("plugin srcUrl must carry a single-use capability prefix".into());
+        return Err("invalid plugin-assets srcUrl".into());
     }
     if let Some(rest) = rel_u.strip_prefix("/user-assets/") {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if let [sha16, cap, tail] = parts.as_slice() {
-            let prefix = format!("/user-assets/{sha16}/{cap}/");
-            if validate_cap_prefix(&prefix).is_ok() && tail.ends_with(".js") && is_clean_rel_path(tail) {
-                return Ok((format!("{origin}{base_path}{prefix}{tail}"), Some(prefix)));
+        if let Some((sha16, tail)) = rest.split_once('/') {
+            let scope = FrameAssetScope::User {
+                sha16: sha16.to_string(),
+            };
+            if scope.validate().is_ok() {
+                if let Some((existing_cap, rel)) = split_optional_cap_rel(tail) {
+                    return Ok(ParsedFrameSrcUrl::Scoped {
+                        scope,
+                        existing_cap,
+                        rel,
+                    });
+                }
             }
         }
-        return Err("user srcUrl must carry a single-use capability prefix".into());
+        return Err("invalid user-assets srcUrl".into());
     }
     Err("srcUrl scheme or path is not allowed in <imp-frame>".into())
+}
+
+async fn lookup_scoped_asset(
+    s: &AppState,
+    scope: &FrameAssetScope,
+    rel_segs: Vec<String>,
+) -> Result<CachedAsset, PluginAssetLookupError> {
+    match scope {
+        FrameAssetScope::Plugin { plugin, sha16 } => {
+            lookup_plugin_asset_for_frame(s, plugin.clone(), sha16.clone(), rel_segs).await
+        }
+        FrameAssetScope::User { sha16 } => {
+            let ui_dir = ui_assets_dir_for_config(s.cfg.config_path.as_deref())
+                .ok_or(PluginAssetLookupError::NotFound)?;
+            let sha16 = sha16.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_user_asset_cached(&ui_dir, &sha16, &rel_segs)
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or(PluginAssetLookupError::NotFound)
+        }
+    }
+}
+
+async fn resolve_and_mint_src_url(
+    s: &AppState,
+    raw: &str,
+    principal: &str,
+    origin: &str,
+    manifest: &AssetManifest,
+) -> Result<(String, Option<String>), ApiErr> {
+    let base_path = &s.cfg.base_path;
+    match parse_frame_src_url(raw, origin, base_path, manifest).map_err(ApiErr::bad)? {
+        ParsedFrameSrcUrl::Core(url) => Ok((url, None)),
+        ParsedFrameSrcUrl::Scoped {
+            scope,
+            existing_cap,
+            rel,
+        } => {
+            if let Some(ref cap) = existing_cap {
+                if !s
+                    .frames
+                    .verify_asset_cap_for_principal(cap, principal, origin, &scope)
+                {
+                    return Err(ApiErr::bad("invalid or expired frame asset capability"));
+                }
+            }
+            let rel_segs: Vec<String> = rel.split('/').map(str::to_string).collect();
+            match lookup_scoped_asset(s, &scope, rel_segs).await {
+                Ok(_) => {}
+                Err(PluginAssetLookupError::Forbidden(reason)) => {
+                    return Err(ApiErr(StatusCode::FORBIDDEN, reason.into()));
+                }
+                Err(PluginAssetLookupError::NotFound) => {
+                    return Err(ApiErr::bad("frame srcUrl asset not found"));
+                }
+            }
+            let asset_cap = match existing_cap {
+                Some(cap) => {
+                    if !s
+                        .frames
+                        .verify_asset_cap_for_principal(&cap, principal, origin, &scope)
+                    {
+                        return Err(ApiErr::bad("invalid or expired frame asset capability"));
+                    }
+                    cap
+                }
+                None => s
+                    .frames
+                    .mint_asset_cap(principal, origin, scope.clone())
+                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            };
+            let prefix = scope.cap_prefix(&asset_cap);
+            validate_cap_prefix(&prefix)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok((format!("{origin}{base_path}{prefix}{rel}"), Some(prefix)))
+        }
+    }
 }
 
 /// Builds the exact HTTP-header `Content-Security-Policy` for `<imp-frame>` (`ui/SPEC.md` §7.2.6):
@@ -455,8 +777,9 @@ fn escape_inline_script(src: &str) -> String {
 /// Self-contained nonced `<head>` bootstrap: scrubs all script nonces before guest evaluation,
 /// completes the single 128-bit `frame.hello` -> `MessageChannel` `port2` handshake (keeping
 /// `port2` inside its private closure), applies 44-token live theme updates via a private
-/// `CSSStyleSheet` (zero `style-src-attr` usage), forwards `F6`/`Shift+F6`/unhandled `Escape`
-/// via `frame.escape_focus`, and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
+/// `CSSStyleSheet` (zero `style-src-attr` usage), forwards trusted non-IME
+/// `F6`/`Shift+F6`/`Mod+Shift+p`/`Mod+Shift+f`/unhandled `Escape` via `frame.escape_focus`,
+/// and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
 fn render_bootstrap_js(origin: &str, init_nonce: &str, protocol: FrameProtocol) -> String {
     let safe_origin: String = origin
         .chars()
@@ -468,11 +791,15 @@ fn render_bootstrap_js(origin: &str, init_nonce: &str, protocol: FrameProtocol) 
         r#"(()=>{{
 'use strict';
 const ORIGIN='{safe_origin}',NONCE='{init_nonce}',PROTO='{proto}',win=window,doc=document,root=doc.documentElement,parentWin=win.parent;
+const fnCall=Function.prototype.call,mpPost=typeof MessagePort==='function'?fnCall.bind(MessagePort.prototype.postMessage):null;
+const qPush=fnCall.bind(Array.prototype.push),qShift=fnCall.bind(Array.prototype.shift);
+const bindGet=(P,k)=>{{const g=P&&Object.getOwnPropertyDescriptor(P,k)?.get;return g?fnCall.bind(g):null;}};
+const meData=bindGet(win.MessageEvent?.prototype,'data'),mePorts=bindGet(win.MessageEvent?.prototype,'ports');
 for(const s of doc.querySelectorAll('script')){{s.nonce='';s.removeAttribute('nonce');}}
 doc.currentScript?.remove();
-let port=null,fid='',caps=Object.freeze({{capabilities:Object.freeze([]),tainted:true}}),curTheme=null,rseq=0,mseq=0,readySent=false,manualReady=false,resReady;
+let port=null,fid='',caps=Object.freeze({{capabilities:Object.freeze([]),tainted:true}}),curTheme=null,curParams=null,curAvail=null,rseq=0,mseq=0,readySent=false,manualReady=false,resReady;
 const readyP=new Promise((r)=>{{resReady=r;}});
-const q=[],rpcP=new Map(),mcpP=new Map(),tools=new Map(),thSubs=new Set(),sySubs=new Set(),msgSubs=new Set(),mcpSubs=new Set();
+const q=[],rpcP=new Map(),mcpP=new Map(),tools=new Map(),thSubs=new Set(),sySubs=new Set(),prSubs=new Set(),avSubs=new Set(),msgSubs=new Set(),mcpSubs=new Set();
 const TOK_RE=/^--imp-[a-z0-9-]+$/,ID_RE=/^[a-z][a-z0-9-]{{0,31}}$/,BAD_CSS=/[;{{}}\r\n\\]|url\s*\(|@import|expression\s*\(/i;
 const BASE_CSS='@layer base{{html,body{{margin:0;box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}html{{inline-size:100%;}}pre{{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}:where(div,section,article,figure,main,aside){{min-inline-size:0;}}:where(div,section,article,figure):has(>table),:where([style*="overflow-x:auto" i],[style*="overflow-x: auto" i],[style*="overflow-x:scroll" i],[style*="overflow-x: scroll" i],[style*="overflow:auto" i],[style*="overflow: auto" i],[style*="overflow:scroll" i],[style*="overflow: scroll" i]){{box-sizing:border-box;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}}}';
 let sheet=null;
@@ -501,8 +828,8 @@ const applyTheme=(t)=>{{
   }}
 }};
 const rawSend=(m)=>{{
-  if(port){{try{{port.postMessage(m);return true;}}catch{{return false;}}}}
-  if(q.length<32){{q.push(m);return true;}}
+  if(port){{try{{mpPost?mpPost(port,m):port.postMessage(m);return true;}}catch{{return false;}}}}
+  if(q.length<32){{qPush(q,m);return true;}}
   return false;
 }};
 const mkErr=(c,msg)=>{{const e=new Error(typeof msg==='string'?msg:c);e.code=typeof c==='string'?c:'E_FRAME_RPC';return e;}};
@@ -522,7 +849,9 @@ const onPortMsg=(ev)=>{{
   }}
   if(m.v!==1||typeof m.type!=='string')return;
   if(m.type==='host.theme'){{applyTheme(m.theme);for(const fn of [...thSubs]){{try{{fn(m.theme);}}catch{{}}}}}}
-  else if(m.type==='host.sync'){{for(const fn of [...sySubs]){{try{{fn(m.event);}}catch{{}}}}}}
+  else if(m.type==='host.sync'){{for(const fn of [...sySubs]){{try{{fn(m.event,m.subId);}}catch{{}}}}}}
+  else if(m.type==='host.params'&&m.params&&typeof m.params==='object'&&!Array.isArray(m.params)){{curParams=m.params;for(const fn of [...prSubs]){{try{{fn(m.params);}}catch{{}}}}}}
+  else if(m.type==='host.availability'&&m.availability&&typeof m.availability==='object'&&!Array.isArray(m.availability)){{curAvail=m.availability;for(const fn of [...avSubs]){{try{{fn(m.availability);}}catch{{}}}}}}
   else if(m.type==='host.rpc_result'&&typeof m.reqId==='string'){{
     const p=rpcP.get(m.reqId);if(p){{rpcP.delete(m.reqId);m.ok?p[0](m.data):p[1](mkErr(m.error?.code,m.error?.message));}}
   }}else if(m.type==='host.tool_call'&&typeof m.callId==='string'&&typeof m.name==='string'){{
@@ -536,17 +865,17 @@ const onPortMsg=(ev)=>{{
   for(const fn of [...msgSubs]){{try{{fn(m);}}catch{{}}}}
 }};
 const onInit=(ev)=>{{
-  const d=ev.data;
-  if(port||ev.source!==parentWin||ev.origin!==ORIGIN||!d||d.v!==1||d.type!=='host.init'||d.initNonce!==NONCE||!ev.ports||ev.ports.length!==1)return;
+  const d=meData?meData(ev):ev.data,pts=mePorts?mePorts(ev):ev.ports;
+  if(port||ev.source!==parentWin||ev.origin!==ORIGIN||!d||d.v!==1||d.type!=='host.init'||d.initNonce!==NONCE||!pts||pts.length!==1)return;
   ev.stopImmediatePropagation();
   win.removeEventListener('message',onInit,true);
-  port=ev.ports[0];
+  port=pts[0];
   fid=typeof d.frameId==='string'?d.frameId:'';
   if(d.capabilities&&typeof d.capabilities==='object')caps=Object.freeze({{...d.capabilities}});
   if(d.theme)applyTheme(d.theme);
   port.onmessage=onPortMsg;
   port.start();
-  while(q.length)rawSend(q.shift());
+  while(q.length)rawSend(qShift(q));
   if(d.theme){{for(const fn of [...thSubs]){{try{{fn(d.theme);}}catch{{}}}}}}
   resReady(bridge);
 }};
@@ -558,6 +887,8 @@ const bridge=Object.freeze({{
   get protocol(){{return PROTO;}},
   get capabilities(){{return caps;}},
   get theme(){{return curTheme;}},
+  get params(){{return curParams;}},
+  get availability(){{return curAvail;}},
   get connected(){{return port!==null;}},
   get ready(){{manualReady=true;return readyP;}},
   send:(msg)=>rawSend(msg),
@@ -567,6 +898,8 @@ const bridge=Object.freeze({{
   reportError:(detail)=>rawSend({{v:1,type:'frame.error',detail:String(detail??'').slice(0,256)}}),
   dispatch:(command,args)=>rpc({{v:1,type:'frame.dispatch',command,...(args!==undefined?{{args}}:{{}})}}),
   state:(method,payload)=>rpc({{v:1,type:'frame.state',method,payload}}),
+  open:(intent)=>rpc({{v:1,type:'frame.open',intent}}),
+  setSelection:(selection)=>rpc({{v:1,type:'frame.selection',selection}}),
   registerTools:(decls,state)=>{{
     const wire=[];const next=new Map();
     if(Array.isArray(decls)){{for(const t of decls){{if(t&&typeof t==='object'){{const {{run,...rest}}=t;wire.push(rest);if(typeof t.name==='string'&&typeof run==='function')next.set(t.name,run);}}}}}}
@@ -576,15 +909,21 @@ const bridge=Object.freeze({{
   mcpNotify:(method,params)=>rawSend({{jsonrpc:'2.0',method,...(params!==undefined?{{params}}:{{}})}}),
   onTheme:(fn)=>sub(thSubs,fn),
   onSync:(fn)=>sub(sySubs,fn),
+  onParams:(fn)=>sub(prSubs,fn),
+  onAvailability:(fn)=>sub(avSubs,fn),
   onMessage:(fn)=>sub(msgSubs,fn),
   onMcp:(fn)=>sub(mcpSubs,fn),
 }});
 Object.defineProperty(win,'impFrame',{{value:bridge,configurable:false,enumerable:false,writable:false}});
+const sendChord=(dir,chord)=>rawSend({{v:1,type:'frame.escape_focus',dir,chord,nonce:NONCE}});
 win.addEventListener('keydown',(e)=>{{
-  if(e.key==='F6'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){{e.preventDefault();e.stopPropagation();rawSend({{v:1,type:'frame.escape_focus',dir:e.shiftKey?'prev':'region'}});}}
+  if(!e.isTrusted||e.isComposing||e.keyCode===229||e.altKey)return;
+  if(e.key==='F6'&&!e.ctrlKey&&!e.metaKey){{e.preventDefault();e.stopImmediatePropagation();sendChord(e.shiftKey?'prev':'region',e.shiftKey?'Shift+F6':'F6');return;}}
+  const k=typeof e.key==='string'?e.key.toLowerCase():'';
+  if(e.ctrlKey!==e.metaKey&&e.shiftKey&&(k==='p'||k==='f')){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev',k==='p'?'Mod+Shift+p':'Mod+Shift+f');}}
 }},true);
 win.addEventListener('keydown',(e)=>{{
-  if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){{rawSend({{v:1,type:'frame.escape_focus',dir:'prev'}});}}
+  if(e.isTrusted&&e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){{sendChord('prev','Escape');}}
 }},false);
 win.addEventListener('error',(e)=>{{rawSend({{v:1,type:'frame.error',detail:String(e.message||'Script error').slice(0,256)}});}});
 win.addEventListener('unhandledrejection',(e)=>{{rawSend({{v:1,type:'frame.error',detail:String(e.reason?.message??e.reason??'Unhandled rejection').slice(0,256)}});}});
@@ -683,20 +1022,11 @@ async fn handle_post_frame(
     let trust_fwd = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
     let origin = resolve_request_origin_with(&headers, trust_fwd).map_err(ApiErr::bad)?;
     if let Some(hdr_origin) = hdr(&headers, header::ORIGIN.as_str()) {
-        let trimmed = hdr_origin.trim();
-        let norm = trimmed
-            .strip_suffix(":80")
-            .filter(|p| p.len() > 7 && p[..7].eq_ignore_ascii_case("http://"))
-            .or_else(|| {
-                trimmed
-                    .strip_suffix(":443")
-                    .filter(|p| p.len() > 8 && p[..8].eq_ignore_ascii_case("https://"))
-            })
-            .unwrap_or(trimmed);
-        if !norm.eq_ignore_ascii_case(&origin) {
+        if !normalize_origin_header(hdr_origin).eq_ignore_ascii_case(&origin) {
             return Err(ApiErr(StatusCode::FORBIDDEN, "origin mismatch".into()));
         }
     }
+    let principal = resolve_http_caller(&headers)?.principal;
     let protocol =
         FrameProtocol::resolve(req.protocol.as_deref(), req.src_url.as_deref()).map_err(ApiErr::bad)?;
     let title = req
@@ -725,8 +1055,8 @@ async fn handle_post_frame(
     let (src_url, cap_prefix) = match req.src_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
     {
         Some(raw) => {
-            let (u, p) = resolve_frame_src_url(raw, &origin, &s.cfg.base_path, &manifest)
-                .map_err(ApiErr::bad)?;
+            let (u, p) =
+                resolve_and_mint_src_url(&s, raw, &principal, &origin, &manifest).await?;
             (Some(u), p)
         }
         None => (None, None),
@@ -738,6 +1068,7 @@ async fn handle_post_frame(
     s.frames.insert(
         cap.clone(),
         PendingFrame {
+            principal,
             origin,
             title: title.to_string(),
             protocol,
@@ -843,6 +1174,160 @@ async fn handle_get_frame(
     resp
 }
 
+/// Returns `true` only when `rel_path` carries a 32-hex `<cap>` segment in
+/// `/plugin-assets/<plugin>/<sha16>/<cap>/{*rest}` or `/user-assets/<sha16>/<cap>/{*rest}`,
+/// leaving uncapped `/plugin-assets/<plugin>/<sha16>/*` and `/user-assets/<sha16>/*` behind
+/// `auth_middleware`.
+fn is_cap_scoped_asset_path(rel_path: &str) -> bool {
+    if let Some(tail) = rel_path.strip_prefix("/plugin-assets/") {
+        let mut parts = tail.splitn(4, '/');
+        return matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(_), Some(_), Some(cap), Some(_)) if is_hex128(cap)
+        );
+    }
+    if let Some(tail) = rel_path.strip_prefix("/user-assets/") {
+        let mut parts = tail.splitn(3, '/');
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(_), Some(cap), Some(_)) if is_hex128(cap)
+        );
+    }
+    false
+}
+
+fn parse_cap_asset_path(rel_path: &str) -> Option<(FrameAssetScope, String, Vec<String>, &'static str)> {
+    let (scope, cap, rel_segs) = if rel_path.starts_with("/plugin-assets/") {
+        let segs = parse_strict_prefixed_path(rel_path, "/plugin-assets/")?;
+        if segs.len() < 4 || !is_hex128(&segs[2]) {
+            return None;
+        }
+        (
+            FrameAssetScope::Plugin {
+                plugin: segs[0].clone(),
+                sha16: segs[1].clone(),
+            },
+            segs[2].clone(),
+            segs[3..].to_vec(),
+        )
+    } else if rel_path.starts_with("/user-assets/") {
+        let segs = parse_strict_prefixed_path(rel_path, "/user-assets/")?;
+        if segs.len() < 3 || !is_hex128(&segs[1]) {
+            return None;
+        }
+        (
+            FrameAssetScope::User {
+                sha16: segs[0].clone(),
+            },
+            segs[1].clone(),
+            segs[2..].to_vec(),
+        )
+    } else {
+        return None;
+    };
+    scope.validate().ok()?;
+    let mime = strict_asset_mime(rel_segs.last()?.as_str())?;
+    Some((scope, cap, rel_segs, mime))
+}
+
+fn stamp_cap_asset_headers(h: &mut HeaderMap) {
+    stamp_public_cors_headers(h);
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SANDBOX_ASSET_CSP),
+    );
+}
+
+/// Dispatches `GET | HEAD | OPTIONS` for `/plugin-assets/<plugin>/<sha16>/<cap>/{*rest}` and
+/// `/user-assets/<sha16>/<cap>/{*rest}` outside `auth_middleware` without letting `matchit`
+/// shadow authenticated `/plugin-assets/<plugin>/<sha16>/*` paths (e.g. `.../ui/dist/entry.js`).
+pub(crate) async fn cap_asset_middleware(
+    State(s): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let rel_path = match req.extensions().get::<OriginalUri>() {
+        Some(OriginalUri(u)) => match strip_base_path(u.path(), &s.cfg.base_path) {
+            Some(p) => p.to_string(),
+            None => return next.run(req).await,
+        },
+        None => req.uri().path().to_string(),
+    };
+    if !is_cap_scoped_asset_path(&rel_path) {
+        return next.run(req).await;
+    }
+    let trust_fwd = req
+        .extensions()
+        .get::<TrustedProxy>()
+        .is_some_and(|tp| tp.0);
+    serve_cap_asset(&s, req.method(), req.headers(), trust_fwd, &rel_path).await
+}
+
+async fn serve_cap_asset(
+    s: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+    trust_fwd: bool,
+    rel_path: &str,
+) -> Response {
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return frame_err(StatusCode::METHOD_NOT_ALLOWED, "GET, HEAD, or OPTIONS required");
+    }
+    let Some((scope, cap, rel_segs, mime)) = parse_cap_asset_path(rel_path) else {
+        return frame_err(StatusCode::NOT_FOUND, "not found");
+    };
+    let Ok(req_origin) = resolve_request_origin_with(headers, trust_fwd) else {
+        return frame_err(StatusCode::NOT_FOUND, "not found");
+    };
+    if let Some(hdr_origin) = hdr(headers, header::ORIGIN.as_str()) {
+        let trimmed = hdr_origin.trim();
+        if trimmed != "null" && !normalize_origin_header(trimmed).eq_ignore_ascii_case(&req_origin)
+        {
+            return frame_err(StatusCode::NOT_FOUND, "not found");
+        }
+    }
+    if !s.frames.verify_asset_cap(&cap, &req_origin, &scope) {
+        return frame_err(StatusCode::NOT_FOUND, "not found");
+    }
+    let Ok(asset) = lookup_scoped_asset(s, &scope, rel_segs).await else {
+        return frame_err(StatusCode::NOT_FOUND, "not found");
+    };
+    if !s.frames.verify_asset_cap(&cap, &req_origin, &scope) {
+        return frame_err(StatusCode::NOT_FOUND, "not found");
+    }
+    if *method == Method::OPTIONS {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        let h = resp.headers_mut();
+        stamp_cap_asset_headers(h);
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, HEAD, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("If-None-Match"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        return resp;
+    }
+    let mut resp = build_cached_asset_response(method, headers, mime, IMMUTABLE_PRIVATE_CC, asset);
+    stamp_cap_asset_headers(resp.headers_mut());
+    resp
+}
+
 fn frame_err(status: StatusCode, msg: &'static str) -> Response {
     (
         status,
@@ -850,6 +1335,7 @@ fn frame_err(status: StatusCode, msg: &'static str) -> Response {
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         msg,
     )
@@ -934,6 +1420,7 @@ mod tests {
         reg.insert(
             cap.clone(),
             PendingFrame {
+                principal: "human:alice".into(),
                 origin: "http://127.0.0.1:7700".into(),
                 title: "Test".into(),
                 protocol: FrameProtocol::Imp,
@@ -988,7 +1475,7 @@ mod tests {
             assert!(!imap.contains(omitted), "{omitted} leaked into frame importmap: {imap}");
             let src_url = format!("/assets/{}/{omitted}", m.asset_manifest_hash);
             assert!(
-                resolve_frame_src_url(&src_url, "http://127.0.0.1:7700", "", m).is_err(),
+                parse_frame_src_url(&src_url, "http://127.0.0.1:7700", "", m).is_err(),
                 "frame srcUrl must reject omitted core module {omitted}"
             );
         }
@@ -998,6 +1485,7 @@ mod tests {
         reg.insert(
             live.clone(),
             PendingFrame {
+                principal: "human:alice".into(),
                 origin: "http://127.0.0.1:7700".into(),
                 title: "Live".into(),
                 protocol: FrameProtocol::Imp,
@@ -1015,6 +1503,7 @@ mod tests {
             reg.insert(
                 k.clone(),
                 PendingFrame {
+                    principal: "human:alice".into(),
                     origin: "http://127.0.0.1:7700".into(),
                     title: "T".into(),
                     protocol: FrameProtocol::Imp,
@@ -1078,14 +1567,55 @@ mod tests {
             "data:text/javascript,alert(1)",
             "javascript:alert(1)",
             "https://evil.example/mod.js",
-            "/plugin-assets/demo/0123456789abcdef/no_cap.js",
+            "ui://unmapped/widget",
+            "/plugin-assets/demo/badsha/entry.js",
+            "/plugin-assets/demo/0123456789abcdef/style.css",
+            "/plugin-assets/demo/0123456789abcdef/../secret.js",
+            "/plugin-assets/demo/0123456789abcdef/.hidden.js",
+            "/user-assets/badsha/widgets/entry.mjs",
+            "/user-assets/0123456789abcdef/widgets/..%2fsecret.js",
+            "/user-assets/0123456789abcdef/widgets/data.json",
             &format!("/assets/{}/ui/core/transports/store.js", m.asset_manifest_hash),
         ] {
             assert!(
-                resolve_frame_src_url(bad_url, "http://127.0.0.1:8080", "", m).is_err(),
+                parse_frame_src_url(bad_url, "http://127.0.0.1:8080", "", m).is_err(),
                 "expected rejection for {bad_url}"
             );
         }
+        assert_eq!(
+            parse_frame_src_url(
+                "/imp/plugin-assets/demo/0123456789abcdef/ui/dist/entry.mjs",
+                "http://127.0.0.1:8080",
+                "/imp",
+                m,
+            )
+            .unwrap(),
+            ParsedFrameSrcUrl::Scoped {
+                scope: FrameAssetScope::Plugin {
+                    plugin: "demo".into(),
+                    sha16: "0123456789abcdef".into(),
+                },
+                existing_cap: None,
+                rel: "ui/dist/entry.mjs".into(),
+            }
+        );
+        let cap = "e".repeat(32);
+        assert_eq!(
+            parse_frame_src_url(
+                &format!("/user-assets/0123456789abcdef/{cap}/widgets/card.mjs"),
+                "http://127.0.0.1:8080",
+                "",
+                m,
+            )
+            .unwrap(),
+            ParsedFrameSrcUrl::Scoped {
+                scope: FrameAssetScope::User {
+                    sha16: "0123456789abcdef".into(),
+                },
+                existing_cap: Some(cap),
+                rel: "widgets/card.mjs".into(),
+            }
+        );
     }
 
     fn hdr_val<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
@@ -1265,5 +1795,383 @@ mod tests {
         assert!(pcsp.contains("frame-ancestors https://frame.example.com"), "pcsp={pcsp}");
         assert!(!pcsp.contains(":443"));
         rsrv.shutdown().await;
+    }
+
+    #[test]
+    fn frame_registry_asset_caps_enforce_scope_origin_ttl_lru_and_principal_revocation() {
+        let reg = FrameRegistry::default();
+        let now = Instant::now();
+        let origin = "http://127.0.0.1:7700";
+        let scope_a = FrameAssetScope::Plugin {
+            plugin: "alpha".into(),
+            sha16: "0123456789abcdef".into(),
+        };
+        let scope_b = FrameAssetScope::Plugin {
+            plugin: "beta".into(),
+            sha16: "0123456789abcdef".into(),
+        };
+        let scope_u = FrameAssetScope::User {
+            sha16: "fedcba9876543210".into(),
+        };
+
+        assert!(reg.mint_asset_cap("", origin, scope_a.clone()).is_err());
+        assert!(reg.mint_asset_cap("human:alice", "", scope_a.clone()).is_err());
+        assert!(reg
+            .mint_asset_cap("human:alice", origin, FrameAssetScope::User { sha16: "bad".into() })
+            .is_err());
+
+        // TTL expiry + scope/origin/principal binding.
+        let cap_ttl = format!("{:032x}", 1u128);
+        reg.insert_asset_at(
+            cap_ttl.clone(),
+            FrameAssetCap {
+                principal: "human:alice".into(),
+                origin: origin.into(),
+                scope: scope_a.clone(),
+                expires_at: now + Duration::from_secs(10),
+                last_seq: 0,
+            },
+            now,
+        );
+        assert!(reg.verify_asset_cap_at(&cap_ttl, Some("human:alice"), origin, &scope_a, now));
+        assert!(!reg.verify_asset_cap_at(&cap_ttl, Some("human:bob"), origin, &scope_a, now));
+        assert!(!reg.verify_asset_cap_at(&cap_ttl, None, "http://127.0.0.1:7701", &scope_a, now));
+        assert!(!reg.verify_asset_cap_at(&cap_ttl, None, origin, &scope_b, now));
+        assert!(!reg.verify_asset_cap_at(&cap_ttl, None, origin, &scope_u, now));
+        assert!(!reg.verify_asset_cap_at(
+            &cap_ttl,
+            None,
+            origin,
+            &scope_a,
+            now + Duration::from_secs(10)
+        ));
+        {
+            let inner = lock_or_recover(&reg.inner);
+            assert!(inner.assets.is_empty() && inner.asset_lru.is_empty() && inner.asset_expiry.is_empty());
+        }
+
+        // LRU eviction: touching entry 0 keeps it alive and evicts entry 1 on overflow.
+        for i in 0..MAX_ASSET_CAPS {
+            reg.insert_asset_at(
+                format!("{i:032x}"),
+                FrameAssetCap {
+                    principal: if i % 2 == 0 { "human:alice" } else { "human:bob" }.into(),
+                    origin: origin.into(),
+                    scope: scope_a.clone(),
+                    expires_at: now + FRAME_ASSET_CAP_TTL,
+                    last_seq: 0,
+                },
+                now,
+            );
+        }
+        let k0 = format!("{:032x}", 0u128);
+        let k1 = format!("{:032x}", 1u128);
+        let k_new = format!("{:032x}", MAX_ASSET_CAPS);
+        assert!(reg.verify_asset_cap_at(&k0, None, origin, &scope_a, now + Duration::from_secs(1)));
+        reg.insert_asset_at(
+            k_new.clone(),
+            FrameAssetCap {
+                principal: "human:bob".into(),
+                origin: origin.into(),
+                scope: scope_u.clone(),
+                expires_at: now + FRAME_ASSET_CAP_TTL,
+                last_seq: 0,
+            },
+            now + Duration::from_secs(2),
+        );
+        assert!(reg.verify_asset_cap_at(&k0, None, origin, &scope_a, now + Duration::from_secs(2)));
+        assert!(!reg.verify_asset_cap_at(&k1, None, origin, &scope_a, now + Duration::from_secs(2)));
+        assert!(reg.verify_asset_cap_at(&k_new, None, origin, &scope_u, now + Duration::from_secs(2)));
+
+        // revoke_principal removes only that principal's pending docs + asset caps.
+        let doc_a = "a".repeat(32);
+        let doc_b = "b".repeat(32);
+        for (k, p) in [(&doc_a, "human:alice"), (&doc_b, "human:bob")] {
+            reg.insert(
+                k.clone(),
+                PendingFrame {
+                    principal: p.into(),
+                    origin: origin.into(),
+                    title: "T".into(),
+                    protocol: FrameProtocol::Imp,
+                    init_nonce: "c".repeat(32),
+                    src_html: String::new(),
+                    src_module: None,
+                    src_url: None,
+                    cap_prefix: None,
+                    expires_at: now + FRAME_CAP_TTL,
+                },
+                now,
+            );
+        }
+        let removed = reg.revoke_principal("human:alice");
+        assert_eq!(removed, MAX_ASSET_CAPS / 2 + 1);
+        assert!(reg.take(&doc_a, now).is_none());
+        assert!(reg.take(&doc_b, now).is_some());
+        assert!(!reg.verify_asset_cap_at(&k0, None, origin, &scope_a, now + Duration::from_secs(2)));
+        assert!(reg.verify_asset_cap_at(&k_new, None, origin, &scope_u, now + Duration::from_secs(2)));
+        let inner = lock_or_recover(&reg.inner);
+        assert_eq!(inner.assets.len(), MAX_ASSET_CAPS / 2);
+        assert_eq!(inner.asset_lru.len(), inner.assets.len());
+        assert_eq!(inner.asset_expiry.len(), inner.assets.len());
+    }
+
+    fn extract_module_src(html: &str) -> String {
+        let marker = "<script type=\"module\" src=\"";
+        let start = html.find(marker).expect("module src tag") + marker.len();
+        let end = html[start..].find('"').expect("closing quote") + start;
+        html[start..end].to_string()
+    }
+
+    #[tokio::test]
+    async fn frame_cap_scoped_plugin_and_user_assets_enforce_cors_corp_confinement_and_base_path() {
+        use crate::asset_pack::{compute_plugin_assets_hash, compute_user_assets_hash};
+        use agent_test_common::http::raw_http;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("leak.js"), b"export const LEAK = 1;\n").unwrap();
+
+        for name in ["alpha", "beta"] {
+            let dist = plugins_root.join(format!("{name}/ui/dist"));
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                plugins_root.join(format!("{name}/plugin.toml")),
+                format!("name = \"{name}\"\nversion = \"0.1.0\"\nrpc_version = 1\ndescription = \"{name}\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dist.join("entry.js"), format!("import {{ V }} from './dep.js'; export const P = '{name}:' + V;\n")).unwrap();
+            std::fs::write(dist.join("entry.mjs"), format!("import {{ V }} from './dep.js'; export const M = '{name}:' + V;\n")).unwrap();
+            std::fs::write(dist.join("dep.js"), b"export const V = 7;\n").unwrap();
+            std::fs::write(dist.join("style.css"), b".box { color: rgb(1, 2, 3); }\n").unwrap();
+            std::fs::write(dist.join(".hidden.js"), b"export const H = 1;\n").unwrap();
+            std::fs::write(dist.join("notes.txt"), b"nope\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("leak.js"),
+                plugins_root.join("alpha/ui/dist/sym.js"),
+            )
+            .unwrap();
+        }
+        let alpha_sha = compute_plugin_assets_hash(&plugins_root.join("alpha")).unwrap();
+        let beta_sha = compute_plugin_assets_hash(&plugins_root.join("beta")).unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[plugins.alpha]\nallow = [\"widgets\"]\n[plugins.beta]\nallow = [\"widgets\"]\n",
+        )
+        .unwrap();
+        let ui_dir = ui_assets_dir_for_config(Some(&cfg_path)).unwrap();
+        let widgets_dir = ui_dir.join("widgets");
+        std::fs::create_dir_all(&widgets_dir).unwrap();
+        std::fs::write(widgets_dir.join("card.mjs"), b"import { U } from './dep.js'; export const C = U;\n").unwrap();
+        std::fs::write(widgets_dir.join("dep.js"), b"export const U = 9;\n").unwrap();
+        std::fs::write(widgets_dir.join("card.css"), b".card { color: rgb(4, 5, 6); }\n").unwrap();
+        std::fs::write(widgets_dir.join(".secret.js"), b"export const S = 1;\n").unwrap();
+        std::fs::write(widgets_dir.join("readme.txt"), b"nope\n").unwrap();
+        std::fs::write(ui_dir.join("outside_subdir.js"), b"export const X = 1;\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("leak.js"), widgets_dir.join("sym.js")).unwrap();
+            std::os::unix::fs::symlink(&outside, widgets_dir.join("symdir")).unwrap();
+        }
+        let user_sha = compute_user_assets_hash(&ui_dir).unwrap();
+
+        for (idx, base_path) in ["", "/imp"].into_iter().enumerate() {
+            let mut cfg = crate::ServerConfig::new(dir.path().join(format!("cap_{idx}.db")));
+            cfg.port = 0;
+            cfg.auth_token = Some("cap-secret".into());
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![plugins_root.join("alpha"), plugins_root.join("beta")];
+            cfg.base_path = base_path.into();
+            let srv = crate::start_server(cfg).await.unwrap();
+            let addr = srv.addr();
+            let origin = format!("http://{addr}");
+            let auth = ("Authorization", "Bearer cap-secret");
+            let ctype = ("Content-Type", "application/json");
+            let mint_path = format!("{base_path}/api/frame");
+            let alice_hdrs = [
+                auth,
+                ctype,
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-Impromptu-Principal", "human:alice"),
+            ];
+
+            // Uncapped /plugin-assets stays 401 unauth and CORP: same-origin (no ACAO) when authed.
+            let uncapped = format!("{base_path}/plugin-assets/alpha/{alpha_sha}/ui/dist/entry.js");
+            assert_eq!(raw_http(addr, "GET", &uncapped, &[], None).await.status, 401);
+            let authed = raw_http(addr, "GET", &uncapped, &[auth], None).await;
+            assert_eq!(authed.status, 200);
+            assert_eq!(hdr_val(&authed.headers, "cross-origin-resource-policy"), Some("same-origin"));
+            assert_eq!(hdr_val(&authed.headers, "access-control-allow-origin"), None);
+
+            // Missing asset, forged existing cap, and reserved 'store' principal rejected on mint.
+            let missing_body = format!(r#"{{"srcUrl":"/plugin-assets/alpha/{alpha_sha}/ui/dist/missing.js"}}"#);
+            assert_eq!(raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(&missing_body)).await.status, 400);
+            let forged = "f".repeat(32);
+            let forged_body = format!(r#"{{"srcUrl":"/plugin-assets/alpha/{alpha_sha}/{forged}/ui/dist/entry.js"}}"#);
+            assert_eq!(raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(&forged_body)).await.status, 400);
+            let store_hdrs = [
+                auth,
+                ctype,
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-Impromptu-Principal", "store"),
+            ];
+            assert_eq!(raw_http(addr, "POST", &mint_path, &store_hdrs, Some(r#"{"srcHtml":"<p>x</p>"}"#)).await.status, 403);
+
+            // Mint plugin .js frame (and verify .mjs + sibling dep.js + CSS under same cap).
+            let p_body = format!(r#"{{"srcUrl":"{base_path}/plugin-assets/alpha/{alpha_sha}/ui/dist/entry.mjs"}}"#);
+            let pm = raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(&p_body)).await;
+            assert_eq!(pm.status, 201, "plugin mint: {}", pm.body());
+            let p_doc_url = serde_json::from_str::<serde_json::Value>(pm.body()).unwrap()["url"].as_str().unwrap().to_string();
+            let p_doc = raw_http(addr, "GET", &p_doc_url, &[("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Site", "same-origin")], None).await;
+            assert_eq!(p_doc.status, 200);
+            assert_eq!(raw_http(addr, "GET", &p_doc_url, &[("Sec-Fetch-Dest", "iframe")], None).await.status, 404);
+            let p_src = extract_module_src(p_doc.body());
+            let p_prefix = p_src.strip_suffix("ui/dist/entry.mjs").unwrap().to_string();
+            let p_cap = p_prefix
+                .strip_prefix(&format!("{origin}{base_path}/plugin-assets/alpha/{alpha_sha}/"))
+                .unwrap()
+                .trim_end_matches('/')
+                .to_string();
+            assert!(is_hex128(&p_cap));
+            let p_csp = hdr_val(&p_doc.headers, "content-security-policy").unwrap();
+            assert!(p_csp.contains(&p_prefix) && p_csp.contains("connect-src 'none'"), "csp={p_csp}");
+            assert!(!p_csp.contains("blob:") && !p_csp.contains("unsafe-inline"));
+
+            // Mint user .mjs frame (and verify sibling dep.js + CSS under same cap).
+            let u_body = format!(r#"{{"srcUrl":"/user-assets/{user_sha}/widgets/card.mjs"}}"#);
+            let um = raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(&u_body)).await;
+            assert_eq!(um.status, 201, "user mint: {}", um.body());
+            let u_doc_url = serde_json::from_str::<serde_json::Value>(um.body()).unwrap()["url"].as_str().unwrap().to_string();
+            let u_doc = raw_http(addr, "GET", &u_doc_url, &[("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Site", "same-origin")], None).await;
+            assert_eq!(u_doc.status, 200);
+            let u_src = extract_module_src(u_doc.body());
+            let u_prefix = u_src.strip_suffix("widgets/card.mjs").unwrap().to_string();
+            let u_cap = u_prefix
+                .strip_prefix(&format!("{origin}{base_path}/user-assets/{user_sha}/"))
+                .unwrap()
+                .trim_end_matches('/')
+                .to_string();
+            assert!(is_hex128(&u_cap));
+            assert!(hdr_val(&u_doc.headers, "content-security-policy").unwrap().contains(&u_prefix));
+
+            // Cross-principal reuse of alice's existing cap is rejected on POST /api/frame.
+            let bob_hdrs = [
+                auth,
+                ctype,
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-Impromptu-Principal", "human:bob"),
+            ];
+            let reuse_body = format!(r#"{{"srcUrl":"/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/entry.js"}}"#);
+            assert_eq!(raw_http(addr, "POST", &mint_path, &bob_hdrs, Some(&reuse_body)).await.status, 400);
+            assert_eq!(raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(&reuse_body)).await.status, 201);
+
+            for (path, expected_ct) in [
+                (format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/entry.js"), "text/javascript; charset=utf-8"),
+                (format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/entry.mjs"), "text/javascript; charset=utf-8"),
+                (format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/dep.js"), "text/javascript; charset=utf-8"),
+                (format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/style.css"), "text/css; charset=utf-8"),
+                (format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/card.mjs"), "text/javascript; charset=utf-8"),
+                (format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/dep.js"), "text/javascript; charset=utf-8"),
+                (format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/card.css"), "text/css; charset=utf-8"),
+            ] {
+                let g = raw_http(addr, "GET", &path, &[("Origin", "null")], None).await;
+                assert_eq!(g.status, 200, "GET {path}: {}", g.body());
+                assert_eq!(hdr_val(&g.headers, "content-type"), Some(expected_ct));
+                assert_eq!(hdr_val(&g.headers, "access-control-allow-origin"), Some("*"));
+                assert_eq!(hdr_val(&g.headers, "cross-origin-resource-policy"), Some("cross-origin"));
+                assert_eq!(hdr_val(&g.headers, "x-content-type-options"), Some("nosniff"));
+                assert_eq!(hdr_val(&g.headers, "referrer-policy"), Some("no-referrer"));
+                assert_eq!(hdr_val(&g.headers, "content-security-policy"), Some(SANDBOX_ASSET_CSP));
+
+                let hd = raw_http(addr, "HEAD", &path, &[("Origin", "null")], None).await;
+                assert_eq!(hd.status, 200, "HEAD {path}");
+                assert!(hd.body().is_empty());
+                assert_eq!(hdr_val(&hd.headers, "access-control-allow-origin"), Some("*"));
+
+                let opt = raw_http(addr, "OPTIONS", &path, &[("Origin", "null")], None).await;
+                assert_eq!(opt.status, 204, "OPTIONS {path}");
+                assert_eq!(hdr_val(&opt.headers, "access-control-allow-origin"), Some("*"));
+                assert_eq!(hdr_val(&opt.headers, "cross-origin-resource-policy"), Some("cross-origin"));
+                assert_eq!(hdr_val(&opt.headers, "content-security-policy"), Some(SANDBOX_ASSET_CSP));
+                assert_eq!(hdr_val(&opt.headers, "access-control-allow-methods"), Some("GET, HEAD, OPTIONS"));
+            }
+
+            let p_entry = format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/entry.js");
+            let u_entry = format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/card.mjs");
+            assert_eq!(raw_http(addr, "POST", &p_entry, &[], None).await.status, 405);
+            assert_eq!(raw_http(addr, "POST", &u_entry, &[], None).await.status, 405);
+            assert_eq!(raw_http(addr, "GET", &p_entry, &[("Origin", "https://evil.example")], None).await.status, 404);
+            assert_eq!(raw_http(addr, "GET", &p_entry, &[("Host", "other.example:7700"), ("Origin", "null")], None).await.status, 404);
+
+            // Expired cap returns 404 over HTTP.
+            let exp_cap = "0123456789abcdef0123456789abcdef".to_string();
+            let now = Instant::now();
+            srv.frame_registry().insert_asset_at(
+                exp_cap.clone(),
+                FrameAssetCap {
+                    principal: "human:alice".into(),
+                    origin: origin.clone(),
+                    scope: FrameAssetScope::Plugin { plugin: "alpha".into(), sha16: alpha_sha.clone() },
+                    expires_at: now + Duration::from_millis(5),
+                    last_seq: 0,
+                },
+                now,
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Forged, cross-plugin, wrong-sha16, traversal, dotfile, symlink, bad MIME, expired -> 404.
+            for bad in [
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{forged}/ui/dist/entry.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{exp_cap}/ui/dist/entry.js"),
+                format!("{base_path}/plugin-assets/beta/{beta_sha}/{p_cap}/ui/dist/entry.js"),
+                format!("{base_path}/plugin-assets/beta/{alpha_sha}/{p_cap}/ui/dist/entry.js"),
+                format!("{base_path}/plugin-assets/alpha/{beta_sha}/{p_cap}/ui/dist/entry.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/../../../outside/leak.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/%2e%2e/entry.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/.hidden.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/notes.txt"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/ui/dist/sym.js"),
+                format!("{base_path}/plugin-assets/alpha/{alpha_sha}/{p_cap}/"),
+                format!("{base_path}/user-assets/{user_sha}/{forged}/widgets/card.mjs"),
+                format!("{base_path}/user-assets/{user_sha}/{p_cap}/widgets/card.mjs"),
+                format!("{base_path}/user-assets/{alpha_sha}/{u_cap}/widgets/card.mjs"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/../../outside/leak.js"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/.secret.js"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/readme.txt"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/sym.js"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/widgets/symdir/leak.js"),
+                format!("{base_path}/user-assets/{user_sha}/{u_cap}/outside_subdir.js"),
+            ] {
+                let r = raw_http(addr, "GET", &bad, &[("Origin", "null")], None).await;
+                assert_eq!(r.status, 404, "expected 404 for {bad}, got {} ({})", r.status, r.body());
+                assert!(!r.body().contains("LEAK") && !r.body().contains("export"));
+            }
+
+            // Revoking alice invalidates her doc + asset caps while leaving bob's cap intact.
+            let bob_cap = srv
+                .frame_registry()
+                .mint_asset_cap("human:bob", &origin, FrameAssetScope::User { sha16: user_sha.clone() })
+                .unwrap();
+            let pending_a = raw_http(addr, "POST", &mint_path, &alice_hdrs, Some(r#"{"srcHtml":"<p>a</p>"}"#)).await;
+            let pending_a_url = serde_json::from_str::<serde_json::Value>(pending_a.body()).unwrap()["url"].as_str().unwrap().to_string();
+            assert!(srv.frame_registry().revoke_principal("human:alice") >= 3);
+            assert_eq!(raw_http(addr, "GET", &p_entry, &[("Origin", "null")], None).await.status, 404);
+            assert_eq!(raw_http(addr, "GET", &u_entry, &[("Origin", "null")], None).await.status, 404);
+            assert_eq!(raw_http(addr, "GET", &pending_a_url, &[("Sec-Fetch-Dest", "iframe")], None).await.status, 404);
+            let bob_entry = format!("{base_path}/user-assets/{user_sha}/{bob_cap}/widgets/card.mjs");
+            assert_eq!(raw_http(addr, "GET", &bob_entry, &[("Origin", "null")], None).await.status, 200);
+
+            srv.shutdown().await;
+        }
     }
 }

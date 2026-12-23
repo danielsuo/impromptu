@@ -4,7 +4,8 @@
 import { batch, isTracking, signal, untrack } from './reactive.js';
 import { createQueue } from './queue.js';
 import { stateOps as SO } from './state_ops.js';
-import { createLeaderLock, } from './idb.js';
+import { CANONICAL_WRITE_EDGE_KINDS, createLeaderLock, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge, } from './idb.js';
+export { CANONICAL_WRITE_EDGE_KINDS, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge };
 export class StateError extends Error {
     code;
     constructor(code) { super(code); this.code = code; }
@@ -720,7 +721,7 @@ export function createState(cfg) {
         if (!s.pw && !done && !noK)
             kick();
         return nx ?? final;
-    }, wQ = async (cid, fn) => {
+    }, wQ = async (cid, fn, ok = uns) => {
         let s0 = eSl(cid), g = gen, run = async () => {
             if (stg?.loadOutbox && !stg.degraded)
                 await recOb(g);
@@ -731,9 +732,9 @@ export function createState(cfg) {
                 await safe(obW);
                 s = eSl(cid);
             }
-            return !s ? { ok: !1, reason: 'not_found' } : uns(s) && !s.pw ? fn(s) : AS;
+            return !s ? { ok: !1, reason: 'not_found' } : ok(s) && !s.pw ? fn(s) : AS;
         };
-        if (s0 && !uns(s0))
+        if (s0 && !ok(s0))
             return AS;
         if (phase !== LV)
             return run();
@@ -905,32 +906,35 @@ export function createState(cfg) {
             let pr = pt.ops ? prep(rOps, !1, pt.preconditions ?? e.preconditions, s) : { ops: e.ops, base: e.baseSnapshot, pre: pt.preconditions ? SC([...pt.preconditions]) : e.preconditions }, nx = { ...e, ops: pr.ops, baseSnapshot: pr.base, preconditions: pr.pre, dependsOn: deps, ...(action && { action }), ...(pt.blobRefs && { blobRefs: [...new Set(pt.blobRefs)] }), ...(pt.label !== U && { label: pt.label }) };
             return { ok: !0, entry: await fin(s, nx, e, 0, !1, e, U, !1, !0) };
         }),
-        cancelQueued: (cid, opts) => wQ(cid, async (s) => {
-            let { drop, deps, busy } = SO.planDrop(sl, s.e.clientOpId, can, (o) => uns(o) && !o.pw);
-            if (deps.length && !opts?.cascade)
-                return { ok: !1, reason: 'has_dependents', dependents: deps };
-            if (busy)
-                return AS;
-            let pv = [...sl], rm = sl.filter((o) => drop.has(o.e.clientOpId)), set = (ns) => { obV++; wD(() => { sl = ns; pub(!0); for (let o of rm)
-                mOps(o.e.ops); mDep(); }); };
-            set(sl.filter((o) => !drop.has(o.e.clientOpId)));
-            try {
-                await wOb();
-            }
-            catch (err) {
-                if (!cl)
-                    sDeg = !0;
-                set([...pv, ...sl.filter((o) => !pv.includes(o))]);
-                throw err;
-            }
-            if (cl)
-                die('E_DISPOSED');
-            for (let o of rm) {
-                resW(o, o.e);
-                post({ tab, id: o.e.clientOpId, entry: N, final: o.e });
-            }
-            return { ok: !0, cancelled: rm.map((o) => o.e) };
-        }),
+        cancelQueued: (cid, opts) => {
+            let ok = (o) => opts?.force ? o !== inf && o.e.status === QD : uns(o);
+            return wQ(cid, async (s) => {
+                let { drop, deps, busy } = SO.planDrop(sl, s.e.clientOpId, can, (o) => ok(o) && !o.pw);
+                if (deps.length && !opts?.cascade)
+                    return { ok: !1, reason: 'has_dependents', dependents: deps };
+                if (busy)
+                    return AS;
+                let pv = [...sl], rm = sl.filter((o) => drop.has(o.e.clientOpId)), set = (ns) => { obV++; wD(() => { sl = ns; pub(!0); for (let o of rm)
+                    mOps(o.e.ops); mDep(); }); };
+                set(sl.filter((o) => !drop.has(o.e.clientOpId)));
+                try {
+                    await wOb();
+                }
+                catch (err) {
+                    if (!cl)
+                        sDeg = !0;
+                    set([...pv, ...sl.filter((o) => !pv.includes(o))]);
+                    throw err;
+                }
+                if (cl)
+                    die('E_DISPOSED');
+                for (let o of rm) {
+                    resW(o, o.e);
+                    post({ tab, id: o.e.clientOpId, entry: N, final: o.e });
+                }
+                return { ok: !0, cancelled: rm.map((o) => o.e) };
+            }, ok);
+        },
         registerActionExecutor(kind, fn, sig) {
             if (cl || sig?.aborted)
                 return () => { };
@@ -953,20 +957,20 @@ export function createState(cfg) {
                 return;
             if (choice === 'take-server')
                 return rmSl(s);
-            let cf = s.e.conflict, del = !!cf?.serverFields.__deleted, src = choice === 'keep-mine' ? s.e.ops.map((op) => {
+            let cf = s.e.conflict, del = !!cf?.serverFields.__deleted, mg = choice === 'keep-mine' ? U : choice, src = mg ? mg.merged : s.e.ops.map((op) => {
                 let [, p, k, pt] = oOf(op), sp = k ? sn.get(k) : U;
                 return k && pt && (!en.has(k) || del) ? mkPut(p, mp((fOf(sp) ?? s.e.baseSnapshot[k]) ?? {}, pt, !p.patch), sp?.tags) : op;
-            }) : choice.merged;
+            });
             if (!src.length && !s.e.action)
                 die('E_INVALID_OP');
-            let { ops, base, pre } = prep(src, !s.e.action, U, !0);
+            let { ops, base, pre } = prep(src, !s.e.action, U, !0), ap = mg && s.e.action && isO(mg.payload) ? { action: { kind: s.e.action.kind, payload: SC(mg.payload) } } : U;
             if (cf && pre.length === 1 && s.e.ops.length === 1) {
                 let [, p, k] = oOf(pre[0]);
                 if (k === oOf(s.e.ops[0])[2])
                     pre = [SO.vPre(p, del ? 0 : mx(p.expected, cf.serverVersion))];
             }
             s.rb = 0;
-            await qSl(s, { ops, baseSnapshot: base, preconditions: pre }, !0);
+            await qSl(s, { ops, baseSnapshot: base, preconditions: pre, ...ap }, !0);
         },
         dismissOp(cid) { let s = fSl(cid); if (!cl && s && RK[s.e.status] > 2 && RK[s.e.status] < 5)
             rmSl(s); },

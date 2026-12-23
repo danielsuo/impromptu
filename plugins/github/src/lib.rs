@@ -26,7 +26,8 @@ pub use guard::{
     sanitize_inline_title,
 };
 pub use store_sync::{
-    CommentCursor, EDGE_REPLY_TO, IdempotencyRecord, IssueIdempotencyRecord, KIND_GITHUB_COMMENT,
+    register_github_graph_schemas, CommentCursor, EDGE_REPLIES_TO, IdempotencyRecord,
+    IssueIdempotencyRecord, KIND_GITHUB_COMMENT,
     KIND_GITHUB_COMMENT_IDEM, KIND_GITHUB_ISSUE, KIND_GITHUB_ISSUE_IDEM, KIND_GITHUB_SYNC_STATE,
     RepoSyncState, SyncRepoReport, TAG_GITHUB, TAG_SELF, TAG_UNTRUSTED, comment_node_id,
     cursor_node_id, idem_node_id, issue_idem_node_id, issue_node_id, load_idem_record,

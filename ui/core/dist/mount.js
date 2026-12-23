@@ -2,7 +2,7 @@
 // @generated
 // Capability-checked contribution host, UiDocument/UiPatch & depth-3 BindingExpr (ui/SPEC.md §6.1).
 import { defaultDispatcher, validateJsonSchema } from './dispatch.js';
-import { FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability, } from './doors.js';
+import { FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability } from './doors.js';
 import { defaultDrivableRegistry } from './drivable.js';
 import { formatValue, isSafeUrl } from './format.js';
 import { ID_RE, dict, hasProtoKey, isPlainObject, isProtoKey, isValidDocId, isValidNodeId, own, validateKeys } from './layout.js';
@@ -27,12 +27,7 @@ export const isValidManifest = (v) => isPlainObject(v) && !validateKeys(v, MANIF
     (v['reads'] === undefined || isScopes(v['reads'])) && (v['writes'] === undefined || isScopes(v['writes'])) && (v['tainted'] === undefined || typeof v['tainted'] === 'boolean');
 export const freezeManifest = (m) => {
     const c = m.tainted ? clampTaintedManifest(m) : m;
-    return Object.freeze({
-        capabilities: Object.freeze([...c.capabilities]),
-        ...(c.reads !== undefined ? { reads: Object.freeze([...c.reads]) } : {}),
-        ...(c.writes !== undefined ? { writes: Object.freeze([...c.writes]) } : {}),
-        ...(c.tainted !== undefined ? { tainted: c.tainted } : {}),
-    });
+    return Object.freeze({ capabilities: Object.freeze([...c.capabilities]), ...(c.reads !== undefined ? { reads: Object.freeze([...c.reads]) } : {}), ...(c.writes !== undefined ? { writes: Object.freeze([...c.writes]) } : {}), ...(c.tainted !== undefined ? { tainted: c.tainted } : {}) });
 };
 const matchScope = (p, s) => p === '*' || p === s || (p.endsWith(':*') && s.startsWith(p.slice(0, -1)));
 export const checkManifestCeiling = (ceil, sub) => {
@@ -48,23 +43,20 @@ export const checkManifestCeiling = (ceil, sub) => {
     return null;
 };
 const isPrim = (v) => v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
-const scrub = (v, d) => {
+const scrub = (v, d, plain) => {
     if (isPrim(v))
         return v;
     if (d > 16)
         return undefined;
     if (Array.isArray(v)) {
-        const a = v.map((x) => scrub(x, d + 1));
+        const a = v.map((x) => scrub(x, d + 1, plain));
         return a.includes(undefined) ? undefined : a;
     }
     if (!isPlainObject(v))
         return undefined;
-    const o = dict();
+    const o = plain ? {} : dict();
     for (const k of Object.getOwnPropertyNames(v)) {
-        if (isProtoKey(k))
-            return undefined;
-        const x = v[k];
-        if (x !== undefined && (o[k] = scrub(x, d + 1)) === undefined)
+        if (isProtoKey(k) || (v[k] !== undefined && (o[k] = scrub(v[k], d + 1, plain)) === undefined))
             return undefined;
     }
     return o;
@@ -112,8 +104,8 @@ const subSc = (hi, lo) => {
 };
 export function intersectManifests(hi, lo) {
     const t = Boolean(hi.tainted || lo?.tainted);
-    if (!lo)
-        return freezeManifest(t ? { ...hi, tainted: true } : hi);
+    if (!lo || (hi === FIRST_PARTY_MANIFEST && lo === FIRST_PARTY_MANIFEST))
+        return hi === FIRST_PARTY_MANIFEST && !t ? hi : freezeManifest(t ? { ...hi, tainted: true } : hi);
     const [reads, writes] = [subSc(hi.reads, lo.reads), subSc(hi.writes, lo.writes)];
     return freezeManifest({ capabilities: lo.capabilities.filter((c) => isValidCapability(c) && can(c, hi)), ...(reads !== undefined ? { reads } : {}), ...(writes !== undefined ? { writes } : {}), ...(t ? { tainted: true } : {}) });
 }
@@ -157,6 +149,9 @@ export function guardState(raw, caps, ns, die) {
     });
 }
 const isEx = (v) => isPlainObject(v) && (own(v, '$ref') || own(v, '$fn'));
+const CALL_KEYS = new Set(['method', 'args']), CMD_ACT_KEYS = new Set(['command', 'args']), OPEN_ACT_KEYS = new Set(['open']);
+const isMethod = (v) => typeof v === 'string' && v.length <= 128 && /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(v) && v.split('.').every((s) => !isProtoKey(s));
+const hasAct = (m, c) => m === FIRST_PARTY_MANIFEST || m.capabilities.includes(c);
 const dig = (r, ps) => ps.reduce((o, k) => Array.isArray(o) && /^\d+$/.test(k) ? o[+k] : isPlainObject(o) && own(o, k) && !isProtoKey(k) ? o[k] : undefined, r);
 const putPath = (r, ps, v) => {
     let o = r;
@@ -168,10 +163,7 @@ const putPath = (r, ps, v) => {
     }
     o[ps[ps.length - 1]] = v;
 };
-const okP = (s, mx, rt) => {
-    const p = typeof s === 'string' ? s.split('.') : [];
-    return p.length >= (rt ? 2 : 1) && p.length <= mx && (!rt || /^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0])) && p.every((x) => Boolean(x) && !isProtoKey(x));
-};
+const okP = (s, mx, rt) => { const p = typeof s === 'string' ? s.split('.') : []; return p.length >= (rt ? 2 : 1) && p.length <= mx && (!rt || /^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0])) && p.every((x) => Boolean(x) && !isProtoKey(x)); };
 const cmp = (f) => ([a, b]) => typeof a === 'number' && typeof b === 'number' && f(a, b);
 const FNS = {
     eq: ([a, b]) => a === b, ne: ([a, b]) => a !== b, gt: cmp((a, b) => a > b), gte: cmp((a, b) => a >= b),
@@ -188,13 +180,13 @@ const okEx = (v, d = 0) => {
     const r = v;
     if (own(r, '$ref') && own(r, '$fn'))
         return false;
-    if (own(r, '$ref')) {
-        return d <= 3 && okP(r['$ref'], 8, 1) && (r['fallback'] === undefined || scrub(r['fallback'], 8) !== undefined) &&
-            (r['format'] === undefined || typeof r['format'] === 'string') && (r['unit'] === undefined || typeof r['unit'] === 'string') && (r['tz'] === undefined || typeof r['tz'] === 'string');
-    }
+    if (own(r, '$ref'))
+        return d <= 3 && okP(r['$ref'], 8, 1) && (r['fallback'] === undefined || scrub(r['fallback'], 8) !== undefined) && (r['format'] === undefined || typeof r['format'] === 'string') && (r['unit'] === undefined || typeof r['unit'] === 'string') && (r['tz'] === undefined || typeof r['tz'] === 'string');
     const fn = r['$fn'], args = r['args'];
     return d < 3 && typeof fn === 'string' && own(FNS, fn) && Array.isArray(args) && args.length <= 16 && args.every((x) => okEx(x, d + 1));
 };
+const okVal = (v, d = 0) => isEx(v) ? okEx(v) : isPrim(v) || (d <= 8 && (Array.isArray(v) ? v.every((x) => okVal(x, d + 1)) : isPlainObject(v) && Object.getOwnPropertyNames(v).every((k) => !isProtoKey(k) && (v[k] === undefined || okVal(v[k], d + 1)))));
+const okMap = (v) => isPlainObject(v) && !isEx(v) && okVal(v);
 export function evalBinding(e, sc, d = 0) {
     if (!isEx(e))
         return null;
@@ -256,40 +248,54 @@ export function mountDocument(box, doc, ctx) {
         if (!isPlainObject(c) || typeof c.id !== 'string' || !c.id || typeof c.title !== 'string' || typeof c.description !== 'string' ||
             (c.door !== 'read' && c.door !== 'two-way' && c.door !== 'one-way') || !Array.isArray(c.capabilities) || !isPlainObject(c.op))
             return 'E_INVALID_DOC';
-        if (isProtoKey(c.id))
+        if (isProtoKey(c.id) || hasProtoKey(c.op, 48))
             return 'E_PROTO_KEY';
         const [id, title, description, door, cc, op0, cfm, argsSchema] = [c.id, c.title, c.description, c.door, [...c.capabilities], sanitizeRecord(c.op), c.confirm !== undefined ? sanitizeRecord(c.confirm) : undefined, c.argsSchema];
         if (!op0 || cfm === null)
             return 'E_INVALID_DOC';
+        const call = own(c.op, 'call') ? op0['call'] : undefined;
+        if (own(c.op, 'call') && (Object.getOwnPropertyNames(c.op).length !== 1 || !isPlainObject(call) || validateKeys(call, CALL_KEYS) || !isMethod(call['method']) || (call['args'] !== undefined && (!isPlainObject(call['args']) || isEx(call['args'])))))
+            return 'E_INVALID_DOC';
+        const [method, callArgs] = isPlainObject(call) ? [call['method'], call['args'] ?? {}] : ['', undefined];
+        if (callArgs !== undefined && !okMap(callArgs))
+            return 'E_INVALID_BINDING';
+        const actCap = method ? `plugin.action:${method}` : '';
         const cmdMf = () => ({ capabilities: cc, ...(eff.writes !== undefined ? { writes: eff.writes } : {}), ...(eff.tainted ? { tainted: true } : {}) });
-        const chkWrite = (op, caller) => {
-            const ss = opScopes(op);
-            return eff.tainted || caller?.tainted ? 'E_TAINT_BLOCKED'
-                : ss.some((s) => !canWrite(s, eff) || !canWrite(s, cmdMf()) || (caller !== undefined && !canWrite(s, caller))) ? 'E_CAPABILITY_DENIED' : null;
-        };
-        const e = cc.some((k) => !isValidCapability(k) || /^(?:ui\.(?:layout|clipboard)|plugin\.action|agent\.spawn|shell)/.test(k) || (door === 'read' && !isReadOnlyCapability(k))) ? 'E_CAPABILITY_DENIED'
-            : checkCapabilities(eff, cc, door) ?? (door !== 'read' ? chkWrite(op0) : null);
+        const chkRun = (op, caller) => actCap
+            ? ((eff.tainted || caller?.tainted) ? 'E_TAINT_BLOCKED' : (!cc.includes(actCap) || !hasAct(ctx.manifest, actCap) || !hasAct(eff, actCap) || (caller !== undefined && !hasAct(caller, actCap))) ? 'E_CAPABILITY_DENIED' : null)
+            : (eff.tainted || caller?.tainted ? 'E_TAINT_BLOCKED' : opScopes(op).some((s) => !canWrite(s, eff) || !canWrite(s, cmdMf()) || (caller !== undefined && !canWrite(s, caller))) ? 'E_CAPABILITY_DENIED' : null);
+        const badCap = (k) => !isValidCapability(k) || /^(?:ui\.(?:layout|clipboard)|agent\.spawn|shell)/.test(k) || (k.startsWith('plugin.action') && k !== actCap) || (door === 'read' && k !== actCap && !isReadOnlyCapability(k));
+        const e = cc.some(badCap) ? 'E_CAPABILITY_DENIED' : checkCapabilities(eff, cc, door) ?? (actCap || door !== 'read' ? chkRun(op0) : null) ?? (actCap && typeof ctx.callAction !== 'function' ? 'E_MOUNT_FAILED' : null);
         if (e)
             return e;
-        const regCaps = door !== 'read'
-            ? [...new Set([...cc, ...opScopes(op0).filter((s) => s !== '*' && isValidCapability(`state.write:${s}`)).map((s) => `state.write:${s}`)])]
-            : cc;
+        const chkOff = () => { if (actCap && door === 'one-way' && ctx.state.sync?.value?.phase === 'offline')
+            throw new MountError('E_OFFLINE_ONE_WAY'); };
+        const regCaps = !actCap && door !== 'read' ? [...new Set([...cc, ...opScopes(op0).filter((s) => s !== '*' && isValidCapability(`state.write:${s}`)).map((s) => `state.write:${s}`)])] : cc;
         const sp = {
-            id, title, description, door, capabilities: regCaps,
-            ...(argsSchema ? { argsSchema } : {}),
-            ...(door === 'one-way' ? { confirm: () => cfm ?? { title, summary: description } } : {}),
+            id, title, description, door, capabilities: regCaps, ...(argsSchema ? { argsSchema } : {}),
+            ...(door === 'one-way' ? { confirm: (_a, r) => { const ce = actCap ? chkRun(op0, r.manifest) : null; if (ce)
+                    throw new MountError(ce); chkOff(); return cfm ?? { title, summary: description }; } } : {}),
             run: (args, r) => {
+                if (actCap) {
+                    const ce = chkRun(op0, r.manifest);
+                    if (ce)
+                        throw new MountError(ce);
+                    chkOff();
+                    const raw = ev(callArgs, sc({ args })), ca = scrub(raw, 0, 1);
+                    if (!ca)
+                        throw new MountError(hasProtoKey(raw, 48) ? 'E_PROTO_KEY' : 'E_INVALID_BINDING');
+                    return ctx.callAction({ clientOpId: r.clientOpId, commandId: id, method, args: ca, door, signal: r.signal });
+                }
                 const resolved = ev(op0, sc({ args }));
                 if (door === 'read')
                     return resolved;
-                const we = chkWrite(resolved, r.manifest);
+                const we = chkRun(resolved, r.manifest);
                 if (we)
                     throw new MountError(we, id);
                 return gState.mutate({ clientOpId: r.clientOpId, door: door === 'one-way' ? 'one-way' : 'two-way', ops: [resolved] });
             },
         };
-        const prev = own(cmdAc, id) ? cmdAc[id] : undefined;
-        const cac = new AbortController();
+        const prev = own(cmdAc, id) ? cmdAc[id] : undefined, cac = new AbortController();
         prev?.ac.abort();
         try {
             reg(sp, cac.signal);
@@ -325,11 +331,29 @@ export function mountDocument(box, doc, ctx) {
             else if (URL_RE.test(k) && v !== null && (typeof v !== 'string' || !isSafeUrl(v)))
                 return dg('E_UNSAFE_URL', n.id);
         }
-        return (n.when !== undefined && !okEx(n.when)) ||
+        if ((n.when !== undefined && !okEx(n.when)) ||
             (n.bind !== undefined && (!isPlainObject(n.bind) || (n.bind.scope !== 'form' && n.bind.scope !== 'param' && n.bind.scope !== 'local') || !okP(n.bind.key, 4) || (n.bind.debounceMs !== undefined && (typeof n.bind.debounceMs !== 'number' || !Number.isFinite(n.bind.debounceMs) || n.bind.debounceMs < 0)))) ||
-            (n.each !== undefined && (!isPlainObject(n.each) || !okEx(n.each.source) || Boolean(okN(n.each.template)))) ||
-            (n.on !== undefined && (!isPlainObject(n.on) || Object.entries(n.on).some(([e, a]) => !e.startsWith('imp-') || !isPlainObject(a) || typeof a.command !== 'string' || !a.command || isProtoKey(a.command) || (a.args !== undefined && (!isPlainObject(a.args) || Object.values(a.args).some((x) => isEx(x) && !okEx(x)))))))
-            ? dg('E_INVALID_BINDING', n.id) : null;
+            (n.each !== undefined && (!isPlainObject(n.each) || !okEx(n.each.source))) || (n.on !== undefined && !isPlainObject(n.on)))
+            return dg('E_INVALID_BINDING', n.id);
+        if (n.each) {
+            const te = okN(n.each.template);
+            if (te)
+                return te;
+        }
+        for (const [e, a] of Object.entries(n.on ?? {})) {
+            if (!e.startsWith('imp-') || !isPlainObject(a))
+                return dg('E_INVALID_BINDING', n.id);
+            if (own(a, 'open')) {
+                if (validateKeys(a, OPEN_ACT_KEYS) || !okMap(a.open))
+                    return dg(isPlainObject(a.open) && hasProtoKey(a.open, 48) ? 'E_PROTO_KEY' : 'E_INVALID_BINDING', n.id);
+                const oe = checkCapabilities(eff, ['ui.navigate']) ?? (typeof ctx.open !== 'function' ? 'E_MOUNT_FAILED' : null);
+                if (oe)
+                    return dg(oe, n.id);
+            }
+            else if (validateKeys(a, CMD_ACT_KEYS) || typeof a.command !== 'string' || !a.command || isProtoKey(a.command) || (a.args !== undefined && !okMap(a.args)))
+                return dg('E_INVALID_BINDING', n.id);
+        }
+        return null;
     };
     const putN = (n, up) => {
         const e = okN(n);
@@ -466,7 +490,18 @@ export function mountDocument(box, doc, ctx) {
         }
         for (const [en, a] of Object.entries(n.on ?? {}))
             el.addEventListener(en, (e) => {
-                void disp.dispatch(a.command, ev(a.args ?? {}, { ...s, event: sanitizeRecord(e.detail) }), { source: 'mount', target: el, manifest: eff, signal: ac.signal });
+                const es = { ...s, event: sanitizeRecord(e.detail) };
+                if (a.open) {
+                    const it = !ac.signal.aborted && typeof ctx.open === 'function' && !checkCapabilities(eff, ['ui.navigate']) ? scrub(ev(a.open, es), 0, 1) : undefined;
+                    if (it) {
+                        try {
+                            void Promise.resolve(ctx.open(it)).catch(() => { });
+                        }
+                        catch { /* ignore host open throw */ }
+                    }
+                }
+                else if (a.command)
+                    void disp.dispatch(a.command, ev(a.args ?? {}, es), { source: 'mount', target: el, manifest: eff, signal: ac.signal });
             }, { signal: rac.signal });
         if (d < maxD && domN < maxDom) {
             if (n.each) {

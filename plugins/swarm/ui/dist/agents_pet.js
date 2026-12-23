@@ -298,6 +298,18 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 delete spriteBtn.dataset['patted'];
             }, PAT_DURATION_MS);
         };
+        let latestMood = null;
+        let renderedPriority = null;
+        const syncPriorityList = () => {
+            const items = latestMood?.priorityAgents ?? [];
+            const empty = items.length === 0;
+            if (priorityList.hidden !== empty)
+                priorityList.hidden = empty;
+            if (!popover.open || empty || renderedPriority === items)
+                return;
+            renderedPriority = items;
+            priorityList.items = items;
+        };
         const setPopoverOpen = (open) => {
             if (hoverTimer !== null) {
                 clearTimeout(hoverTimer);
@@ -306,6 +318,7 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             if (open) {
                 if (!popover.open)
                     popover.show(btn);
+                syncPriorityList();
                 btn.setAttribute('aria-expanded', 'true');
             }
             else {
@@ -322,6 +335,10 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 setPopoverOpen(open);
             }, open ? HOVER_OPEN_MS : HOVER_CLOSE_MS);
         };
+        popover.addEventListener('imp-open-change', () => {
+            if (popover.open)
+                syncPriorityList();
+        }, { signal: sig });
         popover.addEventListener('imp-close', () => {
             btn.setAttribute('aria-expanded', 'false');
         }, { signal: sig });
@@ -345,7 +362,6 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 scheduleHover(false);
         }, { signal: sig });
         // Click navigates to ?view=agents; ArrowDown opens popover; Escape closes popover & restores button focus.
-        let latestMood = null;
         const goToAgents = (attentionOnly = false) => {
             setPopoverOpen(false);
             navigateSwarm(doc, bus, ctx, {
@@ -403,15 +419,34 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
         });
         const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
         const msgQuery = queryNodes(ctx.state, ['message'], sig);
+        // Track only the offline snapshot clock so unrelated live `lastSeq` bumps do not re-project.
+        const offlineSyncedAtSig = computed(() => {
+            const s = ctx.state.sync?.value;
+            return s?.phase === 'offline' && typeof s.lastSyncedAt === 'number' && Number.isFinite(s.lastSyncedAt)
+                ? s.lastSyncedAt
+                : null;
+        });
+        const selfIdSig = computed(() => {
+            void msgQuery.value;
+            void nowSig.value;
+            const raw = paramsSig.value['selfId'];
+            return typeof raw === 'string' && raw.trim()
+                ? resolveViewerHandle(raw)
+                : resolveViewerHandle(mountOpts.getViewerUserName?.());
+        });
+        // `collectGraphEdges` reads only actor IDs; keep message-graph projection off actor heartbeats.
+        const actorIdsSig = computed(() => actorsQuery.value.items, { equals: (a, b) => a.length === b.length && a.every((n, i) => n.id === b[i].id) });
+        const graphSig = computed(() => {
+            const mq = msgQuery.value;
+            const edges = collectGraphEdges(ctx.state, mq.items, actorIdsSig.value, undefined, mountOpts.getEdges);
+            const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges, { selfId: selfIdSig.value }) : null;
+            return { edges, graph };
+        });
         const viewModel = computed(() => {
             const aq = actorsQuery.value;
-            const mq = msgQuery.value;
             const params = paramsSig.value;
-            const syncVal = ctx.state.sync?.value;
             const pNow = typeof params['now'] === 'number' && Number.isFinite(params['now']) ? params['now'] : null;
-            const syncedNow = syncVal?.phase === 'offline' && typeof syncVal.lastSyncedAt === 'number' && Number.isFinite(syncVal.lastSyncedAt)
-                ? syncVal.lastSyncedAt
-                : null;
+            const syncedNow = offlineSyncedAtSig.value;
             void nowSig.value;
             const nowMs = pNow ?? syncedNow ?? (mountOpts.now ?? Date.now)();
             const pQuiet = typeof params['quiet'] === 'boolean' ? params['quiet'] : null;
@@ -422,12 +457,8 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             const holdMs = typeof params['workingHoldMs'] === 'number'
                 ? params['workingHoldMs']
                 : (mountOpts.workingHoldMs ?? DEFAULT_WORKING_HOLD_MS);
-            const selfId = typeof params['selfId'] === 'string' && params['selfId'].trim()
-                ? resolveViewerHandle(params['selfId'])
-                : resolveViewerHandle(mountOpts.getViewerUserName?.());
-            const edges = collectGraphEdges(ctx.state, mq.items, aq.items, undefined, mountOpts.getEdges);
-            const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges, { selfId }) : null;
-            latestProfileCtx = collectProfileContext(aq.items, graph?.messagesById.values(), selfId);
+            const { edges, graph } = graphSig.value;
+            latestProfileCtx = collectProfileContext(aq.items, graph?.messagesById.values(), selfIdSig.value);
             const agents = projectAgents(aq.items, edges, nowMs, {
                 ...(staleAfterMs !== undefined ? { staleAfterMs } : {}),
                 ...(offlineTtlMs !== undefined ? { offlineTtlMs } : {}),
@@ -473,10 +504,15 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 delete btn.dataset['glyph'];
             const online = r.counts.online;
             const aria = online > 0 ? `${r.ariaLabel} (${online} online)` : r.ariaLabel;
-            countBadge.hidden = online <= 0;
-            countBadge.textContent = online > 99 ? '99+' : online > 0 ? String(online) : '';
-            btn.setAttribute('aria-label', aria);
-            tip.text = r.tooltip;
+            const countText = online > 99 ? '99+' : online > 0 ? String(online) : '';
+            if (countBadge.hidden !== (online <= 0))
+                countBadge.hidden = online <= 0;
+            if (countBadge.textContent !== countText)
+                countBadge.textContent = countText;
+            if (btn.getAttribute('aria-label') !== aria)
+                btn.setAttribute('aria-label', aria);
+            if (tip.text !== r.tooltip)
+                tip.text = r.tooltip;
             spriteBtn.dataset['mood'] = r.mood;
             spriteBtn.dataset['tone'] = r.tone;
             spriteBtn.dataset['quiet'] = vm.staticPose ? 'true' : 'false';
@@ -484,12 +520,10 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 spriteBtn.dataset['glyph'] = r.glyph;
             else
                 delete spriteBtn.dataset['glyph'];
-            headlineEl.textContent = r.headline;
+            if (headlineEl.textContent !== r.headline)
+                headlineEl.textContent = r.headline;
             quietBtn.setAttribute('aria-pressed', vm.quietSetting ? 'true' : 'false');
-            priorityList.hidden = r.priorityAgents.length === 0;
-            if (r.priorityAgents.length > 0) {
-                priorityList.items = r.priorityAgents;
-            }
+            syncPriorityList();
             // Schedule a single exact timer to expire the 1,500ms working->idle hysteresis hold (zero polling).
             if (holdTimer !== null) {
                 clearTimeout(holdTimer);

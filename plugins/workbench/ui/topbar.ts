@@ -1,14 +1,30 @@
 // workbench.topbar — Passive eyes-top strip: calm breadcrumb caption, <=2 icon-only status slots, always-visible refresh icon, and fixed feedback trigger.
 import type { Dispatcher } from '@imp/core/dispatch';
-import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
+import { MISSING_VALUE, formatRelativeTime } from '@imp/core/format';
+import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive';
+import type {
+  CancelQueuedOptions,
+  CancelQueuedResult,
+  CommitOp,
+  ConflictChoice,
+  EditQueuedPatch,
+  EditQueuedResult,
+  JsonObject,
+  JsonValue,
+  MutateInput,
+  OutboxEntry,
+  SyncStatus,
+} from '@imp/core/state';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
+import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
-import { createLogoMarkSvg } from './settings';
 import '@imp/components/popover';
 import type { ImpPopover } from '@imp/components/popover';
+import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, attachFeedbackTriggerGuard, makeFeedbackBugIcon } from './feedback';
+import { ACTION_BLOB_UPLOAD, ACTION_FEEDBACK_SUBMIT, ACTION_REPLY_SEND, UNAVAILABLE_OFFLINE } from './offline_cache';
 
 export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
 
@@ -71,6 +87,15 @@ export function formatNavBadgeCount(count: number, cap = 99): string {
   return n > c ? `${c}+` : String(n);
 }
 
+/** Generic plugin-supplied toggle action bound to a breadcrumb count or mention badge pill. */
+export interface BreadcrumbBadgeAction {
+  readonly onActivate: (trigger: HTMLButtonElement) => void;
+  readonly pressed?: boolean;
+  readonly ariaLabel?: string;
+  readonly title?: string;
+  readonly focusKey?: string;
+}
+
 /** Generic plugin-supplied action bound to the active view's root or leaf breadcrumb control. */
 export interface BreadcrumbAction {
   readonly onActivate: (trigger: HTMLButtonElement) => void;
@@ -89,6 +114,10 @@ export interface BreadcrumbAction {
   readonly badgeCount?: number;
   /** Optional direct unread mention count pill paired with `badgeCount` at depth 1. */
   readonly mentionBadgeCount?: number;
+  /** Optional toggle action bound to the paired unread count pill (stays visible as `0` while `pressed`). */
+  readonly badgeAction?: BreadcrumbBadgeAction;
+  /** Optional toggle action bound to the paired mention count pill (stays visible as `@0` while `pressed`). */
+  readonly mentionBadgeAction?: BreadcrumbBadgeAction;
   readonly focusKey?: string;
   /** Optional callback receiving the live mounted trigger `<button>` (or `null` when detached). */
   readonly onTriggerChange?: (trigger: HTMLButtonElement | null) => void;
@@ -101,6 +130,8 @@ export interface BreadcrumbSegment {
   readonly meta?: string;
   readonly badge?: number;
   readonly mentionBadge?: number;
+  readonly badgeAction?: BreadcrumbBadgeAction;
+  readonly mentionBadgeAction?: BreadcrumbBadgeAction;
   readonly onActivate?: () => void;
   readonly action?: BreadcrumbAction;
 }
@@ -153,6 +184,51 @@ export interface WorkbenchTopbarFeedbackOptions {
   readonly onOpen?: (trigger: HTMLButtonElement, source: 'pointer' | 'keyboard') => void | Promise<unknown>;
 }
 
+export const SYNC_QUEUE_POPOVER_ID = 'imp-wb-sync-queue';
+const SYNC_CHIP_TICK_MS = 60_000;
+
+export interface SyncChipView {
+  readonly kind: 'offline' | 'reconnecting' | 'syncing' | 'review';
+  readonly tone: 'neutral' | 'accent' | 'warn';
+  readonly icon: 'wifi-off' | 'refresh-cw' | 'alert-triangle';
+  readonly fullLabel: string;
+  readonly compactLabel: string;
+  readonly badgeCount: number;
+  readonly ariaLabel: string;
+  readonly tooltip: string;
+  readonly spinning: boolean;
+  readonly needsTick: boolean;
+}
+
+export interface SyncQueueConflictDiffRow {
+  readonly field: string;
+  readonly local: string;
+  readonly server: string;
+}
+
+export interface SyncQueueStateLike {
+  readonly sync: ReadonlySignal<SyncStatus>;
+  readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
+  enqueue(tx: MutateInput): Promise<OutboxEntry>;
+  editQueued(clientOpId: string, patch: EditQueuedPatch): Promise<EditQueuedResult>;
+  cancelQueued(clientOpId: string, opts?: CancelQueuedOptions): Promise<CancelQueuedResult>;
+  resolveConflict(clientOpId: string, choice: ConflictChoice): Promise<void>;
+  checkUnknown(clientOpId: string): Promise<OutboxEntry | undefined>;
+  retryUnknown(clientOpId: string): Promise<OutboxEntry | undefined>;
+  dismissOp(clientOpId: string): void;
+  retryNow(): void;
+}
+
+export interface WorkbenchTopbarSyncOptions {
+  readonly state: SyncQueueStateLike;
+  readonly now?: () => number;
+  /** Hides the live `review`-only chip (e.g. mobile full-screen thread view) while keeping active sync/offline visible. */
+  readonly hideReview?: ReadonlySignal<boolean>;
+  readonly canRestoreDraft?: (entry: OutboxEntry) => boolean;
+  readonly onRestoreDraft?: (entry: OutboxEntry) => Promise<boolean> | boolean;
+  readonly onNotify?: (message: string, tone: 'neutral' | 'ok' | 'warn' | 'danger') => void;
+}
+
 export interface WorkbenchTopbarOptions {
   readonly view: ReadonlySignal<string>;
   readonly breadcrumbs?: ReadonlySignal<readonly BreadcrumbSegment[]>;
@@ -165,7 +241,984 @@ export interface WorkbenchTopbarOptions {
   readonly updateAvailable?: ReadonlySignal<string | null>;
   readonly onReload?: () => void | Promise<boolean | void>;
   readonly onOpenSwitcher?: () => void;
+  readonly sync?: WorkbenchTopbarSyncOptions;
   readonly feedback?: WorkbenchTopbarFeedbackOptions;
+}
+
+const isJsonRecord = (v: unknown): v is JsonObject =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Formats the quiet shell-owned `#pane-topbar` sync chip (`null` when healthy/hidden; `specs/offline.md` §4.3). */
+export function formatSyncChipState(sync: SyncStatus, nowMs = Date.now()): SyncChipView | null {
+  const reviewCount = Math.max(0, (sync.conflictCount ?? 0) + (sync.unknownCount ?? 0) + (sync.failedCount ?? 0));
+  const pendingCount = Math.max(0, sync.visiblePendingCount ?? sync.pendingCount ?? 0);
+  const phase = sync.phase;
+
+  if (phase === 'offline') {
+    const ts = typeof sync.lastSyncedAt === 'number' && Number.isFinite(sync.lastSyncedAt) ? sync.lastSyncedAt : null;
+    const rawAgo = ts !== null ? formatRelativeTime(ts, { now: nowMs, style: 'short' }) : '';
+    const ago = rawAgo && rawAgo !== MISSING_VALUE ? rawAgo : '';
+    const rawNarrow = ts !== null ? formatRelativeTime(ts, { now: nowMs, style: 'narrow' }) : '';
+    const narrow = rawNarrow && rawNarrow !== MISSING_VALUE ? rawNarrow.replace(/\s+ago$/i, '') : '';
+    const parts = [ago ? `Offline \u00b7 updated ${ago}` : 'Offline'];
+    if (pendingCount > 0) parts.push(`${pendingCount} queued`);
+    if (reviewCount > 0) parts.push(`${reviewCount} need review`);
+    const fullLabel = parts.join(' \u00b7 ');
+    const compactLabel = narrow ? `Offline \u00b7 ${narrow}` : 'Offline';
+    const hasWarn = reviewCount > 0 || Boolean(sync.authRequired);
+    const detail = sync.authRequired ? 'Session expired \u00b7 sign in to resume syncing' : fullLabel;
+    return {
+      kind: 'offline',
+      tone: hasWarn ? 'warn' : 'neutral',
+      icon: hasWarn ? 'alert-triangle' : 'wifi-off',
+      fullLabel,
+      compactLabel,
+      badgeCount: pendingCount + reviewCount,
+      ariaLabel: `${detail}. Open Sync & Queue`,
+      tooltip: detail,
+      spinning: false,
+      needsTick: ts !== null,
+    };
+  }
+
+  if (phase === 'reconnecting') {
+    const base = 'Reconnecting\u2026';
+    const parts = [base];
+    if (pendingCount > 0) parts.push(`${pendingCount} queued`);
+    if (reviewCount > 0) parts.push(`${reviewCount} need review`);
+    const detail = sync.authRequired ? 'Session expired \u00b7 sign in to resume syncing' : parts.join(' \u00b7 ');
+    return {
+      kind: 'reconnecting',
+      tone: reviewCount > 0 || sync.authRequired ? 'warn' : 'neutral',
+      icon: reviewCount > 0 || sync.authRequired ? 'alert-triangle' : 'refresh-cw',
+      fullLabel: base,
+      compactLabel: base,
+      badgeCount: pendingCount + reviewCount,
+      ariaLabel: `${detail}. Open Sync & Queue`,
+      tooltip: detail,
+      spinning: !sync.authRequired && reviewCount === 0,
+      needsTick: false,
+    };
+  }
+
+  if (reviewCount > 0) {
+    const fullLabel = `${reviewCount} need review`;
+    const detail = pendingCount > 0 ? `${fullLabel} \u00b7 Syncing ${pendingCount}\u2026` : fullLabel;
+    return {
+      kind: 'review',
+      tone: 'warn',
+      icon: 'alert-triangle',
+      fullLabel,
+      compactLabel: '',
+      badgeCount: reviewCount,
+      ariaLabel: `${detail}. Open Sync & Queue`,
+      tooltip: detail,
+      spinning: false,
+      needsTick: false,
+    };
+  }
+
+  if (pendingCount > 0) {
+    const fullLabel = `Syncing ${pendingCount}\u2026`;
+    return {
+      kind: 'syncing',
+      tone: 'accent',
+      icon: 'refresh-cw',
+      fullLabel,
+      compactLabel: fullLabel,
+      badgeCount: 0,
+      ariaLabel: `${fullLabel}. Open Sync & Queue`,
+      tooltip: fullLabel,
+      spinning: phase === 'live',
+      needsTick: false,
+    };
+  }
+
+  return null;
+}
+
+/** Collects transitive non-acked `dependsOn` dependent IDs for `rootId` (excluding `rootId`). */
+export function collectOutboxDependents(outbox: readonly OutboxEntry[], rootId: string): string[] {
+  const seen = new Set<string>([rootId]);
+  const out: string[] = [];
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const e of outbox) {
+      if (e.status === 'acked' || seen.has(e.clientOpId)) continue;
+      if (e.dependsOn.some((d) => seen.has(d))) {
+        seen.add(e.clientOpId);
+        out.push(e.clientOpId);
+        grew = true;
+      }
+    }
+  }
+  return out;
+}
+
+function isAttentionStatus(status: OutboxEntry['status']): boolean {
+  return status === 'conflict' || status === 'unknown' || status === 'failed';
+}
+
+function formatDiffVal(v: unknown): string {
+  if (v === undefined) return '(unset)';
+  if (typeof v === 'string') return v.length > 160 ? `${v.slice(0, 157)}\u2026` : v;
+  try {
+    const s = JSON.stringify(v);
+    return s.length > 160 ? `${s.slice(0, 157)}\u2026` : s;
+  } catch {
+    return String(v);
+  }
+}
+
+function extractLocalFields(entry: OutboxEntry): Record<string, JsonValue> {
+  const out: Record<string, JsonValue> = {};
+  if (entry.action) {
+    const p = entry.action.payload;
+    const src = isJsonRecord(p['body']) ? p['body'] : p;
+    for (const [k, v] of Object.entries(src)) {
+      if (k === 'expected_version' || k === 'attempted' || k === 'context' || k === 'images') continue;
+      out[k] = v;
+    }
+    return out;
+  }
+  for (const op of entry.ops) {
+    if ('PatchNode' in op) Object.assign(out, op.PatchNode.patch);
+    else if ('PutNode' in op) Object.assign(out, op.PutNode.body);
+    else if ('TablePatch' in op) Object.assign(out, op.TablePatch.fields);
+    else if ('TablePut' in op) Object.assign(out, op.TablePut.values);
+  }
+  return out;
+}
+
+/** Builds a compact local-vs-server field diff for a `conflict` outbox entry. */
+export function buildConflictDiffRows(entry: OutboxEntry): SyncQueueConflictDiffRow[] {
+  const cf = entry.conflict;
+  if (!cf) return [];
+  const local = extractLocalFields(entry);
+  const server = cf.serverFields;
+  if (server['__deleted'] === true) {
+    return [{ field: 'status', local: 'Modified', server: 'Deleted on server' }];
+  }
+  const keys = new Set<string>([...Object.keys(local), ...Object.keys(server)]);
+  const rows: SyncQueueConflictDiffRow[] = [];
+  for (const k of keys) {
+    if (k === 'client_op_id' || k === 'created_at' || k === 'updated_at') continue;
+    const lv = local[k];
+    const sv = server[k];
+    if (lv === undefined && Object.keys(local).length > 0) continue;
+    const ls = formatDiffVal(lv);
+    const ss = formatDiffVal(sv);
+    if (ls === ss) continue;
+    rows.push({ field: k, local: ls, server: ss });
+    if (rows.length >= 8) break;
+  }
+  if (rows.length === 0) {
+    for (const k of Object.keys(server).slice(0, 4)) {
+      rows.push({ field: k, local: formatDiffVal(local[k]), server: formatDiffVal(server[k]) });
+    }
+  }
+  return rows;
+}
+
+function describeOutboxEntry(entry: OutboxEntry): string {
+  if (entry.label?.trim()) return entry.label.trim();
+  if (entry.action) {
+    const p = entry.action.payload;
+    if (entry.action.kind === ACTION_REPLY_SEND && typeof p['body'] === 'string') {
+      return `Message: ${p['body'].trim() || '(attachment)'}`.slice(0, 72);
+    }
+    if (entry.action.kind === ACTION_FEEDBACK_SUBMIT && typeof p['title'] === 'string') {
+      return `Feedback: ${p['title'].trim()}`.slice(0, 72);
+    }
+    return entry.action.kind;
+  }
+  for (const op of entry.ops) {
+    if ('PutNode' in op && typeof op.PutNode.body['body'] === 'string') {
+      return `Message: ${op.PutNode.body['body'].trim() || '(attachment)'}`.slice(0, 72);
+    }
+    if ('PatchNode' in op) return `Update ${op.PatchNode.id}`;
+    if ('PutNode' in op) return `Create ${op.PutNode.id ?? 'item'}`;
+    if ('TablePut' in op || 'TableDelete' in op || 'TablePatch' in op) return 'Table update';
+  }
+  return 'Queued change';
+}
+
+interface EditableOutboxSpec {
+  readonly mode: 'text' | 'json';
+  readonly fieldLabel: string;
+  readonly initial: string;
+  readonly apply: (raw: string, serverVersion?: number) => {
+    readonly ops: readonly CommitOp[];
+    readonly payload?: JsonObject;
+    readonly label?: string;
+  };
+}
+
+function rebaseActionPayload(payload: JsonObject, serverVersion?: number): JsonObject {
+  if (typeof serverVersion !== 'number' || !Number.isFinite(serverVersion)) return payload;
+  let next = payload;
+  if ('expected_version' in next) {
+    next = { ...next, expected_version: serverVersion };
+  }
+  const body = next['body'];
+  if (isJsonRecord(body) && 'expected_version' in body) {
+    next = { ...next, body: { ...body, expected_version: serverVersion } };
+  }
+  return next;
+}
+
+function rewriteMessageOpsBody(ops: readonly CommitOp[], body: string): CommitOp[] {
+  return ops.map((op) => {
+    if ('PutNode' in op && typeof op.PutNode.body['body'] === 'string') {
+      return { PutNode: { ...op.PutNode, body: { ...op.PutNode.body, body } } };
+    }
+    if ('PatchNode' in op && typeof op.PatchNode.patch['body'] === 'string') {
+      return { PatchNode: { ...op.PatchNode, patch: { ...op.PatchNode.patch, body } } };
+    }
+    if ('EmitEvent' in op && op.EmitEvent.payload && typeof op.EmitEvent.payload['body'] === 'string') {
+      return { EmitEvent: { ...op.EmitEvent, payload: { ...op.EmitEvent.payload, body } } };
+    }
+    return op;
+  });
+}
+
+function getEditableSpec(entry: OutboxEntry): EditableOutboxSpec | null {
+  if (entry.action) {
+    const { kind, payload } = entry.action;
+    if (kind === ACTION_BLOB_UPLOAD) return null;
+    if (kind === ACTION_REPLY_SEND && typeof payload['body'] === 'string') {
+      return {
+        mode: 'text',
+        fieldLabel: 'Message',
+        initial: payload['body'],
+        apply: (raw) => {
+          const hasAtt = Array.isArray(payload['attachments']) && payload['attachments'].length > 0;
+          if (!raw.trim() && !hasAtt) throw new Error('Message cannot be empty.');
+          return {
+            ops: entry.ops,
+            payload: { ...payload, body: raw },
+            label: `Message: ${raw.trim() || '(attachment)'}`.slice(0, 60),
+          };
+        },
+      };
+    }
+    if (kind === 'channel.update' && typeof payload['description'] === 'string') {
+      return {
+        mode: 'text',
+        fieldLabel: 'Channel topic',
+        initial: payload['description'],
+        apply: (raw, sv) => ({
+          ops: entry.ops.map((op) => ('PatchNode' in op
+            ? { PatchNode: { ...op.PatchNode, patch: { ...op.PatchNode.patch, description: raw.trim() } } }
+            : op)),
+          payload: rebaseActionPayload({ ...payload, description: raw.trim() }, sv),
+        }),
+      };
+    }
+    if (kind === 'channel.create' && typeof payload['name'] === 'string') {
+      if (entry.status === 'queued' && payload['attempted'] === true) return null;
+      return {
+        mode: 'text',
+        fieldLabel: 'Channel name',
+        initial: payload['name'],
+        apply: (raw) => {
+          const name = raw.trim().toLowerCase().replace(/^[>#]/, '').trim();
+          if (!name) throw new Error('Channel name is required.');
+          return {
+            ops: entry.ops.map((op) => ('PutNode' in op
+              ? { PutNode: { ...op.PutNode, id: `channel:${name}`, body: { ...op.PutNode.body, name, label: name } } }
+              : op)),
+            payload: { ...payload, name },
+            label: `Create > ${name}`.slice(0, 60),
+          };
+        },
+      };
+    }
+    if (kind === ACTION_FEEDBACK_SUBMIT && typeof payload['title'] === 'string') {
+      const editable: JsonObject = {
+        title: payload['title'],
+        body: typeof payload['body'] === 'string' ? payload['body'] : '',
+      };
+      return {
+        mode: 'json',
+        fieldLabel: 'Feedback (JSON)',
+        initial: JSON.stringify(editable, null, 2),
+        apply: (raw) => {
+          const parsed: unknown = JSON.parse(raw);
+          if (!isJsonRecord(parsed) || typeof parsed['title'] !== 'string' || !parsed['title'].trim()) {
+            throw new Error('Provide a JSON object with a non-empty "title".');
+          }
+          const body = typeof parsed['body'] === 'string' ? parsed['body'] : '';
+          return {
+            ops: entry.ops,
+            payload: { ...payload, title: parsed['title'], body },
+            label: `Feedback: ${parsed['title'].trim()}`.slice(0, 60),
+          };
+        },
+      };
+    }
+    return {
+      mode: 'json',
+      fieldLabel: 'Payload (JSON)',
+      initial: JSON.stringify(payload, null, 2),
+      apply: (raw, sv) => {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isJsonRecord(parsed)) throw new Error('Expected a JSON object.');
+        return { ops: entry.ops, payload: rebaseActionPayload(parsed, sv) };
+      },
+    };
+  }
+
+  const msgOp = entry.ops.find((op) => 'PutNode' in op && typeof op.PutNode.body['body'] === 'string');
+  if (msgOp && 'PutNode' in msgOp) {
+    return {
+      mode: 'text',
+      fieldLabel: 'Message',
+      initial: String(msgOp.PutNode.body['body']),
+      apply: (raw) => {
+        const hasAtt = Array.isArray(msgOp.PutNode.body['attachments']) && msgOp.PutNode.body['attachments'].length > 0;
+        if (!raw.trim() && !hasAtt) throw new Error('Message cannot be empty.');
+        return {
+          ops: rewriteMessageOpsBody(entry.ops, raw),
+          label: `Message: ${raw.trim() || '(attachment)'}`.slice(0, 60),
+        };
+      },
+    };
+  }
+
+  const patchIdx = entry.ops.findIndex((op) => 'PatchNode' in op);
+  if (patchIdx >= 0) {
+    const pOp = entry.ops[patchIdx] as { readonly PatchNode: { readonly id: string; readonly patch: JsonObject } };
+    const keys = Object.keys(pOp.PatchNode.patch);
+    if (keys.length === 1 && typeof pOp.PatchNode.patch[keys[0]!] === 'string') {
+      const k = keys[0]!;
+      return {
+        mode: 'text',
+        fieldLabel: k,
+        initial: String(pOp.PatchNode.patch[k]),
+        apply: (raw) => ({
+          ops: entry.ops.map((op, i) => (i === patchIdx ? { PatchNode: { id: pOp.PatchNode.id, patch: { [k]: raw } } } : op)),
+        }),
+      };
+    }
+    return {
+      mode: 'json',
+      fieldLabel: 'Fields (JSON)',
+      initial: JSON.stringify(pOp.PatchNode.patch, null, 2),
+      apply: (raw) => {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isJsonRecord(parsed)) throw new Error('Expected a JSON object.');
+        return {
+          ops: entry.ops.map((op, i) => (i === patchIdx ? { PatchNode: { id: pOp.PatchNode.id, patch: parsed } } : op)),
+        };
+      },
+    };
+  }
+
+  return null;
+}
+
+/** Builds the `ConflictChoice` for `Keep mine`, rebasing action `expected_version` onto `serverVersion`. */
+export function buildKeepMineChoice(entry: OutboxEntry): ConflictChoice {
+  const sv = entry.conflict?.serverVersion;
+  if (entry.action && typeof sv === 'number' && Number.isFinite(sv)) {
+    const rebased = rebaseActionPayload(entry.action.payload, sv);
+    if (rebased !== entry.action.payload) {
+      return { merged: entry.ops, payload: rebased };
+    }
+  }
+  return 'keep-mine';
+}
+
+/** Renders the interactive Sync & Queue popover/sheet body (`specs/offline.md` §§4.3, 5.4). */
+export function renderSyncQueuePanel(
+  root: HTMLElement,
+  opts: WorkbenchTopbarSyncOptions & {
+    readonly close: () => void;
+    readonly signal: AbortSignal;
+  },
+): void {
+  defineBadge();
+  defineButton();
+  defineIcon();
+  const doc = root.ownerDocument;
+  const now = opts.now ?? Date.now;
+  const st = opts.state;
+
+  const panel = doc.createElement('div');
+  panel.className = 'imp-wb-sync-panel';
+  panel.dataset['part'] = 'sync-queue-panel';
+
+  const head = doc.createElement('div');
+  head.className = 'imp-wb-sync-head';
+  const headText = doc.createElement('div');
+  headText.className = 'imp-wb-sync-head-text';
+  const heading = doc.createElement('h2');
+  heading.className = 'imp-wb-sync-title';
+  heading.textContent = 'Sync & Queue';
+  const subtitle = doc.createElement('p');
+  subtitle.className = 'imp-wb-sync-sub';
+  subtitle.dataset['part'] = 'sync-queue-status';
+  headText.append(heading, subtitle);
+
+  const headActions = doc.createElement('div');
+  headActions.className = 'imp-wb-sync-head-actions';
+  const retryBtn = doc.createElement('imp-button') as ImpButton;
+  retryBtn.size = 'sm';
+  retryBtn.variant = 'ghost';
+  retryBtn.dataset['action'] = 'sync-retry-now';
+  retryBtn.textContent = 'Retry now';
+  retryBtn.addEventListener('click', () => {
+    if (opts.signal.aborted) return;
+    st.retryNow();
+  }, { signal: opts.signal });
+
+  const closeBtn = doc.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'imp-wb-icon-btn imp-wb-sync-close';
+  closeBtn.dataset['action'] = 'sync-close';
+  closeBtn.setAttribute('aria-label', 'Close Sync & Queue');
+  const closeIcon = doc.createElement('imp-icon') as ImpIcon;
+  closeIcon.name = 'x';
+  closeIcon.size = 'sm';
+  closeIcon.setAttribute('aria-hidden', 'true');
+  closeBtn.appendChild(closeIcon);
+  closeBtn.addEventListener('click', () => opts.close(), { signal: opts.signal });
+  headActions.append(retryBtn, closeBtn);
+  head.append(headText, headActions);
+
+  const degradedEl = doc.createElement('p');
+  degradedEl.className = 'imp-wb-sync-note';
+  degradedEl.dataset['part'] = 'sync-storage-degraded';
+  degradedEl.textContent = 'Offline persistence is unavailable across reloads.';
+  degradedEl.hidden = true;
+
+  const feedbackEl = doc.createElement('p');
+  feedbackEl.className = 'imp-wb-sync-note';
+  feedbackEl.dataset['part'] = 'sync-queue-notice';
+  feedbackEl.setAttribute('role', 'status');
+  feedbackEl.setAttribute('aria-live', 'polite');
+  feedbackEl.hidden = true;
+
+  const listEl = doc.createElement('div');
+  listEl.className = 'imp-wb-sync-list';
+  listEl.dataset['part'] = 'sync-queue-list';
+  attachKeyboardScrollAnchor(listEl, { signal: opts.signal });
+
+  panel.append(head, degradedEl, feedbackEl, listEl);
+  root.replaceChildren(panel);
+
+  let editingId: string | null = null;
+  let editDraft = '';
+  let editError = '';
+  let confirmDrop: {
+    readonly id: string;
+    readonly kind: 'cancel' | 'restore' | 'take-server';
+    readonly dependents: readonly string[];
+  } | null = null;
+  let notice = '';
+  const busyIds = new Set<string>();
+
+  const setNotice = (msg: string): void => {
+    notice = msg;
+    feedbackEl.textContent = msg;
+    feedbackEl.hidden = !msg;
+  };
+
+  const mkBtn = (
+    label: string,
+    action: string,
+    variant: ImpButton['variant'],
+    onClick: () => void,
+    tone?: ImpButton['tone'],
+    disabled = false,
+  ): ImpButton => {
+    const b = doc.createElement('imp-button') as ImpButton;
+    b.size = 'sm';
+    b.variant = variant;
+    if (tone) b.tone = tone;
+    b.disabled = disabled;
+    b.dataset['action'] = action;
+    b.textContent = label;
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (!opts.signal.aborted && !b.disabled) onClick();
+    }, { signal: opts.signal });
+    return b;
+  };
+
+  const runCancel = async (entry: OutboxEntry, cascade: boolean, restore: boolean): Promise<void> => {
+    const id = entry.clientOpId;
+    if (busyIds.has(id)) return;
+    const deps = collectOutboxDependents(st.outbox.peek(), id);
+    if (deps.length > 0 && !cascade) {
+      confirmDrop = { id, kind: restore ? 'restore' : 'cancel', dependents: deps };
+      render();
+      return;
+    }
+    busyIds.add(id);
+    setNotice('');
+    render();
+    try {
+      let restored = false;
+      if (restore && opts.onRestoreDraft) {
+        restored = Boolean(await opts.onRestoreDraft(entry));
+        if (!restored) {
+          setNotice('Could not restore draft; queued item kept.');
+          return;
+        }
+      }
+      const res = await st.cancelQueued(id, cascade ? { cascade: true } : undefined);
+      if (!res.ok) {
+        if (res.reason === 'has_dependents') {
+          confirmDrop = { id, kind: restore ? 'restore' : 'cancel', dependents: res.dependents ?? [] };
+        } else if (res.reason === 'already_sending') {
+          setNotice('Already sending \u2014 cannot cancel.');
+        }
+        return;
+      }
+      confirmDrop = null;
+      if (editingId === id) editingId = null;
+      if (restored) {
+        setNotice('Draft restored.');
+        opts.onNotify?.('Draft restored', 'neutral');
+      } else if (res.cancelled.length > 1) {
+        setNotice(`Cancelled ${res.cancelled.length} queued items.`);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyIds.delete(id);
+      if (!opts.signal.aborted) render();
+    }
+  };
+
+  const runTakeServer = async (entry: OutboxEntry, dropDependents: boolean): Promise<void> => {
+    const id = entry.clientOpId;
+    if (busyIds.has(id)) return;
+    busyIds.add(id);
+    setNotice('');
+    confirmDrop = null;
+    render();
+    try {
+      if (dropDependents) {
+        const deps = collectOutboxDependents(st.outbox.peek(), id).reverse();
+        for (const depId of deps) {
+          const dep = st.outbox.peek().find((e) => e.clientOpId === depId);
+          if (!dep) continue;
+          if (dep.status === 'queued') await st.cancelQueued(depId, { cascade: true, force: true });
+          else if (dep.status === 'conflict') await st.resolveConflict(depId, 'take-server');
+          else if (dep.status === 'failed' || dep.status === 'unknown') st.dismissOp(depId);
+        }
+      }
+      await st.resolveConflict(id, 'take-server');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyIds.delete(id);
+      if (!opts.signal.aborted) render();
+    }
+  };
+
+  const runSaveEdit = async (entry: OutboxEntry, spec: EditableOutboxSpec): Promise<void> => {
+    const id = entry.clientOpId;
+    if (busyIds.has(id)) return;
+    let built: ReturnType<EditableOutboxSpec['apply']>;
+    try {
+      built = spec.apply(editDraft, entry.conflict?.serverVersion);
+    } catch (err) {
+      editError = err instanceof Error ? err.message : 'Invalid value.';
+      render();
+      return;
+    }
+    editError = '';
+    setNotice('');
+    busyIds.add(id);
+    try {
+      if (entry.status === 'queued') {
+        const res = await st.editQueued(id, {
+          ops: built.ops,
+          ...(built.payload ? { payload: built.payload } : {}),
+          ...(built.label !== undefined ? { label: built.label } : {}),
+        });
+        if (!res.ok) {
+          setNotice(res.reason === 'already_sending' ? 'Already sending \u2014 cannot edit.' : 'Item is no longer queued.');
+        }
+        editingId = null;
+      } else if (entry.status === 'conflict') {
+        editingId = null;
+        render();
+        await st.resolveConflict(id, {
+          merged: built.ops,
+          ...(built.payload ? { payload: built.payload } : {}),
+        });
+      } else if (entry.status === 'failed') {
+        const next = await st.enqueue({
+          door: entry.door,
+          ops: built.ops,
+          ...(entry.dependsOn.length > 0 ? { dependsOn: entry.dependsOn } : {}),
+          ...(entry.preconditions.length > 0 ? { preconditions: entry.preconditions } : {}),
+          ...(entry.action ? { action: { kind: entry.action.kind, payload: built.payload ?? entry.action.payload } } : {}),
+          ...(entry.blobRefs?.length ? { blobRefs: entry.blobRefs } : {}),
+          ...(entry.mergePolicy ? { mergePolicy: entry.mergePolicy } : {}),
+          ...(entry.quiet !== undefined ? { quiet: entry.quiet } : {}),
+          ...((built.label ?? entry.label) !== undefined ? { label: built.label ?? entry.label } : {}),
+        });
+        for (const dep of st.outbox.peek()) {
+          if (dep.status === 'queued' && dep.attempts === 0 && dep.dependsOn.includes(id)) {
+            await st.editQueued(dep.clientOpId, {
+              dependsOn: dep.dependsOn.map((d) => (d === id ? next.clientOpId : d)),
+            }).catch(() => undefined);
+          }
+        }
+        st.dismissOp(id);
+        editingId = null;
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyIds.delete(id);
+      if (!opts.signal.aborted) render();
+    }
+  };
+
+  const render = (): void => {
+    if (opts.signal.aborted) return;
+    const sync = st.sync.peek();
+    const outbox = st.outbox.peek();
+    const nowMs = now();
+    const chip = formatSyncChipState(sync, nowMs);
+    subtitle.textContent = sync.authRequired
+      ? 'Session expired \u00b7 sign in to resume syncing'
+      : chip
+        ? chip.tooltip
+        : 'Connected \u00b7 up to date';
+    degradedEl.hidden = sync.storageDegraded !== true;
+    feedbackEl.textContent = notice;
+    feedbackEl.hidden = !notice;
+
+    const active = outbox.filter((e) => e.status !== 'acked');
+    const visible = active.filter((e) => !e.quiet || isAttentionStatus(e.status));
+    const quietCount = active.length - visible.length;
+    const hasPending = active.some((e) => e.status === 'queued');
+    retryBtn.hidden = !hasPending;
+    retryBtn.disabled = sync.phase !== 'live' || sync.authRequired === true;
+    retryBtn.title = retryBtn.disabled ? UNAVAILABLE_OFFLINE : 'Retry queued changes now';
+
+    if (visible.length === 0) {
+      const empty = doc.createElement('p');
+      empty.className = 'imp-wb-sync-empty';
+      empty.dataset['part'] = 'sync-queue-empty';
+      empty.textContent = quietCount > 0
+        ? `${quietCount} background update${quietCount === 1 ? '' : 's'} queued.`
+        : 'No queued changes.';
+      listEl.replaceChildren(empty);
+      return;
+    }
+
+    const prevEditCard = editingId
+      ? Array.from(listEl.children).find((el): el is HTMLElement =>
+          el instanceof HTMLElement && el.dataset['opId'] === editingId && el.dataset['editKey'] !== undefined)
+      : undefined;
+    const items: HTMLElement[] = [];
+    for (const entry of visible) {
+      const id = entry.clientOpId;
+      const busy = busyIds.has(id);
+      if (editingId === id && prevEditCard && prevEditCard.dataset['editKey'] === `${entry.status}|${busy ? 1 : 0}|${editError}`) {
+        items.push(prevEditCard);
+        continue;
+      }
+      const card = doc.createElement('div');
+      card.className = 'imp-wb-sync-item';
+      card.dataset['part'] = 'sync-queue-item';
+      card.dataset['opId'] = id;
+      card.dataset['status'] = entry.status;
+
+      const top = doc.createElement('div');
+      top.className = 'imp-wb-sync-item-top';
+      const badge = doc.createElement('imp-badge') as ImpBadge;
+      badge.size = 'sm';
+      badge.variant = 'soft';
+      badge.dataset['part'] = 'sync-item-badge';
+      if (entry.status === 'queued') {
+        badge.tone = 'neutral';
+        badge.textContent = 'Queued';
+      } else if (entry.status === 'inflight') {
+        badge.tone = 'accent';
+        badge.textContent = 'Sending\u2026';
+      } else if (entry.status === 'conflict' || entry.status === 'unknown') {
+        badge.tone = 'warn';
+        badge.textContent = 'Needs review';
+      } else {
+        badge.tone = 'danger';
+        badge.textContent = 'Failed';
+      }
+      const title = doc.createElement('span');
+      title.className = 'imp-wb-sync-item-title';
+      title.textContent = describeOutboxEntry(entry);
+      const time = doc.createElement('span');
+      time.className = 'imp-wb-sync-item-time';
+      const rel = formatRelativeTime(entry.createdAt, { now: nowMs, style: 'narrow' });
+      time.textContent = rel === MISSING_VALUE ? '' : rel;
+      top.append(badge, title, time);
+      card.appendChild(top);
+
+      const deps = collectOutboxDependents(outbox, id);
+      if (deps.length > 0) {
+        const depNote = doc.createElement('p');
+        depNote.className = 'imp-wb-sync-item-meta';
+        depNote.textContent = `${deps.length} dependent item${deps.length === 1 ? '' : 's'} waiting`;
+        card.appendChild(depNote);
+      }
+
+      if (entry.status === 'conflict' && entry.conflict) {
+        const reason = doc.createElement('p');
+        reason.className = 'imp-wb-sync-item-meta';
+        reason.textContent = `${entry.conflict.reason} (server v${entry.conflict.serverVersion})`;
+        card.appendChild(reason);
+        const rows = buildConflictDiffRows(entry);
+        if (rows.length > 0) {
+          const diff = doc.createElement('dl');
+          diff.className = 'imp-wb-sync-diff';
+          diff.dataset['part'] = 'sync-conflict-diff';
+          for (const r of rows) {
+            const dt = doc.createElement('dt');
+            dt.textContent = r.field;
+            const dd = doc.createElement('dd');
+            dd.textContent = `Yours: ${r.local} \u00b7 Server: ${r.server}`;
+            diff.append(dt, dd);
+          }
+          card.appendChild(diff);
+        }
+      } else if (entry.error?.message) {
+        const errEl = doc.createElement('p');
+        errEl.className = 'imp-wb-sync-item-meta';
+        errEl.dataset['part'] = 'sync-item-error';
+        errEl.textContent = entry.error.message;
+        card.appendChild(errEl);
+      } else if (entry.status === 'unknown') {
+        const unkEl = doc.createElement('p');
+        unkEl.className = 'imp-wb-sync-item-meta';
+        unkEl.textContent = 'Delivery outcome is uncertain. Check status before retrying.';
+        card.appendChild(unkEl);
+      }
+
+      const spec = getEditableSpec(entry);
+      const canRestore = Boolean(opts.onRestoreDraft && (opts.canRestoreDraft ? opts.canRestoreDraft(entry) : false));
+
+      if (editingId === id && spec) {
+        card.dataset['editKey'] = `${entry.status}|${busy ? 1 : 0}|${editError}`;
+        const editInputId = `${SYNC_QUEUE_POPOVER_ID}-edit`;
+        const form = doc.createElement('div');
+        form.className = 'imp-wb-sync-edit';
+        form.dataset['part'] = 'sync-edit-form';
+        const lbl = doc.createElement('label');
+        lbl.className = 'imp-wb-sync-item-meta';
+        lbl.htmlFor = editInputId;
+        lbl.textContent = spec.fieldLabel;
+        const ta = doc.createElement('textarea');
+        ta.id = editInputId;
+        ta.className = 'imp-wb-sync-textarea';
+        ta.dataset['part'] = 'sync-edit-input';
+        ta.rows = spec.mode === 'json' ? 4 : 2;
+        ta.value = editDraft;
+        ta.setAttribute('aria-label', spec.fieldLabel);
+        ta.addEventListener('input', () => { editDraft = ta.value; }, { signal: opts.signal });
+        ta.addEventListener('keydown', (ev: KeyboardEvent) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            editingId = null;
+            editError = '';
+            render();
+          } else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+            ev.preventDefault();
+            void runSaveEdit(entry, spec);
+          }
+        }, { signal: opts.signal });
+        form.append(lbl, ta);
+        if (editError) {
+          const ee = doc.createElement('p');
+          ee.className = 'imp-wb-sync-note';
+          ee.setAttribute('role', 'alert');
+          ee.textContent = editError;
+          form.appendChild(ee);
+        }
+        const eActs = doc.createElement('div');
+        eActs.className = 'imp-wb-sync-actions';
+        eActs.append(
+          mkBtn(entry.status === 'queued' ? 'Save' : 'Save & retry', 'sync-edit-save', 'primary', () => {
+            void runSaveEdit(entry, spec);
+          }, undefined, busy),
+          mkBtn('Cancel', 'sync-edit-cancel', 'ghost', () => {
+            editingId = null;
+            editError = '';
+            render();
+          }, undefined, busy),
+        );
+        form.appendChild(eActs);
+        card.appendChild(form);
+      } else if (confirmDrop && confirmDrop.id === id) {
+        const cd = confirmDrop;
+        const n = cd.dependents.length;
+        const box = doc.createElement('div');
+        box.className = 'imp-wb-sync-confirm';
+        box.dataset['part'] = 'sync-cascade-confirm';
+        box.setAttribute('role', 'alert');
+        const prompt = doc.createElement('p');
+        prompt.className = 'imp-wb-sync-item-meta';
+        prompt.textContent = cd.kind === 'take-server'
+          ? `Take server version? ${n} dependent item${n === 1 ? '' : 's'} depend on this change.`
+          : `Cancel this and ${n} dependent item${n === 1 ? '' : 's'}?`;
+        const cActs = doc.createElement('div');
+        cActs.className = 'imp-wb-sync-actions';
+        if (cd.kind === 'take-server') {
+          cActs.append(
+            mkBtn(`Drop all (${n + 1})`, 'sync-confirm-cascade', 'danger', () => { void runTakeServer(entry, true); }, undefined, busy),
+            mkBtn('Drop only this', 'sync-confirm-single', 'secondary', () => { void runTakeServer(entry, false); }, undefined, busy),
+          );
+        } else {
+          cActs.append(
+            mkBtn(`Cancel ${n + 1} items`, 'sync-confirm-cascade', 'danger', () => {
+              void runCancel(entry, true, cd.kind === 'restore');
+            }, undefined, busy),
+          );
+        }
+        cActs.append(mkBtn('Keep', 'sync-confirm-keep', 'ghost', () => { confirmDrop = null; render(); }, undefined, busy));
+        box.append(prompt, cActs);
+        card.appendChild(box);
+      } else {
+        const acts = doc.createElement('div');
+        acts.className = 'imp-wb-sync-actions';
+        if (entry.status === 'queued' && entry.attempts === 0 && !entry.needsProbe) {
+          if (spec) {
+            acts.appendChild(mkBtn('Edit', 'sync-edit', 'ghost', () => {
+              editingId = id;
+              editDraft = spec.initial;
+              editError = '';
+              render();
+              listEl.querySelector<HTMLTextAreaElement>('[data-part="sync-edit-input"]')?.focus({ preventScroll: true });
+            }, undefined, busy));
+          }
+          if (canRestore) {
+            acts.appendChild(mkBtn('Restore to draft', 'sync-restore-draft', 'ghost', () => {
+              void runCancel(entry, false, true);
+            }, undefined, busy));
+          }
+          acts.appendChild(mkBtn('Cancel', 'sync-cancel', 'ghost', () => {
+            void runCancel(entry, false, false);
+          }, 'danger', busy));
+        } else if (entry.status === 'conflict') {
+          acts.appendChild(mkBtn('Keep mine', 'sync-keep-mine', 'secondary', () => {
+            setNotice('');
+            void st.resolveConflict(id, buildKeepMineChoice(entry)).catch((err: unknown) => {
+              if (!opts.signal.aborted) setNotice(err instanceof Error ? err.message : String(err));
+            });
+          }, undefined, busy));
+          acts.appendChild(mkBtn('Take server', 'sync-take-server', 'ghost', () => {
+            if (deps.length > 0) {
+              confirmDrop = { id, kind: 'take-server', dependents: deps };
+              render();
+            } else {
+              void runTakeServer(entry, false);
+            }
+          }, undefined, busy));
+          if (spec) {
+            acts.appendChild(mkBtn('Edit & retry', 'sync-edit-retry', 'outline', () => {
+              editingId = id;
+              editDraft = spec.initial;
+              editError = '';
+              render();
+              listEl.querySelector<HTMLTextAreaElement>('[data-part="sync-edit-input"]')?.focus({ preventScroll: true });
+            }, undefined, busy));
+          }
+        } else if (entry.status === 'unknown') {
+          const off = sync.phase !== 'live' || sync.authRequired === true;
+          const chk = mkBtn('Check status', 'sync-check-status', 'secondary', () => {
+            busyIds.add(id);
+            setNotice('');
+            render();
+            void st.checkUnknown(id).catch((err: unknown) => {
+              setNotice(err instanceof Error ? err.message : String(err));
+            }).finally(() => {
+              busyIds.delete(id);
+              if (!opts.signal.aborted) render();
+            });
+          }, undefined, busy || off);
+          if (off) chk.title = UNAVAILABLE_OFFLINE;
+          acts.appendChild(chk);
+          const retryOff = off && entry.door === 'one-way';
+          const rBtn = mkBtn('Retry', 'sync-retry-unknown', 'outline', () => {
+            setNotice('');
+            void st.retryUnknown(id).catch((err: unknown) => {
+              if (!opts.signal.aborted) setNotice(err instanceof Error ? err.message : String(err));
+            });
+          }, undefined, busy || retryOff);
+          if (retryOff) rBtn.title = UNAVAILABLE_OFFLINE;
+          acts.appendChild(rBtn);
+          acts.appendChild(mkBtn('Discard', 'sync-discard', 'ghost', () => {
+            st.dismissOp(id);
+          }, 'danger', busy));
+        } else if (entry.status === 'failed') {
+          if (spec) {
+            const editOff = (sync.phase !== 'live' || sync.authRequired === true) && entry.door === 'one-way';
+            const erBtn = mkBtn('Edit & retry', 'sync-edit-retry', 'outline', () => {
+              editingId = id;
+              editDraft = spec.initial;
+              editError = '';
+              render();
+              listEl.querySelector<HTMLTextAreaElement>('[data-part="sync-edit-input"]')?.focus({ preventScroll: true });
+            }, undefined, busy || editOff);
+            if (editOff) erBtn.title = UNAVAILABLE_OFFLINE;
+            acts.appendChild(erBtn);
+          }
+          if (canRestore) {
+            acts.appendChild(mkBtn('Restore to draft', 'sync-restore-draft', 'ghost', () => {
+              busyIds.add(id);
+              render();
+              void Promise.resolve(opts.onRestoreDraft!(entry)).then((ok) => {
+                if (ok) {
+                  st.dismissOp(id);
+                  setNotice('Draft restored.');
+                } else {
+                  setNotice('Could not restore draft; item kept.');
+                }
+              }).finally(() => {
+                busyIds.delete(id);
+                if (!opts.signal.aborted) render();
+              });
+            }, undefined, busy));
+          }
+          acts.appendChild(mkBtn('Discard', 'sync-discard', 'ghost', () => {
+            st.dismissOp(id);
+          }, 'danger', busy));
+        }
+        if (acts.childNodes.length > 0) card.appendChild(acts);
+      }
+      items.push(card);
+    }
+    const activeTa = prevEditCard && typeof HTMLTextAreaElement !== 'undefined'
+      && doc.activeElement instanceof HTMLTextAreaElement && prevEditCard.contains(doc.activeElement)
+      ? doc.activeElement
+      : null;
+    if (items.length === listEl.children.length && items.every((el, i) => listEl.children[i] === el)) return;
+    listEl.replaceChildren(...items);
+    if (activeTa?.isConnected && doc.activeElement !== activeTa) activeTa.focus({ preventScroll: true });
+  };
+
+  let lastOutbox: readonly OutboxEntry[] | null = null;
+  let lastSyncKey = '';
+  const stop = effect(() => {
+    const s = st.sync.value;
+    const ob = st.outbox.value;
+    const sk = `${s.phase}|${s.authRequired ? 1 : 0}|${s.lastSyncedAt ?? ''}|${s.storageDegraded ? 1 : 0}|${s.visiblePendingCount ?? s.pendingCount}|${s.conflictCount}|${s.unknownCount}|${s.failedCount ?? 0}`;
+    if (ob === lastOutbox && sk === lastSyncKey) return;
+    lastOutbox = ob;
+    lastSyncKey = sk;
+    untrack(render);
+  });
+  opts.signal.addEventListener('abort', stop, { once: true });
 }
 
 export function selectTopStatusSlots(all: readonly ChromeSlotContribution[]): readonly ChromeSlotContribution[] {
@@ -234,10 +1287,6 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   const bar = doc.createElement('div');
   bar.className = 'imp-wb-topbar';
   bar.dataset['widget'] = 'workbench.topbar';
-
-  const brandMark = createLogoMarkSvg(doc, 20, { kind: 'brand' });
-  brandMark.setAttribute('class', 'imp-wb-brand-mark');
-  brandMark.setAttribute('data-part', 'brand-mark');
 
   const titleEl = doc.createElement('nav');
   titleEl.className = 'imp-wb-topbar-title';
@@ -410,7 +1459,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
 
   if (switcherBtn) rightEl.append(statusEl, switcherBtn, reloadBtn);
   else rightEl.append(statusEl, reloadBtn);
-  bar.append(brandMark, titleEl, rightEl);
+  bar.append(titleEl, rightEl);
   root.replaceChildren(bar);
 
   interface MountedTopSlotEntry {
@@ -767,9 +1816,18 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   const floorPos = (raw: number | undefined): number =>
     typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 0;
 
+  const badgeActionByBtn = new WeakMap<HTMLButtonElement, BreadcrumbBadgeAction>();
+
+  const focusCrumbFallback = (li: HTMLElement): void => {
+    const fallback = li.children[0] as HTMLElement | undefined;
+    if (fallback && fallback.tagName === 'BUTTON' && !fallback.hidden && typeof fallback.focus === 'function') {
+      fallback.focus({ preventScroll: true });
+    }
+  };
+
   const applyCrumbBadge = (
     li: HTMLElement,
-    existing: ImpBadge | null,
+    existing: HTMLElement | null,
     beforeEl: Element | null,
     part: string,
     className: string,
@@ -777,62 +1835,123 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     variant: 'soft' | 'solid',
     text: string,
     aria: string,
-  ): ImpBadge | null => {
+    action?: BreadcrumbBadgeAction,
+  ): HTMLElement | null => {
     if (!text) {
       if (existing) {
+        if (existing.tagName === 'BUTTON') {
+          badgeActionByBtn.delete(existing as HTMLButtonElement);
+          if (doc.activeElement === existing) focusCrumbFallback(li);
+          const pill = existing.children[0] as ImpBadge | undefined;
+          if (pill && pill.textContent !== '') pill.textContent = '';
+          syncAttr(existing, 'aria-pressed', undefined);
+          syncAttr(existing, 'data-focus-key', undefined);
+          if (existing.title) existing.title = '';
+        } else if (existing.textContent !== '') {
+          existing.textContent = '';
+        }
         if (!existing.hidden) existing.hidden = true;
-        if (existing.textContent !== '') existing.textContent = '';
         existing.removeAttribute('aria-label');
       }
       return existing;
     }
-    let badge = existing;
-    if (!badge) {
+    const wantBtn = Boolean(action);
+    const wantTag = wantBtn ? 'BUTTON' : 'IMP-BADGE';
+    let host = existing;
+    if (!host || host.tagName !== wantTag) {
+      const prev = host;
+      const wasFocused = Boolean(prev && doc.activeElement === prev);
+      if (prev?.tagName === 'BUTTON') badgeActionByBtn.delete(prev as HTMLButtonElement);
       defineBadge();
-      badge = doc.createElement('imp-badge') as ImpBadge;
-      badge.className = className;
-      badge.tone = tone;
-      badge.variant = variant;
-      badge.size = 'sm';
-      badge.dataset['part'] = part;
-      if (beforeEl) li.insertBefore(badge, beforeEl);
-      else li.appendChild(badge);
+      const pill = doc.createElement('imp-badge') as ImpBadge;
+      pill.className = className;
+      pill.tone = tone;
+      pill.variant = variant;
+      pill.size = 'sm';
+      if (wantBtn) {
+        pill.setAttribute('aria-hidden', 'true');
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'imp-wb-breadcrumb-badge-btn';
+        btn.dataset['part'] = part;
+        btn.dataset['tone'] = tone;
+        btn.appendChild(pill);
+        btn.addEventListener(
+          'click',
+          (ev) => {
+            ev.preventDefault();
+            badgeActionByBtn.get(btn)?.onActivate(btn);
+          },
+          { signal: opts.signal },
+        );
+        host = btn;
+      } else {
+        pill.dataset['part'] = part;
+        host = pill;
+      }
+      const ref = prev ?? beforeEl;
+      if (ref) li.insertBefore(host, ref);
+      else li.appendChild(host);
+      if (wasFocused) {
+        if (wantBtn && typeof host.focus === 'function') host.focus({ preventScroll: true });
+        else focusCrumbFallback(li);
+      }
+      prev?.remove();
     }
-    if (badge.textContent !== text) badge.textContent = text;
-    if (badge.getAttribute('aria-label') !== aria) badge.setAttribute('aria-label', aria);
-    if (badge.hidden) badge.hidden = false;
-    return badge;
+    const pill = (wantBtn ? host.children[0] : host) as ImpBadge;
+    if (pill.tone !== tone) pill.tone = tone;
+    if (pill.variant !== variant) pill.variant = variant;
+    if (pill.textContent !== text) pill.textContent = text;
+    const wantAria = action?.ariaLabel || aria;
+    if (host.getAttribute('aria-label') !== wantAria) host.setAttribute('aria-label', wantAria);
+    if (wantBtn && action) {
+      badgeActionByBtn.set(host as HTMLButtonElement, action);
+      syncAttr(host, 'aria-pressed', typeof action.pressed === 'boolean' ? String(action.pressed) : undefined);
+      syncAttr(host, 'data-focus-key', action.focusKey);
+      const wantTitle = (action.title || wantAria).trim();
+      if (host.title !== wantTitle) host.title = wantTitle;
+    }
+    if (host.hidden) host.hidden = false;
+    return host;
   };
 
-  const syncCrumbBadge = (li: HTMLElement | null, rawCount: number | undefined, rawMentions?: number): void => {
+  const syncCrumbBadge = (
+    li: HTMLElement | null,
+    rawCount: number | undefined,
+    rawMentions?: number,
+    badgeAction?: BreadcrumbBadgeAction,
+    mentionBadgeAction?: BreadcrumbBadgeAction,
+  ): void => {
     if (!li) return;
     const total = floorPos(rawCount);
     const rawM = floorPos(rawMentions);
     const mentions = rawCount === undefined ? rawM : Math.min(rawM, total);
     const other = rawCount === undefined ? 0 : total - mentions;
-    let mentionBadge: ImpBadge | null = null;
-    let badge: ImpBadge | null = null;
+    let mentionBadge: HTMLElement | null = null;
+    let badge: HTMLElement | null = null;
     let beforeEl: Element | null = null;
     for (let i = 0; i < li.children.length; i++) {
       const ch = li.children[i] as HTMLElement;
       const part = ch.dataset?.['part'];
-      if (part === 'breadcrumb-mention-badge') mentionBadge = ch as ImpBadge;
-      else if (part === 'breadcrumb-badge') badge = ch as ImpBadge;
+      if (part === 'breadcrumb-mention-badge') mentionBadge = ch;
+      else if (part === 'breadcrumb-badge') badge = ch;
       else if (!beforeEl && (part === 'breadcrumb-meta' || ch.className === 'imp-wb-breadcrumb-sep')) beforeEl = ch;
     }
-    const mText = mentions > 0 ? `@${formatNavBadgeCount(mentions)}` : '';
-    const mAria = mentions > 0 ? `${mentions} unread ${mentions === 1 ? 'mention' : 'mentions'}` : '';
+    const mPressed = mentionBadgeAction?.pressed === true;
+    const mText = mentions > 0 ? `@${formatNavBadgeCount(mentions)}` : (mPressed ? '@0' : '');
+    const mAria = `${mentions} unread ${mentions === 1 ? 'mention' : 'mentions'}`;
     applyCrumbBadge(
       li, mentionBadge, badge ?? beforeEl,
       'breadcrumb-mention-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-mention',
-      'warn', 'solid', mText, mAria,
+      'warn', 'solid', mText, mAria, mentionBadgeAction,
     );
-    const uText = formatNavBadgeCount(other);
-    const uAria = other > 0 ? `${other}${mentions > 0 ? ' other' : ''} unread` : '';
+    const uPressed = badgeAction?.pressed === true;
+    const uText = other > 0 ? formatNavBadgeCount(other) : (uPressed ? '0' : '');
+    const uAria = `${other}${mentions > 0 ? ' other' : ''} unread`;
     applyCrumbBadge(
       li, badge, beforeEl,
       'breadcrumb-badge', 'imp-wb-breadcrumb-badge',
-      'accent', 'soft', uText, uAria,
+      'accent', uPressed ? 'solid' : 'soft', uText, uAria, badgeAction,
     );
   };
 
@@ -924,13 +2043,25 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       }
       if (isOnly) {
         currentLeafAction = null;
-        syncCrumbBadge(li, rootAction.badgeCount ?? rootSeg.badge, rootAction.mentionBadgeCount ?? rootSeg.mentionBadge);
+        syncCrumbBadge(
+          li,
+          rootAction.badgeCount ?? rootSeg.badge,
+          rootAction.mentionBadgeCount ?? rootSeg.mentionBadge,
+          rootAction.badgeAction ?? rootSeg.badgeAction,
+          rootAction.mentionBadgeAction ?? rootSeg.mentionBadgeAction,
+        );
       } else {
         syncCrumbBadge(li, 0, 0);
         const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
         const leafSeg = list[list.length - 1]!;
         syncLeafAction(leafLi, leafSeg);
-        syncCrumbBadge(leafLi, leafSeg.badge, leafSeg.mentionBadge);
+        syncCrumbBadge(
+          leafLi,
+          leafSeg.badge,
+          leafSeg.mentionBadge,
+          leafSeg.badgeAction ?? leafSeg.action?.badgeAction,
+          leafSeg.mentionBadgeAction ?? leafSeg.action?.mentionBadgeAction,
+        );
       }
       if (titleEl.dataset['rootAction'] !== 'true') titleEl.dataset['rootAction'] = 'true';
       notifyRootTrigger(rootAction.onTriggerChange, btn);
@@ -948,7 +2079,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     const leafLi = (crumbListEl.children[crumbListEl.children.length - 1] as HTMLElement | undefined) ?? null;
     const leafSeg = list[list.length - 1]!;
     syncLeafAction(leafLi, leafSeg);
-    syncCrumbBadge(leafLi, leafSeg.badge, leafSeg.mentionBadge);
+    syncCrumbBadge(
+      leafLi,
+      leafSeg.badge,
+      leafSeg.mentionBadge,
+      leafSeg.badgeAction ?? leafSeg.action?.badgeAction,
+      leafSeg.mentionBadgeAction ?? leafSeg.action?.mentionBadgeAction,
+    );
     notifyRootTrigger(undefined, null);
   };
 
@@ -1363,6 +2500,180 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       })
     : null;
 
+  // Quiet shell-owned offline/sync status chip + Sync & Queue popover (specs/offline.md §§4.3, 5.4).
+  // Kept outside [data-part="top-status"] so MAX_TOP_STATUS_SLOTS stays reserved for plugins, and
+  // detached when healthy so #pane-topbar keeps zero extra chrome or DOM children.
+  const syncOpts = opts.sync;
+  let syncBtn: HTMLButtonElement | null = null;
+  let syncIcon: ImpIcon | null = null;
+  let syncFullEl: HTMLSpanElement | null = null;
+  let syncCompactEl: HTMLSpanElement | null = null;
+  let syncBadgeEl: HTMLSpanElement | null = null;
+  let syncPop: ImpPopover | null = null;
+  let syncPopAc: AbortController | null = null;
+  let syncTickTimer: ReturnType<typeof setInterval> | null = null;
+  const syncNowTick = signal(0);
+  const syncOpenSig = signal(false);
+  const clearSyncTick = (): void => {
+    if (syncTickTimer !== null) {
+      clearInterval(syncTickTimer);
+      syncTickTimer = null;
+    }
+  };
+  const closeSyncPop = (): void => {
+    if (syncPop?.open) syncPop.open = false;
+    syncPopAc?.abort();
+    syncPopAc = null;
+    if (syncOpenSig.peek()) syncOpenSig.value = false;
+  };
+  const ensureSyncBtn = (): HTMLButtonElement => {
+    if (syncBtn) return syncBtn;
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'imp-wb-sync-chip';
+    btn.dataset['part'] = 'sync-chip';
+    btn.dataset['action'] = 'open-sync-queue';
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.setAttribute('aria-expanded', 'false');
+    const ic = doc.createElement('imp-icon') as ImpIcon;
+    ic.name = 'wifi-off';
+    ic.size = 'sm';
+    ic.setAttribute('aria-hidden', 'true');
+    const full = doc.createElement('span');
+    full.className = 'imp-wb-sync-label-full';
+    const compact = doc.createElement('span');
+    compact.className = 'imp-wb-sync-label-compact';
+    const badge = doc.createElement('span');
+    badge.className = 'imp-wb-sync-badge';
+    badge.hidden = true;
+    btn.append(ic, full, compact, badge);
+
+    const openSyncPop = (): void => {
+      if (!syncOpts || opts.signal.aborted) return;
+      if (!syncPop) {
+        syncPop = doc.createElement('imp-popover') as ImpPopover;
+        syncPop.id = SYNC_QUEUE_POPOVER_ID;
+        syncPop.className = 'imp-wb-sync-popover';
+        syncPop.trigger = 'manual';
+        syncPop.placement = 'bottom-end';
+        syncPop.setAttribute('role', 'dialog');
+        syncPop.setAttribute('aria-label', 'Sync & Queue');
+        syncPop.addEventListener('imp-close', () => {
+          syncPopAc?.abort();
+          syncPopAc = null;
+          if (syncOpenSig.peek()) syncOpenSig.value = false;
+        }, { signal: opts.signal });
+        (doc.body ?? bar).appendChild(syncPop);
+      }
+      syncPop.anchor = btn;
+      syncPopAc?.abort();
+      syncPopAc = new AbortController();
+      renderSyncQueuePanel(syncPop, {
+        ...syncOpts,
+        close: () => {
+          closeSyncPop();
+          if (btn.isConnected && !btn.hidden) btn.focus({ preventScroll: true });
+        },
+        signal: syncPopAc.signal,
+      });
+      syncOpenSig.value = true;
+      if (typeof syncPop.show === 'function') syncPop.show(btn);
+      else syncPop.open = true;
+    };
+
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      if (syncOpenSig.peek() || syncPop?.open) closeSyncPop();
+      else openSyncPop();
+    }, { signal: opts.signal });
+    btn.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'ArrowDown' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
+        ev.preventDefault();
+        if (!syncOpenSig.peek()) openSyncPop();
+      }
+    }, { signal: opts.signal });
+
+    syncBtn = btn;
+    syncIcon = ic;
+    syncFullEl = full;
+    syncCompactEl = compact;
+    syncBadgeEl = badge;
+    return btn;
+  };
+  const stopSync = syncOpts
+    ? effect(() => {
+        const s = syncOpts.state.sync.value;
+        void syncNowTick.value;
+        const isOpen = syncOpenSig.value;
+        const hideReview = syncOpts.hideReview?.value === true;
+        const nowMs = (syncOpts.now ?? Date.now)();
+        const rawView = formatSyncChipState(s, nowMs);
+        const view = hideReview && rawView?.kind === 'review'
+          ? formatSyncChipState({ ...s, conflictCount: 0, unknownCount: 0, failedCount: 0 }, nowMs)
+          : rawView;
+        if (view?.needsTick) {
+          if (syncTickTimer === null) {
+            syncTickTimer = setInterval(() => {
+              if (!opts.signal.aborted) syncNowTick.value = syncNowTick.peek() + 1;
+            }, SYNC_CHIP_TICK_MS);
+            (syncTickTimer as { unref?(): void }).unref?.();
+          }
+        } else {
+          clearSyncTick();
+        }
+        if (!view && !isOpen) {
+          delete bar.dataset['hasSync'];
+          delete bar.dataset['syncCompactIcon'];
+          if (syncBtn) {
+            syncBtn.hidden = true;
+            if (syncBtn.parentNode) syncBtn.remove();
+          }
+          return;
+        }
+        const btn = ensureSyncBtn();
+        btn.hidden = false;
+        bar.dataset['hasSync'] = 'true';
+        const shown: SyncChipView = (isOpen ? rawView : view) ?? {
+          kind: 'syncing',
+          tone: 'neutral',
+          icon: 'refresh-cw',
+          fullLabel: 'Synced',
+          compactLabel: 'Synced',
+          badgeCount: 0,
+          ariaLabel: 'Synced. Close Sync & Queue',
+          tooltip: 'Synced',
+          spinning: false,
+          needsTick: false,
+        };
+        btn.dataset['kind'] = shown.kind;
+        btn.dataset['tone'] = shown.tone;
+        btn.dataset['spinning'] = shown.spinning ? 'true' : 'false';
+        if (shown.compactLabel.length === 0) {
+          btn.dataset['compactIcon'] = 'true';
+          bar.dataset['syncCompactIcon'] = 'true';
+        } else {
+          delete btn.dataset['compactIcon'];
+          delete bar.dataset['syncCompactIcon'];
+        }
+        syncAttr(btn, 'aria-label', shown.ariaLabel);
+        if (btn.title !== shown.tooltip) btn.title = shown.tooltip;
+        syncAttr(btn, 'aria-expanded', isOpen ? 'true' : 'false');
+        syncAttr(btn, 'aria-controls', isOpen ? SYNC_QUEUE_POPOVER_ID : undefined);
+        if (syncIcon && syncIcon.name !== shown.icon) syncIcon.name = shown.icon;
+        if (syncFullEl && syncFullEl.textContent !== shown.fullLabel) syncFullEl.textContent = shown.fullLabel;
+        if (syncCompactEl && syncCompactEl.textContent !== shown.compactLabel) syncCompactEl.textContent = shown.compactLabel;
+        if (syncBadgeEl) {
+          const bTxt = formatNavBadgeCount(shown.badgeCount);
+          syncBadgeEl.hidden = !bTxt;
+          if (syncBadgeEl.textContent !== bTxt) syncBadgeEl.textContent = bTxt;
+        }
+        const anchor = actionsEl.parentNode === rightEl ? actionsEl : statusEl;
+        if (btn.parentNode !== rightEl || btn.nextSibling !== anchor) {
+          rightEl.insertBefore(btn, anchor);
+        }
+      })
+    : null;
+
   const stopSlots = effect(() => {
     const next = selectTopStatusSlots(opts.slots.value);
     untrack(() => {
@@ -1378,6 +2689,11 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     stopViewTabs?.();
     stopUpdate();
     stopFeedback?.();
+    stopSync?.();
+    clearSyncTick();
+    closeSyncPop();
+    syncPop?.remove();
+    syncPop = null;
     stopSlots();
     tabsRo?.disconnect();
     currentRootAction = null;

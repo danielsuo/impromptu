@@ -78,6 +78,52 @@ impl StoreAttachment {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphSchemaMode {
+    /// Fail-closed enforcement: rejects unregistered node/edge kinds, untyped edges, and schema
+    /// violations on every commit (production default).
+    #[default]
+    Strict,
+    /// Explicit opt-in compatibility/test mode: validates registered schemas when matched while
+    /// allowing unregistered node/edge kinds and untyped edges during warning-only tests.
+    Warn,
+}
+
+impl GraphSchemaMode {
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+/// Resolves `[store].schema_mode` from `cfg_path`, defaulting to [`GraphSchemaMode::Strict`] when
+/// `cfg_path` is absent or omits `schema_mode`, and failing closed on invalid values.
+pub fn resolve_store_schema_mode(cfg_path: Option<&Path>) -> Result<GraphSchemaMode, String> {
+    let Some(path) = cfg_path.filter(|p| p.is_file()) else {
+        return Ok(GraphSchemaMode::Strict);
+    };
+    let root = impromptu_core::config::load_config_json(path)?;
+    let Some(raw) = root.get("store").and_then(|s| s.get("schema_mode")) else {
+        return Ok(GraphSchemaMode::Strict);
+    };
+    if raw.is_null() {
+        return Ok(GraphSchemaMode::Strict);
+    }
+    serde_json::from_value::<GraphSchemaMode>(raw.clone()).map_err(|e| {
+        format!(
+            "invalid [store].schema_mode in {} (expected 'strict' or 'warn'): {e}",
+            path.display()
+        )
+    })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreConfig {
@@ -85,6 +131,8 @@ pub struct StoreConfig {
     pub path: Option<String>,
     pub principal: Option<String>,
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_mode: Option<GraphSchemaMode>,
     pub watch: bool,
     pub watch_targets: Vec<String>,
     pub watch_kinds: Vec<String>,
@@ -162,6 +210,7 @@ impl StoreConfig {
         CoreStoreSection {
             backend: self.backend.clone(),
             path: self.path.clone(),
+            schema_mode: self.schema_mode,
             plugins: self.plugins.clone(),
         }
     }
@@ -810,6 +859,8 @@ impl StoreBackendKind {
         match norm.as_str() {
             "" | "sqlite" | "store" => Ok(Self::Sqlite),
             "memory" | ":memory:" => Ok(Self::Memory),
+            "postgresql" => Ok(Self::Plugin("postgres".into())),
+            "postgresql_store" | "postgresql-store" => Ok(Self::Plugin("postgres_store".into())),
             other => {
                 if !other.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
                     return Err(format!(
@@ -919,6 +970,8 @@ impl StorePluginSection {
 pub struct CoreStoreSection {
     pub backend: Option<String>,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_mode: Option<GraphSchemaMode>,
     #[serde(flatten)]
     pub plugins: BTreeMap<String, Value>,
 }
@@ -989,7 +1042,7 @@ impl CoreStoreSection {
                 return Ok(StoreBackendKind::Memory);
             }
             if let Some((scheme, _)) = parse_store_uri_scheme(&p) {
-                return Ok(StoreBackendKind::Plugin(scheme.to_ascii_lowercase()));
+                return StoreBackendKind::parse(scheme);
             }
             return Ok(StoreBackendKind::Sqlite);
         }
@@ -1024,10 +1077,12 @@ impl CoreStoreSection {
                 });
             }
             if let Some((scheme, _)) = parse_store_uri_scheme(&ov) {
-                let sec = self.plugin_section(scheme);
-                let scope = Self::resolve_plugin_scope(scheme, sec.as_ref(), env_scope);
+                let kind = StoreBackendKind::parse(scheme)?;
+                let canon = kind.as_str();
+                let sec = self.plugin_section(canon);
+                let scope = Self::resolve_plugin_scope(canon, sec.as_ref(), env_scope);
                 return Ok(ResolvedStoreTarget {
-                    kind: StoreBackendKind::Plugin(scheme.to_ascii_lowercase()),
+                    kind,
                     target: Some(ov),
                     scope,
                     poll_ms: sec.as_ref().and_then(|s| s.poll_ms),
@@ -1131,6 +1186,7 @@ mod backend_config_tests {
         let plugin_cfg = CoreStoreSection {
             backend: Some("remote_store".into()),
             path: None,
+            schema_mode: None,
             plugins,
         };
         let resolved = plugin_cfg.resolve_primary_target_with_env(None, None, None).unwrap();

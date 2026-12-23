@@ -28,6 +28,8 @@ async fn bundled_ui_skills_register_and_seed_store_idempotently() {
         ("web-ui-design", "frontend-design", Some("Apache-2.0 AND MIT")),
         ("ui-craft", "UI Craft", Some("Apache-2.0 AND MIT")),
         ("ui-animations", "UI Motion & Animation Engineering", Some("Apache-2.0 AND MIT")),
+        ("ui-construct", "Live UI Construction Choreography", None),
+        ("views", "Views: Authoring, Data Modeling & Class/Instance Lifecycle", None),
     ];
     for (name, marker, license) in expected_skills {
         let sk = bundled
@@ -157,6 +159,7 @@ async fn bundled_ui_skills_register_and_seed_store_idempotently() {
         ("create-layout", "plugins/workbench/ui/layouts/default.layout.json", ()),
         ("web-ui-design", "web-design-guidelines", ()),
         ("ui-animations", "emilkowalski/skills", ()),
+        ("views", "validate_view.py", ()),
     ] {
         let path = format!("/api/skill_content?agent=lead&name={name}");
         let content = u.req("GET", &path, None, 200).await;

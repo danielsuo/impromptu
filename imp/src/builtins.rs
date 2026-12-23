@@ -1,4 +1,4 @@
-//! In-process registration of all 23 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 24 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -19,7 +19,7 @@ use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(split_store_sqlite)]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 23 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 24 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "codemode",
     "compaction",
@@ -32,6 +32,7 @@ pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "mcp",
     "models",
     "net",
+    "postgres_store",
     "rbac",
     "shell",
     "skills",
@@ -60,7 +61,7 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 23 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 24 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
         BuiltinEntry::new(
@@ -183,6 +184,21 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             },
         ),
         BuiltinEntry::new(
+            "postgres_store",
+            "impromptu-postgres-store",
+            Some(include_str!("../../plugins/postgres_store/plugin.toml")),
+            |launch, r, w| async move {
+                let cfg = launch.config_path();
+                impromptu_postgres_store::run_plugin_io_with_config_and_env(
+                    cfg.as_deref(),
+                    &launch.spec.env,
+                    r,
+                    w,
+                )
+                .await
+            },
+        ),
+        BuiltinEntry::new(
             "store",
             "impromptu-store",
             Some(include_str!("../../plugins/store/plugin.toml")),
@@ -190,11 +206,16 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
                     store_sqlite_rpc::SqliteStoreOpener,
                 ));
-                store_sqlite_rpc::run_io_store_server_with_env(
+                let operator_cfg = launch.config_path();
+                let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, cfg_path| {
+                    configure_sqlite_rpc_store_schemas(store, operator_cfg.as_deref().or(cfg_path))
+                });
+                store_sqlite_rpc::run_io_store_server_with_env_and_init(
                     "store",
                     Some(env!("CARGO_PKG_VERSION")),
                     opener,
                     &launch.spec.env,
+                    Some(init),
                     r,
                     w,
                 )
@@ -321,11 +342,14 @@ pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
     }
 }
 
-/// Idempotently registers all 23 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Idempotently registers all 24 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| register_builtin_plugins(oss_builtin_entries()));
+    INIT.call_once(|| {
+        register_builtin_plugins(oss_builtin_entries());
+        let _ = builtin_strict_graph_schema_registry();
+    });
 }
 
 /// Registers the current CLI executable (`<current_exe> store --listen <sock>`) as the detached
@@ -339,28 +363,118 @@ pub fn register_self_store_daemon() {
     }
 }
 
+/// Selected backend and connection options for `imp store` / [`run_store_server_with_opts`].
+#[derive(Debug, Clone, Default)]
+pub struct StoreServerCliOpts<'a> {
+    pub listen: Option<&'a Path>,
+    pub backend: Option<&'a str>,
+    pub database_url: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub config_path: Option<&'a Path>,
+}
+
+/// Resolves whether `opts` selects the embedded SQLite WAL backend (`false`) or the PostgreSQL
+/// backend (`true`), failing closed on unknown backend names or conflicting flags.
+pub fn resolve_store_server_uses_postgres(opts: &StoreServerCliOpts<'_>) -> Result<bool, String> {
+    let raw_backend = opts.backend.map(str::trim).filter(|s| !s.is_empty());
+    let db_url = opts.database_url.map(str::trim).filter(|s| !s.is_empty());
+    match raw_backend.map(str::to_ascii_lowercase).as_deref() {
+        Some("sqlite" | "store" | "memory") => {
+            if db_url.is_some() {
+                return Err(
+                    "--database-url is only valid with --backend postgres (use [store].path or --store for SQLite)".into(),
+                );
+            }
+            if opts.scope.map(str::trim).is_some_and(|s| !s.is_empty()) {
+                return Err("--scope is only valid with --backend postgres".into());
+            }
+            Ok(false)
+        }
+        Some("postgres" | "postgresql" | "postgres_store" | "postgres-store") => {
+            if let Some(u) = db_url {
+                let _ = impromptu_postgres_store::PostgresConfig::parse(u)?;
+            }
+            if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = impromptu_postgres_store::validate_scope(s)?;
+            }
+            Ok(true)
+        }
+        Some(other) => {
+            Err(format!("unsupported --backend '{other}' (expected 'sqlite' or 'postgres')"))
+        }
+        None => {
+            if let Some(u) = db_url {
+                let _ = impromptu_postgres_store::PostgresConfig::parse(u)?;
+                if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = impromptu_postgres_store::validate_scope(s)?;
+                }
+                return Ok(true);
+            }
+            if opts.scope.map(str::trim).is_some_and(|s| !s.is_empty()) {
+                return Err("--scope requires --backend postgres".into());
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// Runs the embedded SQLite WAL + memory `core::rpc` store server over a Unix domain socket
-/// (`Some(sock)`) or stdio (`None`), with all 23 OSS built-in plugins (including store-scoped
-/// `rbac`, `swarm`, and `feedback`) registered in-process.
+/// (`Some(sock)`) or stdio (`None`), with all 24 OSS built-in plugins registered in-process and
+/// strict `GraphSchemaRegistry` enforcement active by default (overridable via explicit
+/// `[store] schema_mode = "warn"`).
 pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
+    run_store_server_with_opts(StoreServerCliOpts { listen, ..Default::default() }).await
+}
+
+/// Runs the embedded `core::rpc` store server (`--backend sqlite` default or `--backend postgres`)
+/// over a Unix domain socket (`opts.listen = Some(sock)`) or stdio (`None`), with all 24 OSS
+/// built-in plugins (including store-scoped `rbac`, `swarm`, and `feedback`) registered in-process.
+pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<(), String> {
+    let use_postgres = resolve_store_server_uses_postgres(&opts)?;
     register_oss_builtins();
+    if use_postgres {
+        let mut pg_opts = impromptu_postgres_store::PostgresStoreOptions::from_process_env()
+            .with_config_path(opts.config_path.map(Path::to_path_buf));
+        if let Some(u) = opts.database_url.map(str::trim).filter(|s| !s.is_empty()) {
+            pg_opts.default_target = Some(u.to_string());
+        }
+        if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
+            pg_opts.default_scope = Some(s.to_string());
+        }
+        return match opts.listen {
+            Some(sock) => {
+                impromptu_postgres_store::run_unix_postgres_store_server_with_options(pg_opts, sock)
+                    .await
+            }
+            None => {
+                impromptu_postgres_store::run_stdio_postgres_store_server_with_options(pg_opts)
+                    .await
+            }
+        };
+    }
     let opener =
         Arc::new(store_sqlite_rpc::SharedStoreOpener::new(store_sqlite_rpc::SqliteStoreOpener));
-    match listen {
+    let operator_cfg = opts.config_path.map(Path::to_path_buf);
+    let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, cfg_path| {
+        configure_sqlite_rpc_store_schemas(store, operator_cfg.as_deref().or(cfg_path))
+    });
+    match opts.listen {
         Some(sock) => {
-            store_sqlite_rpc::run_unix_store_server(
+            store_sqlite_rpc::run_unix_store_server_with_init(
                 "store",
                 Some(env!("CARGO_PKG_VERSION")),
                 opener,
                 sock,
+                Some(init),
             )
             .await
         }
         None => {
-            store_sqlite_rpc::run_stdio_store_server(
+            store_sqlite_rpc::run_stdio_store_server_with_init(
                 "store",
                 Some(env!("CARGO_PKG_VERSION")),
                 opener,
+                Some(init),
             )
             .await
         }
@@ -372,7 +486,8 @@ pub async fn run_flywheel_cli(args: &[String], json_default: bool) -> Result<(),
     impromptu_flywheel::ui_fast::run_cli_from_args(args, json_default).await
 }
 
-pub const DEFAULT_EFFICIENCY_WINDOW_HOURS: u64 = impromptu_flywheel::DEFAULT_EFFICIENCY_WINDOW_HOURS;
+pub const DEFAULT_EFFICIENCY_WINDOW_HOURS: u64 =
+    impromptu_flywheel::DEFAULT_EFFICIENCY_WINDOW_HOURS;
 pub const DEFAULT_MIN_CALL_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_CALL_SAMPLES;
 pub const DEFAULT_MIN_TASK_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_TASK_SAMPLES;
 
@@ -450,8 +565,7 @@ pub fn auto_mode_telemetry_sink(
             let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
             let cw_other = (tokens_cw > 0).then_some(tokens_cw);
             let input_uncached = tokens_in.saturating_sub(tokens_cached).saturating_sub(tokens_cw);
-            let has_tokens =
-                tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
+            let has_tokens = tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
             let usage_ev = impromptu_telemetry::UsageEvent {
                 event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
                 dedup_key: None,
@@ -506,12 +620,154 @@ pub fn auto_mode_telemetry_sink(
     }))
 }
 
-/// Registers builtin Store-domain typed node and edge schemas (including `plugins/tasks`'s
-/// `TasksSchemaProvider`) onto a hooked [`impromptu_store::Store`] (zero extra hooks).
-pub(crate) fn register_builtin_store_schemas(
-    store: &impromptu_store::Store,
+/// Extension graph-schema registration callback for downstream host overlays (registered via
+/// [`register_extra_graph_schemas`]).
+pub type ExtraGraphSchemaFn =
+    fn(&mut impromptu_store::GraphSchemaRegistry) -> Result<(), String>;
+
+fn extra_graph_schema_fns() -> &'static std::sync::Mutex<Vec<ExtraGraphSchemaFn>> {
+    static EXTRA: std::sync::OnceLock<std::sync::Mutex<Vec<ExtraGraphSchemaFn>>> =
+        std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Registers an idempotent downstream graph-schema provider included in
+/// [`register_builtin_graph_schemas`] and enforced by [`run_store_server`].
+pub fn register_extra_graph_schemas(f: ExtraGraphSchemaFn) {
+    let mut guard = extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|cur| std::ptr::fn_addr_eq(*cur, f)) {
+        guard.push(f);
+    }
+}
+
+/// Populates `reg` with all first-party built-in plugin [`impromptu_store::NodeSchema`]s and
+/// [`impromptu_store::EdgeSchema`]s (plus any registered downstream extensions), leaving
+/// `enforce_registered_schemas` control to the caller.
+pub fn register_builtin_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
 ) -> Result<(), String> {
-    impromptu_tasks::register_tasks_schemas_on_store(store)
+    impromptu_tasks::register_tasks_graph_schemas(reg)?;
+    impromptu_swarm::register_swarm_graph_schemas(reg)?;
+    impromptu_swarm::register_legacy_goal_graph_schema(reg)?;
+    impromptu_flywheel::register_flywheel_graph_schemas(reg)?;
+    impromptu_feedback::register_feedback_graph_schemas(reg)?;
+    impromptu_services::register_services_graph_schemas(reg)?;
+    impromptu_knowledge::register_knowledge_graph_schemas(reg)?;
+    impromptu_tape::register_tape_graph_schemas(reg)?;
+    impromptu_github::register_github_graph_schemas(reg)?;
+    for kind in [impromptu_cron::trigger::CRON_TRIGGER_KIND, "ui_construction", "onboarding_state"] {
+        let schema = impromptu_store::NodeSchema::new(impromptu_store::NodeKind::new(kind)?);
+        if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    let extras: Vec<ExtraGraphSchemaFn> =
+        extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for extra in extras {
+        extra(reg)?;
+    }
+    impromptu_store::register_known_node_kinds(
+        reg.node_schemas().into_iter().map(|s| s.kind.as_str()),
+    );
+    Ok(())
+}
+
+/// Builds a strict first-party [`impromptu_store::GraphSchemaRegistry`] snapshot (used by
+/// [`run_store_graph_backfill`] and full-graph strict validation).
+pub fn builtin_strict_graph_schema_registry() -> Result<impromptu_store::GraphSchemaRegistry, String>
+{
+    let mut reg = impromptu_store::GraphSchemaRegistry::new()
+        .with_enforce_registered_schemas(true)
+        .with_require_non_empty_edge_kinds(true);
+    register_builtin_graph_schemas(&mut reg)?;
+    Ok(reg)
+}
+
+/// Registers all first-party Store graph schemas onto a hooked [`impromptu_store::Store`] and
+/// applies `[store].schema_mode` (defaulting to [`impromptu_store::GraphSchemaMode::Strict`];
+/// zero extra hooks).
+pub fn configure_builtin_store_schemas(
+    store: &impromptu_store::Store,
+    cfg_path: Option<&Path>,
+) -> Result<impromptu_store::GraphSchemaMode, String> {
+    let mode = impromptu_store::resolve_store_schema_mode(cfg_path)?;
+    if !store.hooks().is_some_and(|h| h.has_schema_registry()) {
+        return Ok(mode);
+    }
+    store.register_graph_schemas(register_builtin_graph_schemas)?;
+    let strict = mode.is_strict();
+    store.set_enforce_registered_schemas(true)?;
+    store.set_require_non_empty_edge_kinds(true)?;
+    store.set_schema_warn_only(!strict)?;
+    Ok(mode)
+}
+
+#[cfg(not(split_store_sqlite))]
+fn configure_sqlite_rpc_store_schemas(
+    store: &impromptu_store::Store,
+    cfg_path: Option<&Path>,
+) -> Result<(), String> {
+    configure_builtin_store_schemas(store, cfg_path).map(|_| ())
+}
+
+#[cfg(split_store_sqlite)]
+fn configure_sqlite_rpc_store_schemas(
+    store: &impromptu_store_sqlite::Store,
+    cfg_path: Option<&Path>,
+) -> Result<(), String> {
+    let mode = impromptu_store::resolve_store_schema_mode(cfg_path)?;
+    if !store.hooks().is_some_and(|h| h.has_schema_registry()) {
+        return Ok(());
+    }
+    let src = builtin_strict_graph_schema_registry()?;
+    store.register_graph_schemas(|reg| {
+        for ns in src.node_schemas() {
+            let v = serde_json::to_value(ns).map_err(|e| e.to_string())?;
+            let mapped: impromptu_store_sqlite::NodeSchema =
+                serde_json::from_value(v).map_err(|e| e.to_string())?;
+            if reg.node_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+                reg.register_node(mapped)?;
+            }
+        }
+        for es in src.edge_schemas() {
+            let v = serde_json::to_value(es).map_err(|e| e.to_string())?;
+            let mapped: impromptu_store_sqlite::EdgeSchema =
+                serde_json::from_value(v).map_err(|e| e.to_string())?;
+            if reg.edge_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+                reg.register_edge(mapped)?;
+            }
+        }
+        Ok(())
+    })?;
+    let strict = mode.is_strict();
+    store.set_enforce_registered_schemas(true)?;
+    store.set_require_non_empty_edge_kinds(true)?;
+    store.set_schema_warn_only(!strict)?;
+    Ok(())
+}
+
+/// Runs the idempotent first-party typed node/edge backfill (unless `validate_only` is set) and
+/// audits the entire graph against [`builtin_strict_graph_schema_registry`].
+pub fn backfill_and_validate_builtin_store(
+    store: &impromptu_store::Store,
+    validate_only: bool,
+) -> Result<
+    (Option<impromptu_swarm::GraphBackfillReport>, impromptu_store::GraphValidationReport),
+    String,
+> {
+    let registry = builtin_strict_graph_schema_registry()?;
+    let backfill = if validate_only {
+        None
+    } else {
+        let caller = if store.hooks().is_some() {
+            impromptu_store::store_caller()
+        } else {
+            impromptu_store::human_caller()
+        };
+        Some(impromptu_swarm::backfill_typed_graph(store, &caller, &registry)?)
+    };
+    let validation = store.validate_graph_against(&registry)?;
+    Ok((backfill, validation))
 }
 
 /// Installs builtin Store coordination plugins into `ctx` for `imp inspect graph` contract merging.

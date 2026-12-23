@@ -1,0 +1,335 @@
+name = "diff"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+description = "Provider-agnostic Diff Mode core: ChangeSnapshot/ReviewState wire contracts, patch:/jj: adapters, 100%-coverage ChangeTour, multi-party review sync & re-anchoring, DiffGraphSchemas + transition policy, and idempotent comment-to-task RPCs."
+cmd = ["impromptu-diff"]
+handshake = true
+handshake_timeout_ms = 5000
+owns_tags = ["diff:", "change:"]
+reads_edges = ["derived_from", "relates_to", "replies_to", "depends_on", "subtask_of", "superseded_by"]
+isolated_edge_kinds = ["derived_from"]
+lifecycle_emits = [
+    "diff.review.synced",
+    "diff.comment.published",
+    "diff.comment.replied",
+    "diff.comment.dispatched",
+    "diff.comment.addressed",
+    "diff.comment.resolved",
+    "diff.comment.reopened",
+    "diff.tour.ready",
+    "task.created",
+]
+
+[capabilities]
+allow = ["tools", "events.emit"]
+emit_allow = [
+    "diff.review.synced",
+    "diff.comment.published",
+    "diff.comment.replied",
+    "diff.comment.dispatched",
+    "diff.comment.addressed",
+    "diff.comment.resolved",
+    "diff.comment.reopened",
+    "diff.tour.ready",
+    "task.created",
+]
+allow_in_subagent = true
+
+[[groups]]
+name = "diff"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Diff Mode snapshot/file/tour/progress/review tools, patch:/jj: adapters, and idempotent comment-to-task RPCs."
+tools = [
+    "diff_list",
+    "diff_snapshot",
+    "diff_ingest_snapshot",
+    "diff_capture",
+    "diff_file",
+    "diff_tour",
+    "diff_progress",
+    "diff_review",
+    "diff_ingest_review",
+    "diff_submit_review",
+    "diff_comment_reply",
+    "diff_mark_addressed",
+    "diff_comment_resolve",
+]
+lifecycle_emits = [
+    "diff.review.synced",
+    "diff.comment.published",
+    "diff.comment.replied",
+    "diff.comment.dispatched",
+    "diff.comment.addressed",
+    "diff.comment.resolved",
+    "diff.comment.reopened",
+    "diff.tour.ready",
+    "task.created",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.diff"
+"x-category" = "plugins"
+"x-title" = "Diff Mode"
+"x-description" = "Provider routing, default lens, read-only jj adapter, and review dispatch defaults."
+"x-order" = 46
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+default_tab = { type = "string", enum = ["auto", "tour", "files"], default = "auto", title = "Default Diff tab", description = "Initial Diff Mode lens when opening a change.", "x-reload" = "hot" }
+provider_priority = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Provider priority", description = "Ordered provider IDs resolving duplicate scheme claims (later entry wins).", "x-reload" = "hot" }
+store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to diff_* tools and diff/* RPCs.", "x-reload" = "hot" }
+repo_root = { type = ["string", "null"], minLength = 1, title = "Repository root", description = "Optional repository root used by the read-only jj: adapter.", "x-reload" = "hot" }
+jj_bin = { type = ["string", "null"], minLength = 1, title = "jj binary", description = "Optional path to the jj executable.", "x-reload" = "hot" }
+command_timeout_ms = { type = "integer", minimum = 100, maximum = 300000, default = 15000, title = "Command timeout (ms)", description = "Per-command timeout in milliseconds for VCS subprocesses.", "x-reload" = "hot" }
+allow_agent_self_task_spawn = { type = "boolean", default = false, title = "Allow agent self-task spawn", description = "Allow an owning agent to spawn tasks from its own drafts on its own task (never external comments).", "x-reload" = "hot" }
+
+[[tools]]
+name = "diff_list"
+description = "List incoming, authored, cc, or recent changes and registered DiffProvider/ReviewProvider capabilities."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+scope = { anyOf = [{ type = "string", enum = ["incoming", "authored", "cc", "recent", "all"] }, { type = "null" }] }
+state = { anyOf = [{ type = "string", enum = ["draft", "pending", "landed", "abandoned"] }, { type = "null" }] }
+attention_only = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 200 }
+cursor = { type = ["string", "null"] }
+
+[[tools]]
+name = "diff_snapshot"
+description = "Resolve a normalized ChangeSnapshot manifest, revision list, stack, or interdiff for a ChangeRef."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+rev = { type = ["string", "null"] }
+base = { type = ["string", "null"] }
+scope = { type = ["string", "null"] }
+patch = { type = ["string", "null"] }
+repo_root = { type = ["string", "null"] }
+
+[[tools]]
+name = "diff_ingest_snapshot"
+description = "Cache and project a provider-resolved ChangeSnapshot (and optional FileDiff map) into Store."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["snapshot"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+snapshot = { type = "object" }
+file_diffs = { type = "object" }
+aliases = { type = "array", items = { type = "string" }, default = [] }
+
+[[tools]]
+name = "diff_capture"
+description = "Pin an immutable local snapshot for a patch: ChangeRef (idempotent on unchanged snapshot_hash)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+label = { type = ["string", "null"] }
+include_untracked = { type = ["boolean", "null"] }
+patch = { type = ["string", "null"] }
+title = { type = ["string", "null"] }
+
+[[tools]]
+name = "diff_file"
+description = "Load paginated FileDiff hunks (with bounded lines and intra-line spans) for one path in a snapshot."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref", "path"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+snapshot_hash = { type = ["string", "null"] }
+path = { type = "string", minLength = 1 }
+ignore_whitespace = { type = ["boolean", "null"] }
+cursor = { type = ["string", "null"] }
+limit = { type = ["integer", "null"], minimum = 1 }
+repo_root = { type = ["string", "null"] }
+
+[[tools]]
+name = "diff_tour"
+description = "Fetch or build a revision-pinned 100%-coverage ChangeTour (validating any candidate TourDraft fail-closed)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+snapshot_hash = { type = ["string", "null"] }
+base_snapshot_hash = { type = ["string", "null"] }
+candidate = { type = ["object", "null"] }
+force_rebuild = { type = ["boolean", "null"] }
+repo_root = { type = ["string", "null"] }
+
+[[tools]]
+name = "diff_progress"
+description = "Update caller-scoped diff_progress (reviewed_hashes and last_seen_rev) with optional CAS."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+last_seen_rev = { type = ["string", "null"] }
+last_seen_snapshot_hash = { type = ["string", "null"] }
+add_reviewed_hashes = { type = "array", items = { type = "string" }, default = [] }
+remove_reviewed_hashes = { type = "array", items = { type = "string" }, default = [] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "diff_review"
+description = "Read diff_review roster/checks/verdicts, re-anchored diff_comment threads, and reviewed progress."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+snapshot_hash = { type = ["string", "null"] }
+unresolved_only = { type = ["boolean", "null"] }
+kind = { anyOf = [{ type = "string", enum = ["action", "question", "note", "finding"] }, { type = "null" }] }
+author_kind = { anyOf = [{ type = "string", enum = ["human", "agent", "analyzer", "ci"] }, { type = "null" }] }
+
+[[tools]]
+name = "diff_ingest_review"
+description = "Idempotently ingest a normalized ReviewSyncDelta into diff_review and diff_comment nodes without overwriting local overlays."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["delta"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+delta = { type = "object" }
+
+[[tools]]
+name = "diff_submit_review"
+description = "Idempotently publish local review comments and atomically spawn derived_from tasks (human-gated, never publishes externally)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["change_ref", "client_op_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+change_ref = { type = "string", minLength = 1 }
+client_op_id = { type = "string", minLength = 1 }
+drafts = { type = "array", items = { type = "object" }, default = [] }
+selected_comments = { type = "array", items = { type = "object" }, default = [] }
+grouping = { type = "string", enum = ["smart", "single_task", "per_comment"], default = "smart" }
+mode = { anyOf = [{ type = "string", enum = ["amend", "follow_up"] }, { type = "null" }] }
+channel = { type = ["string", "null"] }
+workspace_id = { type = ["string", "null"] }
+reviewed_task_id = { type = ["string", "null"] }
+priority = { type = ["integer", "null"], minimum = 0, maximum = 4 }
+
+[[tools]]
+name = "diff_comment_reply"
+description = "Create or CAS-update a local_draft or local_only reply on a diff_comment thread (optionally reopening)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["comment_id", "body"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+comment_id = { type = "string", minLength = 1 }
+body = { type = "string", minLength = 1 }
+reply_id = { type = ["string", "null"] }
+publish_state = { anyOf = [{ type = "string", enum = ["local_draft", "local_only", "remote_draft", "published", "publish_failed"] }, { type = "null" }] }
+reopen = { type = ["boolean", "null"] }
+propose_resolve = { type = ["boolean", "null"] }
+await_targets = { type = "array", items = { type = "string" }, default = [] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "diff_mark_addressed"
+description = "Record a verified resolution_ref on a diff_comment and stage a local_draft reply on external threads."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["comment_id", "task_id", "from_rev", "to_rev", "to_snapshot_hash", "summary"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+comment_id = { type = "string", minLength = 1 }
+task_id = { type = "string", minLength = 1 }
+from_rev = { type = "string", minLength = 1 }
+from_snapshot_hash = { type = ["string", "null"] }
+to_rev = { type = "string", minLength = 1 }
+to_snapshot_hash = { type = "string", minLength = 1 }
+summary = { type = "string" }
+touched_anchor = { type = "boolean", default = true }
+propose_resolve = { type = ["boolean", "null"] }
+stage_draft_reply = { type = ["boolean", "null"] }
+await_targets = { type = "array", items = { type = "string" }, default = [] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "diff_comment_resolve"
+description = "Transition a diff_comment thread between resolved and open with CAS (enforcing non-human self-resolve veto)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["comment_id", "resolved"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+comment_id = { type = "string", minLength = 1 }
+resolved = { type = "boolean" }
+await_targets = { type = "array", items = { type = "string" }, default = [] }
+expected_version = { type = ["integer", "null"], minimum = 0 }

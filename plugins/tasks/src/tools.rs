@@ -1031,3 +1031,61 @@ pub async fn run_stdio_plugin() -> Result<(), String> {
     let _ = CORE_PLUGIN_RPC_VERSION;
     plugin_builder().serve_stdio().await
 }
+
+/// Runs `impromptu-tasks migrate` against a Store target over `core::rpc` (defaults to
+/// `--dry-run`; pass `--apply` to mutate) and prints the JSON [`TaskMigrateResp`] to stdout.
+pub fn run_migrate_cli(args: &[String]) -> Result<String, String> {
+    let mut store_target: Option<String> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut principal = impromptu_store::DEFAULT_HUMAN_PRINCIPAL.to_string();
+    let mut dry_run = true;
+    let mut backfill_prose_origins = false;
+    let mut preserve_legacy_change_fields = false;
+    let mut i = 0usize;
+    let next_val = |args: &[String], idx: &mut usize, flag: &str| -> Result<String, String> {
+        *idx += 1;
+        args.get(*idx)
+            .cloned()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("{flag} requires a non-empty value"))
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => store_target = Some(next_val(args, &mut i, "--store")?),
+            "--config" => config_path = Some(PathBuf::from(next_val(args, &mut i, "--config")?)),
+            "--principal" => principal = next_val(args, &mut i, "--principal")?,
+            "--apply" => dry_run = false,
+            "--dry-run" => dry_run = true,
+            "--backfill-prose-origins" => backfill_prose_origins = true,
+            "--preserve-legacy-change-fields" => preserve_legacy_change_fields = true,
+            "-h" | "--help" => {
+                return Ok(
+                    "Usage: impromptu-tasks migrate [--store <PATH>] [--config <PATH>] \
+                     [--principal <ID>] [--dry-run|--apply] [--backfill-prose-origins] \
+                     [--preserve-legacy-change-fields]"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("unknown migrate flag '{other}' (try --help)")),
+        }
+        i += 1;
+    }
+    let caller = Caller::from_external(&principal)?;
+    let cfg_path = impromptu_core::config::resolve_config_path(config_path.as_deref());
+    let target = store_target.unwrap_or_else(|| {
+        impromptu_store::resolve_store_db_path(None).to_string_lossy().into_owned()
+    });
+    let store =
+        impromptu_store::open_store_target(&target, cfg_path.as_deref())?.with_caller(caller.clone());
+    let resp = TaskMigrator::migrate(
+        &store,
+        &caller,
+        TaskMigrateReq {
+            store: None,
+            dry_run: Some(dry_run),
+            backfill_prose_origins: Some(backfill_prose_origins),
+            preserve_legacy_change_fields: Some(preserve_legacy_change_fields),
+        },
+    )?;
+    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+}

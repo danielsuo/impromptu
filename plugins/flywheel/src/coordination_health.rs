@@ -21,7 +21,7 @@ use crate::health::{
     HEALTH_REPORT_SCHEMA_VERSION,
 };
 use crate::landing_gate::has_tag;
-use impromptu_store::backend::TaggedPageQuery;
+use impromptu_store::backend::{TagExclusion, TaggedPageQuery};
 use impromptu_store::{opt_trimmed_str, Store, StoreRead, StoreReadResult};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 pub const COORDINATION_AXIOMS_SUITE_ID: &str = "coordination-axioms";
 pub const COORDINATION_AXIOMS_KIND: &str = "coordination_axioms";
 pub const BUILTIN_COORDINATION_AXIOMS_CMD: &str = "builtin:coordination_axioms";
+const COORDINATION_AXIOMS_DESCRIPTION: &str = "Bounded zero-LLM sweep of pre-commit hook caps, typed Store edges and task DAG links, config/tool ownership, and role prompt and skill budgets.";
 
 pub const DEFAULT_MAX_BEFORE_COMMIT_HOOKS: usize = 10;
 pub const DEFAULT_MAX_ROLE_PROMPT_LINES: usize = 60;
@@ -222,6 +223,7 @@ pub fn coordination_axioms_suite_config(
     HealthSuiteConfig {
         id: COORDINATION_AXIOMS_SUITE_ID.to_string(),
         label: Some("Coordination Axioms, Typed DAG & Skill Hygiene".to_string()),
+        description: Some(COORDINATION_AXIOMS_DESCRIPTION.to_string()),
         kind: HealthSuiteKind::Static,
         enabled: true,
         check_cmd: vec![BUILTIN_COORDINATION_AXIOMS_CMD.to_string()],
@@ -373,15 +375,54 @@ pub fn evaluate_coordination_axioms(
         suite_id,
         kind: COORDINATION_AXIOMS_KIND.to_string(),
         status,
+        description: Some(COORDINATION_AXIOMS_DESCRIPTION.to_string()),
+        revision: None,
         metrics,
         violations,
     })
+}
+
+fn coordination_metric_description(id: &str) -> Option<&'static str> {
+    match id {
+        "before_commit_hooks" => Some(
+            "Registered pre-commit Store hooks across plugin manifests and Rust sources (target keeps commit gates minimal).",
+        ),
+        "prose_only_task_blockers" => Some(
+            "Active task blocker or parked-reason fields citing task IDs without a matching typed dependency edge.",
+        ),
+        "store_untyped_edges" => {
+            Some("Store edges with an empty kind that still need typed edge backfill.")
+        }
+        "stale_coordination_rules" => Some(
+            "Invalid or duplicate frontmatter and stale coordination rules across role prompts and SKILL.md files.",
+        ),
+        "store_legacy_edges" => {
+            Some("Store edges using retired legacy reply, blocker, or parent edge kinds.")
+        }
+        "role_prompt_max_lines" => Some(
+            "Line count of the longest swarm role prompt in agents/*/AGENT.md (excluding the cos persona overlay).",
+        ),
+        "role_prompt_max_tokens" => Some(
+            "Estimated tokens (ceil(bytes/4)) of the largest swarm role prompt in agents/*/AGENT.md (excluding cos).",
+        ),
+        "duplicate_toml_namespaces" => Some(
+            "Duplicate, split-brain, or unparseable plugin TOML config namespaces, plugin names, or tool owners.",
+        ),
+        "skill_max_lines" => {
+            Some("Line count of the longest SKILL.md across shared and plugin skill directories.")
+        }
+        "bloated_prompt_surfaces" => Some(
+            "Role prompt and SKILL.md files exceeding their line or estimated-token budget.",
+        ),
+        _ => None,
+    }
 }
 
 fn metric(id: &str, label: &str, value: f64, unit: &str, target: Option<f64>) -> HealthMetric {
     HealthMetric {
         id: id.to_string(),
         label: label.to_string(),
+        description: coordination_metric_description(id).map(str::to_string),
         value,
         unit: unit.to_string(),
         direction: MetricDirection::Down,
@@ -1476,8 +1517,17 @@ fn scan_store_graph_and_dag(
 
     // (b2) Bounded active-task scan for prose-only `task-*` refs in `parked_reason` /
     // `blocked_reason` without corresponding typed `depends_on` (or reverse `blocks`) edges.
+    // Exclude terminal status tags up front so newer done/archived tasks cannot push older active
+    // tasks past the `query_tagged_page` cap.
     let page = store.query_tagged_page(&TaggedPageQuery {
         tag: "task".to_string(),
+        exclusion: TagExclusion {
+            exclude_tags: TERMINAL_TASK_STATUS_TAGS
+                .iter()
+                .map(|t| (*t).to_string())
+                .collect(),
+            ..Default::default()
+        },
         limit: Some(opts.max_task_scan.max(1)),
         ..Default::default()
     })?;
@@ -1582,43 +1632,34 @@ fn scan_store_graph_and_dag(
     Ok(m)
 }
 
+const TERMINAL_TASK_STATUS_TAGS: &[&str] = &[
+    "status:done",
+    "status:archived",
+    "status:resolved",
+    "status:cancelled",
+    "status:canceled",
+];
+
 fn is_terminal_task(tags: &[String], body: &Value) -> bool {
-    has_tag(tags, "status:done")
-        || has_tag(tags, "status:resolved")
-        || has_tag(tags, "status:cancelled")
-        || has_tag(tags, "status:canceled")
+    TERMINAL_TASK_STATUS_TAGS.iter().any(|t| has_tag(tags, t))
         || matches!(
             opt_trimmed_str(body.get("status").and_then(Value::as_str))
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
-            Some("done" | "resolved" | "cancelled" | "canceled")
+            Some("done" | "archived" | "resolved" | "cancelled" | "canceled")
         )
 }
 
-/// Extracts canonical `task-<id>` tokens (matching `plugins/tasks`'s grammar: ignores filenames
-/// like `task-dag.rs` and plain English hyphenations like `task-force` / `task-local`).
+/// Extracts canonical lowercased `task-<id>` (and `node:task-<id>`) tokens matching
+/// `plugins/tasks::extract_task_id_refs` (kept local to avoid an L2 sibling crate dependency),
+/// including immediate slash-chained continuations such as `task-95/task-112` and
+/// `task-182/183/184`.
 fn extract_task_id_refs(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut i = 0usize;
-    while i + 5 < len {
-        if !(bytes[i..i + 4].eq_ignore_ascii_case(b"task") && bytes[i + 4] == b'-') {
-            i += 1;
-            continue;
-        }
-        let left_ok = i == 0 || {
-            let prev = bytes[i - 1];
-            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'/' | b'.') {
-                false
-            } else if prev == b'-' {
-                i < 2 || !bytes[i - 2].is_ascii_alphanumeric()
-            } else {
-                true
-            }
-        };
-        let suffix_start = i + 5;
+    let parse_task_suffix = |suffix_start: usize| -> (usize, usize, Option<(&str, bool)>) {
         let mut end = suffix_start;
         while end < len
             && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
@@ -1626,25 +1667,112 @@ fn extract_task_id_refs(text: &str) -> Vec<String> {
             end += 1;
         }
         let mut trimmed_end = end;
-        while trimmed_end > suffix_start
-            && matches!(bytes[trimmed_end - 1], b'-' | b'_')
-        {
+        while trimmed_end > suffix_start && matches!(bytes[trimmed_end - 1], b'-' | b'_') {
             trimmed_end -= 1;
         }
         let has_file_ext = trimmed_end == end
             && end + 1 < len
             && bytes[end] == b'.'
             && bytes[end + 1].is_ascii_alphabetic();
-        if left_ok && trimmed_end > suffix_start && !has_file_ext {
+        if trimmed_end > suffix_start && !has_file_ext {
             let suffix = &text[suffix_start..trimmed_end];
             if suffix.bytes().any(|b| b.is_ascii_digit()) || suffix.contains('_') {
-                let canonical = format!("task-{}", suffix.to_ascii_lowercase());
-                if seen.insert(canonical.clone()) {
-                    out.push(canonical);
-                }
+                let all_digits = suffix.bytes().all(|b| b.is_ascii_digit());
+                return (end, trimmed_end, Some((suffix, all_digits)));
             }
         }
-        i = end.max(i + 1);
+        (end, trimmed_end, None)
+    };
+    let mut push_ref = |suffix: &str| {
+        let canonical = format!("task-{}", suffix.to_ascii_lowercase());
+        if seen.insert(canonical.clone()) {
+            out.push(canonical);
+        }
+    };
+    let mut i = 0usize;
+    while i + 5 < len {
+        if !bytes[i..i + 5].eq_ignore_ascii_case(b"task-") {
+            i += 1;
+            continue;
+        }
+        let left_ok = if i == 0 {
+            true
+        } else {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'/' | b'.') {
+                false
+            } else if prev == b':' {
+                let scheme_end = i - 1;
+                let mut scheme_start = scheme_end;
+                while scheme_start > 0
+                    && (bytes[scheme_start - 1].is_ascii_alphanumeric()
+                        || bytes[scheme_start - 1] == b'_'
+                        || bytes[scheme_start - 1] == b'-')
+                {
+                    scheme_start -= 1;
+                }
+                let scheme = &bytes[scheme_start..scheme_end];
+                let before_scheme_ok = scheme_start == 0
+                    || !matches!(bytes[scheme_start - 1], b'/' | b':' | b'.');
+                before_scheme_ok && scheme.eq_ignore_ascii_case(b"node")
+            } else {
+                true
+            }
+        };
+        let (end, trimmed_end, parsed) = parse_task_suffix(i + 5);
+        let mut next_i = end.max(i + 1);
+        if let (true, Some((suffix, mut numeric_chain))) = (left_ok, parsed) {
+            push_ref(suffix);
+            if trimmed_end == end && bytes.get(end) == Some(&b'/') {
+                let mut pos = end;
+                let mut chained: Vec<&str> = Vec::new();
+                let mut chain_ok = true;
+                while bytes.get(pos) == Some(&b'/') {
+                    let seg_start = pos + 1;
+                    if seg_start + 5 < len
+                        && bytes[seg_start..seg_start + 5].eq_ignore_ascii_case(b"task-")
+                    {
+                        let (sub_end, sub_trim, sub_parsed) = parse_task_suffix(seg_start + 5);
+                        if let Some((sub_suffix, sub_num)) = sub_parsed {
+                            if sub_trim == sub_end || bytes.get(sub_end) != Some(&b'/') {
+                                chained.push(sub_suffix);
+                                numeric_chain = sub_num;
+                                pos = sub_end;
+                                continue;
+                            }
+                        }
+                        chain_ok = false;
+                        break;
+                    }
+                    if numeric_chain {
+                        let mut num_end = seg_start;
+                        while num_end < len && bytes[num_end].is_ascii_digit() {
+                            num_end += 1;
+                        }
+                        let boundary_ok = num_end == len
+                            || !(bytes[num_end].is_ascii_alphabetic()
+                                || matches!(bytes[num_end], b'_' | b'-'));
+                        let has_dot_cont = num_end + 1 < len
+                            && bytes[num_end] == b'.'
+                            && bytes[num_end + 1].is_ascii_alphanumeric();
+                        if num_end > seg_start && boundary_ok && !has_dot_cont {
+                            chained.push(&text[seg_start..num_end]);
+                            pos = num_end;
+                            continue;
+                        }
+                    }
+                    chain_ok = false;
+                    break;
+                }
+                if chain_ok {
+                    for sub_suffix in chained {
+                        push_ref(sub_suffix);
+                    }
+                }
+                next_i = pos.max(next_i);
+            }
+        }
+        i = next_i;
     }
     out
 }

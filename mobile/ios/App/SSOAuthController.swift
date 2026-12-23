@@ -227,7 +227,7 @@ private final class BridgelessProxySSOViewController: UIViewController, WKNaviga
     override func viewDidLoad() {
         super.viewDidLoad()
         title = serverURL.origin.host
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor(named: "LaunchBackground") ?? .systemBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .cancel,
             target: self,

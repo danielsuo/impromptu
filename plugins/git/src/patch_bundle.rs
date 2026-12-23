@@ -283,11 +283,13 @@ pub fn build_patch_series_snapshot(
             .map(|rp| ChangeStackEntry {
                 change_ref: format!("{}#{}", input.base_change_ref, rp.index),
                 title: rp.subject.clone(),
-                label: format!("{}/{}", rp.index, raw_patches.len()),
                 rev_id: rp
                     .commit
                     .clone()
                     .unwrap_or_else(|| format!("p{}", rp.index)),
+                ordinal: rp.index,
+                state: ChangeState::Pending,
+                label: Some(format!("{}/{}", rp.index, raw_patches.len())),
                 base_rev: if rp.index == 1 {
                     series_base.clone()
                 } else {
@@ -295,7 +297,10 @@ pub fn build_patch_series_snapshot(
                         .get((rp.index - 2) as usize)
                         .and_then(|prev| prev.commit.clone())
                 },
-                state: ChangeState::Pending,
+                external_url: None,
+                relation: None,
+                added: 0,
+                deleted: 0,
             })
             .collect();
         ChangeStack {
@@ -482,12 +487,12 @@ fn read_bundle_media(
         let (mime_type, safe_inline_image) = detect_mime(&name, Some(&bytes));
         let blob_ref = (bytes.len() <= max_blob_bytes).then(|| format!("blob:{sha256}"));
         out.push(MediaReceiptRef {
-            name: name.clone(),
-            path: format!("{rel_display}/media/{name}"),
-            mime_type,
-            size_bytes: meta.len(),
-            sha256,
+            label: name.clone(),
             blob_ref,
+            mime_type,
+            path: Some(format!("{rel_display}/media/{name}")),
+            sha256: Some(sha256),
+            size_bytes: Some(meta.len()),
             safe_inline_image,
         });
     }

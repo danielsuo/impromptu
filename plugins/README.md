@@ -19,24 +19,42 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     and `core::plugin` (manifest, discovery, supervision, `RuntimeBridge`).
     `Model` and turn-typed `ExecPlugins` live in `plugins/turn/`; zero LLM,
     tool-policy, domain-plugin, or UI types live in `core/`.
--   **In-process engine seams (`plugins/<name>/`)**: One offering = one
-    `register(self, ctx: &mut Context)`. Each crate lives in its own
-    `{src/, tests/, README.md}` directory with zero cross-plugin imports and
-    reads its own `config.toml` section via
-    `impromptu_core::config::try_load_config_section`.
+-   **Two-tier plugin architecture (`core/` + `plugins/`)**: Impromptu has
+    strictly two top-level code tiers (`core/` + `plugins/`, with zero separate
+    top-level contract or bundle directories; `specs/agent-runtimes.md`). Every
+    offering implements `register(self, ctx: &mut Context)`, lives in its own
+    `plugins/<name>/` (`{src/, tests/, verifiers/, README.md, plugin.toml}`)
+    directory, and reads its own `config.toml` section via
+    `impromptu_core::config::try_load_config_section` (plus `config_schema`):
+    -   *L1 substrate plugins* (`L1_SUBSTRATE_CRATES` in
+        `plugins/services/src/contracts/arch.rs`): `plugins/store/`,
+        `plugins/turn/`, `plugins/workspace/`, plus promoted `reqwest`-free
+        `plugins/models/` (`impromptu_models::wire` catalog/usage/quota types,
+        with direct Gemini HTTP extracted into a peer `gemini` plugin) and thin
+        `reqwest`-free `agents` coordinator (`impromptu_agents::wire` + JSON
+        Schema for `[contracts] agent_runtime = 1`).
+    -   *Peer L2/L3 feature, provider & agent-runtime plugins*: import only L0
+        `core/` and L1 substrate crates (zero L2/L3-to-L2/L3 sibling imports
+        and zero cross-plugin `plugins/*/ui` imports), interacting over
+        `core::rpc` v1, `Event`s, and `Store`. External coding agent CLIs
+        (`claude`, `codex`, `acp`, `muse`, and external/overlay runtimes) are
+        plain plugins declaring `[contracts] agent_runtime = 1`, composed into
+        `[agents.<id>]` profiles alongside native `imp` and feeding the shared
+        `effective_bucket_key` usage/quota pipeline.
 -   **External `plugin.toml` plugins (`core::plugin`)**: Drop a plugin
-    directory anywhere on disk, point to it in `config.toml` under
-    `[plugins].paths`, and declare static assets (`skills`, `widgets`,
-    `commands`, `objects`, `layouts`, `tables`) plus an optional `cmd` process
-    (`tools`, `events` / `callbacks`, `emit`) in `plugin.toml`. `core::plugin`
-    owns manifest/wire (`imp plugin schema`), discovery, and supervision,
+    directory anywhere on disk (scaffold with `skills/create-plugin/SKILL.md`),
+    point to it in `config.toml` under `[plugins].paths`, and declare static
+    assets (`skills`, `widgets`, `commands`, `objects`, `layouts`, `tables`),
+    optional `[contracts]`, `[config_schema]`, and `[setup]`
+    (`specs/plugin-setup.md`), plus an optional `cmd` process (`tools`,
+    `events` / `callbacks`, `emit`) in `plugin.toml`. `core::plugin` owns
+    manifest/wire (`imp plugin schema`), discovery, and supervision,
     `plugins/turn/` owns turn-typed `ExecPlugins`, `plugins/services/` owns
-    `PluginHost`, `StorePluginBridge`, & `AgentServices`, `plugins/models/` owns
-    `models` & `quota` tables, `plugins/swarm/` owns `Spawn` + Store-scoped
-    coordination
-    plugins, `imp/` owns `imp/recipes/store_swarm.toml`, and `ui/` wires
-    `PluginHost` to `Settings -> Plugins` + `/api/plugins*` +
-    `/widgets/plugins/*`.
+    `PluginHost`, `StorePluginBridge`, `AgentServices`, & `[setup]` readiness,
+    `plugins/models/` owns `models` & `quota` tables, `plugins/swarm/` owns
+    `Spawn` + Store-scoped coordination plugins, `imp/` owns
+    `imp/recipes/store_swarm.toml`, and `ui/` wires `PluginHost` to
+    `Settings -> Plugins` + `/api/plugins*` + `/widgets/plugins/*`.
 
 ## 2. In-Process `register(&mut Context)` Guide
 
@@ -69,6 +87,22 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **Modalities**: `blocking` (awaited `Result`), `async` (background +
     `emit`), and `observe` (fire-and-forget bounded `try_send`).
 -   **Invocation**: Persistent NDJSON child (default) or one-shot `cmd`.
+-   **Service contracts (`[contracts]`)**: Multi-provider `core::rpc` v1 seams
+    such as `diff_provider = 1` and `agent_runtime = 1` (typed Rust `::wire`
+    modules + Draft 2020-12 JSON Schema export via `imp plugin schema`;
+    `specs/agent-runtimes.md`).
+-   **Setup, secrets & readiness (`[setup]`)**: Declarative
+    `[[setup.requires_binaries]]` (with `DoorClass::OneWay` install/uninstall
+    receipts and `require_any_binary` for multi-preset CLIs; never auto-run on
+    enable), `[setup.auth]` (non-interactive probe, login/device-code,
+    `satisfies_secrets`), and `[[setup.secrets]]` (OS keychain primary + `0600`
+    AEAD vault fallback + read-only env; scoped post-scrub child-env injection,
+    exact-literal `core::redact` scrubbing, zero plaintext in `config.toml` /
+    `Store` / logs / `argv`). Evaluates to 6-state `PluginSetupState`, drives
+    the Workbench Setup Banner and auto-clearing `INBOX_KIND_SETUP_REQUIRED`
+    `Inbox` card, and integrates with `imp plugin {setup,status}`, `imp secret`
+    (TTY prompt or `--stdin`, never `--value`), `imp doctor`, and
+    `skills/create-plugin/SKILL.md` (`specs/plugin-setup.md`).
 
 ## 4. Current Plugin Catalog (`plugins/*`)
 
@@ -82,6 +116,11 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `step.done` proactive compaction, `model.error` retry + `StatePatch`).
 -   **`cron`** (`plugins/cron/`): Non-native `plugin.toml` `Cron` scheduler
     (`impromptu-cron` NDJSON binary) loading `[[cron]]` via `IMP_CONFIG_PATH`.
+-   **`diff`** (`plugins/diff/`): Provider-agnostic Diff Mode `plugin.toml` +
+    `Diff` / `DiffGraphSchemas` (`impromptu-diff`, `inproc` + `oop`) owning
+    `DiffProvider` / `ReviewProvider` schemas, `patch:` / `jj:` adapters,
+    100%-coverage `ChangeTour`, multi-party review sync & re-anchoring, and
+    idempotent comment-to-task RPCs.
 -   **`feedback`** (`plugins/feedback/`): Non-native `plugin.toml` + `Feedback`
     (`impromptu-feedback`, `inproc` + `oop`) owning UI feedback persistence
     (`feedback` nodes, `UiBlob` validation, `FeedbackStatus`), `turn.start`
@@ -138,6 +177,15 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
+-   **`postgres_store`** (`plugins/postgres_store/`): Opt-in pure-Rust
+    PostgreSQL `StoreBackend` plugin (`impromptu-postgres-store` /
+    `impromptu_postgres_store`, `[contracts] store = 1`, `default_enabled =
+    false`) — multi-tenant `scope`-isolated nodes/edges/events/blobs/ORM
+    tables (`JSONB` + GIN containment, atomic single-transaction CAS, keyset
+    pagination, advisory-locked idempotent migrations, and live
+    `LISTEN`/`NOTIFY` push with poll catch-up). Activated via `[store] backend
+    = "postgres"`, `postgres://` / `postgresql://` URLs, or `imp store
+    --backend postgres --database-url <url>`.
 -   **`services`** (`plugins/services/`): Shared headless runtime bootstrap
     (`AgentServices`, `StartupDiagnostic`), `PluginHost`, `plugin_config`,
     `ToolPolicy` (`plugins/services/src/policy/mod.rs`), `get_input`
@@ -192,7 +240,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     icon-only eyes-top/hands-bottom chrome, context-targeted Omnibox with
     per-target
     drafts and FIFO outbox, secret-masked Feedback with lazy canvas annotator,
-    unified sparse Settings, strict 2-shortcut default keymap, and domain-free
+    unified sparse Settings, strict 3-shortcut default keymap, and domain-free
     peer-plugin view/slot contributions (zero sibling plugin dependencies).
 -   **`workspace`** (`plugins/workspace/`): Standalone, non-prescriptive
     `plugin.toml` (`impromptu-workspace`) and `Workspace` plugin exposing

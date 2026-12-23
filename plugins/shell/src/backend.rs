@@ -50,6 +50,15 @@ pub trait BashOperations: Send + Sync {
     async fn would_refuse(&self, _command: &str) -> DryRunRefusal {
         DryRunRefusal::default()
     }
+
+    /// Returns `true` when this backend actually enforces `sandbox.network_namespace` isolation
+    /// for an invocation (used to avoid false `[safe_shell:network_blocked]` hints on fallback).
+    fn applies_network_namespace(&self, sandbox: &SandboxConfig) -> bool {
+        crate::sandbox::network_namespace_active(
+            sandbox,
+            crate::sandbox::cached_sandbox_capabilities(),
+        )
+    }
 }
 
 /// Default local `bash -c` backend backed by `core::process::run_command_pgid` and

@@ -58,3 +58,4 @@ tokio-util.workspace = true
 axum.workspace = true
 impromptu_github.workspace = true
 impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_tasks.workspace = true

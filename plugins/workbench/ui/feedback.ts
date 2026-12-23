@@ -280,7 +280,7 @@ const STRIP_CAPTURE_TAGS = new Set([
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
 const MASK_BLEED_PX = 2;
-const SVG_DECODE_TIMEOUT_MS = 750;
+const SVG_DECODE_TIMEOUT_MS = 1_200;
 const PNG_ENCODE_TIMEOUT_MS = 1_500;
 
 const SWATCH_DEFS: readonly SwatchDef[] = [
@@ -439,17 +439,22 @@ function isPasswordImpInput(el: Element): boolean {
   return 'type' in el && (el as { type?: unknown }).type === 'password';
 }
 
-export function isSecretElement(el: Element): boolean {
-  if (el.matches(SECRET_REGION_SELECTOR) || el.closest(SECRET_REGION_SELECTOR) !== null) return true;
+function isDirectSecretElement(el: Element): boolean {
+  if (el.matches(SECRET_REGION_SELECTOR)) return true;
   if (isPasswordImpInput(el)) return true;
-  const hostInput = el.closest('imp-input');
-  if (hostInput && isPasswordImpInput(hostInput)) return true;
   if (el instanceof HTMLInputElement) {
     if (el.type.toLowerCase() === 'password') return true;
     const ac = el.getAttribute('autocomplete');
     if (ac && SECRET_AUTOCOMPLETE_RE.test(ac)) return true;
   }
   return false;
+}
+
+export function isSecretElement(el: Element): boolean {
+  if (isDirectSecretElement(el)) return true;
+  if (el.closest(SECRET_REGION_SELECTOR) !== null) return true;
+  const hostInput = el.closest('imp-input');
+  return Boolean(hostInput && isPasswordImpInput(hostInput));
 }
 
 function clampRect(raw: DOMRectReadOnly, vpW: number, vpH: number, bleed = 0): FeedbackMaskRect | null {
@@ -496,10 +501,10 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
+function canvasToBlob(canvas: HTMLCanvasElement, type = 'image/png', quality?: number): Promise<Blob | null> {
   return new Promise((resolve) => {
     try {
-      canvas.toBlob((blob) => resolve(blob), 'image/png');
+      canvas.toBlob((blob) => resolve(blob), type, quality);
     } catch {
       resolve(null);
     }
@@ -598,7 +603,33 @@ function isLayerBlockRule(rule: CSSRule): rule is LayerBlockRuleLike {
   return 'cssRules' in rule && 'name' in rule && !('selectorText' in rule);
 }
 
-function serializeCssRuleList(rules: CSSRuleList, win: Window, vpW: number, vpH: number, out: string[]): void {
+const KEEP_SELECTOR_RE =
+  /&|:(?:scope|host|root|defined|placeholder-shown|autofill|valid|invalid|checked|indeterminate|default|open|dir\(|lang\(|target|user-|in-range|out-of-range|read-only|read-write|required|optional|enabled|disabled|empty)/i;
+const STRIP_PSEUDO_EL_RE =
+  /::(?:before|after|marker|placeholder|backdrop|selection|file-selector-button|-webkit-[a-z-]+)\b/gi;
+
+function selectorMayMatch(matchRoot: Document | null, sel: string): boolean {
+  if (!matchRoot || !sel || KEEP_SELECTOR_RE.test(sel)) return true;
+  const normalized = sel
+    .replace(/:popover-open\b/g, '[data-imp-capture-popover-open="1"]')
+    .replace(/:modal\b/g, '[data-imp-capture-modal="1"]')
+    .replace(STRIP_PSEUDO_EL_RE, '');
+  if (normalized.includes('::')) return true;
+  try {
+    return matchRoot.querySelector(normalized) !== null;
+  } catch {
+    return true;
+  }
+}
+
+function serializeCssRuleList(
+  rules: CSSRuleList,
+  matchMedia: (query: string) => boolean,
+  vpW: number,
+  vpH: number,
+  matchRoot: Document | null,
+  out: string[],
+): void {
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (!rule) continue;
@@ -610,18 +641,15 @@ function serializeCssRuleList(rules: CSSRuleList, win: Window, vpW: number, vpH:
       continue;
     }
     if (ctor === 'CSSMediaRule' && isGroupingConditionRule(rule)) {
-      let matches = false;
-      try {
-        matches = win.matchMedia(rule.conditionText).matches;
-      } catch {
-        matches = false;
+      if (matchMedia(rule.conditionText)) {
+        serializeCssRuleList(rule.cssRules, matchMedia, vpW, vpH, matchRoot, out);
       }
-      if (matches) serializeCssRuleList(rule.cssRules, win, vpW, vpH, out);
       continue;
     }
     if (ctor === 'CSSScopeRule' && isScopeRule(rule)) {
+      if (rule.start && !selectorMayMatch(matchRoot, rule.start)) continue;
       const inner: string[] = [];
-      serializeCssRuleList(rule.cssRules, win, vpW, vpH, inner);
+      serializeCssRuleList(rule.cssRules, matchMedia, vpW, vpH, matchRoot, inner);
       if (inner.length > 0) {
         const start = rule.start ? ` (${rule.start})` : '';
         const end = rule.end ? ` to (${rule.end})` : '';
@@ -631,7 +659,7 @@ function serializeCssRuleList(rules: CSSRuleList, win: Window, vpW: number, vpH:
     }
     if (ctor === 'CSSLayerBlockRule' && isLayerBlockRule(rule)) {
       const inner: string[] = [];
-      serializeCssRuleList(rule.cssRules, win, vpW, vpH, inner);
+      serializeCssRuleList(rule.cssRules, matchMedia, vpW, vpH, matchRoot, inner);
       if (inner.length > 0) {
         const header = rule.name ? `@layer ${rule.name}` : '@layer';
         out.push(`${header} {\n${inner.join('\n')}\n}`);
@@ -640,37 +668,54 @@ function serializeCssRuleList(rules: CSSRuleList, win: Window, vpW: number, vpH:
     }
     if ((ctor === 'CSSSupportsRule' || ctor === 'CSSContainerRule') && isGroupingConditionRule(rule)) {
       const inner: string[] = [];
-      serializeCssRuleList(rule.cssRules, win, vpW, vpH, inner);
+      serializeCssRuleList(rule.cssRules, matchMedia, vpW, vpH, matchRoot, inner);
       if (inner.length > 0) {
         const at = ctor === 'CSSSupportsRule' ? '@supports' : '@container';
         out.push(`${at} ${rule.conditionText} {\n${inner.join('\n')}\n}`);
       }
       continue;
     }
-    if (rule instanceof CSSStyleRule && rule.selectorText.trim() === ':not(:defined)') continue;
+    if (rule instanceof CSSStyleRule) {
+      if (rule.selectorText.trim() === ':not(:defined)') continue;
+      const nested = (rule as CSSStyleRule & { readonly cssRules?: CSSRuleList }).cssRules;
+      if ((!nested || nested.length === 0) && !selectorMayMatch(matchRoot, rule.selectorText)) continue;
+    }
     const { cssText: ruleCss } = rule;
     out.push(sanitizeCaptureCssLeaf(ruleCss, vpW, vpH));
   }
 }
 
-function collectInlinedStyles(doc: Document, win: Window, vpW: number, vpH: number): string {
+function collectInlinedStyles(
+  doc: Document,
+  win: Window,
+  vpW: number,
+  vpH: number,
+  matchRoot: Document | null,
+): string {
   const chunks: string[] = [];
+  const mediaCache = new Map<string, boolean>();
+  const matchMedia = (query: string): boolean => {
+    let cached = mediaCache.get(query);
+    if (cached === undefined) {
+      try {
+        cached = win.matchMedia(query).matches;
+      } catch {
+        cached = false;
+      }
+      mediaCache.set(query, cached);
+    }
+    return cached;
+  };
   const appendSheet = (sheet: CSSStyleSheet): void => {
     if (sheet.disabled) return;
-    if (sheet.media.length > 0) {
-      try {
-        if (!win.matchMedia(sheet.media.mediaText).matches) return;
-      } catch {
-        return;
-      }
-    }
+    if (sheet.media.length > 0 && !matchMedia(sheet.media.mediaText)) return;
     let rules: CSSRuleList;
     try {
       rules = sheet.cssRules;
     } catch {
       return;
     }
-    serializeCssRuleList(rules, win, vpW, vpH, chunks);
+    serializeCssRuleList(rules, matchMedia, vpW, vpH, matchRoot, chunks);
   };
   for (let i = 0; i < doc.styleSheets.length; i++) {
     const sheet = doc.styleSheets[i];
@@ -792,89 +837,231 @@ function wipeRedactedClone(win: Window, live: Element, copy: Element): void {
   copy.setAttribute('data-imp-capture-redacted', '1');
 }
 
-function snapshotImageToDataUrl(doc: Document, img: HTMLImageElement): string | null {
-  const src = img.currentSrc || img.getAttribute('src') || '';
-  if (src.startsWith('data:image/')) return src;
-  if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
-  const w = Math.min(img.naturalWidth, MAX_CAPTURE_EDGE_PX);
-  const h = Math.min(img.naturalHeight, MAX_CAPTURE_EDGE_PX);
-  try {
-    const scratch = doc.createElement('canvas');
-    scratch.width = Math.max(1, w);
-    scratch.height = Math.max(1, h);
-    const sctx = scratch.getContext('2d');
-    if (!sctx) return null;
-    sctx.drawImage(img, 0, 0, scratch.width, scratch.height);
-    const url = scratch.toDataURL('image/png');
-    return url.startsWith('data:image/png') ? url : null;
-  } catch {
-    return null;
-  }
+interface CaptureClipRect {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
 }
 
-function makeFramePlaceholder(doc: Document, live: Element, fallbackLabel: string): HTMLDivElement {
-  const box = doc.createElement('div');
+const CLIPPING_OVERFLOW_RE = /^(?:hidden|clip|auto|scroll)$/;
+const PAINT_CONTAIN_RE = /\b(?:paint|strict|content)\b/;
+const FIXED_CONTAIN_RE = /\b(?:layout|paint|strict|content)\b/;
+const FIXED_WILL_CHANGE_RE = /\b(?:transform|perspective|filter|backdrop-filter|translate|rotate|scale|contain)\b/;
+const MAX_INLINE_DATA_URL_PASSTHROUGH = 65_536;
+const WEBP_SNAPSHOT_MIN_PIXELS = 8_192;
+const WEBP_SNAPSHOT_QUALITY = 0.85;
+const MAX_FALLBACK_TEXT_CHARS = 2_000;
+
+function parseCssPx(raw: string | undefined): number {
+  const n = Number.parseFloat(raw || '0');
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function isNonNone(raw: string | undefined): boolean {
+  return Boolean(raw && raw !== 'none');
+}
+
+function readCaptureViewport(doc: Document, win: Window): { vpW: number; vpH: number; scale: number } {
+  const vpW = Math.max(1, Math.round(win.innerWidth || doc.documentElement.clientWidth || 1));
+  const vpH = Math.max(1, Math.round(win.innerHeight || doc.documentElement.clientHeight || 1));
+  const dpr = Math.min(Math.max(win.devicePixelRatio || 1, 1), 2);
+  const scale = Math.min(dpr, MAX_CAPTURE_EDGE_PX / Math.max(vpW, vpH));
+  return { vpW, vpH, scale };
+}
+
+function isFixedContainingBlock(cs: CSSStyleDeclaration): boolean {
+  return (
+    isNonNone(cs.transform) ||
+    isNonNone(cs.translate) ||
+    isNonNone(cs.rotate) ||
+    isNonNone(cs.scale) ||
+    isNonNone(cs.perspective) ||
+    isNonNone(cs.filter) ||
+    isNonNone(cs.backdropFilter) ||
+    FIXED_CONTAIN_RE.test(cs.contain || '') ||
+    FIXED_WILL_CHANGE_RE.test(cs.willChange || '') ||
+    (Boolean(cs.containerType) && cs.containerType !== 'normal')
+  );
+}
+
+function isOpenTopLayerElement(el: Element): boolean {
+  if (el instanceof HTMLDialogElement && el.open) return true;
+  return el.hasAttribute('popover') && matchesSelectorSafe(el, ':popover-open');
+}
+
+function intersectClipRect(a: CaptureClipRect, b: CaptureClipRect): CaptureClipRect | null {
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.min(a.right, b.right);
+  const bottom = Math.min(a.bottom, b.bottom);
+  return right > left && bottom > top ? { left, top, right, bottom } : null;
+}
+
+function narrowOverflowClip(
+  clip: CaptureClipRect,
+  raw: DOMRectReadOnly,
+  cs: CSSStyleDeclaration,
+): CaptureClipRect | null {
+  if (cs.display === 'contents') return clip;
+  const paintContained = PAINT_CONTAIN_RE.test(cs.contain || '');
+  const clipX = paintContained || CLIPPING_OVERFLOW_RE.test(cs.overflowX || '');
+  const clipY = paintContained || CLIPPING_OVERFLOW_RE.test(cs.overflowY || '');
+  if (!clipX && !clipY) return clip;
+  const left = clipX ? Math.max(clip.left, raw.left + parseCssPx(cs.borderLeftWidth)) : clip.left;
+  const right = clipX ? Math.min(clip.right, raw.right - parseCssPx(cs.borderRightWidth)) : clip.right;
+  const top = clipY ? Math.max(clip.top, raw.top + parseCssPx(cs.borderTopWidth)) : clip.top;
+  const bottom = clipY ? Math.min(clip.bottom, raw.bottom - parseCssPx(cs.borderBottomWidth)) : clip.bottom;
+  return right > left && bottom > top ? { left, top, right, bottom } : null;
+}
+
+function isMediaVisibleInViewport(
+  doc: Document,
+  win: Window,
+  el: Element,
+  rect: DOMRectReadOnly,
+  vpW: number,
+  vpH: number,
+): boolean {
+  let clip: CaptureClipRect | null = { left: 0, top: 0, right: vpW, bottom: vpH };
+  if (!intersectClipRect(rect, clip)) return false;
+  if (isOpenTopLayerElement(el)) return true;
+  let curPos = win.getComputedStyle(el).position;
+  for (let anc = el.parentElement; anc; anc = anc.parentElement) {
+    if (anc === doc.documentElement || anc === doc.body) break;
+    const acs = win.getComputedStyle(anc);
+    if (Number.parseFloat(acs.opacity || '1') <= 0) return false;
+    if (acs.display !== 'contents') {
+      const isFixedCb = isFixedContainingBlock(acs);
+      const isAbsCb = isFixedCb || acs.position !== 'static';
+      const applies = curPos === 'fixed' ? isFixedCb : curPos === 'absolute' ? isAbsCb : true;
+      if (applies) {
+        clip = narrowOverflowClip(clip, anc.getBoundingClientRect(), acs);
+        if (!clip || !intersectClipRect(rect, clip)) return false;
+        curPos = acs.position;
+      }
+    }
+    if (isOpenTopLayerElement(anc)) break;
+  }
+  return true;
+}
+
+function makeMediaSpacer(doc: Document, win: Window, live: Element, rect: DOMRectReadOnly): HTMLDivElement | null {
+  const cs = win.getComputedStyle(live);
+  if (cs.position === 'absolute' || cs.position === 'fixed') return null;
+  const spacer = doc.createElement('div');
+  spacer.setAttribute('aria-hidden', 'true');
+  spacer.style.display = cs.display === 'inline' ? 'inline-block' : cs.display;
+  spacer.style.boxSizing = 'border-box';
+  spacer.style.inlineSize = `${Number(rect.width.toFixed(2))}px`;
+  spacer.style.blockSize = `${Number(rect.height.toFixed(2))}px`;
+  spacer.style.flexShrink = '0';
+  spacer.style.marginBlockStart = cs.marginBlockStart;
+  spacer.style.marginBlockEnd = cs.marginBlockEnd;
+  spacer.style.marginInlineStart = cs.marginInlineStart;
+  spacer.style.marginInlineEnd = cs.marginInlineEnd;
+  if (cs.display === 'inline' || cs.display === 'inline-block') {
+    spacer.style.verticalAlign = cs.verticalAlign;
+  }
+  spacer.style.visibility = 'hidden';
+  return spacer;
+}
+
+function cullInvisibleMedia(
+  doc: Document,
+  cloneDoc: Document,
+  win: Window,
+  live: Element,
+  rect: DOMRectReadOnly,
+  vpW: number,
+  vpH: number,
+): { readonly culled: true; readonly node: Element | null } | { readonly culled: false } {
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { culled: true, node: null };
+  }
+  if (!isMediaVisibleInViewport(doc, win, live, rect, vpW, vpH)) {
+    return { culled: true, node: makeMediaSpacer(cloneDoc, win, live, rect) };
+  }
+  return { culled: false };
+}
+
+/** Computes aspect-ratio-preserving pixel dimensions for snapshotting a visible `<img>` during capture. */
+export function computeCaptureImageSize(
+  naturalWidth: number,
+  naturalHeight: number,
+  renderedWidth: number,
+  renderedHeight: number,
+  scale: number,
+  objectFit: string,
+): { readonly width: number; readonly height: number } | null {
+  if (
+    !Number.isFinite(naturalWidth) || naturalWidth <= 0 ||
+    !Number.isFinite(naturalHeight) || naturalHeight <= 0 ||
+    !Number.isFinite(renderedWidth) || renderedWidth <= 0 ||
+    !Number.isFinite(renderedHeight) || renderedHeight <= 0
+  ) {
+    return null;
+  }
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const maxRatio = Math.min(1, MAX_CAPTURE_EDGE_PX / Math.max(naturalWidth, naturalHeight));
+  let desiredRatio: number;
+  if (objectFit === 'none') {
+    desiredRatio = 1;
+  } else {
+    const rx = (renderedWidth * s) / naturalWidth;
+    const ry = (renderedHeight * s) / naturalHeight;
+    desiredRatio = objectFit === 'contain' || objectFit === 'scale-down'
+      ? Math.min(rx, ry)
+      : Math.max(rx, ry);
+  }
+  const ratio = Math.min(maxRatio, desiredRatio);
+  return {
+    width: Math.min(MAX_CAPTURE_EDGE_PX, Math.max(1, Math.round(naturalWidth * ratio))),
+    height: Math.min(MAX_CAPTURE_EDGE_PX, Math.max(1, Math.round(naturalHeight * ratio))),
+  };
+}
+
+interface PendingCaptureMedia {
+  readonly target: HTMLImageElement;
+  readonly scratch: HTMLCanvasElement | null;
+  readonly source: HTMLImageElement | null;
+  readonly width: number;
+  readonly height: number;
+  readonly rectW: number;
+  readonly rectH: number;
+  readonly preferWebp: boolean;
+  readonly fallbackLabel: string | null;
+}
+
+interface CaptureCloneCtx {
+  readonly doc: Document;
+  readonly cloneDoc: Document;
+  readonly win: Window;
+  readonly vpW: number;
+  readonly vpH: number;
+  readonly scale: number;
+  readonly animatedEls: ReadonlySet<Element>;
+  readonly liveByCopy: WeakMap<Element, Element>;
+  readonly topLayer: CaptureTopLayerEntry[];
+  readonly pendingMedia: PendingCaptureMedia[];
+}
+
+function makeFramePlaceholderBox(cloneDoc: Document, width: number, height: number, rawLabel: string): HTMLDivElement {
+  const box = cloneDoc.createElement('div');
   box.setAttribute('data-imp-capture-frame', '1');
-  const rect = live.getBoundingClientRect();
-  if (rect.width > 0) box.style.inlineSize = `${Math.round(rect.width)}px`;
-  if (rect.height > 0) box.style.blockSize = `${Math.round(rect.height)}px`;
-  const raw = live.getAttribute('title') || live.getAttribute('aria-label') || fallbackLabel;
-  box.textContent = scrubSecrets(raw.trim().slice(0, 64));
+  if (width > 0) box.style.inlineSize = `${Math.round(width)}px`;
+  if (height > 0) box.style.blockSize = `${Math.round(height)}px`;
+  box.textContent = scrubSecrets(rawLabel.trim().slice(0, 64));
   return box;
 }
 
-function prepareCapturePair(
-  doc: Document,
-  win: Window,
-  live: Element,
-  copy: Element,
-  liveByCopy: WeakMap<Element, Element>,
-  topLayer: CaptureTopLayerEntry[],
-): Element | null {
-  if (shouldStripCaptureElement(live)) {
-    copy.remove();
-    return null;
-  }
-  if (isSecretElement(live)) {
-    wipeRedactedClone(win, live, copy);
-    return copy;
-  }
-  if (live.matches(FRAME_REGION_SELECTOR)) {
-    if (!isNodeRendered(live)) {
-      copy.remove();
-      return null;
-    }
-    const ph = makeFramePlaceholder(doc, live, 'Sandboxed frame');
-    copy.replaceWith(ph);
-    return ph;
-  }
-  if (live instanceof HTMLCanvasElement) {
-    if (!isNodeRendered(live)) {
-      copy.remove();
-      return null;
-    }
-    const rect = live.getBoundingClientRect();
-    if (live.width > 0 && live.height > 0 && rect.width > 0 && rect.height > 0) {
-      try {
-        const url = live.toDataURL('image/png');
-        if (url.startsWith('data:image/png')) {
-          const img = doc.createElement('img');
-          img.src = url;
-          img.alt = '';
-          img.style.display = 'block';
-          img.style.inlineSize = `${Math.round(rect.width)}px`;
-          img.style.blockSize = `${Math.round(rect.height)}px`;
-          copy.replaceWith(img);
-          return img;
-        }
-      } catch {
-        // Tainted canvas — replace with a clean placeholder so capture remains untainted.
-      }
-    }
-    const ph = makeFramePlaceholder(doc, live, 'Canvas');
-    copy.replaceWith(ph);
-    return ph;
-  }
+function makeFramePlaceholder(cloneDoc: Document, live: Element, fallbackLabel: string): HTMLDivElement {
+  const rect = live.getBoundingClientRect();
+  const raw = live.getAttribute('title') || live.getAttribute('aria-label') || fallbackLabel;
+  return makeFramePlaceholderBox(cloneDoc, rect.width, rect.height, raw);
+}
+
+function sanitizeInlineStyle(copy: Element): void {
   if ((copy instanceof HTMLElement || copy instanceof SVGElement) && copy.hasAttribute('style')) {
     const inline = copy.getAttribute('style') ?? '';
     if (hasUnsafeInlineUrl(inline)) {
@@ -887,26 +1074,139 @@ function prepareCapturePair(
       copy.style.content = 'normal';
     }
   }
-  if (live instanceof HTMLImageElement && copy instanceof HTMLImageElement) {
-    if (!isNodeRendered(live)) {
-      copy.remove();
-      return null;
+}
+
+function collectAnimatedElements(doc: Document): Set<Element> {
+  const out = new Set<Element>();
+  if (typeof doc.getAnimations !== 'function') return out;
+  for (const a of doc.getAnimations()) {
+    const ps = a.playState;
+    if (ps !== 'running' && ps !== 'paused' && ps !== 'finished') continue;
+    const target = (a.effect as { readonly target?: Element | null } | null)?.target;
+    if (target) out.add(target);
+  }
+  return out;
+}
+
+function cloneCaptureElement(ctx: CaptureCloneCtx, live: Element): Element | null {
+  if (shouldStripCaptureElement(live)) return null;
+  const { doc, cloneDoc, win, vpW, vpH, scale } = ctx;
+  const copy = cloneDoc.importNode(live, false);
+  // Top-down walk stops at every secret root, so checking the element itself covers its subtree.
+  if (isDirectSecretElement(live)) {
+    wipeRedactedClone(win, live, copy);
+    return copy;
+  }
+  const tag = live.tagName.toUpperCase();
+  if (tag === 'HEAD') return copy;
+  sanitizeInlineStyle(copy);
+
+  // Keep an empty shallow shell for `display: none` HTML subtrees so sibling/`nth-child` selectors
+  // still match without cloning, scrubbing, or serializing hidden panes (SVG `<defs>` stay intact).
+  if (
+    live instanceof HTMLElement &&
+    copy instanceof HTMLElement &&
+    tag !== 'HTML' &&
+    tag !== 'BODY' &&
+    live.getClientRects().length === 0 &&
+    win.getComputedStyle(live).display === 'none'
+  ) {
+    copy.removeAttribute('src');
+    copy.removeAttribute('srcset');
+    copy.removeAttribute('value');
+    copy.style.display = 'none';
+    return copy;
+  }
+
+  if (live.matches(FRAME_REGION_SELECTOR)) {
+    if (!isNodeRendered(live)) return null;
+    return makeFramePlaceholder(cloneDoc, live, 'Sandboxed frame');
+  }
+  if (live instanceof HTMLCanvasElement) {
+    if (!isNodeRendered(live)) return null;
+    const rect = live.getBoundingClientRect();
+    const cull = cullInvisibleMedia(doc, cloneDoc, win, live, rect, vpW, vpH);
+    if (cull.culled) return cull.node;
+    const label = live.getAttribute('title') || live.getAttribute('aria-label') || 'Canvas';
+    if (live.width > 0 && live.height > 0) {
+      try {
+        const w = Math.max(1, Math.min(live.width, Math.ceil(rect.width * scale), MAX_CAPTURE_EDGE_PX));
+        const h = Math.max(1, Math.min(live.height, Math.ceil(rect.height * scale), MAX_CAPTURE_EDGE_PX));
+        const scratch = doc.createElement('canvas');
+        scratch.width = w;
+        scratch.height = h;
+        const sctx = scratch.getContext('2d');
+        if (sctx) {
+          sctx.drawImage(live, 0, 0, w, h);
+          const img = cloneDoc.createElement('img');
+          img.alt = '';
+          img.style.display = 'block';
+          img.style.inlineSize = `${Math.round(rect.width)}px`;
+          img.style.blockSize = `${Math.round(rect.height)}px`;
+          ctx.pendingMedia.push({
+            target: img,
+            scratch,
+            source: null,
+            width: w,
+            height: h,
+            rectW: rect.width,
+            rectH: rect.height,
+            preferWebp: false,
+            fallbackLabel: label,
+          });
+          return img;
+        }
+      } catch {
+        // Unreadable canvas — fall back to a clean placeholder so capture remains untainted.
+      }
     }
+    return makeFramePlaceholderBox(cloneDoc, rect.width, rect.height, label);
+  }
+  if (live instanceof HTMLImageElement && copy instanceof HTMLImageElement) {
+    if (!isNodeRendered(live)) return null;
+    const rect = live.getBoundingClientRect();
+    const cull = cullInvisibleMedia(doc, cloneDoc, win, live, rect, vpW, vpH);
+    if (cull.culled) return cull.node;
     copy.removeAttribute('srcset');
     copy.removeAttribute('loading');
     copy.removeAttribute('decoding');
-    const safeUrl = snapshotImageToDataUrl(doc, live);
-    if (safeUrl) {
-      copy.setAttribute('src', safeUrl);
+    const src = live.currentSrc || live.getAttribute('src') || '';
+    if (
+      src.startsWith('data:image/') &&
+      (src.length <= MAX_INLINE_DATA_URL_PASSTHROUGH || /^data:image\/svg\+xml/i.test(src))
+    ) {
+      copy.setAttribute('src', src);
       return copy;
     }
-    if (live.alt.trim().length > 0) {
-      const ph = makeFramePlaceholder(doc, live, live.alt);
-      copy.replaceWith(ph);
-      return ph;
+    const altLabel = live.alt.trim().length > 0
+      ? (live.getAttribute('title') || live.getAttribute('aria-label') || live.alt)
+      : null;
+    if (live.complete && live.naturalWidth > 0 && live.naturalHeight > 0) {
+      const size = computeCaptureImageSize(
+        live.naturalWidth,
+        live.naturalHeight,
+        rect.width,
+        rect.height,
+        scale,
+        win.getComputedStyle(live).objectFit,
+      );
+      if (size) {
+        copy.removeAttribute('src');
+        ctx.pendingMedia.push({
+          target: copy,
+          scratch: null,
+          source: live,
+          width: size.width,
+          height: size.height,
+          rectW: rect.width,
+          rectH: rect.height,
+          preferWebp: true,
+          fallbackLabel: altLabel,
+        });
+        return copy;
+      }
     }
-    copy.remove();
-    return null;
+    return altLabel ? makeFramePlaceholderBox(cloneDoc, rect.width, rect.height, altLabel) : null;
   }
   if (live.namespaceURI === SVG_NS) {
     for (const attr of ['href', 'xlink:href']) {
@@ -948,62 +1248,49 @@ function prepareCapturePair(
   if (live instanceof HTMLSelectElement && copy instanceof HTMLSelectElement) {
     copy.removeAttribute('autofocus');
     const idx = live.selectedIndex;
-    for (let i = 0; i < copy.options.length; i++) {
-      const opt = copy.options[i];
-      if (!opt) continue;
+    for (let i = 0; i < live.options.length; i++) {
+      const liveOpt = live.options[i];
+      if (!liveOpt) continue;
+      const opt = cloneDoc.importNode(liveOpt, false);
       if (i === idx) opt.setAttribute('selected', '');
       else opt.removeAttribute('selected');
-      const txt = opt.textContent ?? '';
-      if (txt) {
-        const cleanTxt = scrubSecrets(txt);
-        if (cleanTxt !== txt) opt.textContent = cleanTxt;
-      }
+      const txt = liveOpt.textContent ?? '';
+      if (txt) opt.textContent = scrubSecrets(txt);
+      copy.appendChild(opt);
     }
     return copy;
   }
 
-  // Scrub raw token/credential/URL-password literals in every direct text node unconditionally
-  // so capture scrubbing never drifts from `scrubSecrets()`.
-  for (let node = copy.firstChild; node; node = node.nextSibling) {
+  // Copy text nodes verbatim now; `scrubCloneTextNodes()` scrubs every node after the modal paints
+  // and strictly before `XMLSerializer` runs.
+  const finalPairs: (readonly [Element, Element])[] = [];
+  for (let node = live.firstChild; node; node = node.nextSibling) {
     if (node.nodeType === 3) {
       const raw = node.nodeValue ?? '';
-      if (raw) {
-        const clean = scrubSecrets(raw);
-        if (clean !== raw) node.nodeValue = clean;
+      if (raw) copy.appendChild(cloneDoc.createTextNode(raw));
+    } else if (node.nodeType === 1) {
+      const liveKid = node as Element;
+      const kept = cloneCaptureElement(ctx, liveKid);
+      if (kept) {
+        copy.appendChild(kept);
+        if (live === doc.body) ctx.liveByCopy.set(kept, liveKid);
+        finalPairs.push([liveKid, kept] as const);
       }
-    }
-  }
-
-  // Snapshot paired element children before recursion mutates `copy.children`, tracking
-  // replacement nodes so replaced `<canvas>`/`<img>`/`<iframe>` children preserve scroll offsets.
-  const count = Math.min(live.children.length, copy.children.length);
-  const childPairs: (readonly [Element, Element])[] = [];
-  for (let i = 0; i < count; i++) {
-    childPairs.push([live.children[i]!, copy.children[i]!] as const);
-  }
-  const finalPairs: (readonly [Element, Element])[] = [];
-  for (const [liveKid, copyKid] of childPairs) {
-    const kept = prepareCapturePair(doc, win, liveKid, copyKid, liveByCopy, topLayer);
-    if (kept) {
-      liveByCopy.set(kept, liveKid);
-      finalPairs.push([liveKid, kept] as const);
     }
   }
 
   // Bake active WAAPI compositor transforms/opacity (e.g. mid-spring <imp-drawer>/<imp-sheet>
   // and their scrims, whose inline CSS variables stay at the start offset until settle).
-  if (live instanceof HTMLElement && copy instanceof HTMLElement && typeof live.getAnimations === 'function') {
-    const anims = live.getAnimations();
-    if (anims.some((a) => a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished')) {
-      const cs = win.getComputedStyle(live);
-      copy.style.transform = cs.transform;
-      if (cs.translate && cs.translate !== 'none') copy.style.translate = cs.translate;
-      copy.style.opacity = cs.opacity;
-    }
+  if (ctx.animatedEls.has(live) && live instanceof HTMLElement && copy instanceof HTMLElement) {
+    const cs = win.getComputedStyle(live);
+    copy.style.transform = cs.transform;
+    if (cs.translate && cs.translate !== 'none') copy.style.translate = cs.translate;
+    copy.style.opacity = cs.opacity;
   }
 
   // Preserve scrolled container positions (including RTL negative `scrollLeft`).
   if (
+    finalPairs.length > 0 &&
     live !== doc.documentElement &&
     live instanceof HTMLElement &&
     copy instanceof HTMLElement &&
@@ -1012,6 +1299,15 @@ function prepareCapturePair(
     const sx = -live.scrollLeft;
     const sy = -live.scrollTop;
     copy.style.overflow = 'hidden';
+    // SVG foreignObject lays out with classic scrollbars; avoid reserving a gutter that
+    // overlay-scrollbar viewports (e.g. mobile) did not have, which reflows scrolled content.
+    const scCs = win.getComputedStyle(live);
+    if (scCs.scrollbarGutter && scCs.scrollbarGutter !== 'auto') {
+      const borderX = parseCssPx(scCs.borderLeftWidth) + parseCssPx(scCs.borderRightWidth);
+      if (live.offsetWidth - live.clientWidth - borderX <= 1) {
+        copy.style.scrollbarGutter = 'auto';
+      }
+    }
     for (const [liveKid, outKid] of finalPairs) {
       if (outKid.parentElement !== copy || !(outKid instanceof HTMLElement)) continue;
       if (outKid.hasAttribute('data-imp-capture-toplayer')) continue;
@@ -1032,15 +1328,86 @@ function prepareCapturePair(
       copy.setAttribute('data-imp-capture-toplayer', '1');
       if (isOpenPopover) copy.setAttribute('data-imp-capture-popover-open', '1');
       if (isModal) copy.setAttribute('data-imp-capture-modal', '1');
-      topLayer.push({
+      ctx.topLayer.push({
         live,
         copy,
         modal: isModal,
-        seq: topLayer.length,
+        seq: ctx.topLayer.length,
       });
     }
   }
   return copy;
+}
+
+function scrubCloneTextNodes(cloneDoc: Document, root: Element): void {
+  // Scrub raw token/credential/URL-password literals in every text node unconditionally
+  // so capture scrubbing never drifts from `scrubSecrets()`.
+  const walker = cloneDoc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const raw = node.nodeValue ?? '';
+    if (raw) {
+      const clean = scrubSecrets(raw);
+      if (clean !== raw) node.nodeValue = clean;
+    }
+  }
+}
+
+async function resolvePendingMedia(
+  doc: Document,
+  cloneDoc: Document,
+  items: readonly PendingCaptureMedia[],
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const item of items) {
+    if (signal?.aborted) return;
+    let canvas = item.scratch;
+    if (!canvas && item.source && item.source.complete && item.source.naturalWidth > 0 && item.source.naturalHeight > 0) {
+      try {
+        const scratch = doc.createElement('canvas');
+        scratch.width = item.width;
+        scratch.height = item.height;
+        const sctx = scratch.getContext('2d');
+        if (sctx) {
+          sctx.imageSmoothingEnabled = true;
+          sctx.drawImage(item.source, 0, 0, item.width, item.height);
+          canvas = scratch;
+        }
+      } catch {
+        canvas = null;
+      }
+    }
+    let dataUrl: string | null = null;
+    if (canvas) {
+      const useWebp = item.preferWebp && item.width * item.height > WEBP_SNAPSHOT_MIN_PIXELS;
+      let blob = useWebp
+        ? await canvasToBlob(canvas, 'image/webp', WEBP_SNAPSHOT_QUALITY)
+        : await canvasToBlob(canvas);
+      if (signal?.aborted) return;
+      if (useWebp && (!blob || blob.size === 0 || (blob.type !== 'image/webp' && blob.type !== 'image/png'))) {
+        blob = await canvasToBlob(canvas);
+        if (signal?.aborted) return;
+      }
+      if (blob && blob.size > 0) {
+        try {
+          const url = await blobToDataUrl(blob);
+          if (url.startsWith('data:image/png') || (useWebp && url.startsWith('data:image/webp'))) {
+            dataUrl = url;
+          }
+        } catch {
+          dataUrl = null;
+        }
+      }
+    }
+    if (dataUrl) {
+      item.target.setAttribute('src', dataUrl);
+    } else if (item.fallbackLabel) {
+      const ph = makeFramePlaceholderBox(cloneDoc, item.rectW, item.rectH, item.fallbackLabel);
+      if (item.target.style.transform) ph.style.transform = item.target.style.transform;
+      item.target.replaceWith(ph);
+    } else {
+      item.target.remove();
+    }
+  }
 }
 
 const SKIP_SCOPE_SHELL_ATTRS = new Set(['id', 'style', 'popover', 'hidden', 'inert']);
@@ -1089,7 +1456,8 @@ function hoistCaptureTopLayer(
     return a.seq - b.seq;
   });
 
-  const tlRoot = doc.createElement('div');
+  const cloneDoc = body.ownerDocument;
+  const tlRoot = cloneDoc.createElement('div');
   tlRoot.setAttribute('data-imp-capture-toplayer-root', '1');
 
   ordered.forEach(({ live, copy, modal }, idx) => {
@@ -1105,7 +1473,7 @@ function hoistCaptureTopLayer(
     const hasBackdropBg = bcs !== null && !isTransparentColor(bcs.backgroundColor);
     if (modal || hasBackdropBg) {
       const bg = hasBackdropBg ? bcs.backgroundColor : theme.colors['--imp-scrim'];
-      const bd = doc.createElement('div');
+      const bd = cloneDoc.createElement('div');
       bd.setAttribute('data-imp-capture-backdrop', '1');
       bd.style.position = 'fixed';
       bd.style.inset = '0';
@@ -1166,7 +1534,7 @@ function hoistCaptureTopLayer(
     let wrapped: HTMLElement = copy;
     for (let p = live.parentElement; p && p !== doc.body && p !== doc.documentElement; p = p.parentElement) {
       if (!p.tagName.includes('-') && !p.hasAttribute('dir') && !p.hasAttribute('class') && !p.hasAttribute('data-widget')) continue;
-      const shell = doc.createElement(p.tagName.toLowerCase());
+      const shell = cloneDoc.createElement(p.tagName.toLowerCase());
       for (const name of p.getAttributeNames()) {
         const lower = name.toLowerCase();
         if (SKIP_SCOPE_SHELL_ATTRS.has(lower) || lower.startsWith('on')) continue;
@@ -1194,108 +1562,254 @@ function hoistCaptureTopLayer(
   if (tlRoot.childElementCount > 0) body.append(tlRoot);
 }
 
-function decodeSvgImage(dataUrl: string, timeoutMs: number): Promise<HTMLImageElement | null> {
+interface ViewportCaptureSnapshot {
+  readonly doc: Document;
+  readonly win: Window;
+  readonly vpW: number;
+  readonly vpH: number;
+  readonly scale: number;
+  readonly outW: number;
+  readonly outH: number;
+  readonly theme: ResolvedTheme;
+  readonly maskedRects: readonly FeedbackMaskRect[];
+  readonly cloneDoc: Document | null;
+  readonly clone: HTMLElement | null;
+  readonly pendingMedia: readonly PendingCaptureMedia[];
+}
+
+function yieldToMain(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(tid);
+      resolve(false);
+    };
+    const tid = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(!signal?.aborted);
+    }, 0);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function decodeSvgImage(dataUrl: string, timeoutMs: number, signal?: AbortSignal): Promise<HTMLImageElement | null> {
+  if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (img: HTMLImageElement | null): void => {
+    const img = new Image();
+    const onAbort = (): void => {
+      img.removeAttribute('src');
+      finish(null);
+    };
+    const finish = (res: HTMLImageElement | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(tid);
-      resolve(img);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(res);
     };
-    const img = new Image();
-    img.decoding = 'sync';
+    img.decoding = 'async';
     const tid = setTimeout(() => finish(null), timeoutMs);
-    img.onload = () => finish(img);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    img.onload = () => {
+      if (settled) return;
+      if (typeof img.decode === 'function') {
+        img.decode().then(() => finish(img), () => finish(img));
+      } else {
+        finish(img);
+      }
+    };
     img.onerror = () => finish(null);
     img.src = dataUrl;
   });
 }
 
-async function rasterizeViewportForeignObject(
-  doc: Document,
-  win: Window,
-  vpW: number,
-  vpH: number,
-  outW: number,
-  outH: number,
-  theme: ResolvedTheme,
-): Promise<HTMLImageElement | null> {
-  if (typeof XMLSerializer === 'undefined') return null;
-  const root = doc.documentElement;
-  if (!root) return null;
-  const clone = root.cloneNode(true);
-  if (!(clone instanceof HTMLElement)) return null;
+/**
+ * Lightweight, read-only pre-dialog snapshot of the visible Light DOM, secret mask rects,
+ * scroll offsets, active WAAPI transforms, and open top-layer overlays into an inert document.
+ * Heavy scrubbing, media encoding, CSSOM serialization, SVG decode, and PNG encode run later
+ * in `rasterizeViewportSnapshot()` after the modal paints.
+ */
+function snapshotViewportForCapture(doc: Document): ViewportCaptureSnapshot | null {
+  const win = doc.defaultView;
+  if (!win) return null;
+  try {
+    const { vpW, vpH, scale } = readCaptureViewport(doc, win);
+    const outW = Math.max(1, Math.round(vpW * scale));
+    const outH = Math.max(1, Math.round(vpH * scale));
+    const theme = getResolvedTheme();
+    const maskedRects = collectSecretMaskRects(doc, vpW, vpH);
+    const root = doc.documentElement;
+    if (typeof XMLSerializer === 'undefined' || !root) {
+      return { doc, win, vpW, vpH, scale, outW, outH, theme, maskedRects, cloneDoc: null, clone: null, pendingMedia: [] };
+    }
+    const cloneDoc = typeof doc.implementation?.createHTMLDocument === 'function'
+      ? doc.implementation.createHTMLDocument('')
+      : doc;
+    const liveByCopy = new WeakMap<Element, Element>();
+    const topLayer: CaptureTopLayerEntry[] = [];
+    const pendingMedia: PendingCaptureMedia[] = [];
+    const cloned = cloneCaptureElement(
+      { doc, cloneDoc, win, vpW, vpH, scale, animatedEls: collectAnimatedElements(doc), liveByCopy, topLayer, pendingMedia },
+      root,
+    );
+    if (!(cloned instanceof HTMLElement)) {
+      return { doc, win, vpW, vpH, scale, outW, outH, theme, maskedRects, cloneDoc: null, clone: null, pendingMedia: [] };
+    }
+    cloned.setAttribute('data-imp-capture', '1');
+    cloned.style.colorScheme = theme.scheme;
+    if (cloneDoc !== doc && cloneDoc.documentElement) {
+      cloneDoc.replaceChild(cloned, cloneDoc.documentElement);
+    }
 
-  const liveByCopy = new WeakMap<Element, Element>();
-  const topLayer: CaptureTopLayerEntry[] = [];
-  prepareCapturePair(doc, win, root, clone, liveByCopy, topLayer);
-  clone.setAttribute('data-imp-capture', '1');
-  clone.style.colorScheme = theme.scheme;
+    const body = cloned.querySelector('body');
+    const docScrollX = win.scrollX || root.scrollLeft || 0;
+    const docScrollY = win.scrollY || root.scrollTop || 0;
+    if ((docScrollX !== 0 || docScrollY !== 0) && body instanceof HTMLElement) {
+      const tr = `translate(${-docScrollX}px, ${-docScrollY}px)`;
+      for (let i = 0; i < body.children.length; i++) {
+        const ch = body.children[i];
+        if (!(ch instanceof HTMLElement)) continue;
+        if (ch.hasAttribute('data-imp-capture-toplayer')) continue;
+        const liveCh = liveByCopy.get(ch);
+        if (liveCh && win.getComputedStyle(liveCh).position === 'fixed') continue;
+        const prev = ch.style.transform;
+        ch.style.transform = prev && prev !== 'none' ? `${tr} ${prev}` : tr;
+      }
+    }
+    if (body instanceof HTMLElement && topLayer.length > 0) {
+      hoistCaptureTopLayer(doc, win, body, topLayer, theme);
+    }
+    return { doc, win, vpW, vpH, scale, outW, outH, theme, maskedRects, cloneDoc, clone: cloned, pendingMedia };
+  } catch {
+    return null;
+  }
+}
+
+async function rasterizeSnapshotForeignObject(
+  snap: ViewportCaptureSnapshot,
+  signal?: AbortSignal,
+): Promise<HTMLImageElement | null> {
+  const { doc, win, vpW, vpH, outW, outH, theme, cloneDoc, clone, pendingMedia } = snap;
+  if (typeof XMLSerializer === 'undefined' || !cloneDoc || !clone || signal?.aborted) return null;
+
+  scrubCloneTextNodes(cloneDoc, clone);
+  if (pendingMedia.length > 0) {
+    await resolvePendingMedia(doc, cloneDoc, pendingMedia, signal);
+    if (signal?.aborted) return null;
+  }
+  if (!(await yieldToMain(signal))) return null;
 
   let head = clone.querySelector('head');
   if (!head) {
-    head = doc.createElement('head');
+    head = cloneDoc.createElement('head');
     clone.prepend(head);
   }
-  const inlined = collectInlinedStyles(doc, win, vpW, vpH);
+  const matchRoot = cloneDoc !== doc ? cloneDoc : null;
+  const inlined = collectInlinedStyles(doc, win, vpW, vpH, matchRoot);
   if (inlined) {
-    const styleEl = doc.createElement('style');
+    const styleEl = cloneDoc.createElement('style');
     styleEl.textContent = inlined;
     head.append(styleEl);
   }
-  const settleEl = doc.createElement('style');
+  const settleEl = cloneDoc.createElement('style');
   settleEl.textContent = buildCaptureSettleCss(vpW, vpH, theme);
   head.append(settleEl);
-
-  const body = clone.querySelector('body');
-  const docScrollX = win.scrollX || root.scrollLeft || 0;
-  const docScrollY = win.scrollY || root.scrollTop || 0;
-  if ((docScrollX !== 0 || docScrollY !== 0) && body instanceof HTMLElement) {
-    const tr = `translate(${-docScrollX}px, ${-docScrollY}px)`;
-    for (let i = 0; i < body.children.length; i++) {
-      const ch = body.children[i];
-      if (!(ch instanceof HTMLElement)) continue;
-      if (ch.hasAttribute('data-imp-capture-toplayer')) continue;
-      const liveCh = liveByCopy.get(ch);
-      if (liveCh && win.getComputedStyle(liveCh).position === 'fixed') continue;
-      const prev = ch.style.transform;
-      ch.style.transform = prev && prev !== 'none' ? `${tr} ${prev}` : tr;
-    }
-  }
-  if (body instanceof HTMLElement && topLayer.length > 0) {
-    hoistCaptureTopLayer(doc, win, body, topLayer, theme);
-  }
 
   const xhtml = new XMLSerializer().serializeToString(clone).replace(XML_FORBIDDEN_CHAR_RE, '');
   const svg =
     `<svg xmlns="${SVG_NS}" width="${outW}" height="${outH}" viewBox="0 0 ${vpW} ${vpH}">` +
     `<foreignObject x="0" y="0" width="${vpW}" height="${vpH}">${xhtml}</foreignObject>` +
     '</svg>';
-  return decodeSvgImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, SVG_DECODE_TIMEOUT_MS);
+  return decodeSvgImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, SVG_DECODE_TIMEOUT_MS, signal);
+}
+
+interface FallbackClipState {
+  readonly flow: CaptureClipRect | null;
+  readonly abs: CaptureClipRect | null;
+  readonly fixed: CaptureClipRect | null;
+  readonly fixedContained: boolean;
+}
+
+interface FallbackStackItem {
+  readonly el: Element;
+  readonly cs?: CSSStyleDeclaration;
+  readonly clips: FallbackClipState;
+  readonly isDeferredRoot: boolean;
+}
+
+function collectTextLineRects(rg: Range, fallback: DOMRectReadOnly): CaptureClipRect[] {
+  const rawList = typeof rg.getClientRects === 'function' ? rg.getClientRects() : null;
+  const lines: CaptureClipRect[] = [];
+  if (rawList) {
+    for (let i = 0; i < rawList.length; i++) {
+      const rc = rawList[i]!;
+      if (rc.width <= 0 || rc.height <= 0) continue;
+      const prev = lines[lines.length - 1];
+      if (prev && Math.abs(rc.top - prev.top) <= 2) {
+        lines[lines.length - 1] = {
+          left: Math.min(prev.left, rc.left),
+          top: Math.min(prev.top, rc.top),
+          right: Math.max(prev.right, rc.right),
+          bottom: Math.max(prev.bottom, rc.bottom),
+        };
+      } else {
+        lines.push({ left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom });
+      }
+    }
+  }
+  if (lines.length === 0) {
+    lines.push({ left: fallback.left, top: fallback.top, right: fallback.right, bottom: fallback.bottom });
+  }
+  return lines;
 }
 
 function paintWrappedTextFallback(
   ctx: CanvasRenderingContext2D,
   text: string,
-  x: number,
-  y: number,
-  maxW: number,
-  maxY: number,
+  lines: readonly CaptureClipRect[],
+  clip: CaptureClipRect,
   lineH: number,
+  noWrap: boolean,
 ): void {
+  const first = lines[0]!;
+  const last = lines[lines.length - 1]!;
+  const boxAt = (idx: number): { x: number; y: number; maxW: number; h: number } => {
+    if (idx < lines.length) {
+      const b = lines[idx]!;
+      return { x: b.left, y: b.top, maxW: Math.max(8, b.right - b.left + 4), h: Math.max(lineH, b.bottom - b.top) };
+    }
+    const extra = idx - (lines.length - 1);
+    const baseX = lines.length > 1 ? last.left : first.left;
+    const baseW = Math.max(
+      24,
+      (lines.length > 1 ? Math.max(first.right, last.right) - baseX : last.right - last.left) + 4,
+    );
+    return { x: baseX, y: last.top + extra * lineH, maxW: baseW, h: lineH };
+  };
+  const flush = (line: string, box: { x: number; y: number; h: number }): void => {
+    if (line && box.y + box.h > clip.top && box.y < clip.bottom) {
+      ctx.fillText(line, box.x, box.y);
+    }
+  };
+  let lineIdx = 0;
+  let box = boxAt(0);
+  if (noWrap && lines.length === 1) {
+    flush(text, box);
+    return;
+  }
   let line = '';
-  let cy = y;
   for (const w of text.split(' ')) {
     const next = line ? `${line} ${w}` : w;
-    if (line && ctx.measureText(next).width > maxW) {
-      ctx.fillText(line, x, cy);
-      cy += lineH;
-      if (cy + lineH * 0.5 > maxY) return;
+    if (line && ctx.measureText(next).width > box.maxW) {
+      flush(line, box);
+      lineIdx++;
+      box = boxAt(lineIdx);
+      if (box.y >= clip.bottom) return;
       line = w;
     } else line = next;
   }
-  if (line && cy <= maxY) ctx.fillText(line, x, cy);
+  flush(line, box);
 }
 
 function paintViewportFallback2d(
@@ -1325,70 +1839,187 @@ function paintViewportFallback2d(
     }
   }
   const overlaySet = new Set(overlays);
+  const vpClip: CaptureClipRect = { left: 0, top: 0, right: vpW, bottom: vpH };
+  const rootClips: FallbackClipState = { flow: vpClip, abs: vpClip, fixed: vpClip, fixedContained: false };
   const paintPass = (roots: readonly Element[], limit: number, skipOverlays: boolean): void => {
-    const stack: Element[] = [...roots].reverse();
-    for (let painted = 0; stack.length > 0 && painted < limit; ) {
-      const el = stack.pop()!;
-      if (skipOverlays && overlaySet.has(el)) continue;
-      if (isSecretElement(el) || shouldStripCaptureElement(el) || !isNodeRendered(el)) continue;
-      const r = clampRect(el.getBoundingClientRect(), vpW, vpH);
-      if (!r) {
-        if (win.getComputedStyle(el).display === 'contents') {
-          for (let k = el.children.length - 1; k >= 0; k--) stack.push(el.children[k]!);
+    let painted = 0;
+    let visited = 0;
+    const visitLimit = limit * 4;
+    const runSubtree = (seed: Element, depth: number): void => {
+      const stack: FallbackStackItem[] = [{ el: seed, clips: rootClips, isDeferredRoot: true }];
+      const deferredFixed: { readonly el: Element; readonly z: number; readonly seq: number }[] = [];
+      const pushChildren = (parent: Element, nextClips: FallbackClipState): void => {
+        if (!nextClips.flow && !nextClips.abs && !nextClips.fixed) return;
+        const len = parent.children.length;
+        if (len === 0) return;
+        if (len === 1) {
+          stack.push({ el: parent.children[0]!, clips: nextClips, isDeferredRoot: false });
+          return;
         }
-        continue;
-      }
-      painted++;
-      if (el.matches(FRAME_REGION_SELECTOR)) {
-        ctx.fillStyle = c['--imp-surface-2'];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-        ctx.strokeStyle = c['--imp-border'];
-        ctx.lineWidth = 1;
-        ctx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(0, r.width - 1), Math.max(0, r.height - 1));
-        if (r.width >= 60 && r.height >= 20) {
-          ctx.fillStyle = c['--imp-fg-muted'];
-          ctx.font = `500 11px ${theme.fontSans}`;
-          ctx.textBaseline = 'middle';
-          ctx.fillText(scrubSecrets((el.getAttribute('title') || 'Sandboxed frame').slice(0, 48)), r.x + 8, r.y + r.height / 2);
+        let sticky: { readonly el: Element; readonly cs: CSSStyleDeclaration }[] | null = null;
+        const normal: { readonly el: Element; readonly cs: CSSStyleDeclaration }[] = [];
+        for (let k = 0; k < len; k++) {
+          const kid = parent.children[k]!;
+          const kcs = win.getComputedStyle(kid);
+          if (kcs.position === 'sticky') (sticky ??= []).push({ el: kid, cs: kcs });
+          else normal.push({ el: kid, cs: kcs });
         }
-        continue;
-      }
-      const cs = win.getComputedStyle(el);
-      if (!isTransparentColor(cs.backgroundColor)) {
-        ctx.fillStyle = cs.backgroundColor;
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-      const bt = Math.min(2, Number.parseFloat(cs.borderTopWidth || '0'));
-      if (bt > 0 && !isTransparentColor(cs.borderTopColor)) { ctx.fillStyle = cs.borderTopColor; ctx.fillRect(r.x, r.y, r.width, bt); }
-      const bb = Math.min(2, Number.parseFloat(cs.borderBottomWidth || '0'));
-      if (bb > 0 && !isTransparentColor(cs.borderBottomColor)) { ctx.fillStyle = cs.borderBottomColor; ctx.fillRect(r.x, r.y + r.height - bb, r.width, bb); }
-      const bl = Math.min(3, Number.parseFloat(cs.borderLeftWidth || '0'));
-      if (bl > 0 && !isTransparentColor(cs.borderLeftColor)) { ctx.fillStyle = cs.borderLeftColor; ctx.fillRect(r.x, r.y, bl, r.height); }
-      const fontSpec = `${cs.fontWeight || '400'} ${cs.fontSize || '13px'} ${cs.fontFamily || theme.fontSans}`;
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-        const ph = el.value.length === 0 ? scrubSecrets(el.placeholder.slice(0, 80)) : '';
-        if (ph && r.width >= 24 && r.height >= 12) {
-          ctx.save(); ctx.beginPath(); ctx.rect(r.x + 4, r.y + 1, r.width - 8, r.height - 2); ctx.clip();
-          ctx.fillStyle = c['--imp-fg-subtle']; ctx.font = fontSpec; ctx.textBaseline = 'middle';
-          ctx.fillText(ph, r.x + 8, r.y + r.height / 2); ctx.restore();
+        // LIFO stack: push sticky first so scrolled siblings paint underneath them.
+        if (sticky) {
+          for (let k = sticky.length - 1; k >= 0; k--) {
+            stack.push({ el: sticky[k]!.el, cs: sticky[k]!.cs, clips: nextClips, isDeferredRoot: false });
+          }
         }
-        continue;
+        for (let k = normal.length - 1; k >= 0; k--) {
+          stack.push({ el: normal[k]!.el, cs: normal[k]!.cs, clips: nextClips, isDeferredRoot: false });
+        }
+      };
+      while (stack.length > 0 && painted < limit && visited < visitLimit) {
+        const item = stack.pop()!;
+        const { el, clips } = item;
+        visited++;
+        if (skipOverlays && overlaySet.has(el)) continue;
+        if (isSecretElement(el) || shouldStripCaptureElement(el)) continue;
+        if (el instanceof HTMLElement && el.hidden) continue;
+        const cs = item.cs ?? win.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number.parseFloat(cs.opacity || '1') <= 0) continue;
+        if (cs.display === 'contents') {
+          pushChildren(el, clips);
+          continue;
+        }
+        const pos = cs.position;
+        if (pos === 'fixed' && !clips.fixedContained && !item.isDeferredRoot && depth < 8) {
+          const parsedZ = Number.parseInt(cs.zIndex || '0', 10);
+          const z = Number.isFinite(parsedZ) ? parsedZ : 0;
+          if (z >= 0) {
+            deferredFixed.push({ el, z, seq: deferredFixed.length });
+            continue;
+          }
+        }
+        const elClip = pos === 'fixed' ? clips.fixed : pos === 'absolute' ? clips.abs : clips.flow;
+        const raw = el.getBoundingClientRect();
+        const isRootBox = el === doc.documentElement || el === doc.body;
+        const isFixedCb = !isRootBox && isFixedContainingBlock(cs);
+        const isAbsCb = isFixedCb || pos !== 'static';
+        const vis = elClip && raw.width > 0 && raw.height > 0 ? intersectClipRect(raw, elClip) : null;
+        const innerClip = elClip ? (isRootBox ? elClip : narrowOverflowClip(elClip, raw, cs)) : null;
+        const childClips: FallbackClipState = {
+          flow: innerClip,
+          abs: isAbsCb ? innerClip : clips.abs,
+          fixed: isFixedCb ? innerClip : clips.fixed,
+          fixedContained: clips.fixedContained || isFixedCb,
+        };
+        if (!vis) {
+          if (raw.width <= 0 || raw.height <= 0) pushChildren(el, childClips);
+          continue;
+        }
+        painted++;
+        const vw = vis.right - vis.left;
+        const vh = vis.bottom - vis.top;
+        if (el.matches(FRAME_REGION_SELECTOR)) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(vis.left, vis.top, vw, vh);
+          ctx.clip();
+          ctx.fillStyle = c['--imp-surface-2'];
+          ctx.fillRect(vis.left, vis.top, vw, vh);
+          ctx.strokeStyle = c['--imp-border'];
+          ctx.lineWidth = 1;
+          ctx.strokeRect(raw.left + 0.5, raw.top + 0.5, Math.max(0, raw.width - 1), Math.max(0, raw.height - 1));
+          if (raw.width >= 60 && raw.height >= 20) {
+            ctx.fillStyle = c['--imp-fg-muted'];
+            ctx.font = `500 11px ${theme.fontSans}`;
+            ctx.textBaseline = 'middle';
+            ctx.fillText(
+              scrubSecrets(el.getAttribute('title') || 'Sandboxed frame').slice(0, 48),
+              raw.left + 8,
+              raw.top + raw.height / 2,
+            );
+          }
+          ctx.restore();
+          continue;
+        }
+        if (!isTransparentColor(cs.backgroundColor)) {
+          ctx.fillStyle = cs.backgroundColor;
+          ctx.fillRect(vis.left, vis.top, vw, vh);
+        }
+        const fillEdge = (color: string, left: number, top: number, right: number, bottom: number): void => {
+          if (isTransparentColor(color)) return;
+          const edge = intersectClipRect(vis, { left, top, right, bottom });
+          if (!edge) return;
+          ctx.fillStyle = color;
+          ctx.fillRect(edge.left, edge.top, edge.right - edge.left, edge.bottom - edge.top);
+        };
+        const bt = Math.min(2, parseCssPx(cs.borderTopWidth));
+        if (bt > 0) fillEdge(cs.borderTopColor, raw.left, raw.top, raw.right, raw.top + bt);
+        const bb = Math.min(2, parseCssPx(cs.borderBottomWidth));
+        if (bb > 0) fillEdge(cs.borderBottomColor, raw.left, raw.bottom - bb, raw.right, raw.bottom);
+        const bl = Math.min(3, parseCssPx(cs.borderLeftWidth));
+        if (bl > 0) fillEdge(cs.borderLeftColor, raw.left, raw.top, raw.left + bl, raw.bottom);
+        const br = Math.min(3, parseCssPx(cs.borderRightWidth));
+        if (br > 0) fillEdge(cs.borderRightColor, raw.right - br, raw.top, raw.right, raw.bottom);
+        const fontSpec = `${cs.fontWeight || '400'} ${cs.fontSize || '13px'} ${cs.fontFamily || theme.fontSans}`;
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          const ph = el.value.length === 0 ? scrubSecrets(el.placeholder).slice(0, 80) : '';
+          const phClip = ph && raw.width >= 24 && raw.height >= 12
+            ? intersectClipRect(vis, { left: raw.left + 4, top: raw.top + 1, right: raw.right - 4, bottom: raw.bottom - 1 })
+            : null;
+          if (phClip) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(phClip.left, phClip.top, phClip.right - phClip.left, phClip.bottom - phClip.top);
+            ctx.clip();
+            ctx.fillStyle = c['--imp-fg-subtle'];
+            ctx.font = fontSpec;
+            ctx.textBaseline = 'middle';
+            ctx.fillText(ph, raw.left + 8, raw.top + raw.height / 2);
+            ctx.restore();
+          }
+          continue;
+        }
+        if (innerClip) {
+          const fpx = Math.max(9, Number.parseFloat(cs.fontSize || '13') || 13);
+          const lh = Math.max(fpx * 1.25, Number.parseFloat(cs.lineHeight || '') || fpx * 1.4);
+          const noWrap = cs.whiteSpace === 'nowrap' || cs.whiteSpace === 'pre';
+          for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
+            if (ch.nodeType !== 3) continue;
+            const rawVal = ch.nodeValue ?? '';
+            const start = /^\s*/.exec(rawVal)?.[0].length ?? 0;
+            if (start >= rawVal.length) continue;
+            const end = rawVal.length - (/\s*$/.exec(rawVal)?.[0].length ?? 0);
+            if (end <= start) continue;
+            const txt = scrubSecrets(rawVal.slice(start, end).replace(/\s+/g, ' ')).slice(0, MAX_FALLBACK_TEXT_CHARS);
+            if (!txt) continue;
+            const rg = doc.createRange();
+            rg.setStart(ch, start);
+            rg.setEnd(ch, end);
+            const rawBounds = rg.getBoundingClientRect();
+            if (rawBounds.width <= 0 || rawBounds.height <= 0 || !intersectClipRect(rawBounds, innerClip)) continue;
+            const lines = collectTextLineRects(rg, rawBounds);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(innerClip.left, innerClip.top, innerClip.right - innerClip.left, innerClip.bottom - innerClip.top);
+            ctx.clip();
+            ctx.fillStyle = cs.color || c['--imp-fg'];
+            ctx.font = fontSpec;
+            ctx.textBaseline = 'top';
+            paintWrappedTextFallback(ctx, txt, lines, innerClip, lh, noWrap);
+            ctx.restore();
+          }
+        }
+        pushChildren(el, childClips);
       }
-      const fpx = Math.max(9, Number.parseFloat(cs.fontSize || '13') || 13);
-      const lh = Math.max(fpx * 1.25, Number.parseFloat(cs.lineHeight || '') || fpx * 1.4);
-      for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
-        if (ch.nodeType !== 3) continue;
-        const txt = scrubSecrets((ch.nodeValue ?? '').replace(/\s+/g, ' ').trim());
-        if (!txt) continue;
-        const rg = doc.createRange(); rg.selectNodeContents(ch);
-        const tr = clampRect(rg.getBoundingClientRect(), vpW, vpH);
-        if (!tr) continue;
-        ctx.save(); ctx.beginPath(); ctx.rect(r.x, r.y, r.width, r.height); ctx.clip();
-        ctx.fillStyle = cs.color || c['--imp-fg']; ctx.font = fontSpec; ctx.textBaseline = 'top';
-        paintWrappedTextFallback(ctx, txt.slice(0, 360), tr.x, tr.y, Math.max(24, tr.width + 4), r.y + r.height, lh);
-        ctx.restore();
+      if (deferredFixed.length > 0 && painted < limit && visited < visitLimit) {
+        deferredFixed.sort((a, b) => (a.z - b.z) || (a.seq - b.seq));
+        for (const entry of deferredFixed) {
+          if (painted >= limit || visited >= visitLimit) break;
+          runSubtree(entry.el, depth + 1);
+        }
       }
-      for (let k = el.children.length - 1; k >= 0; k--) stack.push(el.children[k]!);
+    };
+    for (const seed of roots) {
+      if (painted >= limit || visited >= visitLimit) break;
+      runSubtree(seed, 0);
     }
   };
   if (root) paintPass([root], 700, true);
@@ -1467,38 +2098,30 @@ function drawMaskedScene(
   );
 }
 
-/**
- * Silent Light-DOM viewport capture (zero screen-capture prompt, zero flash).
- * Clones and rasterizes the live viewport via inlined-CSSOM SVG `<foreignObject>` (preserving
- * true typography, borders, radii, icons, scroll positions, and active theme tokens), strips
- * every secret node prior to serialization, clips out every secret bounding box before painting,
- * and overlays opaque `--imp-surface-3` `[REDACTED]` masks over all collected secret regions.
- */
-export async function captureSecretMaskedViewport(doc: Document): Promise<CapturedViewport | null> {
-  const win = doc.defaultView;
-  if (!win) return null;
-  const vpW = Math.max(1, Math.round(win.innerWidth || doc.documentElement.clientWidth || 1));
-  const vpH = Math.max(1, Math.round(win.innerHeight || doc.documentElement.clientHeight || 1));
-  const dpr = Math.min(Math.max(win.devicePixelRatio || 1, 1), 2);
-  const edgeCap = MAX_CAPTURE_EDGE_PX / Math.max(vpW, vpH);
-  const scale = Math.min(dpr, edgeCap);
-  const outW = Math.max(1, Math.round(vpW * scale));
-  const outH = Math.max(1, Math.round(vpH * scale));
+async function rasterizeViewportSnapshot(
+  snap: ViewportCaptureSnapshot,
+  signal?: AbortSignal,
+): Promise<CapturedViewport | null> {
+  if (signal?.aborted) return null;
+  const { doc, win, vpW, vpH, scale, outW, outH, theme, maskedRects } = snap;
+  const raceAc = new AbortController();
+  const onAbort = (): void => raceAc.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const runSig = raceAc.signal;
 
   const work = async (): Promise<CapturedViewport | null> => {
-    const theme = getResolvedTheme();
-    const maskedRects = collectSecretMaskRects(doc, vpW, vpH);
+    const svgImage = await rasterizeSnapshotForeignObject(snap, runSig);
+    if (!(await yieldToMain(runSig))) return null;
 
     const canvas = doc.createElement('canvas');
     canvas.width = outW;
     canvas.height = outH;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-
-    const svgImage = await rasterizeViewportForeignObject(doc, win, vpW, vpH, outW, outH, theme);
     drawMaskedScene(ctx, doc, win, vpW, vpH, scale, theme, maskedRects, svgImage);
 
     let blob = await canvasToBlob(canvas);
+    if (runSig.aborted) return null;
     if (!blob && svgImage) {
       const fallback = doc.createElement('canvas');
       fallback.width = outW;
@@ -1507,9 +2130,11 @@ export async function captureSecretMaskedViewport(doc: Document): Promise<Captur
       if (!fctx) return null;
       drawMaskedScene(fctx, doc, win, vpW, vpH, scale, theme, maskedRects, null);
       blob = await canvasToBlob(fallback);
+      if (runSig.aborted) return null;
     }
     if (!blob || blob.size === 0 || blob.size > MAX_CAPTURE_PNG_BYTES) return null;
     const dataUrl = await blobToDataUrl(blob);
+    if (runSig.aborted) return null;
     return Object.freeze({ dataUrl, width: outW, height: outH, scale, maskedRects });
   };
 
@@ -1518,14 +2143,37 @@ export async function captureSecretMaskedViewport(doc: Document): Promise<Captur
     return await Promise.race([
       work(),
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), CAPTURE_TIMEOUT_MS + PNG_ENCODE_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          raceAc.abort();
+          resolve(null);
+        }, SVG_DECODE_TIMEOUT_MS + PNG_ENCODE_TIMEOUT_MS);
+        runSig.addEventListener('abort', () => resolve(null), { once: true });
       }),
     ]);
   } catch {
     return null;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    raceAc.abort();
   }
+}
+
+/**
+ * Silent Light-DOM viewport capture (zero screen-capture prompt, zero flash).
+ * Clones and rasterizes the live viewport via inlined-CSSOM SVG `<foreignObject>` (preserving
+ * true typography, borders, radii, icons, scroll positions, and active theme tokens), strips
+ * every secret node prior to serialization, clips out every secret bounding box before painting,
+ * and overlays opaque `--imp-surface-3` `[REDACTED]` masks over all collected secret regions.
+ */
+export async function captureSecretMaskedViewport(
+  doc: Document,
+  signal?: AbortSignal,
+): Promise<CapturedViewport | null> {
+  if (signal?.aborted) return null;
+  const snap = snapshotViewportForCapture(doc);
+  if (!snap) return null;
+  return rasterizeViewportSnapshot(snap, signal);
 }
 
 type AnnotatorModule = typeof import('@imp/components/canvas_annotator');
@@ -1911,6 +2559,8 @@ export interface WorkbenchFeedbackController {
   readonly lastCapture: ReadonlySignal<CapturedViewport | null>;
   openDialog(trigger?: HTMLElement | null): Promise<boolean>;
   flushQueue(): Promise<void>;
+  restoreFromOutbox(entry: OutboxEntry, opts?: { readonly open?: boolean }): Promise<boolean>;
+  clearDraft(): Promise<void>;
 }
 
 export function buildFeedbackContext(
@@ -2132,6 +2782,7 @@ interface PendingFeedbackSend {
   readonly title: string;
   readonly body: string;
   readonly capture: CapturedViewport | null;
+  readonly capturePromise: Promise<CapturedViewport | null> | null;
   readonly shapes: readonly AnnotatorShape[];
   readonly liveAnnotator: ImpCanvasAnnotator | null;
   readonly extraImages: readonly FeedbackImagePayload[];
@@ -2146,7 +2797,8 @@ const FRAME_DEFER_FALLBACK_MS = 34;
 const OFFSCREEN_ANNOTATOR_TIMEOUT_MS = 3_000;
 let feedbackDialogSeq = 0;
 
-function formatShotLabel(hasCapture: boolean, count: number): string {
+function formatShotLabel(hasCapture: boolean, count: number, capturing = false): string {
+  if (capturing && !hasCapture) return 'Capturing screenshot\u2026';
   if (!hasCapture) return 'No screenshot';
   if (count === 0) return 'Screenshot attached';
   return `Screenshot (${count} ${count === 1 ? 'mark' : 'marks'})`;
@@ -2308,6 +2960,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
   let activeDialogAc: AbortController | null = null;
   let activeSummary: ImpInput | null = null;
   const isOpening: Signal<boolean> = signal(false);
+  let openingSync = false;
+  let latestCaptureSeq = 0;
 
   const persistActiveDraft = (next: FeedbackTransientDraft | null, nextFailedOpId: string | null): void => {
     draft = next;
@@ -2577,6 +3231,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
   const submitInBackground = async (job: PendingFeedbackSend): Promise<void> => {
     const images: FeedbackImagePayload[] = [];
+    let recoveryDraft = job.recoveryDraft;
     if (job.capture) {
       if (job.shapes.length > 0) {
         // Keep 100% of DPR-2 canvas flatten/PNG encode work off the exit transition frames.
@@ -2600,7 +3255,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         if (!flattened.ok) {
           // Fail closed whenever the user drew annotations (especially `redact`): never upload the
           // un-annotated capture; preserve the exact draft + shapes and offer one-tap Reopen.
-          reportSendFailure(flattened.message, job.clientOpId, job.recoveryDraft);
+          reportSendFailure(flattened.message, job.clientOpId, recoveryDraft);
           return;
         }
         images.push({ name: 'viewport.png', data_url: flattened.dataUrl });
@@ -2609,6 +3264,14 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         await nextPaintFrame(doc);
         if (opts.signal.aborted) return;
         images.push({ name: 'viewport.png', data_url: job.capture.dataUrl });
+      }
+    } else if (job.capturePromise) {
+      await nextPaintFrame(doc);
+      const resolved = await job.capturePromise;
+      if (opts.signal.aborted) return;
+      if (resolved) {
+        images.push({ name: 'viewport.png', data_url: resolved.dataUrl });
+        recoveryDraft = Object.freeze({ ...recoveryDraft, includeCapture: true, capture: resolved });
       }
     } else {
       await nextPaintFrame(doc);
@@ -2628,7 +3291,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       context: job.context,
     };
 
-    recoveryDrafts.set(job.clientOpId, job.recoveryDraft);
+    recoveryDrafts.set(job.clientOpId, recoveryDraft);
     exitPromises.set(job.clientOpId, job.exitPromise);
     try {
       await enqueueFeedbackSubmit({ state: opts.state, cache: opts.offlineCache, req });
@@ -2640,7 +3303,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       reportSendFailure(
         err instanceof Error && err.message ? err.message : 'Could not save feedback.',
         job.clientOpId,
-        job.recoveryDraft,
+        recoveryDraft,
       );
       return;
     }
@@ -2650,13 +3313,70 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       (e) => e.clientOpId === job.clientOpId && e.status === 'queued',
     );
     if (stillQueued && opts.state.sync.peek().phase !== 'live') {
-      reportQueuedOffline(job.clientOpId, job.recoveryDraft);
+      reportQueuedOffline(job.clientOpId, recoveryDraft);
     }
   };
 
   const flushQueue = async (): Promise<void> => {
     if (opts.signal.aborted || queuedCount.peek() === 0) return;
     opts.state.retryNow();
+  };
+
+  const restoreFromOutbox = async (entry: OutboxEntry, rOpts?: { readonly open?: boolean }): Promise<boolean> => {
+    if (opts.signal.aborted || entry.action?.kind !== ACTION_FEEDBACK_SUBMIT) return false;
+    const p = entry.action.payload;
+    let rec = recoveryDrafts.get(entry.clientOpId) ?? null;
+    if (rec) {
+      const nextSummary = typeof p['title'] === 'string' ? p['title'] : rec.summary;
+      const nextDetails = typeof p['body'] === 'string' ? p['body'] : rec.details;
+      if (nextSummary !== rec.summary || nextDetails !== rec.details) {
+        rec = Object.freeze({ ...rec, summary: nextSummary, details: nextDetails, savedAtMs: Date.now() });
+      }
+    } else {
+      const title = typeof p['title'] === 'string' ? p['title'] : '';
+      const body = typeof p['body'] === 'string' ? p['body'] : '';
+      const images: FeedbackImagePayload[] = [];
+      const rawImgs = Array.isArray(p['images']) ? p['images'] : [];
+      for (const it of rawImgs) {
+        if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+        const r = it as Record<string, unknown>;
+        const blobId = typeof r['blobId'] === 'string' ? r['blobId'] : '';
+        if (!BLOB_ID_RE.test(blobId)) continue;
+        const stored = await opts.offlineCache.getBlob(blobId).catch(() => null);
+        if (!stored) continue;
+        const mime = typeof r['mime'] === 'string' ? r['mime'] : stored.mime;
+        const name = typeof r['name'] === 'string' && r['name'] ? r['name'] : stored.filename || 'screenshot.png';
+        try {
+          images.push({ name, data_url: await blobToBase64DataUrl(stored.data, mime) });
+        } catch { /* skip unreadable blob */ }
+      }
+      const first = images[0];
+      rec = Object.freeze({
+        summary: title,
+        details: body,
+        includeCapture: Boolean(first),
+        includeContext: p['context'] !== null && p['context'] !== undefined,
+        shotExpanded: false,
+        capture: first ? Object.freeze({ dataUrl: first.data_url, width: 0, height: 0, scale: 1, maskedRects: Object.freeze([]) }) : null,
+        shapes: Object.freeze([]),
+        extraImages: Object.freeze(images.slice(1)),
+        savedAtMs: Date.now(),
+      });
+    }
+    recoveryDrafts.delete(entry.clientOpId);
+    notifiedQueued.delete(entry.clientOpId);
+    persistActiveDraft(rec, null);
+    await draftPersistTail;
+    if (rOpts?.open) {
+      await openDialog(true, rec, undefined, null);
+    }
+    return true;
+  };
+
+  const clearDraft = async (): Promise<void> => {
+    recoveryDrafts.clear();
+    persistActiveDraft(null, null);
+    await draftPersistTail;
   };
 
   const openDialog = async (
@@ -2681,8 +3401,10 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       activeSummary?.inputElement?.focus();
       return true;
     }
-    if (isOpening.peek()) return true;
-    isOpening.value = true;
+    if (openingSync || isOpening.peek()) return true;
+    // Guard re-entrancy without flipping `isOpening` (which writes `aria-busy` and would dirty
+    // layout right before the read-only pre-dialog viewport snapshot).
+    openingSync = true;
     const releasePopoverHold = holdAutoPopovers(doc);
     let keepPopoverHold = false;
 
@@ -2693,15 +3415,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     let consumedFailedOpId: string | null = null;
     let wantCapture = false;
     let captured: CapturedViewport | null = null;
+    let pendingSnap: ViewportCaptureSnapshot | null = null;
     try {
-      defineField();
-      defineIcon();
-      defineInput();
-      defineTextarea();
-      defineCheckbox();
-      defineButton();
-      defineBadge();
-
       prevActive = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
       opener = explicitTrigger && explicitTrigger.isConnected ? explicitTrigger : prevActive;
       context = buildFeedbackContext(doc, opts);
@@ -2722,22 +3437,34 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         }
       }
 
-      // Silent secret-masked capture strictly BEFORE mounting the dialog or scrim.
+      // Take only the lightweight visible-DOM snapshot strictly BEFORE mounting the dialog, scrim,
+      // or blurring focused controls; rasterization/PNG encoding runs after the modal paints.
       wantCapture = preparedDraft !== null
         ? preparedDraft.includeCapture
         : opts.defaultIncludeScreenshot.peek();
-      captured = preparedDraft !== null
-        ? preparedDraft.capture
-        : (wantCapture ? await captureSecretMaskedViewport(doc) : null);
+      if (preparedDraft !== null) {
+        captured = preparedDraft.capture;
+      } else if (wantCapture) {
+        pendingSnap = snapshotViewportForCapture(doc);
+      }
+
+      defineField();
+      defineIcon();
+      defineInput();
+      defineTextarea();
+      defineCheckbox();
+      defineButton();
+      defineBadge();
       keepPopoverHold = !opts.signal.aborted && !activeDialog?.open && opts.enabled.peek();
     } finally {
-      isOpening.value = false;
+      openingSync = false;
       if (!keepPopoverHold) releasePopoverHold();
     }
     if (!keepPopoverHold) return false;
     opts.signal.addEventListener('abort', releasePopoverHold, { once: true });
     const chosenDraft = preparedDraft;
     const useSaved = chosenDraft !== null;
+    const myCaptureSeq = ++latestCaptureSeq;
     lastCapture.value = captured;
 
     const dialogAc = new AbortController();
@@ -2796,7 +3523,19 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     let viewState: FeedbackZoomState = { zoom: FEEDBACK_ZOOM_MIN, panX: 0, panY: 0 };
     let activeSwatchIdx = 0;
     let activeCapture: CapturedViewport | null = wantCapture ? captured : null;
-    let includeCapture = activeCapture !== null;
+    let capturePending = pendingSnap !== null;
+    let captureAc: AbortController | null = null;
+    let capturePromise: Promise<CapturedViewport | null> | null = null;
+    let captureKeptForSubmit = false;
+    const cancelPendingCapture = (): void => {
+      if (!capturePending && !captureAc) return;
+      capturePending = false;
+      capturePromise = null;
+      const ac = captureAc;
+      captureAc = null;
+      ac?.abort();
+    };
+    let includeCapture = activeCapture !== null || capturePending;
     // Start with the captured screenshot section collapsed by default on fresh opens; silent
     // capture remains attached on submit unless removed, and <imp-canvas-annotator> mounts on expand.
     let shotExpanded = useSaved ? chosenDraft.shotExpanded : false;
@@ -3050,7 +3789,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     zoomPopover.id = `${shotBodyId}-zoom`;
     zoomPopover.className = 'imp-wb-fb-zoom-popover';
     zoomPopover.trigger = 'manual';
-    zoomPopover.placement = 'bottom-end';
+    zoomPopover.placement = 'top-end';
     zoomPopover.setAttribute('aria-label', 'Zoom and pan controls');
 
     const zoomToggleBtn = doc.createElement('imp-button') as ImpButton;
@@ -3389,12 +4128,14 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       clearStageGestures();
     }, { signal: dialogAc.signal });
 
+    const EMPTY_SHOT_TEXT = 'No screenshot attached. Retake the viewport, attach an image, or drop one here.';
     const emptyShot = doc.createElement('div');
     emptyShot.className = 'imp-wb-fb-empty';
     emptyShot.dataset['part'] = 'empty-shot';
-    emptyShot.textContent = 'No screenshot attached. Retake the viewport, attach an image, or drop one here.';
+    emptyShot.textContent = EMPTY_SHOT_TEXT;
 
-    shotBody.append(toolbarWrap, zoomPopover, stage, emptyShot);
+    // Defer connecting the collapsed toolbar/popover custom elements until first expand.
+    let shotBodyMounted = false;
     shotCard.append(shotHeader, shotBody);
 
     const activeMarkCount = (): number =>
@@ -3402,20 +4143,28 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     const syncShotUi = (): void => {
       const hasShot = includeCapture && activeCapture !== null;
+      const isCapturing = includeCapture && capturePending && !hasShot;
       const count = hasShot ? activeMarkCount() : 0;
-      shotLabel.textContent = formatShotLabel(hasShot, count);
+      if (shotExpanded && !shotBodyMounted) {
+        shotBodyMounted = true;
+        shotBody.append(toolbarWrap, zoomPopover, stage, emptyShot);
+      }
+      shotLabel.textContent = formatShotLabel(hasShot, count, isCapturing);
       shotToggle.setAttribute('aria-expanded', shotExpanded ? 'true' : 'false');
       shotCard.dataset['expanded'] = shotExpanded ? 'true' : 'false';
       shotCard.dataset['hasShot'] = hasShot ? 'true' : 'false';
+      if (isCapturing) shotCard.dataset['capturing'] = 'true';
+      else delete shotCard.dataset['capturing'];
       dlg.dataset['shotExpanded'] = shotExpanded && hasShot ? 'true' : 'false';
       shotBody.hidden = !shotExpanded;
-      removeShotBtn.hidden = !hasShot;
+      removeShotBtn.hidden = !hasShot && !isCapturing;
       toolbarWrap.hidden = !hasShot || annotatorLoadFailed;
       toolsRow.hidden = !hasShot || annotatorLoadFailed;
       zoomRow.hidden = !hasShot || annotatorLoadFailed;
       if ((!shotExpanded || !hasShot || annotatorLoadFailed) && zoomPopover.open) zoomPopover.hide();
       stage.hidden = !hasShot;
       emptyShot.hidden = hasShot;
+      emptyShot.textContent = isCapturing ? 'Capturing screenshot\u2026' : EMPTY_SHOT_TEXT;
       undoBtn.disabled = !hasShot || !(annotator?.canUndo ?? false);
       clearBtn.disabled = !hasShot || count === 0;
       syncZoomUi();
@@ -3580,6 +4329,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     removeShotBtn.addEventListener('click', () => {
       mountSeq++;
+      cancelPendingCapture();
       const wasFailed = annotatorLoadFailed;
       annotatorLoadFailed = false;
       includeCapture = false;
@@ -3597,6 +4347,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
 
     retakeBtn.addEventListener('click', () => {
       if (retaking || submitting) return;
+      cancelPendingCapture();
+      const retakeSeq = ++latestCaptureSeq;
       retaking = true;
       retakeBtn.disabled = true;
       syncSendState();
@@ -3608,13 +4360,9 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         dlg.dataset['capturing'] = '1';
         if (surface instanceof HTMLElement) surface.hidden = true;
         try {
-          await new Promise<void>((resolve) => {
-            const win = doc.defaultView;
-            if (win) win.requestAnimationFrame(() => resolve());
-            else resolve();
-          });
+          await nextPaintFrame(doc);
           context = buildFeedbackContext(doc, opts);
-          fresh = await captureSecretMaskedViewport(doc);
+          fresh = await captureSecretMaskedViewport(doc, dialogAc.signal);
         } finally {
           if (surface instanceof HTMLElement) surface.hidden = false;
           delete dlg.dataset['capturing'];
@@ -3624,10 +4372,12 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         }
         if (!dlg.isConnected) return;
         if (!fresh) {
+          includeCapture = activeCapture !== null;
+          syncShotUi();
           setErr('Could not capture the viewport. Attach or paste an image instead.');
           return;
         }
-        lastCapture.value = fresh;
+        if (retakeSeq === latestCaptureSeq) lastCapture.value = fresh;
         activeCapture = fresh;
         includeCapture = true;
         pendingSavedShapes = [];
@@ -3764,6 +4514,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     footerActions.append(cancelBtn, sendBtn);
     footer.append(footerStart, footerActions);
 
+    syncSwatchUi();
+    syncShotUi();
     fieldsWrap.append(summaryField, detailsField);
     form.append(errEl, fieldsWrap, shotCard, extrasEl);
     dlg.append(form, footer);
@@ -3804,9 +4556,6 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       closeBtn.title = 'Close (Esc)';
     }
 
-    syncSwatchUi();
-    syncShotUi();
-
     summaryInput.dataset['initialFocus'] = 'true';
     summaryInput.addEventListener(
       'focusout',
@@ -3837,6 +4586,39 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     }
     queueMicrotask(() => summaryInput.inputElement?.focus({ preventScroll: true }));
 
+    if (pendingSnap !== null) {
+      const snap = pendingSnap;
+      const ac = new AbortController();
+      captureAc = ac;
+      const onOuterAbort = (): void => ac.abort();
+      opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+      const runCapture = (async (): Promise<CapturedViewport | null> => {
+        try {
+          // Wait until after the modal's first frame paints before rasterizing in the background.
+          await nextPaintFrame(doc);
+          if (!(await yieldToMain(ac.signal))) return null;
+          return await rasterizeViewportSnapshot(snap, ac.signal);
+        } finally {
+          opts.signal.removeEventListener('abort', onOuterAbort);
+        }
+      })();
+      capturePromise = runCapture;
+      void runCapture.then((fresh) => {
+        if (ac.signal.aborted || capturePromise !== runCapture) return;
+        capturePending = false;
+        capturePromise = null;
+        captureAc = null;
+        if (myCaptureSeq === latestCaptureSeq) lastCapture.value = fresh;
+        if (!dlg.isConnected || !dlg.open || !includeCapture) return;
+        activeCapture = fresh;
+        includeCapture = fresh !== null;
+        syncShotUi();
+        if (shotExpanded && fresh && !annotator) {
+          mountAnnotatorSafe(fresh.dataUrl, pendingSavedShapes);
+        }
+      });
+    }
+
     if (shotExpanded && includeCapture && activeCapture) {
       mountAnnotatorSafe(activeCapture.dataUrl, pendingSavedShapes);
     }
@@ -3855,7 +4637,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           setErr('Attached image exceeds the 4 MiB limit.');
           continue;
         }
-        const usedSlots = (includeCapture && activeCapture ? 1 : 0) + extraImages.length;
+        const usedSlots = (includeCapture && (activeCapture || capturePending) ? 1 : 0) + extraImages.length;
         if (usedSlots >= MAX_FEEDBACK_IMAGES) {
           setErr(`Up to ${MAX_FEEDBACK_IMAGES} images can be attached.`);
           break;
@@ -3863,7 +4645,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         setErr('');
         const dataUrl = await blobToDataUrl(f);
         if (!dlg.isConnected) return;
-        if (!includeCapture || !activeCapture) {
+        if (!includeCapture || (!activeCapture && !capturePending)) {
           activeCapture = Object.freeze({ dataUrl, width: 0, height: 0, scale: 1, maskedRects: Object.freeze([]) });
           includeCapture = true;
           pendingSavedShapes = [];
@@ -3925,6 +4707,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       const rawDetails = detailsInput.value;
       const body = rawDetails.trim().slice(0, MAX_FEEDBACK_BODY);
       const captureSnap = includeCapture ? activeCapture : null;
+      const capturePromiseSnap = includeCapture && !captureSnap ? capturePromise : null;
+      if (capturePromiseSnap) captureKeptForSubmit = true;
       const shapesSnap: readonly AnnotatorShape[] = captureSnap
         ? Object.freeze(annotator ? [...annotator.annotations] : [...pendingSavedShapes])
         : Object.freeze([]);
@@ -3962,6 +4746,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         title,
         body,
         capture: captureSnap,
+        capturePromise: capturePromiseSnap,
         shapes: shapesSnap,
         liveAnnotator: annotatorSnap,
         extraImages: extrasSnap,
@@ -4078,17 +4863,27 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         shapes.length > 0 ||
         extraImages.length > 0;
       if (!submitted && hasContent) {
-        persistActiveDraft(Object.freeze({
+        const savedDraft: FeedbackTransientDraft = Object.freeze({
           summary: summaryInput.value,
           details: detailsInput.value,
-          includeCapture,
+          includeCapture: includeCapture && activeCapture !== null,
           includeContext: contextCheck.checked,
           shotExpanded,
           capture: activeCapture,
           shapes: Object.freeze(shapes),
           extraImages: Object.freeze([...extraImages]),
           savedAtMs: Date.now(),
-        }), null);
+        });
+        persistActiveDraft(savedDraft, null);
+        const savedVer = draftVersion;
+        if (includeCapture && !activeCapture && capturePromise) {
+          void capturePromise.then((fresh) => {
+            if (!fresh || opts.signal.aborted || draftVersion !== savedVer) return;
+            persistActiveDraft(Object.freeze({ ...savedDraft, includeCapture: true, capture: fresh }), null);
+          });
+        } else {
+          cancelPendingCapture();
+        }
         toast({
           title: 'Draft saved',
           tone: 'neutral',
@@ -4096,6 +4891,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           action: { label: 'Reopen', onAction: () => { void openDialog(true); } },
           document: doc,
         });
+      } else if (!captureKeptForSubmit) {
+        cancelPendingCapture();
       }
       isOpen.value = false;
       if (activeDialogAc === dialogAc) activeDialogAc = null;
@@ -4170,6 +4967,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     lastCapture,
     openDialog: (trigger) => openDialog(false, undefined, undefined, trigger),
     flushQueue,
+    restoreFromOutbox,
+    clearDraft,
   };
 }
 
@@ -4429,8 +5228,8 @@ export function isFeedbackTriggerHit(
   if (direct && !requireInRect) return true;
   if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
   if (typeof button.getBoundingClientRect !== 'function') return false;
-  if (isElementLike(button) && !isElementVisible(button)) return false;
   if (!pointInRect(button.getBoundingClientRect(), clientX, clientY)) return false;
+  if (isElementLike(button) && !isElementVisible(button)) return false;
   if (direct) return true;
 
   if (!isElementLike(target)) return false;

@@ -63,8 +63,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let root = RootViewController(configuration: AppConfiguration.current())
         let window = UIWindow(windowScene: windowScene)
+        window.backgroundColor = UIColor(named: "LaunchBackground") ?? .systemBackground
         window.rootViewController = root
         window.makeKeyAndVisible()
+        window.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle
         self.window = window
         self.rootViewController = root
 

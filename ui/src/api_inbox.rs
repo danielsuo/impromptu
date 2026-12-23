@@ -23,16 +23,20 @@ use impromptu_services::inbox::{
     INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST, INBOX_KIND_INPUT_REQUEST,
     INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
+use impromptu_services::policy::{normalize_net_grant_target, ResourceAction};
 use impromptu_services::rbac::TrustedContext;
-use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
+use impromptu_services::tool_access::{
+    resolve_tool_access_inbox_node, sanitize_aod_command, AoDDecision,
+};
 use impromptu_services::{parse_terminal_input_line, INPUT_RESPONDED_EVENT};
 use impromptu_store::{
     epoch_now_ms, is_human_principal, Caller, CommitError, CommitOp, Handle, Node, NodeQuery,
     Precondition, Store, PERMISSION_DENIED_PREFIX,
 };
-use impromptu_swarm::edges::EDGE_KIND_REVIEW_BY;
+use impromptu_swarm::edges::{EDGE_KIND_REVIEW_BY, EDGE_KIND_WORKING_ON};
 use impromptu_tasks::{
-    check_not_self_approver, review_task_in_store, ReviewVerdict, TaskReviewReq,
+    check_not_self_approver, has_tag, parse_node_handle, review_task_in_store, status_of_node,
+    ReviewVerdict, TaskReviewReq, TAG_CANCELLED, TAG_SUPERSEDED, TAG_TASK,
 };
 use impromptu_swarm::{
     classify_human_attention, is_human_wait_tag,
@@ -569,7 +573,7 @@ fn unified_item_status(node: &Node) -> &str {
     }
 }
 
-fn load_canonical_task_reviews(store: &Store) -> Result<HashMap<String, Vec<Value>>, String> {
+pub(crate) fn load_canonical_task_reviews(store: &Store) -> Result<HashMap<String, Vec<Value>>, String> {
     let review_nodes = store.node_query(NodeQuery {
         tags: vec!["review".into()],
         limit: Some(1000),
@@ -631,12 +635,191 @@ fn load_canonical_task_reviews(store: &Store) -> Result<HashMap<String, Vec<Valu
         .collect())
 }
 
+fn trimmed_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn actor_lookup_key(raw: &str) -> String {
+    let t = raw.trim();
+    t.strip_prefix("agent:").unwrap_or(t).to_string()
+}
+
+/// Lazily correlates `tool_access_request` nodes to `(task_id, task_title)` from `body.task_id`
+/// or the requesting agent's newest active non-terminal `working_on` edge.
+#[derive(Default)]
+pub(crate) struct InboxTaskResolver {
+    working_on: Option<HashMap<String, Vec<(i64, String)>>>,
+    tasks: HashMap<String, Option<(Option<String>, bool)>>,
+}
+
+impl InboxTaskResolver {
+    pub(crate) fn seed_task(&mut self, node: &Node) {
+        if node.deleted || !has_tag(&node.tags, TAG_TASK) {
+            return;
+        }
+        let active = !has_tag(&node.tags, TAG_SUPERSEDED)
+            && !has_tag(&node.tags, TAG_CANCELLED)
+            && !status_of_node(node).is_terminal()
+            && !is_terminal_wait_status(effective_task_status(node));
+        let title = trimmed_str(&node.body, "title").map(str::to_string);
+        self.tasks.insert(node.id.clone(), Some((title, active)));
+    }
+
+    fn lookup_task(&mut self, store: &Store, id: &str) -> Option<(Option<String>, bool)> {
+        if !self.tasks.contains_key(id) {
+            match store.node_get(id).ok().flatten() {
+                Some(n) if !n.deleted && has_tag(&n.tags, TAG_TASK) => self.seed_task(&n),
+                _ => {
+                    self.tasks.insert(id.to_string(), None);
+                }
+            }
+        }
+        self.tasks.get(id).cloned().flatten()
+    }
+
+    pub(crate) fn resolve(&mut self, store: &Store, node: &Node) -> (Option<String>, Option<String>) {
+        if let Some(raw_tid) = trimmed_str(&node.body, "task_id") {
+            let tid = parse_node_handle(raw_tid).unwrap_or(raw_tid).to_string();
+            let title = self.lookup_task(store, &tid).and_then(|(t, _)| t);
+            return (Some(tid), title);
+        }
+        let agent = trimmed_str(&node.body, "principal")
+            .or_else(|| trimmed_str(&node.body, "agent"))
+            .unwrap_or(node.owner.trim());
+        let key = actor_lookup_key(agent);
+        if key.is_empty() {
+            return (None, None);
+        }
+        if self.working_on.is_none() {
+            let mut map: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+            if let Ok(edges) = store.edge_list_by_kind(None, None, Some(EDGE_KIND_WORKING_ON)) {
+                for e in edges {
+                    let Some(tid) = parse_node_handle(&e.dst) else { continue };
+                    let k = actor_lookup_key(&e.src);
+                    if !k.is_empty() {
+                        map.entry(k).or_default().push((e.created_at, tid.to_string()));
+                    }
+                }
+            }
+            for list in map.values_mut() {
+                list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            self.working_on = Some(map);
+        }
+        let candidates = self.working_on.as_ref().and_then(|m| m.get(&key)).cloned();
+        for (_, tid) in candidates.into_iter().flatten() {
+            if let Some((title, true)) = self.lookup_task(store, &tid) {
+                return (Some(tid), title);
+            }
+        }
+        (None, None)
+    }
+}
+
+/// Typed `tool_access_request` fields merged into `/api/inbox` and `/api/tasks` summaries.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ToolAccessDetails {
+    pub action: Option<String>,
+    pub target: Option<String>,
+    pub domain: Option<String>,
+    pub command: Option<String>,
+    pub ttl_secs: Option<u64>,
+    pub decision: Option<String>,
+    pub grant_kind: Option<String>,
+    pub one_shot: Option<bool>,
+    pub grant_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+}
+
+fn extract_tool_access_details(
+    body: &Value,
+    task_ref: Option<(Option<String>, Option<String>)>,
+) -> ToolAccessDetails {
+    let scope_net = trimmed_str(body, "scope").and_then(|s| {
+        s.get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("net:"))
+            .and_then(|_| s.get(4..))
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    });
+    let raw_action = trimmed_str(body, "action").map(str::to_ascii_lowercase);
+    let is_net = raw_action.as_deref() == Some(ResourceAction::Net.as_str()) || scope_net.is_some();
+    let action = raw_action.or_else(|| is_net.then(|| ResourceAction::Net.as_str().to_string()));
+    let target = trimmed_str(body, "target").map(str::to_string);
+    let domain = if is_net {
+        [scope_net, target.as_deref(), trimmed_str(body, "domain")]
+            .into_iter()
+            .flatten()
+            .find_map(|raw| normalize_net_grant_target(raw).ok())
+    } else {
+        None
+    };
+    let (task_id, task_title) = task_ref.unwrap_or_else(|| {
+        let tid = trimmed_str(body, "task_id")
+            .map(|s| parse_node_handle(s).unwrap_or(s).to_string());
+        let title = tid.as_ref().and_then(|_| trimmed_str(body, "task_title").map(str::to_string));
+        (tid, title)
+    });
+    ToolAccessDetails {
+        action,
+        target,
+        domain,
+        command: sanitize_aod_command(body.get("command").and_then(Value::as_str)),
+        ttl_secs: body.get("ttl_secs").and_then(Value::as_u64),
+        decision: trimmed_str(body, "decision").map(str::to_string),
+        grant_kind: trimmed_str(body, "grant_kind").map(str::to_string),
+        one_shot: body.get("one_shot").and_then(Value::as_bool),
+        grant_id: trimmed_str(body, "grant_id").map(str::to_string),
+        expires_at: body.get("expires_at").and_then(Value::as_i64),
+        task_id,
+        task_title,
+    }
+}
+
+pub(crate) fn is_pending_tool_access_node(node: &Node) -> bool {
+    !node.deleted
+        && node.has_tag(INBOX_NODE_KIND)
+        && !has_tag(&node.tags, TAG_TASK)
+        && inbox_item_kind(&node.body).eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)
+        && inbox_item_status(&node.body).eq_ignore_ascii_case(InboxItemStatus::Pending.as_str())
+        && !node.tags.iter().any(|t| t.starts_with("status:") && t != "status:pending")
+}
+
+pub(crate) fn load_pending_tool_access_nodes(store: &Store) -> Result<Vec<Node>, String> {
+    let exclude_tags = InboxItemStatus::ALL_STATUS_TAGS
+        .iter()
+        .copied()
+        .filter(|t| *t != "status:pending")
+        .map(str::to_string)
+        .collect();
+    let mut nodes = store.node_query(NodeQuery {
+        tags: vec![INBOX_NODE_KIND.into()],
+        exclude_tags,
+        limit: Some(MAX_INBOX_LIST_LIMIT),
+        ..Default::default()
+    })?;
+    nodes.retain(is_pending_tool_access_node);
+    nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+    Ok(nodes)
+}
+
 pub(crate) fn summarize_inbox_node(node: &Node) -> Value {
-    summarize_inbox_node_full(node, None, None, None)
+    summarize_inbox_node_full(node, None, None, None, None)
+}
+
+pub(crate) fn summarize_tool_access_node(
+    store: &Store,
+    node: &Node,
+    resolver: &mut InboxTaskResolver,
+) -> Value {
+    let task_ref = resolver.resolve(store, node);
+    summarize_inbox_node_full(node, None, None, None, Some(task_ref))
 }
 
 fn summarize_inbox_node_with_reviews(node: &Node, canonical_reviews: Option<&[Value]>) -> Value {
-    summarize_inbox_node_full(node, canonical_reviews, None, None)
+    summarize_inbox_node_full(node, canonical_reviews, None, None, None)
 }
 
 fn summarize_inbox_node_full(
@@ -644,6 +827,7 @@ fn summarize_inbox_node_full(
     canonical_reviews: Option<&[Value]>,
     attention_override: Option<AttentionReason>,
     subject_handle: Option<&Handle>,
+    task_ref: Option<(Option<String>, Option<String>)>,
 ) -> Value {
     let b = &node.body;
     let is_task = node.has_tag("task");
@@ -747,7 +931,7 @@ fn summarize_inbox_node_full(
         .or_else(|| latest_review.and_then(|r| r.get("at")))
         .cloned()
         .unwrap_or(Value::Null);
-    json!({
+    let mut out = json!({
         "id": node.id,
         "node_version": node.version,
         "source_kind": node_source_kind(node),
@@ -779,7 +963,16 @@ fn summarize_inbox_node_full(
         "responded_ms": responded_ms,
         "waiting_on": project_waiting_on(&node.tags),
         "updated_ms": node.updated_at,
-    })
+    });
+    if kind.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST) {
+        if let (Some(obj), Ok(Value::Object(extra))) = (
+            out.as_object_mut(),
+            serde_json::to_value(extract_tool_access_details(b, task_ref)),
+        ) {
+            obj.extend(extra);
+        }
+    }
+    out
 }
 
 pub(crate) async fn handle_get_inbox(
@@ -858,6 +1051,7 @@ pub(crate) async fn handle_get_inbox(
         let canonical_reviews = load_canonical_task_reviews(&target.store)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let mut task_pending_attention: HashMap<String, AttentionReason> = HashMap::new();
+        let mut task_resolver = InboxTaskResolver::default();
         let task_nodes = target
             .store
             .node_query(NodeQuery {
@@ -870,6 +1064,7 @@ pub(crate) async fn handle_get_inbox(
             if t.deleted {
                 continue;
             }
+            task_resolver.seed_task(&t);
             let revs = canonical_reviews.get(&t.id).map(Vec::as_slice);
             if let Some(attn) = pending_task_attention_reason(&target.store, &t, revs) {
                 let linked_inbox_pending = t
@@ -1008,11 +1203,15 @@ pub(crate) async fn handle_get_inbox(
                 }
             }
             if items.len() < limit {
+                let task_ref = kd
+                    .eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)
+                    .then(|| task_resolver.resolve(&target.store, node));
                 let mut row = summarize_inbox_node_full(
                     node,
                     revs,
                     Some(attn),
                     inbox_subjects.get(&node.id),
+                    task_ref,
                 );
                 if is_task {
                     if let Some(obj) = row.as_object_mut() {
@@ -1078,21 +1277,28 @@ fn resolve_elevation_trusted_context(
 
 fn map_services_inbox_err(msg: String) -> ApiErr {
     let lc = msg.to_ascii_lowercase();
-    if lc.starts_with(PERMISSION_DENIED_PREFIX)
+    if msg.starts_with(PERMISSION_DENIED_PREFIX)
+        || lc.starts_with(PERMISSION_DENIED_PREFIX)
+        || lc.contains("permission denied")
         || lc.contains("only human callers")
         || lc.contains("self-approval forbidden")
     {
         ApiErr(StatusCode::FORBIDDEN, msg)
     } else if lc.contains("not found") {
         ApiErr::not_found(msg)
-    } else if lc.contains("already") || lc.contains("not 'in_review'") || lc.contains("precondition") {
+    } else if lc.contains("already")
+        || lc.contains("not 'in_review'")
+        || lc.contains("precondition")
+        || lc.contains("cas conflict")
+        || lc.contains("cas version conflict")
+    {
         ApiErr(StatusCode::CONFLICT, msg)
     } else {
         ApiErr::bad(msg)
     }
 }
 
-fn parse_inbox_review_verdict(raw: &str) -> Result<ReviewVerdict, ApiErr> {
+pub(crate) fn parse_inbox_review_verdict(raw: &str) -> Result<ReviewVerdict, ApiErr> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "approve" | "approved" => Ok(ReviewVerdict::Approve),
         "changes" | "request_changes" | "reject" => Ok(ReviewVerdict::Changes),
@@ -1102,7 +1308,7 @@ fn parse_inbox_review_verdict(raw: &str) -> Result<ReviewVerdict, ApiErr> {
     }
 }
 
-fn map_task_review_err(msg: String) -> ApiErr {
+pub(crate) fn map_task_review_err(msg: String) -> ApiErr {
     let low = msg.to_ascii_lowercase();
     if msg.starts_with(PERMISSION_DENIED_PREFIX)
         || msg.starts_with("PermissionDenied:")
@@ -1129,7 +1335,7 @@ fn map_task_review_err(msg: String) -> ApiErr {
 /// [`impromptu_tasks::review_task_in_store`] (zero duplicate quorum math, preserving task tags &
 /// `node.owner`, enforcing self-approval veto, and recording canonical `review` nodes +
 /// `approves`/`requests_changes` edges).
-fn resolve_inbox_task_review(
+pub(crate) fn resolve_inbox_task_review(
     store: &Store,
     caller: &Caller,
     task: &Node,
@@ -1424,11 +1630,22 @@ pub(crate) async fn handle_post_inbox_respond(
         }
         if kind.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST) {
             let decision = parse_aod_decision_payload(&payload)?;
-            let amended_target = payload
-                .get("amended_target")
-                .or_else(|| payload.get("target"))
-                .and_then(Value::as_str);
-            let ttl_secs = payload.get("ttl_secs").and_then(Value::as_u64);
+            let amended_target = (decision == AoDDecision::Amend)
+                .then(|| {
+                    payload
+                        .get("amended_target")
+                        .or_else(|| payload.get("target"))
+                        .and_then(Value::as_str)
+                })
+                .flatten();
+            let ttl_secs = payload
+                .get("ttl_secs")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| ApiErr::bad("ttl_secs must be a non-negative integer"))
+                })
+                .transpose()?;
             let _res = resolve_tool_access_inbox_node(
                 &target.store,
                 &caller,
@@ -1443,12 +1660,13 @@ pub(crate) async fn handle_post_inbox_respond(
                 .node_get(&inbox_id)
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
                 .ok_or_else(|| ApiErr::not_found(format!("inbox item '{inbox_id}' not found")))?;
+            let mut resolver = InboxTaskResolver::default();
             return Ok((
                 StatusCode::OK,
                 json!({
                     "ok": true,
                     "store_id": target.store_id,
-                    "item": summarize_inbox_node(&fresh),
+                    "item": summarize_tool_access_node(&target.store, &fresh, &mut resolver),
                 }),
             ));
         }
@@ -1896,5 +2114,37 @@ mod tests {
             build_blob_uri(&sha, "team alpha"),
             format!("/api/blobs/{sha}?store=team%20alpha")
         );
+    }
+
+    #[test]
+    fn map_services_inbox_err_maps_cas_and_permission_denied() {
+        let cas = impromptu_store::backend::cas_conflict("node", "inbox_aod1", 1, 2);
+        assert_eq!(map_services_inbox_err(cas).0, StatusCode::CONFLICT);
+        assert_eq!(
+            map_services_inbox_err("CAS version conflict on node".into()).0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            map_services_inbox_err("inbox node 'inbox_aod1' is already resolved".into()).0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            map_services_inbox_err(
+                "permission denied: caller 'agent:w' cannot resolve tool_access inbox node".into()
+            )
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            map_services_inbox_err("inbox node 'inbox_aod1' not found".into()).0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_services_inbox_err("invalid net target: '*'".into()).0,
+            StatusCode::BAD_REQUEST
+        );
+        // Multi-byte scope prefix must not panic while extracting tool_access details.
+        let d = extract_tool_access_details(&json!({"scope": "ééé:example.com"}), None);
+        assert_eq!(d.domain, None);
     }
 }

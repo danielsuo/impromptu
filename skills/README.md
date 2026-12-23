@@ -9,8 +9,8 @@ manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
     `tests/` and `verifiers/` (`<dir>/verifiers/verify.sh`), plus optional
     strict-TS widget and bundled skill stubs.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
--   `hacking-impromptu/`: Live workspace introspection (`imp inspect`),
-    Command Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,
+-   `hacking-impromptu/`: Live workspace introspection (`imp inspect`), Command
+    Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,
     `/widget_frame`, and external `plugin.toml` authoring guide.
 -   `research/`: Primary-source background research skill.
 -   `review/`: Adversarial code and architecture review skill grounded in the 24
@@ -27,7 +27,7 @@ manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 Repo-specific Impromptu development, UI architecture, and self-hosting flywheel
 workflows are consolidated into the unified `flywheel` skill inside the
 first-party `flywheel` plugin at `plugins/flywheel/skills/flywheel/` (`SKILL.md`
-plus `references/`). See also `ui/skills/` for the 7 bundled UI skills
+plus `references/`). See also `ui/skills/` for the 8 bundled UI skills
 (`create-layout`, `ui-animations`, `ui-construct`, `ui-craft`,
-`ui-interactions`, `ui-widgets`, `web-ui-design`) registered by `impromptu_ui`
-(`ui/src/api_skills.rs`).
+`ui-interactions`, `ui-widgets`, `views`, `web-ui-design`) registered by
+`impromptu_ui` (`ui/src/api_skills.rs`).

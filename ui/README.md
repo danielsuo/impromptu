@@ -49,7 +49,7 @@ host (`ui/src/`):
 4.  **`ui/gallery/` (dev-only)**: Unified component explorer mounted at
     `GET /__gallery` (excluded from production `ui/dist/asset_manifest.json`).
 5.  **`ui/skills/`**: Bundled runtime agent UI skills (`create-layout`,
-    `ui-widgets`, `ui-interactions`, `ui-construct`, `web-ui-design`,
+    `ui-widgets`, `ui-interactions`, `ui-construct`, `views`, `web-ui-design`,
     `ui-craft`, `ui-animations`) registered in `ui/src/api_skills.rs`.
 
 ## Usage
@@ -69,7 +69,8 @@ or `--ui` / `--ui-port`.
 ## Rust Server & Endpoints (`ui/src/`)
 
 -   `src/server.rs`, `src/lib.rs`, `src/auth.rs`, `src/sse.rs`,
-    `src/asset_pack.rs`: `axum` server, auth (`POST /api/auth/{login,logout}`,
+    `src/asset_pack.rs`, `src/mvp_pages.rs`: `axum` server, auth
+    (`POST /api/auth/{login,logout}`,
     `GET /api/auth/status`), content-hashed `/assets/<sha16>/ui/*` &
     `/plugin-assets/<plugin>/<sha16>/ui/*` serving, SSE `/api/events`, and
     `GET /` canonical Workbench HTML + PWA assets (`/manifest.webmanifest`,

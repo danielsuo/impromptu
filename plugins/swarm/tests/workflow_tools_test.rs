@@ -1734,6 +1734,19 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     let store = in_memory_store();
     configure_swarm_store(&store);
     store.install_hook_plugin(&Swarm::default()).unwrap();
+    for (id, role) in [("agent:lead", "role:lead"), ("agent:worker1", "role:worker")] {
+        store
+            .node_put(
+                &Caller::store(),
+                impromptu_store::NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["actor".into(), "agent".into(), role.into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
 
     // 1. Human-parked task: agent moving `todo -> blocked` succeeds and preserves `parked` + reason;
     //    agent cannot clear human's `parked` tag; human explicitly unparks with `Some("")`.
@@ -1852,6 +1865,22 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     assert!(agent_moved.task.has_tag("parked"));
     assert_eq!(agent_moved.task.body["parked_reason"], json!("cap wait"));
     assert!(agent_moved.audit_post_id.is_none());
+    // Non-override role:worker cannot clear agent:lead's parked tag or parked_reason.
+    let worker_try = task_update(
+        &store,
+        &Caller::new("agent:worker1"),
+        TaskUpdateReq {
+            task_id: t_agent.id.clone(),
+            status: Some(TaskStatus::Todo),
+            parked_reason: Some(String::new()),
+            remove_tags: vec!["parked".into(), "circuit-open".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(worker_try.has_tag("parked"));
+    assert_eq!(worker_try.body["parked_reason"], json!("cap wait"));
     let agent_cleared = task_update(
         &store,
         &Caller::new("agent:lead"),
@@ -2487,6 +2516,7 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
         },
     )
     .unwrap();
+    assert!(cleared.task.body.get("pending_change").is_none());
     assert!(cleared.task.body.get("pending_cl").is_none());
     assert_eq!(cleared.task.body["resolution"], json!("already_shipped"));
 
@@ -3959,11 +3989,14 @@ fn consolidate_main_channel_preserves_non_channel_nodes_with_bare_channel_tag() 
         },
     )
     .unwrap();
-    assert!(created_task.task.has_tag(TAG_CHANNEL));
+    assert!(created_task.task.has_tag("topic:channel"));
+    assert!(!created_task.task.has_tag(TAG_CHANNEL));
     assert!(created_task.task.has_tag("channel:imp::flywheel"));
 
-    // Seed non-`channel:*` entity nodes carrying bare `"channel"` + `"channel:imp::flywheel"`
-    // (plus `channel:main` / unscoped variants and a `channel:*` node carrying an entity tag).
+    // Seed legacy pre-W5 non-`channel:*` entity nodes carrying bare `"channel"` +
+    // `"channel:imp::flywheel"` (plus `channel:main` / unscoped variants and a `channel:*` node
+    // carrying an entity tag) via `warn_only` to verify `consolidate_main_channel`'s guard.
+    store.set_schema_warn_only(true).unwrap();
     store
         .commit_as(
             &owner,
@@ -4109,6 +4142,7 @@ fn consolidate_main_channel_preserves_non_channel_nodes_with_bare_channel_tag() 
         },
     )
     .unwrap();
+    assert!(store.node_get("agent:ch-worker").unwrap().unwrap().has_tag("topic:channel"));
 
     let untouched_ids = [
         "channel:imp::flywheel",
@@ -4210,6 +4244,7 @@ fn consolidate_main_channel_preserves_non_channel_nodes_with_bare_channel_tag() 
         assert!(n.has_tag(TAG_CHANNEL) && n.has_tag("channel:main") && !n.has_tag("channel:ux"));
         assert_eq!(n.body["channel"], json!("main"));
     }
+    store.set_schema_warn_only(false).unwrap();
 }
 
 #[test]
@@ -5109,11 +5144,10 @@ fn task_create_and_node_readiness_delegate_to_impromptu_tasks_with_shared_seq_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_schema_and_bare_caller()
 {
-    use impromptu_store::{NodeKind, NodeSchema};
     use impromptu_swarm::review_gate::{ReviewGate, EVENT_TASK_APPROVED};
     use impromptu_swarm::{
-        goal_upsert, set_waiting_on_typed, GoalUpsertReq, SetWaitingOnReq, WaitingGraphSchemas,
-        EDGE_KIND_AWAITS, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+        set_waiting_on_typed, SetWaitingOnReq, WaitingGraphSchemas, EDGE_KIND_AWAITS,
+        EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
     };
     use impromptu_tasks::{
         create_task_in_store, review_task_in_store, DefectClass, TaskEngine,
@@ -5156,9 +5190,6 @@ async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_sc
     configure_swarm_store(&store);
     let _engine = TaskEngine::new(Arc::clone(&store));
     store.register_schema_provider(&WaitingGraphSchemas).unwrap();
-    for kind in ["actor", "agent", "human", "state"] {
-        let _ = store.register_node_schema(NodeSchema::new(NodeKind::new(kind).unwrap()));
-    }
     store
         .install_hook_plugin(&impromptu_tasks::TaskDag::default())
         .unwrap();
@@ -5182,19 +5213,19 @@ async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_sc
         .unwrap();
     store.set_enforce_registered_schemas(true).unwrap();
 
-    // `goal_upsert` (backed by `goal_upsert_via_tasks`) passes under strict co-registered
-    // Swarm + Tasks schemas.
-    let goal = goal_upsert(
+    // Explicit parent task (`task_create`) passes under strict co-registered Swarm + Tasks schemas
+    // without minting any shadow `goal` node.
+    let parent = create_task_in_store(
         &store,
         &Caller::new("agent:lead"),
-        GoalUpsertReq {
-            title: Some("Ship M3 single-owner tasks".into()),
-            summary: Some("Verify strict co-registered schemas".into()),
+        impromptu_tasks::TaskCreateReq {
+            title: "Ship M3 single-owner tasks".into(),
+            description: Some("Verify strict co-registered schemas".into()),
             ..Default::default()
         },
     )
     .unwrap();
-    assert_eq!(goal.goal.body["title"], json!("Ship M3 single-owner tasks"));
+    assert_eq!(parent.task.title, "Ship M3 single-owner tasks");
 
     // Seed a live root thread message + an `in_review` task without explicit `required_approvals`.
     let root = store
@@ -5387,3 +5418,575 @@ async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_sc
 }
 
 
+#[test]
+fn terminal_done_resolutions_enforce_review_gate_clear_stale_state_and_link_superseded_by() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        collect_waiting_tags, node_merge, set_waiting_on_typed, AttentionReason, NodeMergeReq,
+        SetWaitingOnReq, WaitTarget, EDGE_KIND_AWAITS, EDGE_KIND_SUPERSEDED_BY,
+        EVENT_WAIT_RESOLVED, RESOLUTION_ALREADY_SHIPPED, RESOLUTION_DUPLICATE,
+        RESOLUTION_SUPERSEDED, TAG_CIRCUIT_OPEN, TAG_PARKED,
+    };
+    use impromptu_tasks::TaskResolution;
+
+    let (store, _) = clocked_swarm_store(2_000_000);
+    let human = Caller::new("human:owner");
+    let lead = Caller::new("agent:lead");
+    let pm = Caller::new("agent:pm-task-1");
+    let reviewer = Caller::new("agent:rev1");
+    let worker = Caller::new("agent:w1");
+    let unreg = Caller::new("agent:stranger");
+
+    for (id, role) in [
+        ("agent:lead", "role:lead"),
+        ("agent:pm-task-1", "role:pm"),
+        ("agent:rev1", "role:reviewer"),
+        ("agent:w1", "role:worker"),
+    ] {
+        actor_upsert(
+            &store,
+            &human,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                tags: vec![role.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let repl = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-repl".into()),
+            title: "Replacement".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+
+    // 1. Blocked + parked + circuit-open + waiting + abandoned pending_cl + outstanding
+    //    requests_changes + required_approvals=1: worker & unregistered fail closed, missing
+    //    resolution fails closed, status:approved fails closed, status:blocked fails closed,
+    //    and role:lead closes directly to status:done without zeroing required_approvals.
+    let t_sup = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-sup".into()),
+            title: "Superseded draft".into(),
+            owner: Some("agent:w1".into()),
+            required_approvals: Some(1),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    task_review(
+        &store,
+        &reviewer,
+        TaskReviewReq {
+            task_id: t_sup.id.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("needs rebase".into()),
+            store: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Blocked),
+            pending_change: Some(json!("cl/5001")),
+            parked_reason: Some("merge conflict".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on_typed(
+        &store,
+        &lead,
+        SetWaitingOnReq {
+            node_id: t_sup.id.clone(),
+            set: Some(vec!["human:owner".into(), "role:lead".into()]),
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::AddTags {
+                    id: t_sup.id.clone(),
+                    tags: vec![TAG_CIRCUIT_OPEN.into()],
+                    actor: "agent:lead".into(),
+                },
+                CommitOp::PatchNode {
+                    id: t_sup.id.clone(),
+                    patch: json!({
+                        "circuit_open": true,
+                        "parked_stage": "submit",
+                        "dispatched_workers": ["worker-t-sup", "agent:w1"],
+                    }),
+                    actor: "agent:lead".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    for res in [
+        TaskResolution::Superseded,
+        TaskResolution::AlreadyShipped,
+        TaskResolution::Duplicate,
+    ] {
+        assert!(
+            task_update(
+                &store,
+                &worker,
+                TaskUpdateReq {
+                    task_id: t_sup.id.clone(),
+                    status: Some(TaskStatus::Done),
+                    resolution: Some(res),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "worker must not self-close via {}",
+            res.as_str()
+        );
+    }
+    assert!(task_update(
+        &store,
+        &unreg,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Done),
+            resolution: Some(TaskResolution::Superseded),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    // Same-batch role:lead self-grant cannot bypass ReviewGate / ProtectedWrites.
+    assert!(store
+        .commit_as(
+            &unreg,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:stranger".into()),
+                    tags: vec!["actor".into(), "agent".into(), "role:lead".into()],
+                    owner: "agent:stranger".into(),
+                    body: json!({}),
+                },
+                CommitOp::RemoveTags {
+                    id: t_sup.id.clone(),
+                    tags: vec!["status:blocked".into()],
+                    actor: "agent:stranger".into(),
+                },
+                CommitOp::AddTags {
+                    id: t_sup.id.clone(),
+                    tags: vec!["status:done".into()],
+                    actor: "agent:stranger".into(),
+                },
+                CommitOp::PatchNode {
+                    id: t_sup.id.clone(),
+                    patch: json!({ "status": "done", "resolution": RESOLUTION_SUPERSEDED }),
+                    actor: "agent:stranger".into(),
+                },
+            ],
+        )
+        .is_err());
+    // Bare `superseded` tag without explicit resolution still fails closed (both via task_update
+    // and via a raw commit carrying the `superseded` tag directly).
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Done),
+            tags: Some(vec!["superseded".into()]),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: t_sup.id.clone(),
+                    tags: vec!["status:blocked".into()],
+                    actor: "agent:lead".into(),
+                },
+                CommitOp::AddTags {
+                    id: t_sup.id.clone(),
+                    tags: vec!["status:done".into(), "superseded".into()],
+                    actor: "agent:lead".into(),
+                },
+                CommitOp::PatchNode {
+                    id: t_sup.id.clone(),
+                    patch: json!({ "status": "done" }),
+                    actor: "agent:lead".into(),
+                },
+            ],
+        )
+        .is_err());
+    // Terminal resolution never bypasses status:approved.
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Approved),
+            resolution: Some(TaskResolution::Superseded),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    // Cannot park in status:blocked with a terminal resolution or superseded_by.
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Blocked),
+            resolution: Some(TaskResolution::Superseded),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            status: Some(TaskStatus::Blocked),
+            superseded_by: Some(repl.id.clone()),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // Coordinator closes directly (status omitted -> done) preserving required_approvals=1,
+    // including case-insensitive JSON deserialization of `resolution`.
+    let close_req: TaskUpdateReq = serde_json::from_value(json!({
+        "task_id": t_sup.id,
+        "resolution": "SUPERSEDED",
+        "superseded_by": format!("node:{}", repl.id),
+    }))
+    .unwrap();
+    let closed = task_update(&store, &lead, close_req).unwrap().task;
+    assert!(closed.has_tag("status:done") && closed.has_tag("superseded"));
+    assert!(!closed.has_tag(TAG_PARKED) && !closed.has_tag(TAG_CIRCUIT_OPEN));
+    assert!(collect_waiting_tags(&closed.tags).is_empty());
+    assert!(!closed.tags.iter().any(|t| impromptu_swarm::is_attention_tag(t)));
+    assert!(store
+        .edge_list_kind(Some(&t_sup.id), None, Some(EDGE_KIND_AWAITS))
+        .unwrap()
+        .is_empty());
+    assert_eq!(closed.body["resolution"], json!(RESOLUTION_SUPERSEDED));
+    assert_eq!(closed.body["superseded_by"], json!(repl.id));
+    assert_eq!(closed.body["required_approvals"], json!(1));
+    assert_eq!(closed.body["pending_change"], json!("cl/5001"));
+    assert!(closed.body.get("parked_reason").is_none());
+    assert!(closed.body.get("parked_stage").is_none());
+    assert!(closed.body.get("circuit_open").is_none());
+    assert_eq!(
+        store
+            .edge_list_kind(Some(&t_sup.id), Some("node:t-repl"), Some(EDGE_KIND_SUPERSEDED_BY))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == EVENT_WAIT_RESOLVED
+            && (e.target == t_sup.id || e.payload["node_id"] == json!(t_sup.id))));
+
+    // Stripping resolution while status:done without quorum fails closed for non-human.
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_sup.id.clone(),
+            clear_resolution: Some(true),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    // 2. Worker step-1 `already_shipped` stays in_progress -> in_review -> reviewer approves -> done.
+    let t_ship = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-ship".into()),
+            title: "Already shipped claim".into(),
+            owner: Some("agent:w1".into()),
+            required_approvals: Some(1),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    let step1 = task_update(
+        &store,
+        &worker,
+        TaskUpdateReq {
+            task_id: t_ship.id.clone(),
+            resolution: Some(TaskResolution::AlreadyShipped),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(step1.has_tag("status:in_progress"));
+    assert_eq!(step1.body["resolution"], json!(RESOLUTION_ALREADY_SHIPPED));
+    assert!(task_update(
+        &store,
+        &worker,
+        TaskUpdateReq {
+            task_id: t_ship.id.clone(),
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    task_update(
+        &store,
+        &worker,
+        TaskUpdateReq {
+            task_id: t_ship.id.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    task_review(
+        &store,
+        &reviewer,
+        TaskReviewReq {
+            task_id: t_ship.id.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("verified at HEAD".into()),
+            store: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    let ship_done = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_ship.id.clone(),
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(ship_done.has_tag("status:done"));
+
+    // 3. Implementer with role:lead cannot self-close; role:pm can close duplicate/already_shipped;
+    //    altering submitted_cl during terminal closeout fails closed.
+    let t_lead_impl = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-lead-impl".into()),
+            title: "Lead-owned task".into(),
+            owner: Some("agent:lead".into()),
+            required_approvals: Some(1),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_lead_impl.id.clone(),
+            status: Some(TaskStatus::Done),
+            resolution: Some(TaskResolution::Duplicate),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(store
+        .commit_as(
+            &pm,
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: t_lead_impl.id.clone(),
+                    tags: vec!["status:in_progress".into()],
+                    actor: "agent:pm-task-1".into(),
+                },
+                CommitOp::AddTags {
+                    id: t_lead_impl.id.clone(),
+                    tags: vec!["status:done".into()],
+                    actor: "agent:pm-task-1".into(),
+                },
+                CommitOp::PatchNode {
+                    id: t_lead_impl.id.clone(),
+                    patch: json!({
+                        "status": "done",
+                        "resolution": RESOLUTION_DUPLICATE,
+                        "submitted_cl": 99999,
+                    }),
+                    actor: "agent:pm-task-1".into(),
+                },
+            ],
+        )
+        .is_err());
+    let pm_closed = task_update(
+        &store,
+        &pm,
+        TaskUpdateReq {
+            task_id: t_lead_impl.id.clone(),
+            resolution: Some(TaskResolution::Duplicate),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(pm_closed.has_tag("status:done"));
+    assert_eq!(pm_closed.body["resolution"], json!(RESOLUTION_DUPLICATE));
+
+    // 4. Human-pinned `parked` tag does not wedge lead closeout; agent-sourced `circuit-open`
+    //    clears immediately and human clears `parked`.
+    let t_pinned = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("t-pinned".into()),
+            title: "Human-parked".into(),
+            required_approvals: Some(1),
+            status: Some(TaskStatus::Blocked),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    task_update(
+        &store,
+        &human,
+        TaskUpdateReq {
+            task_id: t_pinned.id.clone(),
+            parked_reason: Some("owner hold".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .node_add_tags(&lead, &t_pinned.id, vec![TAG_CIRCUIT_OPEN.into()], None)
+        .unwrap();
+    let lead_closed = task_update(
+        &store,
+        &lead,
+        TaskUpdateReq {
+            task_id: t_pinned.id.clone(),
+            status: Some(TaskStatus::Done),
+            resolution: Some(TaskResolution::AlreadyShipped),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(lead_closed.has_tag("status:done"));
+    assert!(lead_closed.has_tag(TAG_PARKED));
+    assert!(!lead_closed.has_tag(TAG_CIRCUIT_OPEN));
+    let human_closed = task_update(
+        &store,
+        &human,
+        TaskUpdateReq {
+            task_id: t_pinned.id.clone(),
+            resolution: Some(TaskResolution::AlreadyShipped),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    assert!(!human_closed.has_tag(TAG_PARKED));
+    assert!(human_closed.body.get("parked_reason").is_none());
+
+    // 5. `node_merge` on a task source closes it as status:done + resolution=superseded without
+    //    leaking status:*/parked/circuit-open onto dst, and blocks worker self-close.
+    let wait_tag = WaitTarget::parse("role:lead").unwrap().to_tag();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-merge-src".into()),
+                tags: vec![
+                    TAG_TASK.into(),
+                    "status:blocked".into(),
+                    TAG_PARKED.into(),
+                    TAG_CIRCUIT_OPEN.into(),
+                    "ui".into(),
+                    wait_tag,
+                    impromptu_swarm::AttentionReason::Stalled.to_tag(),
+                ],
+                body: json!({
+                    "title": "Dup task",
+                    "status": "blocked",
+                    "owner": "agent:w1",
+                    "required_approvals": 1,
+                    "parked_reason": "dup",
+                    "circuit_open": true,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    assert!(node_merge(
+        &store,
+        &worker,
+        NodeMergeReq {
+            source_node_id: "t-merge-src".into(),
+            target_node_id: repl.id.clone(),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    node_merge(
+        &store,
+        &lead,
+        NodeMergeReq {
+            source_node_id: "t-merge-src".into(),
+            target_node_id: repl.id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let merged_src = store.node_get("t-merge-src").unwrap().unwrap();
+    assert!(merged_src.has_tag(TAG_TASK));
+    assert!(merged_src.has_tag("status:done"));
+    assert!(merged_src.has_tag("superseded"));
+    assert!(!merged_src.has_tag(TAG_PARKED) && !merged_src.has_tag(TAG_CIRCUIT_OPEN));
+    assert!(collect_waiting_tags(&merged_src.tags).is_empty());
+    assert!(!merged_src.tags.iter().any(|t| impromptu_swarm::is_attention_tag(t)));
+    assert_eq!(merged_src.body["status"], json!("done"));
+    assert_eq!(merged_src.body["resolution"], json!(RESOLUTION_SUPERSEDED));
+    assert_eq!(merged_src.body["superseded_by"], json!(repl.id));
+    let merged_dst = store.node_get(&repl.id).unwrap().unwrap();
+    assert!(merged_dst.has_tag("status:todo") && !merged_dst.has_tag("status:blocked"));
+    assert!(!merged_dst.has_tag(TAG_PARKED) && !merged_dst.has_tag(TAG_CIRCUIT_OPEN));
+    assert!(!merged_dst.tags.iter().any(|t| impromptu_swarm::is_attention_tag(t)));
+    assert!(merged_dst.has_tag("ui"));
+}

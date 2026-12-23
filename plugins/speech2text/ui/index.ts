@@ -31,6 +31,10 @@ export interface Speech2TextWorkbenchLike {
   readonly dispatcher: Dispatcher;
   readonly settingsSnapshot: ReadonlySignal<unknown>;
   readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
+  readonly syncPhase?: ReadonlySignal<string>;
+  readonly state?: {
+    readonly sync?: ReadonlySignal<{ readonly phase?: string; readonly authRequired?: boolean }>;
+  };
   readonly thread: ReadonlySignal<string>;
   readonly toast?: (opts: {
     readonly title: string;
@@ -168,26 +172,35 @@ export function attachSpeech2TextSurface(
     const isBusy = st.phase === 'transcribing';
     const isErr = st.phase === 'error';
     const isActive = st.enabled && (isRec || isBusy);
+    const isOff = st.offline === true;
     micBtn.hidden = !st.enabled;
     root.toggleAttribute('data-dictating', isActive);
-    micBtn.disabled = !st.enabled || (!st.supported && !isRec) || isBusy;
+    micBtn.disabled = !st.enabled || (!st.supported && !isRec) || isBusy || (isOff && !isRec);
     micBtn.dataset['recording'] = isRec ? 'true' : 'false';
     micBtn.dataset['busy'] = isBusy ? 'true' : 'false';
     micBtn.setAttribute('aria-pressed', isRec ? 'true' : 'false');
     micBtn.setAttribute(
       'aria-label',
-      isRec ? 'Stop dictation' : !st.supported ? 'Speech recognition unavailable' : 'Dictate',
-    );
-    micBtn.title = !st.supported
-      ? 'Speech recognition unavailable in this browser'
-      : isRec
+      isRec
         ? 'Stop dictation'
-        : isBusy
-          ? 'Transcribing audio…'
-          : isErr && st.message
-            ? st.message
-            : 'Dictate voice input';
-    micIcon.name = isRec ? 'square' : st.supported ? 'mic' : 'mic-off';
+        : isOff
+          ? 'Dictate (Unavailable offline)'
+          : !st.supported
+            ? 'Speech recognition unavailable'
+            : 'Dictate',
+    );
+    micBtn.title = isRec
+      ? 'Stop dictation'
+      : isOff
+        ? 'Unavailable offline'
+        : !st.supported
+          ? 'Speech recognition unavailable in this browser'
+          : isBusy
+            ? 'Transcribing audio…'
+            : isErr && st.message
+              ? st.message
+              : 'Dictate voice input';
+    micIcon.name = isRec ? 'square' : st.supported && !isOff ? 'mic' : 'mic-off';
 
     if (isErr && st.errorId > lastToastErrorId) {
       lastToastErrorId = st.errorId;
@@ -217,7 +230,9 @@ export function attachSpeech2TextSurface(
   applyUiState(ctrl.getState());
 
   const toggleAndFocus = (): boolean => {
-    if (!lastUi.enabled || (!lastUi.supported && lastUi.phase !== 'recording')) return false;
+    if (!lastUi.enabled || ((!lastUi.supported || lastUi.offline === true) && lastUi.phase !== 'recording')) {
+      return false;
+    }
     const inp = syncActiveInput();
     if (!ctrl.isActive()) opts.onBeforeStart?.();
     ctrl.toggle();
@@ -359,9 +374,20 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
   if (!inp || !bar || !sendBtn) return null;
 
   const doc = box.ownerDocument;
+  const win = doc.defaultView;
   const ac = new AbortController();
   const client = wb.client ?? getDefaultImpClient();
   const surfaces = new Set<Speech2TextSurfaceHandle>();
+
+  const isPhaseOffline = (phase: string | undefined): boolean =>
+    phase === 'offline' || phase === 'reconnecting';
+  const readOffline = (track: boolean): boolean => {
+    const wbPhase = wb.syncPhase ? (track ? wb.syncPhase.value : wb.syncPhase.peek()) : undefined;
+    const sync = wb.state?.sync ? (track ? wb.state.sync.value : wb.state.sync.peek()) : undefined;
+    if (isPhaseOffline(wbPhase) || isPhaseOffline(sync?.phase) || sync?.authRequired === true) return true;
+    if (wbPhase === 'live' || sync?.phase === 'live') return false;
+    return win?.navigator?.onLine === false;
+  };
 
   const notifyError = (message: string): void => {
     if (!message) return;
@@ -385,6 +411,7 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
     handle = attachSpeech2TextSurface(target, {
       client,
       initialConfig: readCfg(),
+      env: { isOffline: () => readOffline(false) },
       ...(statusFallback ? { statusFallback } : {}),
       onError: notifyError,
       onBeforeStart: () => {
@@ -395,7 +422,10 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
         }
       },
     });
-    if (handle) surfaces.add(handle);
+    if (handle) {
+      handle.controller.setOffline(readOffline(false));
+      surfaces.add(handle);
+    }
     return handle;
   };
 
@@ -468,6 +498,17 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
     for (const s of surfaces) s.controller.updateConfig(cfg);
   });
 
+  const applyOfflineAll = (off: boolean): void => {
+    for (const s of surfaces) s.controller.setOffline(off);
+  };
+  const stopOfflineEffect = effect(() => {
+    applyOfflineAll(readOffline(true));
+  });
+  if (win && !wb.syncPhase && !wb.state?.sync) {
+    win.addEventListener('offline', () => applyOfflineAll(true), { signal: ac.signal });
+    win.addEventListener('online', () => applyOfflineAll(readOffline(false)), { signal: ac.signal });
+  }
+
   const unregisterPlugin = wb.registerPlugin({
     plugin: 'speech2text',
     commands: [
@@ -484,6 +525,9 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
           const activeSurface =
             (ae ? Array.from(surfaces).reverse().find((s) => s.root.contains(ae)) : undefined) ??
             primary;
+          if (readOffline(false) && !activeSurface.controller.isActive()) {
+            throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
+          }
           const st = activeSurface.getUiState();
           if (!st.enabled || !st.supported) return { value: { ok: false } };
           return { value: { ok: activeSurface.toggleAndFocus() } };
@@ -497,6 +541,7 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
     ac.abort();
     stopThreadEffect();
     stopConfigEffect();
+    stopOfflineEffect();
     unregisterPlugin();
     surfaces.delete(primary);
     primary.destroy();

@@ -433,7 +433,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
             "enum": crate::shortcuts::SHORTCUT_PRESETS,
             "default": sc_defaults.get("preset").and_then(Value::as_str).unwrap_or("minimal"),
             "title": "Shortcut preset",
-            "description": "Default keymap preset (`minimal` binds only `Mod+Shift+f` Feedback and `Mod+Shift+p` Omnibox).",
+            "description": "Default keymap preset (`minimal` binds only `Mod+Shift+f` Feedback, `Mod+Shift+p` Omnibox palette, and `Mod+p` Omnibox input).",
             "x-reload": "hot"
         }),
     );

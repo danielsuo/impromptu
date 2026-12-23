@@ -211,7 +211,8 @@ propose_threshold = 0.4
     assert_eq!(sum["open_count"], 2); // leaves: t-prereq + t-child (t-parent is container, not leaf)
     assert_eq!(sum["total"], 3);
     assert_eq!(sum["truncated"], false);
-    assert_eq!(sum["default_tab"], "attention");
+    // Legacy `default_tab = "attention"` normalizes to `"global"` (`specs/tasks.md` §5).
+    assert_eq!(sum["default_tab"], "global");
 
     // Query overrides on /api/tasks/summary work without mutating config.toml.
     let sum_open_roots = http_json(
@@ -1132,4 +1133,925 @@ propose_threshold = 0.2
         409,
     )
     .await;
+}
+
+#[tokio::test]
+async fn patch_task_terminal_resolutions_close_to_done_clear_waits_and_surface_in_done() {
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_terminal_resolution_api.db",
+        |s, _| {
+            impromptu_swarm::configure_swarm_store(s);
+            let human = Caller::human("alice").unwrap();
+            let wait_tag = impromptu_swarm::WaitTarget::parse("human:alice").unwrap().to_tag();
+            s.node_put(
+                &human,
+                NodePutReq {
+                    id: Some("t-new".into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    body: json!({ "title": "Replacement", "status": "todo" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &human,
+                NodePutReq {
+                    id: Some("t-sup".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:blocked".into(),
+                        "parked".into(),
+                        "circuit-open".into(),
+                        wait_tag.clone(),
+                        impromptu_swarm::AttentionReason::Decision.to_tag(),
+                    ],
+                    body: json!({
+                        "title": "Old draft",
+                        "status": "blocked",
+                        "blocked_kind": "owner",
+                        "parked_reason": "conflict",
+                        "parked_stage": "submit",
+                        "circuit_open": true,
+                        "pending_cl": "cl/6101",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &human,
+                NodePutReq {
+                    id: Some("t-ship".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), wait_tag],
+                    body: json!({
+                        "title": "Already landed",
+                        "status": "blocked",
+                        "blocked_kind": "owner",
+                        "pending_cl": "cl/6102",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &human,
+                NodePutReq {
+                    id: Some("t-wrap".into()),
+                    tags: vec!["task".into(), "status:archived".into(), "superseded".into()],
+                    body: json!({
+                        "title": "Archived wrapper",
+                        "status": "archived",
+                        "resolution": "superseded",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        |cfg| cfg,
+    )
+    .await;
+
+    let before = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(before["blocked_count"], 1);
+    assert_eq!(before["attention_count"], 2);
+
+    // Reject parking in status:blocked with a terminal resolution.
+    let _ = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sup",
+        &[],
+        Some(&json!({ "status": "blocked", "resolution": "superseded" })),
+        400,
+    )
+    .await;
+
+    // PATCH with resolution=superseded + superseded_by (no status) transitions directly to done.
+    let sup = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-sup",
+        &[],
+        Some(&json!({ "resolution": "superseded", "superseded_by": "t-new" })),
+        200,
+    )
+    .await;
+    assert_eq!(sup["task"]["status"], "done");
+    assert_eq!(sup["task"]["resolution"], "superseded");
+    assert_eq!(sup["task"]["superseded_by"], "t-new");
+    assert_eq!(sup["task"]["waiting_on"], json!([]));
+    let sup_node = store.node_get("t-sup").unwrap().unwrap();
+    assert!(sup_node.has_tag("status:done") && sup_node.has_tag("superseded"));
+    assert!(!sup_node.has_tag("parked") && !sup_node.has_tag("circuit-open"));
+    assert!(impromptu_swarm::collect_waiting_tags(&sup_node.tags).is_empty());
+    assert!(!sup_node.tags.iter().any(|t| impromptu_swarm::is_attention_tag(t)));
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some("t-sup"),
+                Some("node:t-new"),
+                Some(impromptu_tasks::EDGE_KIND_SUPERSEDED_BY),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == impromptu_swarm::EVENT_WAIT_RESOLVED
+            && (e.target == "t-sup" || e.payload["node_id"] == json!("t-sup"))));
+
+    // PATCH with resolution=already_shipped transitions directly to done and clears waits.
+    let ship = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-ship",
+        &[],
+        Some(&json!({ "resolution": "already_shipped" })),
+        200,
+    )
+    .await;
+    assert_eq!(ship["task"]["status"], "done");
+    assert_eq!(ship["task"]["resolution"], "already_shipped");
+    assert_eq!(ship["task"]["waiting_on"], json!([]));
+
+    let after = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(after["blocked_count"], 0);
+    assert_eq!(after["attention_count"], 0);
+    assert_eq!(after["stage_counts"]["done"], 2);
+    assert_eq!(after["done_30m_count"], 0);
+    assert_eq!(after["done_24h_count"], 0);
+
+    let done = http_json(u.addr, "GET", "/api/tasks?status=done", &[], None, 200).await;
+    let done_ids: Vec<&str> = done["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(done_ids.contains(&"t-sup") && done_ids.contains(&"t-ship"), "{done_ids:?}");
+
+    let all = http_json(u.addr, "GET", "/api/tasks?view=all&include_archived=true", &[], None, 200).await;
+    let all_ids: Vec<&str> = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(all_ids.contains(&"t-sup") && !all_ids.contains(&"t-wrap"), "{all_ids:?}");
+
+    let got = http_json(u.addr, "GET", "/api/tasks/t-sup", &[], None, 200).await;
+    assert_eq!(got["task"]["superseded_by"], "t-new");
+    assert_eq!(got["task"]["resolution"], "superseded");
+    u.end().await;
+}
+
+#[tokio::test]
+async fn tasks_api_needs_you_noise_rule_defer_merge_train_done_and_explore_workstreams() {
+    use impromptu_swarm::{set_waiting_on_typed, SetWaitingOnReq};
+    use impromptu_tasks::now_unix_ms;
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let cfg_path = tmp_cfg.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.tasks]
+default_tab = "global"
+
+[plugins.tasks.badge]
+preset = "needs_you"
+
+[plugins.tasks.sla]
+in_progress_ms = 1800000
+in_review_ms = 1800000
+approved_ms = 900000
+external_ms = 0
+peel_threshold = 2
+default_defer_ms = 3600000
+"#,
+    )
+    .unwrap();
+
+    let now = now_unix_ms();
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_projection_api.db",
+        |s, _| {
+            let lead = Caller::agent("lead").unwrap();
+            let put_task = |id: &str, tags: Vec<&str>, body: Value| {
+                s.commit_as(&lead, &[], &[CommitOp::PutNode {
+                    id: Some(id.to_string()),
+                    tags: tags.into_iter().map(String::from).collect(),
+                    owner: "agent:lead".to_string(),
+                    body,
+                }])
+                .unwrap();
+            };
+            // Container + nested subtasks (subtask_of, child_of, depends_on, inverted blocks)
+            put_task("ws-root", vec!["task", "task:container", "status:in_progress", "area:ui"], json!({
+                "title": "Tasks Navigation", "status": "in_progress", "priority": 1, "updated_at_ms": now
+            }));
+            put_task("t-dec", vec!["task", "status:in_progress", "area:ui"], json!({
+                "title": "Pick layout", "status": "in_progress", "priority": 1,
+                "pending_change": "chg-10", "updated_at_ms": now, "stage_entered_ms": now
+            }));
+            put_task("t-rev-human", vec!["task", "status:in_review", "area:ui"], json!({
+                "title": "Sign off UX", "status": "in_review", "priority": 1,
+                "pending_change": "chg-11", "diff_stat": { "additions": 42, "deletions": 7, "files": 2 },
+                "updated_at_ms": now, "stage_entered_ms": now
+            }));
+            put_task("t-app-1", vec!["task", "status:approved", "area:store"], json!({
+                "title": "Approved batch member", "status": "approved", "priority": 1,
+                "pending_change": "chg-12", "updated_at_ms": now, "stage_entered_ms": now
+            }));
+            put_task("t-app-2", vec!["task", "status:approved", "area:store"], json!({
+                "title": "Approved queued", "status": "approved", "priority": 2,
+                "updated_at_ms": now, "stage_entered_ms": now
+            }));
+            // Triage intake task (viewer wait)
+            put_task("t-triage", vec!["task", "status:todo", "triage", "origin:external"], json!({
+                "title": "External issue", "status": "todo", "priority": 2,
+                "file_scopes": ["plugins/mobile/src/lib.rs"], "updated_at_ms": now
+            }));
+            // Stalled: conflict-peeled + idle-past-SLA autonomous wait
+            put_task("t-peeled", vec!["task", "status:in_progress"], json!({
+                "title": "Peeled patch", "status": "in_progress", "priority": 2,
+                "peel_count": 2, "conflict_files": ["ui/src/api.rs"], "updated_at_ms": now
+            }));
+            put_task("t-idle", vec!["task", "status:in_review"], json!({
+                "title": "Idle agent review", "status": "in_review", "priority": 2,
+                "updated_at_ms": now - 2_400_000, "stage_entered_ms": now - 2_400_000
+            }));
+            // Noise-rule exclusions: fresh agent/role/merge-train, other human, parked, dep-blocked, healthy external
+            put_task("t-auto-rev", vec!["task", "status:in_review"], json!({
+                "title": "Fresh agent review", "status": "in_review", "priority": 1, "updated_at_ms": now
+            }));
+            put_task("t-other-human", vec!["task", "status:in_progress"], json!({
+                "title": "Waiting on Bob", "status": "in_progress", "priority": 1, "updated_at_ms": now - 3_600_000
+            }));
+            put_task("t-parked", vec!["task", "status:blocked", "parked", "circuit-open"], json!({
+                "title": "Parked", "status": "blocked", "blocked_kind": "parked", "updated_at_ms": now
+            }));
+            put_task("t-dep-blk", vec!["task", "status:blocked"], json!({
+                "title": "Waiting on prereq", "status": "blocked", "blocked_kind": "dependency", "updated_at_ms": now
+            }));
+            put_task("t-ext-ok", vec!["task", "status:in_progress"], json!({
+                "title": "Healthy CI wait", "status": "in_progress", "updated_at_ms": now - 3_600_000
+            }));
+            // Done windows: 10m ago (30m + 24h), 3h ago (24h only), 3d ago (older)
+            put_task("t-done-30m", vec!["task", "status:done"], json!({
+                "title": "Done 10m", "status": "done", "completed_at_ms": now - 600_000
+            }));
+            put_task("t-done-24h", vec!["task", "status:done"], json!({
+                "title": "Done 3h", "status": "done", "completed_at_ms": now - 10_800_000
+            }));
+            put_task("t-done-old", vec!["task", "status:done"], json!({
+                "title": "Done 3d", "status": "done", "completed_at_ms": now - 3 * 86_400_000
+            }));
+            // Thread cluster (2 ungrouped tasks sharing origin_thread_id)
+            s.commit_as(&lead, &[], &[CommitOp::PutNode {
+                id: Some("msg-th-1".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Thread cluster summary", "channel": "main", "author": "human:owner" }),
+            }]).unwrap();
+            put_task("t-th-a", vec!["task", "status:todo"], json!({
+                "title": "Thread A", "status": "todo", "origin_thread_id": "msg-th-1", "updated_at_ms": now
+            }));
+            put_task("t-th-b", vec!["task", "status:todo"], json!({
+                "title": "Thread B", "status": "todo", "origin_thread_id": "msg-th-1", "updated_at_ms": now
+            }));
+            // Pending proposal for defer test
+            s.commit_as(&lead, &[], &[CommitOp::PutNode {
+                id: Some("prop-defer-1".into()),
+                tags: vec!["task_proposal".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "title": "Group store", "rule": "area", "fingerprint": "fp-store-1", "area": "store", "member_ids": ["t-app-1", "t-app-2"] }),
+            }]).unwrap();
+
+            // Typed edges: subtask_of, child_of, step_of, depends_on, inverted blocks
+            use impromptu_store::Handle;
+            s.commit_as(&lead, &[], &[
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-dec".into(), dst: Handle::Node("ws-root".into()), kind: Some("subtask_of".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-rev-human".into(), dst: Handle::Node("ws-root".into()), kind: Some("child_of".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-app-1".into(), dst: Handle::Node("ws-root".into()), kind: Some("step_of".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-rev-human".into(), dst: Handle::Node("t-dec".into()), kind: Some("depends_on".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-rev-human".into(), dst: Handle::Node("t-app-1".into()), kind: Some("blocks".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-dep-blk".into(), dst: Handle::Node("t-dec".into()), kind: Some("depends_on".into()) },
+                CommitOp::PutEdge { actor: "agent:lead".into(), src: "t-auto-rev".into(), dst: Handle::Role("reviewer".into()), kind: Some("review_by".into()) },
+            ]).unwrap();
+
+            let wait = |id: &str, target: &str, reason: Option<&str>| {
+                set_waiting_on_typed(s, &lead, SetWaitingOnReq {
+                    node_id: id.into(),
+                    set: Some(vec![target.into()]),
+                    reason: reason.map(String::from),
+                    ..Default::default()
+                }).unwrap();
+            };
+            wait("t-dec", "human:owner", Some("Choose docked vs overlay"));
+            wait("t-rev-human", "human:owner", Some("review_requested"));
+            wait("t-triage", "human:owner", Some("Triage external report"));
+            wait("t-idle", "role:reviewer", None);
+            wait("t-auto-rev", "role:reviewer", None);
+            wait("t-app-1", "role:merge-train", None);
+            wait("t-other-human", "human:bob", None);
+            wait("t-ext-ok", "external:ci", None);
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_path.clone());
+            c
+        },
+    )
+    .await;
+
+    // 1. Summary without train state -> merge_train is null, done windows 1/2/3, 4 Needs You buckets.
+    let sum = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum["default_tab"], "global");
+    assert_eq!(sum["merge_train"], Value::Null);
+    assert_eq!(sum["done_30m_count"], 1);
+    assert_eq!(sum["done_24h_count"], 2);
+    assert_eq!(sum["stage_counts"]["done"], 3);
+    assert_eq!(sum["stage_counts"]["approved"], 2);
+    assert_eq!(sum["needs_you_counts"]["decision"], 1);
+    assert_eq!(sum["needs_you_counts"]["review"], 1);
+    assert_eq!(sum["needs_you_counts"]["triage"], 2); // t-triage + prop-defer-1
+    assert_eq!(sum["needs_you_counts"]["stalled"], 2); // t-peeled + t-idle
+    assert_eq!(sum["needs_you_counts"]["total"], 6);
+    assert_eq!(sum["count"], 6);
+    assert_eq!(sum["default_defer_ms"], 3_600_000);
+
+    // 2. Active list checks exact attention_reason, noise rule, blast radius, and zero done rows.
+    let list = http_json(u.addr, "GET", "/api/tasks?view=all&include_proposals=true&limit=500", &[], None, 200).await;
+    let rows = list["tasks"].as_array().unwrap();
+    let by_id = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("missing {id}"));
+    assert!(rows.iter().all(|r| r["status"] != "done"), "initial active load omits done rows");
+    assert_eq!(by_id("t-dec")["attention_reason"], "decision"); // draft pending_change stays decision
+    assert_eq!(by_id("t-dec")["unblocks_count"], 3); // t-rev-human, t-app-1 (via blocks), t-dep-blk
+    assert_eq!(by_id("t-rev-human")["attention_reason"], "review");
+    assert_eq!(by_id("t-rev-human")["change"]["diff_stat"]["additions"], 42);
+    assert_eq!(by_id("t-triage")["attention_reason"], "triage");
+    assert!(by_id("t-triage")["areas"].as_array().unwrap().contains(&json!("mobile")));
+    assert_eq!(by_id("t-peeled")["attention"]["stall_kind"], "conflict_peeled");
+    assert_eq!(by_id("t-idle")["attention"]["stall_kind"], "idle_past_sla");
+    for quiet in ["t-auto-rev", "t-app-1", "t-app-2", "t-other-human", "t-parked", "t-dep-blk", "t-ext-ok"] {
+        assert_eq!(by_id(quiet)["attention_reason"], Value::Null, "{quiet} must stay out of Needs You");
+    }
+
+    // 3. Seed merge train checkpoint -> batch:83 + 1 unbatched.
+    let lead = Caller::agent("lead").unwrap();
+    let owner = Caller::human("owner").unwrap();
+    store.commit_as(&owner, &[], &[CommitOp::PutNode {
+        id: Some("state:human:owner:flywheel.merge_train.state".into()),
+        tags: vec!["state".into()],
+        owner: "human:owner".into(),
+        body: json!({
+            "active_prep": {
+                "batch_id": 83,
+                "phase": "assembling/verifying",
+                "tier": "rust",
+                "candidate_task_ids": ["t-app-1"],
+                "started_at_ms": now
+            }
+        }),
+    }]).unwrap();
+    let sum_mt = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum_mt["merge_train"]["in_train_count"], 2);
+    assert_eq!(sum_mt["merge_train"]["unbatched_count"], 1);
+    assert_eq!(sum_mt["merge_train"]["batches"][0]["batch_id"], "83");
+    assert_eq!(sum_mt["merge_train"]["batches"][0]["count"], 1);
+
+    // 4. Explore workstreams: mutually exclusive, dual-reads subtask_of/child_of/step_of + inverted blocks.
+    let exp = http_json(u.addr, "GET", "/api/tasks?view=explore&include_completed=false&limit=500", &[], None, 200).await;
+    let ws = exp["workstreams"].as_array().unwrap();
+    assert_eq!(exp["completed_workstream_count"], 1); // standalone-completed
+    let mut seen = std::collections::BTreeSet::new();
+    for w in ws {
+        assert_eq!(w["completed"], false);
+        for tid in w["task_ids"].as_array().unwrap() {
+            assert!(seen.insert(tid.as_str().unwrap().to_string()), "double-counted task {tid}");
+        }
+    }
+    let root_ws = ws.iter().find(|w| w["id"] == "ws-root").unwrap();
+    assert_eq!(root_ws["kind"], "container");
+    assert_eq!(root_ws["total_count"], 3);
+    assert!(ws.iter().any(|w| w["id"] == "thread:msg-th-1" && w["kind"] == "thread"));
+
+    // 5. Defer suppresses Needs You until a strictly newer wait.opened arrives; proposal defer hides it.
+    let _ = http_json(u.addr, "PATCH", "/api/tasks/t-dec", &[], Some(&json!({ "deferred_until_ms": now + 3_600_000 })), 200).await;
+    let _ = http_json(u.addr, "POST", "/api/tasks/proposals/prop-defer-1/resolve", &[], Some(&json!({ "action": "defer" })), 200).await;
+    let after_defer = http_json(u.addr, "GET", "/api/tasks?view=needs_you&include_proposals=true", &[], None, 200).await;
+    assert!(!after_defer["tasks"].as_array().unwrap().iter().any(|r| r["id"] == "t-dec"));
+    assert_eq!(after_defer["proposals"].as_array().unwrap().len(), 0);
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    set_waiting_on_typed(&store, &lead, SetWaitingOnReq { node_id: "t-dec".into(), clear: true, ..Default::default() }).unwrap();
+    set_waiting_on_typed(&store, &lead, SetWaitingOnReq {
+        node_id: "t-dec".into(),
+        set: Some(vec!["human:owner".into()]),
+        reason: Some("Urgent follow-up".into()),
+        ..Default::default()
+    }).unwrap();
+    let after_reopen = http_json(u.addr, "GET", "/api/tasks/t-dec", &[], None, 200).await;
+    assert_eq!(after_reopen["task"]["attention_reason"], "decision");
+
+    // 6. PATCH reply clears viewer wait and appears in detail thread; PATCH verdict approves & clears wait.
+    let rep = http_json(u.addr, "PATCH", "/api/tasks/t-dec", &[], Some(&json!({ "reply": "Use docked" })), 200).await;
+    assert!(rep["reply_id"].as_str().is_some());
+    let det = http_json(u.addr, "GET", "/api/tasks/t-dec", &[], None, 200).await;
+    assert_eq!(det["task"]["attention_reason"], Value::Null);
+    assert_eq!(det["task"]["waiting_on"].as_array().unwrap().len(), 0);
+    assert!(det["thread"].as_array().unwrap().iter().any(|m| m["body"] == "Use docked"));
+    assert!(det["unblocks"].as_array().unwrap().iter().any(|e| e["id"] == "t-rev-human"));
+
+    let _ = http_json(u.addr, "PATCH", "/api/tasks/t-rev-human", &[], Some(&json!({ "verdict": "approve" })), 200).await;
+    let det_rev = http_json(u.addr, "GET", "/api/tasks/t-rev-human", &[], None, 200).await;
+    assert_eq!(det_rev["task"]["waiting_on"].as_array().unwrap().len(), 0);
+    assert_eq!(det_rev["task"]["attention_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn tasks_and_feed_api_project_compact_list_and_full_detail_blockers() {
+    let probe_err = "stage_dev exited 1: cache miss\nError: \"ephemeral UI server failed (failed health probes (1.5s): GET /api/models returned HTTP 404; server log tail:\\nlistening)\"";
+    let (u, _db, _store) = Ui::start_seeded(
+        "tasks_blocker_api.db",
+        move |s, _| {
+            let human = Caller::human("alice").unwrap();
+            let lead = Caller::agent("lead").unwrap();
+            s.node_put(
+                &human,
+                NodePutReq {
+                    id: Some("msg-blk-root".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    body: json!({ "text": "Why is this blocked?", "channel": "main", "author": "human:alice" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("task-blk-fail".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), "circuit-open".into()],
+                    body: json!({
+                        "title": "Bridge catalog",
+                        "status": "blocked",
+                        "active_form": "Awaiting 1/1 review on change 77",
+                        "parked_stage": "promote",
+                        "parked_reason": probe_err,
+                        "last_promote_error": probe_err,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.edge_put_kind(
+                &lead,
+                "task-blk-fail",
+                &impromptu_store::Handle::Node("msg-blk-root".into()),
+                "derived_from",
+            )
+            .unwrap();
+            let wait_tag = impromptu_swarm::WaitTarget::parse("external:upstream-fix")
+                .unwrap()
+                .to_tag();
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("task-blk-wait".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), wait_tag],
+                    body: json!({
+                        "title": "Author spec",
+                        "status": "blocked",
+                        "active_form": "Awaiting 1/1 review on change 78",
+                        "blocked_reason": "Needs upstream release",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("task-blk-gated".into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    body: json!({ "title": "Follow-up", "status": "todo" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.edge_put_kind(
+                &lead,
+                "task-blk-gated",
+                &impromptu_store::Handle::Node("task-blk-fail".into()),
+                "depends_on",
+            )
+            .unwrap();
+        },
+        |c| c,
+    )
+    .await;
+
+    let list = http_json(u.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
+    let tasks = list["tasks"].as_array().unwrap();
+    let find = |id: &str| tasks.iter().find(|t| t["id"] == id).unwrap();
+
+    let fail_row = find("task-blk-fail");
+    assert_eq!(fail_row["blocker"]["category"], "failure");
+    assert_eq!(fail_row["blocker"]["label"], "Promote failed");
+    assert_eq!(fail_row["blocker"]["summary"], "Promote failed: GET /api/models returned HTTP 404");
+    assert!(fail_row["blocker"].get("detail").is_none(), "list omits bulky detail");
+    assert!(fail_row.get("last_promote_error").is_none(), "list strips raw error log");
+    assert!(fail_row.get("parked_reason").is_none(), "list strips auto-copied raw error parked_reason");
+
+    let wait_row = find("task-blk-wait");
+    assert_eq!(wait_row["blocker"]["category"], "waiting");
+    assert_eq!(wait_row["blocker"]["summary"], "Waiting on upstream-fix: Needs upstream release");
+
+    let gated_row = find("task-blk-gated");
+    assert_eq!(gated_row["blocker"]["category"], "dependency");
+    assert_eq!(gated_row["blocker"]["summary"], "Blocked by 1 task: Bridge catalog");
+
+    let detail = http_json(u.addr, "GET", "/api/tasks/task-blk-fail", &[], None, 200).await;
+    assert_eq!(detail["task"]["last_promote_error"], probe_err);
+    let det_text = detail["task"]["blocker"]["detail"].as_str().unwrap();
+    assert!(det_text.contains("GET /api/models returned HTTP 404"));
+    assert!(det_text.contains("circuit_open=true"));
+
+    let feed = http_json(u.addr, "GET", "/api/feed?channel=main", &[], None, 200).await;
+    let dg = &feed["derived_goals"]["msg-blk-root"][0];
+    assert_eq!(dg["id"], "task-blk-fail");
+    assert_eq!(dg["blocker"]["category"], "failure");
+    assert_eq!(dg["blocker"]["summary"], "Promote failed: GET /api/models returned HTTP 404");
+}
+
+#[tokio::test]
+async fn tasks_api_projects_stall_diagnosis_and_actor_liveness() {
+    let now = impromptu_tasks::now_unix_ms();
+    let step_cap_err = "worker 'worker-retry-a2' exited without completing review handoff: [turn step cap reached: step 101 exceeds max_steps_per_turn 100]";
+    let seed = move |s: &impromptu_store::Store, _: &std::path::Path| {
+        let lead = Caller::agent("lead").unwrap();
+        let live_worker = Caller::agent("worker-live").unwrap();
+        let stale_rev = Caller::agent("reviewer-stale").unwrap();
+        s.node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-stall-retry".into()),
+                tags: vec!["task".into(), "status:todo".into()],
+                body: json!({
+                    "title": "Retry capped todo",
+                    "status": "todo",
+                    "consecutive_failures": 2,
+                    "circuit_open": true,
+                    "parked_stage": "dispatch",
+                    "dispatched_worker": "worker-retry-a2",
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 120_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        s.node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-stall-live".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Long running task",
+                    "status": "in_progress",
+                    "dispatched_worker": "worker-live",
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 2_400_000,
+                    "active_form_at_ms": now - 2_400_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        s.node_put(
+            &live_worker,
+            NodePutReq {
+                id: Some("agent:worker-live".into()),
+                tags: vec!["actor".into(), "agent".into()],
+                body: json!({
+                    "heartbeat_ms": now - 5_000,
+                    "meta": { "active_turn": true, "active_tool": "edit_file" },
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        s.edge_put_kind(
+            &live_worker,
+            "agent:worker-live",
+            &impromptu_store::Handle::Node("t-stall-live".into()),
+            impromptu_swarm::EDGE_KIND_WORKING_ON,
+        )
+        .unwrap();
+        s.node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-stall-rev".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                body: json!({
+                    "title": "Quiet review",
+                    "status": "in_review",
+                    "dispatched_reviewer": "reviewer-stale",
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 2_400_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        s.node_put(
+            &stale_rev,
+            NodePutReq {
+                id: Some("agent:reviewer-stale".into()),
+                tags: vec!["actor".into(), "agent".into()],
+                body: json!({
+                    "heartbeat_ms": now - 600_000,
+                    "meta": { "active_turn": false },
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        s.node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-healthy-retry".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Healthy retry",
+                    "status": "in_progress",
+                    "consecutive_failures": 1,
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 30_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    };
+
+    let (u, _db, _store) = Ui::start_seeded("tasks_stall_api.db", seed, |c| c).await;
+    let list = http_json(u.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
+    let rows = list["tasks"].as_array().unwrap();
+    let find = |id: &str| rows.iter().find(|t| t["id"] == id).unwrap();
+
+    let retry = find("t-stall-retry");
+    assert!(retry.get("last_dispatch_error").is_none(), "list strips raw error");
+    assert_eq!(retry["attention"]["stall_kind"], "retry_capped");
+    assert_eq!(
+        retry["attention"]["stall"]["cause"],
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+    assert_eq!(retry["attention"]["stall"]["actor"], "agent:worker-retry-a2");
+    assert_eq!(retry["attention"]["stall"]["actor_state"], "offline");
+
+    let retry_det = http_json(u.addr, "GET", "/api/tasks/t-stall-retry", &[], None, 200).await;
+    assert_eq!(retry_det["task"]["last_dispatch_error"], step_cap_err);
+    assert_eq!(retry_det["task"]["attention"]["stall"]["actor_state"], "offline");
+
+    let live = find("t-stall-live");
+    assert_eq!(live["attention"]["stall_kind"], "idle_past_sla");
+    assert_eq!(live["attention"]["stall"]["actor"], "agent:worker-live");
+    assert_eq!(live["attention"]["stall"]["actor_state"], "working");
+    assert_eq!(live["attention"]["stall"]["actor_tool"], "edit_file");
+    assert_eq!(
+        live["attention"]["stall"]["cause"],
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+
+    let rev = find("t-stall-rev");
+    assert_eq!(rev["attention"]["stall"]["actor"], "agent:reviewer-stale");
+    assert_eq!(rev["attention"]["stall"]["actor_state"], "stale");
+    assert!(rev["attention"]["stall"].get("cause").is_none());
+
+    let healthy = find("t-healthy-retry");
+    assert_eq!(healthy["attention_reason"], Value::Null);
+    assert!(healthy.get("blocker").is_none());
+
+    // When swarm is disabled, stall diagnosis stays intact and actor_state is omitted (never falsely offline).
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "[plugins.swarm]\nenabled = false\n").unwrap();
+    let (u_off, _db_off, _store_off) = Ui::start_seeded(
+        "tasks_stall_no_swarm.db",
+        seed,
+        move |mut c| {
+            c.config_path = Some(cfg_path.clone());
+            c
+        },
+    )
+    .await;
+    let off_list = http_json(u_off.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
+    let off_retry = off_list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-stall-retry")
+        .unwrap();
+    assert_eq!(
+        off_retry["attention"]["stall"]["cause"],
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+    assert!(off_retry["attention"]["stall"].get("actor_state").is_none());
+}
+
+#[tokio::test]
+async fn tasks_api_triage_excludes_terminal_resurfaces_expired_defer_and_filters_context() {
+    use impromptu_tasks::now_unix_ms;
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let cfg_path = tmp_cfg.path().join("config.toml");
+    std::fs::write(&cfg_path, "[plugins.models]\nenabled = false\n").unwrap();
+
+    let now = now_unix_ms();
+    let (u, _db, _store) = Ui::start_seeded(
+        "tasks_triage_context_api.db",
+        |s, _| {
+            let owner = Caller::human("owner").unwrap();
+            let put = |id: &str, tags: Vec<&str>, body: Value| {
+                s.commit_as(
+                    &owner,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.to_string()),
+                        tags: tags.into_iter().map(String::from).collect(),
+                        owner: "human:owner".to_string(),
+                        body,
+                    }],
+                )
+                .unwrap();
+            };
+            put("task-125", vec!["task", "status:blocked"], json!({
+                "title": "Add receipt dedup",
+                "status": "blocked",
+                "priority": 2,
+                "updated_at_ms": now,
+            }));
+            // Legacy auto-resolved binding still tagged `triage:pending` + `phase:landed`.
+            put(
+                "flywheel_binding:resolved-1",
+                vec!["flywheel_binding", "triage:pending", "phase:landed", "source:health:runtime-efficiency"],
+                json!({
+                    "binding_id": "flywheel_binding:resolved-1",
+                    "source_name": "health:runtime-efficiency",
+                    "item_kind": { "custom": "health_finding" },
+                    "author": "health:runtime-efficiency",
+                    "trusted_author": true,
+                    "title": "[health:runtime-efficiency/EFF-KV-01] Already resolved",
+                    "body": "Suite: `runtime-efficiency` (runtime)\nGate: `EFF-KV-01`",
+                    "priority": 1,
+                    "revision_fingerprint": "health:res-1",
+                    "triage_state": { "state": "pending" },
+                    "execution_phase": "landed",
+                    "metadata": { "health_resolved": true },
+                    "created_at_ms": now - 60_000,
+                }),
+            );
+            // Open legacy health binding without metadata.triage_context (flywheel OOP stopped fallback).
+            put(
+                "flywheel_binding:open-coord",
+                vec!["flywheel_binding", "triage:pending", "phase:awaiting_triage", "source:health:coordination-axioms"],
+                json!({
+                    "binding_id": "flywheel_binding:open-coord",
+                    "source_name": "health:coordination-axioms",
+                    "item_kind": { "custom": "health_finding" },
+                    "author": "health:coordination-axioms",
+                    "trusted_author": true,
+                    "title": "[health:coordination-axioms/dag-prose-only-parked-reason] 2 error findings across 1 files: task 'task-125' cites [task-999]",
+                    "body": "Suite: `coordination-axioms` (static)\nGate: `dag-prose-only-parked-reason`\nSeverity: `error`\nFindings: `2` (occurrence #1)\n\nAffected findings:\n- `plugins/tasks` — task 'task-125' parked_reason cites [task-999] without typed 'depends_on' DAG edge(s)",
+                    "file_scopes": ["plugins/tasks"],
+                    "priority": 1,
+                    "revision_fingerprint": "health:coord-1",
+                    "triage_state": { "state": "pending" },
+                    "execution_phase": "awaiting_triage",
+                    "metadata": {
+                        "health_suite_id": "coordination-axioms",
+                        "gate_id": "dag-prose-only-parked-reason",
+                        "finding_count": 2,
+                        "occurrence": 1,
+                        "severity": "error"
+                    },
+                    "created_at_ms": now - 50_000,
+                    "updated_at_ms": now - 10_000,
+                }),
+            );
+            // Open binding with persisted metadata.triage_context referencing disabled `models` + invalid view.
+            put(
+                "flywheel_binding:open-ctx",
+                vec!["flywheel_binding", "triage:pending", "phase:awaiting_triage", "source:health:runtime-efficiency"],
+                json!({
+                    "binding_id": "flywheel_binding:open-ctx",
+                    "source_name": "health:runtime-efficiency",
+                    "item_kind": { "custom": "health_finding" },
+                    "author": "health:runtime-efficiency",
+                    "trusted_author": true,
+                    "title": "[health:runtime-efficiency/EFF-PROV-01] Slot imbalance",
+                    "body": "Suite: `runtime-efficiency` (runtime)",
+                    "priority": 1,
+                    "revision_fingerprint": "health:ctx-1",
+                    "triage_state": { "state": "pending" },
+                    "execution_phase": "awaiting_triage",
+                    "metadata": {
+                        "triage_context": {
+                            "kind_label": "Health check",
+                            "source_label": "Runtime Efficiency",
+                            "headline": "Slot imbalance",
+                            "why_it_matters": "Risks throttling while siblings sit idle.",
+                            "related_links": [
+                                { "label": "Quota & models", "view": "quota", "plugin": "models" },
+                                { "label": "Bad view", "view": "javascript:alert(1)" },
+                                { "label": "Flywheel health", "view": "flywheel", "plugin": "flywheel" }
+                            ]
+                        }
+                    },
+                    "created_at_ms": now - 40_000,
+                }),
+            );
+            // Expired deferred untrusted binding with unsafe URL and prose task-125 mention.
+            put(
+                "flywheel_binding:def-expired",
+                vec!["flywheel_binding", "triage:deferred", "phase:awaiting_triage", "source:github_issues"],
+                json!({
+                    "binding_id": "flywheel_binding:def-expired",
+                    "source_name": "github_issues",
+                    "item_kind": "issue",
+                    "author": "ext-user",
+                    "trusted_author": false,
+                    "title": "External bug mentioning task-125",
+                    "body": "See task-125 for details",
+                    "url": "javascript:alert(1)",
+                    "priority": 2,
+                    "revision_fingerprint": "gh:exp-1",
+                    "triage_state": { "state": "deferred", "deferred_by": "human:owner", "deferred_at": now - 9_000, "until_ms": now - 1_000 },
+                    "execution_phase": "awaiting_triage",
+                    "created_at_ms": now - 30_000,
+                }),
+            );
+            // Future deferred binding stays hidden.
+            put(
+                "flywheel_binding:def-future",
+                vec!["flywheel_binding", "triage:deferred", "phase:awaiting_triage", "source:github_issues"],
+                json!({
+                    "binding_id": "flywheel_binding:def-future",
+                    "source_name": "github_issues",
+                    "item_kind": "issue",
+                    "author": "ext-user",
+                    "trusted_author": false,
+                    "title": "Still snoozed",
+                    "body": "Later",
+                    "priority": 2,
+                    "revision_fingerprint": "gh:fut-1",
+                    "triage_state": { "state": "deferred", "deferred_by": "human:owner", "deferred_at": now - 1_000, "until_ms": now + 3_600_000 },
+                    "execution_phase": "awaiting_triage",
+                    "created_at_ms": now - 20_000,
+                }),
+            );
+        },
+        |mut c| {
+            c.config_path = Some(cfg_path.clone());
+            c
+        },
+    )
+    .await;
+
+    let sum = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum["needs_you_counts"]["triage"], 3, "resolved & future-deferred excluded");
+
+    let dash = http_json(u.addr, "GET", "/api/flywheel/dashboard?window=24h", &[], None, 200).await;
+    assert_eq!(dash["summary"]["pending_triage_count"], 3, "dashboard count matches tasks summary");
+
+    let list = http_json(u.addr, "GET", "/api/tasks?view=needs_you&include_proposals=true", &[], None, 200).await;
+    let items = list["triage_items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let find = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();
+
+    let coord = find("flywheel_binding:open-coord");
+    assert!(!coord["ask"].as_str().unwrap().starts_with("Suite:"), "ask={}", coord["ask"]);
+    let rtasks = coord["context"]["related_tasks"].as_array().unwrap();
+    assert_eq!(rtasks.len(), 2);
+    assert_eq!(rtasks[0]["id"], "task-125");
+    assert_eq!(rtasks[0]["exists"], true);
+    assert_eq!(rtasks[0]["title"], "Add receipt dedup");
+    assert_eq!(rtasks[0]["status"], "blocked");
+    assert_eq!(rtasks[1]["id"], "task-999");
+    assert_eq!(rtasks[1]["exists"], false);
+
+    let ctx_item = find("flywheel_binding:open-ctx");
+    let links = ctx_item["context"]["related_links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "disabled models and invalid view filtered: {links:?}");
+    assert_eq!(links[0]["view"], "flywheel");
+
+    let exp = find("flywheel_binding:def-expired");
+    assert!(exp.get("url").is_none() || exp["url"].is_null(), "unsafe URL stripped");
+    assert_eq!(exp["context"]["re_triage_reason"], "defer_expired");
+    assert!(exp["context"].get("related_tasks").is_none(), "untrusted prose never links tasks");
 }

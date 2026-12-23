@@ -89,7 +89,14 @@ goal-scoped task/wait/error/escalation wakes (explicit `@lead`, `pm`
 escalations, and offline/missing shepherds route to `lead`), sleeps at zero
 tokens between wakes, emits a compact `goal.pm_receipt` on terminal close,
 retires idempotently, and appears in `lead`'s tail-appended `[active-pm-tasks]`
-index (preserving KV cache).
+index (preserving KV cache). When asking a human for a decision, confirmation,
+or go-ahead on `origin_thread_id`, pass `waiting_on=["human:<id>"]` on
+`store_reply` (or `set_waiting_on` / `task_decide(action="open")` on the node):
+`plugins/swarm` (`waiting_sync.rs`) syncs the human wait onto the shepherded
+goal/task, prompts before posting an untagged human-directed ask (pass
+`waiting_on=[]` when intentionally non-blocking), and auto-clears matching
+thread and linked goal/task waits (`wait.resolved`, `reason="replied"`) when
+that human replies.
 
 ## 4. `Lightbulb`, OSS Seam & In-Flight Contracts
 

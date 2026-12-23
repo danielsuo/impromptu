@@ -1,11 +1,12 @@
-// swarm.thread — Collapsible reply thread over `reply_to` edges (zero chrome when idle; zero second composer; WORKBENCH.md §5.3).
+// swarm.thread — Collapsible reply thread over `replies_to` edges (zero chrome when idle; zero second composer; WORKBENCH.md §5.3).
 
 import type { ImpClient } from '@imp/core/client.js';
-import { hasPageSearchHost, requestPageSearch, shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
+import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { isEditableElement } from '@imp/core/focus.js';
+import { movePaneElement } from '@imp/core/layout.js';
 import { computed, effect, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
@@ -16,7 +17,6 @@ import type { FrameHostBridge } from '@imp/components/frame.js';
 import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
-import { showToast } from '@imp/components/toast.js';
 import { mergeChannelNodes } from './channel_crud.js';
 import {
   DEFAULT_HISTORY_PAGE_SIZE,
@@ -45,7 +45,6 @@ import {
   buildVisibleChannels,
   createThreadCrumbEmitter,
   filterRepliesForRoot,
-  formatUnreadCount,
   projectPluginChannels,
   projectUserChannels,
   resolveActiveChannel,
@@ -65,6 +64,7 @@ import {
   type FrameChordDetail,
   type MessageRenderHooks,
   type RestoreDraftHandler,
+  SWARM_CHAT_WRITES,
   acquireSwarmBus,
   applyFeedItemsPreservingFocus,
   attachControlTooltip,
@@ -82,9 +82,8 @@ import {
   queryNodes,
   readRouteParam,
   refreshSwarmState,
+  createMessageOutboxHooks,
   renderStreamRow,
-  restoreFailedDraft,
-  retrySwarmSend,
 } from './message_body.js';
 import {
   bindThreadMarkRead,
@@ -123,6 +122,36 @@ export function resolveThreadLayout(viewportWidth: number): ThreadLayoutMode {
   if (viewportWidth < 768) return 'stack';
   if (viewportWidth < 1024) return 'drawer';
   return 'split';
+}
+
+export interface ThreadProvenanceSlotOptions {
+  readonly layout: ThreadLayoutMode;
+  readonly headerHidden: boolean;
+  readonly header: HTMLElement;
+  readonly wrap: HTMLElement;
+  readonly bar: HTMLElement;
+  readonly inlineBefore: Node;
+  readonly stackBefore: Node;
+}
+
+/** Places the thread provenance bar inline in non-stack headers, preserving DOM identity and focus. */
+export function syncThreadProvenanceSlot(opts: ThreadProvenanceSlotOptions): boolean {
+  const { layout, headerHidden, header, wrap, bar, inlineBefore, stackBefore } = opts;
+  const inline = !headerHidden && layout !== 'stack';
+  const parent = inline ? header : wrap;
+  const before = inline ? inlineBefore : stackBefore;
+  if (!headerHidden && header.hidden) header.hidden = false;
+  let moved = false;
+  if (bar.parentElement !== parent || bar.nextSibling !== before) {
+    const doc = bar.ownerDocument;
+    const active = doc?.activeElement as HTMLElement | null;
+    const keepFocus = active && bar.contains(active) ? active : null;
+    movePaneElement(parent, bar, before);
+    if (keepFocus && doc.activeElement !== keepFocus) keepFocus.focus?.({ preventScroll: true });
+    moved = true;
+  }
+  if (header.hidden !== headerHidden) header.hidden = headerHidden;
+  return moved;
 }
 
 export interface ThreadOmniboxContext {
@@ -171,7 +200,7 @@ export const SWARM_THREAD_MANIFEST: WidgetManifest = Object.freeze({
   schemaVersion: 1,
   kind: SWARM_THREAD_KIND,
   title: 'Thread',
-  description: 'Collapsible reply thread view over Store reply_to edges.',
+  description: 'Collapsible reply thread view over Store replies_to edges.',
   icon: 'message-circle',
   mode: 'module',
   entry: 'ui/dist/thread.js',
@@ -183,7 +212,7 @@ export const SWARM_THREAD_MANIFEST: WidgetManifest = Object.freeze({
       'ui.read', 'ui.navigate', 'ui.clipboard', 'state.read', 'state.write',
     ]),
     reads: Object.freeze(['*']),
-    writes: Object.freeze(['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions']),
+    writes: SWARM_CHAT_WRITES,
   }),
 });
 
@@ -244,33 +273,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     unreadBadge.dataset['part'] = 'thread-unread';
     unreadBadge.hidden = true;
 
-    const mkHdrBtn = (cls: string, action: string, label: string, icon: 'search' | 'x', chord?: string): ImpButton => {
-      const b = Object.assign(doc.createElement('imp-button') as ImpButton, { className: cls, variant: 'ghost' as const, size: 'sm' as const, iconOnly: true });
-      b.dataset['action'] = action;
-      b.setAttribute('aria-label', label);
-      b.appendChild(makeIconEl(doc, icon));
-      attachControlTooltip(doc, wrap, b, label, chord);
-      return b;
-    };
-    const searchBtn = mkHdrBtn('swarm-thread-search', 'search-thread', 'Search thread', 'search');
-    searchBtn.setAttribute('aria-haspopup', 'dialog');
-    searchBtn.setAttribute('aria-expanded', 'false');
-    searchBtn.setAttribute('aria-pressed', 'false');
-    const closeBtn = mkHdrBtn('swarm-thread-close', 'close-thread', 'Close thread', 'x', 'Escape');
+    const closeBtn = Object.assign(doc.createElement('imp-button') as ImpButton, { className: 'swarm-thread-close', variant: 'ghost' as const, size: 'sm' as const, iconOnly: true });
+    closeBtn.dataset['action'] = 'close-thread';
+    closeBtn.setAttribute('aria-label', 'Close thread');
+    closeBtn.appendChild(makeIconEl(doc, 'x'));
+    attachControlTooltip(doc, wrap, closeBtn, 'Close thread', 'Escape');
 
-    header.append(titleEl, countEl, unreadBadge, searchBtn, closeBtn);
-
-    const updateLayoutAttr = (): void => {
-      const w = win?.innerWidth ?? 1280;
-      const layout = resolveThreadLayout(w);
-      const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
-      wrap.dataset['layout'] = layout;
-      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
-      header.hidden = inShell && layout === 'stack';
-      searchBtn.hidden = !hasPageSearchHost(root);
-    };
-    updateLayoutAttr();
-    win?.addEventListener('resize', updateLayoutAttr, { passive: true, signal: sig });
+    header.append(titleEl, countEl, unreadBadge, closeBtn);
 
     const stateCard = doc.createElement('imp-state-card') as ImpStateCard;
     stateCard.className = 'swarm-thread-state';
@@ -325,6 +334,24 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const offlineOlderEl = createOfflineOlderNote(doc);
     const loader = createLoadingPane(doc, 3, true);
     wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, activityBar.el);
+    const updateLayoutAttr = (): void => {
+      const layout = resolveThreadLayout(win?.innerWidth ?? 1280);
+      const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
+      const inShellAttr = inShell ? 'true' : 'false';
+      if (wrap.dataset['layout'] !== layout) wrap.dataset['layout'] = layout;
+      if (wrap.dataset['inShell'] !== inShellAttr) wrap.dataset['inShell'] = inShellAttr;
+      syncThreadProvenanceSlot({
+        layout,
+        headerHidden: inShell && layout === 'stack',
+        header,
+        wrap,
+        bar: prov.bar,
+        inlineBefore: countEl,
+        stackBefore: offlineOlderEl,
+      });
+    };
+    updateLayoutAttr();
+    win?.addEventListener('resize', updateLayoutAttr, { passive: true, signal: sig });
     root.replaceChildren(wrap);
 
     const msgQuery = queryNodes(ctx.state, undefined, sig, ['message', 'post']);
@@ -460,15 +487,6 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     let lastSearchMetaSig = '';
     const bumpSearchVersion = (): void => { searchVersion.value = searchVersion.peek() + 1; };
 
-    searchBtn.addEventListener('imp-action', (ev) => {
-      ev.stopPropagation();
-      requestPageSearch({
-        scopeRoot: wrap,
-        trigger: searchBtn,
-        anchor: header,
-        actionId: 'search-thread',
-      });
-    }, { signal: sig });
     closeBtn.addEventListener('click', () => { closeThread(true); }, { signal: sig });
     backBtn.addEventListener('click', () => { closeThread(true); }, { signal: sig });
 
@@ -508,20 +526,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         else next.add(clusterKey);
         expandedAudits.value = next;
       },
-      onRetry: (m) => { if (m.clientOpId) void retrySwarmSend(ctx.state, bus, m.clientOpId, m); },
-      onRestoreDraft: (m) => {
-        void restoreFailedDraft(ctx.state, bus, m, {
-          dispatch: ctx.dispatch,
-          ...(mountOpts.onRestoreDraft ? { onRestoreDraft: mountOpts.onRestoreDraft } : {}),
-        }).then(({ restored }) => {
-          showToast({
-            message: restored ? 'Draft restored' : 'Omnibox unavailable — failed message kept',
-            tone: restored ? 'neutral' : 'warn',
-            durationMs: 2_500,
-            document: doc,
-          });
-        });
-      },
+      ...createMessageOutboxHooks(doc, ctx.state, bus, ctx.dispatch, mountOpts.onRestoreDraft),
       onOpenAux: (ref, el) => overlays.openAux(ref, el),
       onHoverAux: (ref, el, entering) => overlays.hoverAux(ref, el, entering),
       onZoomImage: (att, el) => overlays.zoomImage(att, el),
@@ -627,6 +632,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       };
     });
 
+    const syncPhaseSig = computed(() => ctx.state.sync?.value.phase ?? 'live');
     const viewModel = computed(() => {
       const proj = threadProjection.value;
       const registered = registeredChannelsSig.value;
@@ -660,7 +666,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
       const { threadId, graph, rootMsg, rootNode, unresolvedReplyRoot, hydratedChannel, completeness, queryHasMore, queryNextCursor, selfId } = proj;
       const hs = scopedHistory(history.state.value, historyScopeSig.value);
-      const syncPhase = ctx.state.sync?.value.phase ?? 'live';
+      const syncPhase = syncPhaseSig.value;
       const routedAbout = buildRoutedAboutIndex(taskQuery.value.items, registered, userChannels);
       const resolvedChannel = rootMsg
         ? resolveMessageChannel(rootMsg, registered, routedAbout, userChannels)
@@ -744,13 +750,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
     const emitThreadCrumb = createThreadCrumbEmitter(wrap, bus, () => visibleChannelsSig.peek());
 
-    const syncThreadCrumb = (vm: ReturnType<typeof viewModel.peek>, unread: number, mentions = 0): void => {
+    const syncThreadCrumb = (vm: ReturnType<typeof viewModel.peek>, mentions = 0): void => {
       if (!vm.open) return;
-      const base = countEl.hidden ? '' : (countEl.textContent ?? '');
-      const other = Math.max(0, unread - mentions);
-      const meta = base && other > 0 ? `${base} · ${formatUnreadCount(other)} new` : base;
       const crumbKeys = [vm.requestedId, vm.rootId].filter((k, idx, arr) => k.length > 0 && arr.indexOf(k) === idx);
-      emitThreadCrumb(crumbKeys, vm.rootChannel, vm.visibleCount, vm.title, meta, mentions);
+      emitThreadCrumb(crumbKeys, vm.rootChannel, vm.visibleCount, vm.title, mentions);
     };
 
     const syncThreadReadState = (): void => {
@@ -775,7 +778,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       if (openRead.sync(vm, override, openVis, atBottom) || atBottom) {
         if (atBottom && dividerCursor !== null) dividerWasRead = true;
         syncHeaderUnread(0);
-        syncThreadCrumb(vm, 0);
+        syncThreadCrumb(vm);
       } else {
         const cur = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
         const unread = countUnreadThreadReplies(vm.replies, cur, vm.selfId);
@@ -784,7 +787,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           dividerWasRead = false;
           setUnreadDivider(findThreadUnreadBoundary(vm.rows, dividerCursor, vm.selfId)?.unreadAfterKey ?? null);
         }
-        syncThreadCrumb(vm, unread, syncHeaderUnread(unread, vm.replies, cur, vm.selfId, vm.messagesById));
+        syncThreadCrumb(vm, syncHeaderUnread(unread, vm.replies, cur, vm.selfId, vm.messagesById));
       }
     };
 
@@ -838,7 +841,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
       if (!vm.open) {
         openRead.reset();
-        emitThreadCrumb([], vm.activeChannel, vm.visibleCount, '', '');
+        emitThreadCrumb([], vm.activeChannel, vm.visibleCount, '');
         readStore.setPinnedOpen(pinOwner, '');
         syncHeaderUnread(0);
         setUnreadDivider(null);
@@ -865,10 +868,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
       if (vm.wantBackfill) scheduleHistoryBackfill(history, historyScopeSig.peek(), vm.isOffline, sig);
       offlineOlderEl.hidden = !vm.offlineOlder;
-      const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
-      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
-      header.hidden = inShell && wrap.dataset['layout'] === 'stack';
-      searchBtn.hidden = !hasPageSearchHost(root);
+      updateLayoutAttr();
       wrap.hidden = false;
       wrap.dataset['open'] = 'true';
       wrap.removeAttribute('aria-hidden');
@@ -887,7 +887,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         countEl.hidden = true;
         syncHeaderUnread(0);
       }
-      if (vm.missing || vm.hydrating) syncThreadCrumb(vm, 0);
+      if (vm.missing || vm.hydrating) syncThreadCrumb(vm);
       const showLoader = vm.hydrating && !retainThreadRows;
       feed.hasMore = !vm.missing && !showLoader && vm.hasMore;
       if (vm.missing) setThreadMissingCard(stateCard, vm.offlineMissing);

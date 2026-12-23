@@ -10,7 +10,7 @@ import { attachKeyboardScrollAnchor, readVisualViewportInsets } from '@imp/compo
 import { showToast } from '@imp/components/toast.js';
 import { createOptimisticSlotStore, queryTableSafe } from './bus.js';
 import { bindClientImage } from './history.js';
-import { submitReactionTx } from './outbox.js';
+import { collectPendingReactionKeys, reactionCoalesceKey, submitReactionTx } from './outbox.js';
 import { MAX_RECENT_REACTIONS, SKIN_TONES, TABLE_MESSAGE_REACTIONS, TABLE_REACTION_CATALOG, applySkinTone, defaultCustomShortcode, formatReactorLabel, isViewerActor, mergeReactionCatalog, normalizeSkinTone, parseReactionRow, reactionRowPk, sanitizeReactionImageUrl, sanitizeReactionLabel, searchEmojiCatalog, summarizeReactions, validateReactionKey, } from './emoji_catalog.js';
 import { formatHumanPrincipal } from './tokens.js';
 export * from './emoji_catalog.js';
@@ -27,7 +27,7 @@ const ROW_PROSE_SELECTOR = 'imp-markdown,.imp-message-body,.swarm-msg-md,.swarm-
 const ROW_IGNORE_SELECTOR = '.swarm-mention-chip,.swarm-link-chip,.swarm-aux-chip,' +
     '.swarm-att-thumb,.swarm-msg-attachments>*,.swarm-embed-frame,' +
     '.swarm-rx-chip,.swarm-rx-trigger,.swarm-rx-bar,.swarm-rx-picker,.swarm-row-actions,' +
-    '.swarm-reply-bar,.swarm-reply-action,.swarm-entry-actions,.swarm-entry-status,.swarm-fail-bar';
+    '.swarm-reply-bar,.swarm-reply-action,.swarm-entry-actions,.swarm-entry-status,.swarm-fail-bar,.swarm-outbox-bar';
 /** True when `(x, y)` hits unoccupied `.swarm-entry` chrome rather than text glyphs or sub-elements. */
 export function isRowLongPressSurface(article, target, x, y) {
     return isUnoccupiedSurface(article, target, x, y, {
@@ -303,8 +303,9 @@ export function createSwarmReactionsController(opts) {
         });
         return run;
     };
-    const renderSlot = (slot, list, selfId) => {
-        const nextSig = stripSignature(list, selfId);
+    const renderSlot = (slot, list, selfId, msgId = '', pend) => {
+        const pSig = list && pend?.size ? list.map((r) => (pend.has(reactionCoalesceKey(msgId, r.key)) ? '1' : '0')).join('') : '';
+        const nextSig = `${stripSignature(list, selfId)}|${pSig}`;
         if (nextSig === slot.lastSig)
             return;
         slot.lastSig = nextSig;
@@ -325,6 +326,7 @@ export function createSwarmReactionsController(opts) {
             const cntStr = String(r.count);
             const lbl = formatReactorLabel(r, selfId);
             btn.dataset['count'] = cntStr;
+            btn.toggleAttribute('data-pending', Boolean(pend?.has(reactionCoalesceKey(msgId, r.key))));
             btn.setAttribute('aria-pressed', r.viewerReacted ? 'true' : 'false');
             btn.setAttribute('aria-label', lbl);
             btn.title = lbl;
@@ -356,16 +358,20 @@ export function createSwarmReactionsController(opts) {
     };
     let lastMap = null;
     let lastSelf = '';
+    let lastPendSig = '';
     const syncAllMounted = () => {
         opt.checkReset(state.sync?.value, shared.ac.signal);
         const qr = shared.rxQuery.value;
         const map = summariesSig.value;
         const selfId = opts.selfIdSignal ? opts.selfIdSignal.value : opts.getSelfId();
+        const pend = collectPendingReactionKeys(state, true);
+        const pendSig = pend.size ? [...pend].join('\0') : '';
         reconcileOptimistic(qr, selfId);
-        if (map === lastMap && selfId === lastSelf)
+        if (map === lastMap && selfId === lastSelf && pendSig === lastPendSig)
             return;
         lastMap = map;
         lastSelf = selfId;
+        lastPendSig = pendSig;
         for (const [msgId, slots] of mounted) {
             const list = map.get(msgId);
             for (const slot of slots) {
@@ -376,7 +382,7 @@ export function createSwarmReactionsController(opts) {
                     slots.delete(slot);
                     continue;
                 }
-                renderSlot(slot, list, selfId);
+                renderSlot(slot, list, selfId, msgId, pend);
             }
             if (slots.size === 0)
                 mounted.delete(msgId);
@@ -1129,7 +1135,7 @@ export function createSwarmReactionsController(opts) {
         }
         const initial = summariesSig.peek().get(info.id);
         if (initial && initial.length > 0)
-            renderSlot(slot, initial, opts.getSelfId());
+            renderSlot(slot, initial, opts.getSelfId(), info.id, collectPendingReactionKeys(state, false));
     };
     return {
         attachRow,

@@ -177,19 +177,94 @@ ${swCss}
   <div id="imp-root"></div>
   <script type="module">
     import { signal, effect } from '@imp/core/reactive.js';
+    import { createIdbStorage } from '@imp/core/idb.js';
     import { createState } from '@imp/core/state.js';
     import { createMemoryTransport } from '@imp/core/transports/memory.js';
     import { createWidgetRegistry } from '@imp/core/widgets.js';
     import { getResolvedTheme } from '@imp/theme';
-    import { mountWorkbench, createMemoryUrlDriver, createWorkbenchLocalStateStorage } from '@plugin/workbench/index.js';
+    import { mountWorkbench, createMemoryUrlDriver, createWorkbenchIdbStateStorage, createWorkbenchLocalStateStorage } from '@plugin/workbench/index.js';
     import * as swarm from '@plugin/swarm/index.js';
 
     const qp = new URLSearchParams(location.search);
     const usePersist = qp.get('persist') === '1';
     const seedExtra = qp.get('extra') === '1';
     const seedScroll72 = qp.get('scroll72') === '1';
-    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
-    const storage = usePersist ? createWorkbenchLocalStateStorage(window.localStorage) : null;
+    const strictEdges = qp.get('strictEdges') === '1';
+    const legacyIdbName = qp.get('legacyIdb') || '';
+    const baseTransport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
+    const rejectedCommits = [];
+    const committedEdges = [];
+    const transport = strictEdges ? {
+      ...baseTransport,
+      connect: (...a) => baseTransport.connect(...a),
+      snapshot: (...a) => baseTransport.snapshot(...a),
+      probe: (...a) => baseTransport.probe(...a),
+      async commit(req, signal) {
+        for (const op of req.ops) {
+          if ('PutEdge' in op) {
+            const k = (op.PutEdge.kind ?? '').trim();
+            if (!k || k.toLowerCase() === 'reply_to') {
+              const message = !k
+                ? 'edge kind must not be empty'
+                : "commit vetoed by 'oop.swarm': plugin 'swarm' event/handle: rpc error -32600: legacy edge kind '" + k + "' is retired; use canonical 'replies_to'";
+              rejectedCommits.push({ clientOpId: req.clientOpId, kind: k, message });
+              return { ok: false, kind: 'permission', status: 403, message, sent: true };
+            }
+          }
+        }
+        const r = await baseTransport.commit(req, signal);
+        if (r.ok) {
+          for (const op of req.ops) {
+            if ('PutEdge' in op) committedEdges.push(op.PutEdge);
+          }
+        }
+        return r;
+      },
+    } : baseTransport;
+    let idbHandle = null;
+    if (legacyIdbName) {
+      idbHandle = createIdbStorage({ instanceId: legacyIdbName, principalHash: 'jdoe', storeId: 'default', indexedDB: window.indexedDB });
+      if (qp.get('seedLegacy') === '1') {
+        const legacyFail = {
+          clientOpId: 'legacy-fail-op-1',
+          storeId: 'default',
+          door: 'two-way',
+          dependsOn: [],
+          preconditions: [{ NodeVersion: { id: 'msg-legacy-fail-1', expected: 0 } }],
+          ops: [
+            { PutNode: { id: 'msg-legacy-fail-1', tags: ['message'], body: { body: 'Well? lets get started', author: 'human:jdoe', created_at: Date.UTC(2026, 11, 20, 5, 10, 0), client_op_id: 'legacy-fail-op-1', thread_id: 'msg-one', reply_to: 'msg-one' } } },
+            { PutEdge: { src: 'msg-legacy-fail-1', dst: 'node:msg-one', kind: 'reply_to' } },
+            { EmitEvent: { kind: 'message', target: 'msg-one', payload: { message_id: 'msg-legacy-fail-1', client_op_id: 'legacy-fail-op-1', reply_to: 'msg-one' } } },
+          ],
+          baseSnapshot: {},
+          status: 'failed',
+          attempts: 1,
+          createdAt: Date.UTC(2026, 11, 20, 5, 10, 0),
+          error: { kind: 'permission', message: "commit vetoed by 'oop.swarm': plugin 'swarm' event/handle: rpc error -32600: legacy edge kind 'reply_to' is retired; use canonical 'replies_to'" },
+        };
+        const legacyQueued = {
+          clientOpId: 'legacy-queued-op-1',
+          storeId: 'default',
+          door: 'two-way',
+          dependsOn: [],
+          preconditions: [{ NodeVersion: { id: 'msg-legacy-queued-1', expected: 0 } }],
+          ops: [
+            { PutNode: { id: 'msg-legacy-queued-1', tags: ['message'], body: { body: 'Queued offline reply drained', author: 'human:jdoe', created_at: Date.UTC(2026, 11, 20, 5, 9, 0), client_op_id: 'legacy-queued-op-1', thread_id: 'msg-zero', reply_to: 'msg-zero' } } },
+            { PutEdge: { src: 'msg-legacy-queued-1', dst: 'node:msg-zero', kind: 'reply_to' } },
+            { EmitEvent: { kind: 'message', target: 'msg-zero', payload: { message_id: 'msg-legacy-queued-1', client_op_id: 'legacy-queued-op-1', reply_to: 'msg-zero' } } },
+          ],
+          baseSnapshot: {},
+          status: 'queued',
+          attempts: 0,
+          createdAt: Date.UTC(2026, 11, 20, 5, 9, 0),
+        };
+        await idbHandle.saveOutbox([legacyQueued, legacyFail]);
+      }
+    }
+    const pageAc = new AbortController();
+    const storage = idbHandle
+      ? createWorkbenchIdbStateStorage({ idb: idbHandle, getActiveViewId: () => 'chat' })
+      : (usePersist ? createWorkbenchLocalStateStorage(window.localStorage) : null);
     const memState = createState({ storeId: 'default', transport, storage, channelFactory: null, url: null });
     await memState.ready;
 
@@ -213,7 +288,7 @@ ${swCss}
         },
       });
       if (replyTo) {
-        ops.push({ PutEdge: { src: id, kind: 'reply_to', dst: replyTo } });
+        ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + replyTo.replace(/^node:/, '') } });
       }
     };
 
@@ -263,7 +338,6 @@ ${swCss}
       }
     }
 
-    const pageAc = new AbortController();
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6342', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
 
@@ -294,7 +368,7 @@ ${swCss}
               },
             },
           }];
-          if (replyTo) sendOps.push({ PutEdge: { src: id, kind: 'reply_to', dst: replyTo } });
+          if (replyTo) sendOps.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + replyTo.replace(/^node:/, '') } });
           const r = await transport.commit({ storeId: 'default', clientOpId: input.clientOpId, preconditions: [], ops: sendOps }, pageAc.signal);
           if (!r.ok) throw new Error('commit failed: ' + JSON.stringify(r));
           return { ok: true, messageId: id };
@@ -314,6 +388,7 @@ ${swCss}
     });
     swarm.registerWidgets(reg, {
       getViewerUserName: () => 'jdoe',
+      ...(strictEdges ? { state: memState, signal: pageAc.signal, document } : {}),
       registerChromeWidget: () => () => {},
       registerCommand: (spec, sig) => wb.dispatcher.registerCommand(null, spec, sig ?? new AbortController().signal),
       registerOmniboxProvider: () => () => {},
@@ -350,7 +425,7 @@ ${swCss}
       for (const mw of handles.values()) mw.setParams(p);
     });
 
-    window.__t6342 = { wb, memState, transport, pageAc, swarm, commits, widgetErrors };
+    window.__t6342 = { wb, memState, transport, pageAc, swarm, commits, widgetErrors, rejectedCommits, committedEdges };
   </script>
 </body>
 </html>`;
@@ -2054,11 +2129,12 @@ describe(
       await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
       await settle();
       const scrollFlow = await cdp!.eval<{
-        onReopen: {hdrHidden: boolean; feedUnread: boolean; divider: boolean; afterKey: string | null};
+        onReopen: {hdrHidden: boolean; feedUnread: boolean; divider: boolean; afterKey: string | null; crumbMeta: string};
         afterBottom: {hdrHidden: boolean; feedUnread: boolean};
-        whilePinned: {count: string; feedUnread: boolean};
-        whileScrolledUp: {hdrUnread: string; feedUnread: string};
-        afterRebottom: {hdrHidden: boolean; feedUnread: boolean};
+        whilePinned: {count: string; feedUnread: boolean; crumbMeta: string};
+        whileScrolledUp: {hdrUnread: string; feedUnread: string; crumbMeta: string; crumbMention: string};
+        whileMentioned: {hdrUnread: string; crumbMeta: string; crumbMention: string};
+        afterRebottom: {hdrHidden: boolean; feedUnread: boolean; crumbMeta: string; crumbMention: string};
       }>(`(async () => {
         const { transport, pageAc } = window.__t6342;
         const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
@@ -2067,35 +2143,42 @@ describe(
         const sc = tf.scrollerElement;
         const bar = () => document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
         const hdr = () => document.querySelector('#pane-thread .swarm-thread-unread');
-        const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null };
+        const crumbMeta = () => document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]')?.textContent ?? '';
+        const crumbMention = () => document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]:not([hidden])')?.textContent ?? '';
+        const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null, crumbMeta: crumbMeta() };
         for (let i = 0; i < 4; i++) { sc.scrollTop = sc.scrollHeight; sc.dispatchEvent(new Event('scroll')); await wait(); }
         const afterBottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
 
-        const addMany = (i, seq) => transport.commit({ storeId: 'default', clientOpId: 't32-m-' + i, preconditions: [], ops: [
-          { PutNode: { id: 'reply-many-' + i, tags: ['message'], body: { author: 'worker1', text: 'Unread follow-up #' + i + ' with enough context to verify scrolling.', seq, created_at: baseTs + 35 * 60_000 + i * 1_000, reply_to: 'msg-many' } } },
+        const addMany = (i, seq, extra = '') => transport.commit({ storeId: 'default', clientOpId: 't32-m-' + i, preconditions: [], ops: [
+          { PutNode: { id: 'reply-many-' + i, tags: ['message'], body: { author: 'worker1', text: 'Unread follow-up #' + i + ' with enough context to verify scrolling.' + extra, seq, created_at: baseTs + 35 * 60_000 + i * 1_000, reply_to: 'msg-many' } } },
           { PutEdge: { src: 'reply-many-' + i, kind: 'reply_to', dst: 'msg-many' } },
         ] }, pageAc.signal);
         await addMany(144, 151);
         await wait();
-        const whilePinned = { count: bar().querySelector('.swarm-reply-count').textContent, feedUnread: bar().hasAttribute('data-has-unread') };
+        const whilePinned = { count: bar().querySelector('.swarm-reply-count').textContent, feedUnread: bar().hasAttribute('data-has-unread'), crumbMeta: crumbMeta() };
 
         sc.scrollTop = 0; sc.dispatchEvent(new Event('scroll'));
         await wait();
         await addMany(145, 152);
         await wait();
-        const whileScrolledUp = { hdrUnread: hdr().hidden ? '' : hdr().textContent, feedUnread: bar().querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '' };
+        const whileScrolledUp = { hdrUnread: hdr().hidden ? '' : hdr().textContent, feedUnread: bar().querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '', crumbMeta: crumbMeta(), crumbMention: crumbMention() };
+
+        await addMany(146, 153, ' @jdoe');
+        await wait();
+        const whileMentioned = { hdrUnread: hdr().hidden ? '' : hdr().textContent, crumbMeta: crumbMeta(), crumbMention: crumbMention() };
 
         tf.jumpToLatest();
         await wait();
-        const afterRebottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
-        return { onReopen, afterBottom, whilePinned, whileScrolledUp, afterRebottom };
+        const afterRebottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), crumbMeta: crumbMeta(), crumbMention: crumbMention() };
+        return { onReopen, afterBottom, whilePinned, whileScrolledUp, whileMentioned, afterRebottom };
       })()`);
       assert.deepEqual(scrollFlow, {
-        onReopen: {hdrHidden: true, feedUnread: false, divider: false, afterKey: null},
+        onReopen: {hdrHidden: true, feedUnread: false, divider: false, afterKey: null, crumbMeta: ''},
         afterBottom: {hdrHidden: true, feedUnread: false},
-        whilePinned: {count: '144 replies', feedUnread: false},
-        whileScrolledUp: {hdrUnread: '1 new', feedUnread: '1 new'},
-        afterRebottom: {hdrHidden: true, feedUnread: false},
+        whilePinned: {count: '144 replies', feedUnread: false, crumbMeta: ''},
+        whileScrolledUp: {hdrUnread: '1 new', feedUnread: '1 new', crumbMeta: '', crumbMention: ''},
+        whileMentioned: {hdrUnread: '1 new', crumbMeta: '', crumbMention: '@1'},
+        afterRebottom: {hdrHidden: true, feedUnread: false, crumbMeta: '', crumbMention: ''},
       });
 
       // 6. Full page reload persists read state for msg-one & msg-many while keeping msg-compact-one unread.
@@ -2304,6 +2387,158 @@ describe(
       await runForViewport(443, 862, true);
       await runForViewport(1440, 900, false);
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+    });
+
+    it('[task-6622] thread replies emit canonical replies_to under live veto and drain/retry legacy IDB outbox cleanly', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}; errors=${JSON.stringify(errors)}`);
+      };
+      const idbName = `t6622-${Date.now()}`;
+      await cdp!.send('Emulation.setDeviceMetricsOverride', {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await cdp!.send('Page.navigate', {
+        url: `${origin}/?strictEdges=1&legacyIdb=${idbName}&seedLegacy=1`,
+      });
+      await waitUntil(
+        `Boolean(window.__t6342 && document.querySelector('#pane-feed [data-message-id="msg-one"]'))`,
+        'strictEdges feed booted',
+      );
+
+      const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+        const { wb, memState, rejectedCommits, committedEdges, widgetErrors } = window.__t6342;
+        const settle = async (n = 4) => {
+          for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 25));
+        };
+        await settle(6);
+
+        // Seed an #ops channel root so we also test non-main channel thread reply.
+        await memState.mutate({
+          clientOpId: 'seed-ops-root',
+          door: 'two-way',
+          ops: [{
+            PutNode: {
+              id: 'msg-ops-root',
+              tags: ['message', 'channel:ops'],
+              body: { author: 'human:jdoe', body: 'Ops thread root', channel: 'ops', created_at: Date.UTC(2026, 11, 20, 5, 11, 0) },
+            },
+          }],
+        });
+        await settle(3);
+
+        // 1. Legacy queued offline reply auto-drained as canonical replies_to (0 rejections).
+        const queuedDrainedEdge = committedEdges.find((e) => e.src === 'msg-legacy-queued-1');
+
+        // 2. Open msg-one thread: legacy failed reply shows a single Retry button (no duplicate footer Retry)
+        //    and clicking Retry commits cleanly with canonical replies_to.
+        document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar, #pane-feed [data-message-id="msg-one"] .swarm-reply-action').click();
+        await settle(6);
+        const failEl = document.querySelector('#pane-thread [data-message-id="msg-legacy-fail-1"]');
+        const visibleRetryBtns = failEl
+          ? [...failEl.querySelectorAll('button, imp-button')].filter((b) => {
+              const txt = (b.textContent || '').trim();
+              if (txt !== 'Retry') return false;
+              const cs = getComputedStyle(b);
+              const rect = b.getBoundingClientRect();
+              return cs.display !== 'none' && cs.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+            })
+          : [];
+        const retryCountBefore = visibleRetryBtns.length;
+        const failBarText = failEl?.querySelector('.swarm-fail-bar span')?.textContent?.trim() ?? '';
+        visibleRetryBtns[0]?.click();
+        await settle(6);
+        const stillFailedAfterRetry = Boolean(document.querySelector('#pane-thread .swarm-fail-bar'));
+        const retriedVisible = (document.querySelector('#pane-thread')?.textContent || '').includes('Well? lets get started');
+
+        // Helper: type into real omnibox and submit via Enter -> swarm.message.send.
+        const sendViaOmnibox = async (text) => {
+          wb.omnibox.element.value = text;
+          const input = wb.omnibox.element.inputElement;
+          input.focus();
+          await settle(2);
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await settle(6);
+        };
+
+        // 3. Click Reply on top-level human message (msg-zero) and send via real omnibox -> swarm.message.send.
+        document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar, #pane-feed [data-message-id="msg-zero"] .swarm-reply-action').click();
+        await settle(5);
+        await sendViaOmnibox('Human root thread reply 6622');
+        const rootReplyVisible = (document.querySelector('#pane-thread')?.textContent || '').includes('Human root thread reply 6622');
+
+        // 4. Reply to agent reply (reply-1-of-one) and then to nested thread message via swarm.message.send.
+        await wb.dispatcher.dispatch('swarm.message.send', {
+          body: 'Reply to agent reply 6622',
+          replyTo: 'reply-1-of-one',
+        });
+        await settle(4);
+        const agentReplyEdge = committedEdges.find((e) => e.dst === 'node:reply-1-of-one' && e.kind === 'replies_to');
+        await wb.dispatcher.dispatch('swarm.message.send', {
+          body: 'Nested thread reply 6622',
+          replyTo: agentReplyEdge?.src ?? 'missing',
+        });
+        await settle(4);
+        const nestedReplyEdge = agentReplyEdge
+          ? committedEdges.find((e) => e.dst === 'node:' + agentReplyEdge.src && e.kind === 'replies_to')
+          : null;
+
+        // 5. Reply to non-main #ops channel thread and verify capability-guarded channel:ops + replies_to.
+        await wb.dispatcher.dispatch('swarm.message.send', {
+          body: 'Ops channel thread reply 6622',
+          replyTo: 'msg-ops-root',
+          channel: 'ops',
+        });
+        await settle(4);
+        const opsReplyEdge = committedEdges.find((e) => e.dst === 'node:msg-ops-root' && e.kind === 'replies_to');
+
+        const anyLegacyEdge = committedEdges.filter((e) => (e.kind || '').trim().toLowerCase() === 'reply_to');
+        const outboxFailed = memState.outbox.peek().filter((e) => e.status === 'failed');
+        memState.dispose?.();
+        return {
+          queuedDrainedKind: queuedDrainedEdge?.kind ?? null,
+          retryCountBefore,
+          failBarText,
+          stillFailedAfterRetry,
+          retriedVisible,
+          rootReplyVisible,
+          hasAgentReplyEdge: Boolean(agentReplyEdge),
+          hasNestedReplyEdge: Boolean(nestedReplyEdge),
+          hasOpsReplyEdge: Boolean(opsReplyEdge),
+          anyLegacyEdge,
+          rejectedCommits,
+          outboxFailed,
+          widgetErrors,
+        };
+      })()`);
+
+      assert.equal(res['queuedDrainedKind'], 'replies_to', `res=${JSON.stringify(res)}`);
+      assert.equal(res['retryCountBefore'], 1, `expected exactly 1 visible Retry button: ${JSON.stringify(res)}`);
+      assert.equal(
+        res['failBarText'],
+        "Failed · legacy edge kind 'reply_to' is retired; use canonical 'replies_to'",
+        `fail bar must strip internal hook/rpc framing: ${JSON.stringify(res)}`,
+      );
+      assert.equal(res['stillFailedAfterRetry'], false, `res=${JSON.stringify(res)}`);
+      assert.equal(res['retriedVisible'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['rootReplyVisible'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['hasAgentReplyEdge'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['hasNestedReplyEdge'], true, `res=${JSON.stringify(res)}`);
+      assert.equal(res['hasOpsReplyEdge'], true, `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['anyLegacyEdge'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['rejectedCommits'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['outboxFailed'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(res['widgetErrors'], [], `res=${JSON.stringify(res)}`);
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
     });
   },
 );

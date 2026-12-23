@@ -44,8 +44,8 @@ Dynamic motion, micro-interaction, and performance craft synthesized from
         icons -> **`ui-craft`**.
     -   Overall aesthetic direction, UI copy, semantic HTML, a11y, forms,
         `Intl.*`, or `file:line` compliance audits -> **`web-ui-design`**.
-    -   Impromptu `.layout.json` layouts, Workbench panes, `[[widgets]]`, or
-        `Store` views -> **`create-layout`**.
+    -   Impromptu Views/dashboards (`views`, `ui/skills/views/SKILL.md`), or
+        `.layout.json` layouts, panes, & `[[widgets]]` -> **`create-layout`**.
 
 Motion must clarify **spatial continuity**, **state change**, **action
 feedback**, or **one authored focal moment**. Never animate merely because an

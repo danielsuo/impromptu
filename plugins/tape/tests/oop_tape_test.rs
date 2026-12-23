@@ -1425,3 +1425,164 @@ async fn oop_tape_app_start_does_not_block_on_locked_traces_db_and_preserves_ord
     lock_conn.execute_batch("COMMIT;").unwrap();
     drop(lock_conn);
 }
+
+#[tokio::test] // allow_core_test
+async fn oop_tape_fork_resolves_at_sign_node_ids_and_both_layouts_while_rejecting_trace_id() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::run_plugin_io;
+    use impromptu_tape::{TapeEnvConfig, TapeRun};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_turn::TurnState as State;
+    use tokio::io::BufReader;
+
+    let tmp = td();
+    let state_root = tmp.path().join("impromptu");
+    let trace_id = "imp-2231157-1798009343965-1";
+    let cases = [
+        ("tapes", state_root.join("tapes/lead@s1.jsonl"), "lead@s1:turn-1"),
+        (
+            "trajectories",
+            state_root.join("trajectories/2026-12-23/lead@s2.jsonl"),
+            "lead@s2:turn-1",
+        ),
+    ];
+
+    for (label, parent_tape, expected_turn1) in cases {
+        let mut c = ctx_m(vec![ok_text("r1"), ok_text("r2")]).0;
+        c.set_trusted(impromptu_core::config::TRUSTED_TRACE_ID, trace_id);
+        let seen_on_disk = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen_on_disk);
+        let pt_c = parent_tape.clone();
+        c.func(
+            Func::on("post_tape_observer", ["turn.done"], move |inp, _| {
+                let (seen_c, pt_c) = (Arc::clone(&seen_c), pt_c.clone());
+                async move {
+                    let log = read_tape_log(&pt_c).expect("tape must be readable at i32::MAX");
+                    let turn = inp.event.payload["turn"].as_u64().unwrap();
+                    let id = log
+                        .nodes
+                        .iter()
+                        .rev()
+                        .find(|n| {
+                            n.record.kind == "turn.done"
+                                && n.record.input["turn"].as_u64() == Some(turn)
+                        })
+                        .and_then(|n| n.id.clone())
+                        .expect("completed turn.done node must already be flushed");
+                    seen_c.lock().unwrap().push(id);
+                    Ok(Output::default())
+                }
+            })
+            .with_priority(i32::MAX),
+        );
+        c.source(|s, _| async move {
+            s.push(Event::new("external", json!({"text": "q1"})));
+            s.push(Event::new("external", json!({"text": "q2"})));
+            s.push(Event::new("shutdown", Value::Null));
+        });
+        TapeRun::new(&parent_tape).run(&mut c).await.unwrap();
+        let observed = seen_on_disk.lock().unwrap().clone();
+        assert_eq!(observed.len(), 2, "{label}: {observed:?}");
+        assert_eq!(observed[0], expected_turn1, "{label}");
+
+        let run_app_start = |fork_spec: String, child_sess: String| {
+            let state_root = state_root.clone();
+            async move {
+                let cfg = TapeEnvConfig {
+                    state_dir: Some(state_root),
+                    fork: Some(fork_spec),
+                    session: Some(child_sess),
+                    ..Default::default()
+                };
+                let (ci, pi) = tokio::io::duplex(64 * 1024);
+                let (po, co) = tokio::io::duplex(64 * 1024);
+                let task = tokio::spawn(run_plugin_io(pi, po, cfg));
+                let peer = RpcPeer::spawn(BufReader::new(co), ci, RpcRegistry::new());
+                let _: HelloReply = peer
+                    .call_typed(
+                        METHOD_PLUGIN_HELLO,
+                        &HelloParams {
+                            rpc_version: CORE_PLUGIN_RPC_VERSION,
+                            agent_id: "lead-f-1".into(),
+                            runtime_id: 1,
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let res: Result<EventHandleResult, _> = peer
+                    .call_typed(
+                        METHOD_EVENT_HANDLE,
+                        &EventParams {
+                            kind: "app.start".into(),
+                            turn: 0,
+                            payload: json!({"runtime_id": 1}),
+                            state: Some(serde_json::to_value(State::default()).unwrap()),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                let restored = if res.is_ok() {
+                    let ts: EventHandleResult = peer
+                        .call_typed(
+                            METHOD_EVENT_HANDLE,
+                            &EventParams {
+                                kind: "turn.start".into(),
+                                turn: 1,
+                                payload: json!({}),
+                                state: Some(serde_json::to_value(State::default()).unwrap()),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    ts.patch.and_then(|p| p.replace_messages).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let _ = peer
+                    .notify(
+                        METHOD_PLUGIN_SHUTDOWN,
+                        serde_json::to_value(ShutdownParams { reason: "done".into() }).unwrap(),
+                    )
+                    .await;
+                drop(peer);
+                task.await.unwrap().unwrap();
+                (res, restored)
+            }
+        };
+
+        // Valid `<tape_path>@<node_id>` (including `@` inside both path and node ID) succeeds.
+        let (ok_res, restored) = run_app_start(
+            format!("{}@{expected_turn1}", parent_tape.display()),
+            format!("child-ok-{label}"),
+        )
+        .await;
+        assert!(ok_res.is_ok(), "{label}: expected fork app.start ok, got {ok_res:?}");
+        assert!(restored.iter().any(|m| m.content.contains("q1")), "{label}: {restored:?}");
+        assert!(restored.iter().any(|m| m.content.contains("r1")), "{label}: {restored:?}");
+        assert!(!restored.iter().any(|m| m.content.contains("q2")), "{label}: {restored:?}");
+
+        // Passing a `trace_id` instead of a `TapeNode.id` remains strictly fail-closed.
+        let (bad_res, _) = run_app_start(
+            format!("{}@{trace_id}", parent_tape.display()),
+            format!("child-bad-{label}"),
+        )
+        .await;
+        let err = bad_res.expect_err("trace_id must not resolve as a TapeNode.id").to_string();
+        assert!(
+            err.contains(&format!("tape node id '{trace_id}' not found")),
+            "{label}: unexpected error: {err}"
+        );
+    }
+}

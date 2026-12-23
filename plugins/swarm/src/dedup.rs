@@ -2,6 +2,10 @@
 //! node-Jaccard similarity over [`impromptu_store::Store`].
 
 use crate::edges::EDGE_KIND_SUPERSEDED_BY;
+use crate::task_dispatch::{
+    task_terminal_done_resolution, RESOLUTION_SUPERSEDED, TAG_CIRCUIT_OPEN, TAG_PARKED,
+    TAG_STATUS_DONE, TAG_TASK,
+};
 use impromptu_store::backend::{
     canonical_caller_principal, is_human_principal, normalize_tag, opt_trimmed, validate_id,
     Caller, CommitOp, Handle, NodeQuery, Precondition,
@@ -245,14 +249,31 @@ fn merge_nodes(
         Precondition::NodeVersion { id: dst_id.into(), expected: dst_node.version },
     ];
     let mut ops = Vec::new();
+    let src_is_task = src_node.has_tag(TAG_TASK);
     let to_copy: Vec<String> = src_node
         .tags
         .iter()
-        .filter(|t| t.as_str() != TAG_SUPERSEDED && !dst_node.has_tag(t))
+        .filter(|t| {
+            let s = t.as_str();
+            s != TAG_SUPERSEDED
+                && !dst_node.has_tag(t)
+                && !(src_is_task
+                    && (s.starts_with("status:")
+                        || s == TAG_PARKED
+                        || s == TAG_CIRCUIT_OPEN
+                        || crate::waiting::is_attention_tag(s)))
+        })
         .cloned()
         .collect();
-    let to_strip: Vec<String> =
-        src_node.tags.iter().filter(|t| t.as_str() != TAG_SUPERSEDED).cloned().collect();
+    let to_strip: Vec<String> = src_node
+        .tags
+        .iter()
+        .filter(|t| {
+            let s = t.as_str();
+            s != TAG_SUPERSEDED && !(src_is_task && (s == TAG_TASK || s == TAG_STATUS_DONE))
+        })
+        .cloned()
+        .collect();
     let moved_tags = to_strip.len();
     if !to_copy.is_empty() {
         let mut combined_waits = crate::waiting::collect_waiting_tags(&dst_node.tags);
@@ -267,10 +288,17 @@ fn merge_nodes(
     if !to_strip.is_empty() {
         ops.push(CommitOp::RemoveTags { id: src_id.into(), tags: to_strip, actor: actor.into() });
     }
+    let mut src_add_tags = Vec::new();
     if !src_node.has_tag(TAG_SUPERSEDED) {
+        src_add_tags.push(TAG_SUPERSEDED.into());
+    }
+    if src_is_task && !src_node.has_tag(TAG_STATUS_DONE) {
+        src_add_tags.push(TAG_STATUS_DONE.into());
+    }
+    if !src_add_tags.is_empty() {
         ops.push(CommitOp::AddTags {
             id: src_id.into(),
-            tags: vec![TAG_SUPERSEDED.into()],
+            tags: src_add_tags,
             actor: actor.into(),
         });
     }
@@ -279,9 +307,40 @@ fn merge_nodes(
 
     let mut src_body = src_node.body.as_object().cloned().unwrap_or_else(Map::new);
     src_body.insert("superseded_by".into(), json!(dst_id));
+    if src_is_task {
+        src_body.insert("status".into(), json!("done"));
+        if task_terminal_done_resolution(&src_node.body).is_none() {
+            src_body.insert("resolution".into(), json!(RESOLUTION_SUPERSEDED));
+        }
+        for key in [
+            "parked_reason",
+            "parked_stage",
+            "circuit_open",
+            "needs_redispatch",
+            "active_form",
+            "active_form_at_ms",
+            "blocked_kind",
+            "blocked_reason",
+        ] {
+            src_body.remove(key);
+        }
+    }
+    let src_waits = if src_is_task {
+        crate::waiting::collect_waiting_tags(&src_node.tags)
+    } else {
+        BTreeSet::new()
+    };
+    let src_wait_fallback = (!src_waits.is_empty())
+        .then(|| crate::waiting::node_wait_requester(&src_node))
+        .flatten();
+    let src_put_tags = if src_is_task {
+        vec![TAG_STATUS_DONE.into(), TAG_SUPERSEDED.into(), TAG_TASK.into()]
+    } else {
+        Vec::new()
+    };
     ops.push(CommitOp::PutNode {
         id: Some(src_id.into()),
-        tags: Vec::new(),
+        tags: src_put_tags,
         owner: src_node.owner,
         body: serde_json::Value::Object(src_body),
     });
@@ -291,6 +350,21 @@ fn merge_nodes(
         dst: Handle::Node(dst_id.into()),
         kind: Some(EDGE_KIND_SUPERSEDED_BY.into()),
     });
+    if !src_waits.is_empty() {
+        let delta = crate::waiting::WaitTagDelta::from_sets(&src_waits, &BTreeSet::new())
+            .map_err(TagOpError::Invalid)?;
+        let tag_sources = crate::waiting::load_waiting_tag_sources(store, src_id);
+        ops.extend(delta.event_ops(&crate::waiting::WaitEventCtx {
+            node_id: src_id,
+            actor,
+            resolved_by: None,
+            open_reason: None,
+            resolve_reason: Some(crate::waiting::WAIT_REASON_CLOSED),
+            tag_sources: Some(&tag_sources),
+            fallback_requester: src_wait_fallback.as_deref(),
+            wake_via_lifecycle: false,
+        }));
+    }
     ops.push(CommitOp::EmitEvent {
         kind: EVENT_NODES_MERGED.into(),
         actor: actor.into(),

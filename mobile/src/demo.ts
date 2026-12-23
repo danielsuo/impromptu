@@ -20,7 +20,9 @@ export interface DemoMessage {
   readonly channel: string;
   readonly threadId: string | null;
   readonly author: string;
+  readonly authorKind: 'human' | 'agent';
   readonly text: string;
+  readonly statusLabel: string | null;
   readonly createdAt: number;
   readonly replyCount: number;
 }
@@ -29,6 +31,7 @@ export interface DemoTask {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
+  readonly channel: string;
   readonly status: DemoTaskStatus;
   readonly priority: DemoTaskPriority;
   readonly assignee: string;
@@ -39,6 +42,7 @@ export interface DemoAgent {
   readonly id: string;
   readonly name: string;
   readonly role: string;
+  readonly model: string;
   readonly status: 'active' | 'idle';
   readonly summary: string;
   readonly lastNote: string | null;
@@ -104,9 +108,10 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           name: 'planner',
           role: 'lead',
+          model: 'local-reasoning',
           status: 'active',
           summary: 'Breaks goals into small verifiable tasks and tracks milestones.',
-          last_note: 'Prioritized the nightly backup check before tagging v1.0.',
+          last_note: 'task-demo-3 · Prioritized the nightly backup check before tagging v1.0.',
           order: 1,
         },
       },
@@ -118,6 +123,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           name: 'builder',
           role: 'worker',
+          model: 'local-default',
           status: 'active',
           summary: 'Implements scoped changes and runs local verification suites.',
           last_note: 'Verified reverse-proxy TLS health probe on port 7700.',
@@ -132,6 +138,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           name: 'verifier',
           role: 'auditor',
+          model: 'local-fast',
           status: 'idle',
           summary: 'Checks diffs, edge cases, and test receipts before release.',
           last_note: null,
@@ -147,7 +154,9 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
           channel: 'general',
           thread_id: null,
           author: 'planner',
+          author_kind: 'agent',
           text: 'Welcome to the offline Impromptu demo. Everything here runs in memory and resets cleanly when you exit.',
+          status_label: null,
           created_at: baseMs - 42 * min,
         },
       },
@@ -160,7 +169,9 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
           channel: 'general',
           thread_id: 'msg-1',
           author: 'builder',
+          author_kind: 'agent',
           text: 'Try posting a reply, adding a task, or sending a note to an agent. Zero data is saved to your device.',
+          status_label: null,
           created_at: baseMs - 38 * min,
         },
       },
@@ -174,12 +185,29 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
           channel: 'general',
           thread_id: 'msg-1',
           author: 'you',
+          author_kind: 'human',
           text: 'Looks crisp on mobile — checking the release tasks next.',
+          status_label: null,
           created_at: baseMs - 25 * min,
         },
       },
     },
     { PutEdge: { src: 'msg-3', kind: 'replies_to', dst: 'node:msg-1' } },
+    {
+      PutNode: {
+        id: 'msg-6',
+        tags: ['demo:message', 'channel:general'],
+        body: {
+          channel: 'general',
+          thread_id: null,
+          author: 'you',
+          author_kind: 'human',
+          text: 'Can we double-check the nightly backup restore before tagging v1.0?',
+          status_label: 'In review · Verify nightly backup restore',
+          created_at: baseMs - 22 * min,
+        },
+      },
+    },
     {
       PutNode: {
         id: 'msg-4',
@@ -188,8 +216,41 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
           channel: 'release',
           thread_id: null,
           author: 'verifier',
+          author_kind: 'agent',
           text: 'Smoke checks passed for discovery, pairing, and offline fallback. One docs item remains.',
+          status_label: 'Working · Draft v1.0 changelog notes',
           created_at: baseMs - 19 * min,
+        },
+      },
+    },
+    {
+      PutNode: {
+        id: 'msg-7',
+        tags: ['demo:message', 'channel:general'],
+        body: {
+          channel: 'general',
+          thread_id: 'msg-6',
+          author: 'verifier',
+          author_kind: 'agent',
+          text: 'Checksum matched on the latest snapshot. Read-only restore is queued for final sign-off on task-demo-2.',
+          status_label: null,
+          created_at: baseMs - 18 * min,
+        },
+      },
+    },
+    { PutEdge: { src: 'msg-7', kind: 'replies_to', dst: 'node:msg-6' } },
+    {
+      PutNode: {
+        id: 'msg-8',
+        tags: ['demo:message', 'channel:general'],
+        body: {
+          channel: 'general',
+          thread_id: null,
+          author: 'builder',
+          author_kind: 'agent',
+          text: 'Reverse-proxy HTTPS is live on port 7700 and the discovery probe returned protocol v1.',
+          status_label: 'Done · Enable HTTPS via reverse proxy',
+          created_at: baseMs - 14 * min,
         },
       },
     },
@@ -201,8 +262,25 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
           channel: 'homelab',
           thread_id: null,
           author: 'builder',
+          author_kind: 'agent',
           text: 'Nightly snapshot finished in 14s and certificate renewal is scheduled for next month.',
+          status_label: null,
           created_at: baseMs - 9 * min,
+        },
+      },
+    },
+    {
+      PutNode: {
+        id: 'msg-9',
+        tags: ['demo:message', 'channel:general'],
+        body: {
+          channel: 'general',
+          thread_id: null,
+          author: 'you',
+          author_kind: 'human',
+          text: 'Draft the v1.0 changelog once the restore check finishes.',
+          status_label: 'Working · Draft v1.0 changelog notes',
+          created_at: baseMs - 6 * min,
         },
       },
     },
@@ -213,6 +291,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           title: 'Enable HTTPS via reverse proxy',
           summary: 'Expose the self-hosted server with a trusted certificate.',
+          channel: 'homelab',
           status: 'done',
           priority: 1,
           assignee: 'builder',
@@ -228,6 +307,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           title: 'Verify nightly backup restore',
           summary: 'Confirm snapshot checksum and clean read-only restore.',
+          channel: 'homelab',
           status: 'in_review',
           priority: 1,
           assignee: 'verifier',
@@ -243,6 +323,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           title: 'Draft v1.0 changelog notes',
           summary: 'Summarize mobile pairing and offline queue improvements.',
+          channel: 'release',
           status: 'in_progress',
           priority: 2,
           assignee: 'planner',
@@ -258,6 +339,7 @@ function buildSeedOps(baseMs: number): readonly CommitOp[] {
         body: {
           title: 'Archive old build logs',
           summary: 'Trim logs older than 30 days on the home server.',
+          channel: 'homelab',
           status: 'todo',
           priority: 3,
           assignee: 'builder',
@@ -296,6 +378,7 @@ function toTask(n: NodeRecord): DemoTask {
     id: n.id,
     title: str(n.body['title'], n.id),
     summary: str(n.body['summary']),
+    channel: str(n.body['channel'], 'general'),
     status,
     priority,
     assignee: str(n.body['assignee'], 'planner'),
@@ -309,6 +392,7 @@ function toAgent(n: NodeRecord): DemoAgent {
     id: n.id,
     name: str(n.body['name'], n.id),
     role: str(n.body['role'], 'worker'),
+    model: str(n.body['model'], 'local-default'),
     status: n.body['status'] === 'active' ? 'active' : 'idle',
     summary: str(n.body['summary']),
     lastNote: typeof rawNote === 'string' && rawNote ? rawNote : null,
@@ -386,12 +470,18 @@ export async function createDemoWorkspace(
     }
     const messages = msgRes.items.map((n) => {
       const tid = n.body['thread_id'];
-      return Object.freeze({
+      const author = str(n.body['author'], 'you');
+      const rawStatus = n.body['status_label'];
+      return Object.freeze<DemoMessage>({
         id: n.id,
         channel: str(n.body['channel'], 'general'),
         threadId: typeof tid === 'string' && tid ? tid : null,
-        author: str(n.body['author'], 'you'),
+        author,
+        authorKind: n.body['author_kind'] === 'agent' || (n.body['author_kind'] === undefined && author !== 'you')
+          ? 'agent'
+          : 'human',
         text: str(n.body['text']),
+        statusLabel: typeof rawStatus === 'string' && rawStatus ? rawStatus : null,
         createdAt: num(n.body['created_at'], n.updated_at),
         replyCount: replyCounts.get(n.id) ?? 0,
       });
@@ -429,7 +519,9 @@ export async function createDemoWorkspace(
               channel,
               thread_id: threadId,
               author: 'you',
+              author_kind: 'human',
               text: clean,
+              status_label: null,
               created_at: createdAt,
             },
           },
@@ -439,7 +531,17 @@ export async function createDemoWorkspace(
         ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: `node:${threadId}` } });
       }
       await commit(ops);
-      return Object.freeze({ id, channel, threadId, author: 'you', text: clean, createdAt, replyCount: 0 });
+      return Object.freeze<DemoMessage>({
+        id,
+        channel,
+        threadId,
+        author: 'you',
+        authorKind: 'human',
+        text: clean,
+        statusLabel: null,
+        createdAt,
+        replyCount: 0,
+      });
     },
     async createTask(title, priority = 2, assignee = 'builder') {
       const clean = title.trim();
@@ -454,6 +556,7 @@ export async function createDemoWorkspace(
             body: {
               title: clean,
               summary: 'Created in the local offline demo.',
+              channel: 'general',
               status: 'todo',
               priority,
               assignee,

@@ -369,15 +369,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       const homeDir = join(serverTmp, 'home');
       const cfgPath = join(serverTmp, 'config.toml');
       const cfgToml = [
-        '# Serve workspace ui/ and plugins/workbench/ directly even against a warm prebuilt IMP_BIN.',
+        '# Serve workspace ui/ and plugins/workbench/ via IMP_UI_ASSETS_ROOT while keeping first-party trust.',
         '[ui]',
         `frontend_dir = ${JSON.stringify(resolve(REPO_ROOT, 'ui'))}`,
-        '',
-        '[plugins]',
-        `paths = [${JSON.stringify(resolve(REPO_ROOT, 'plugins/workbench/plugin.toml'))}]`,
-        '',
-        '[plugins.workbench]',
-        'grant_manifest = true',
         '',
       ].join('\n');
       writeFileSync(cfgPath, cfgToml, { encoding: 'utf8', mode: 0o600 });
@@ -882,7 +876,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
             return r.width < 43.5 || r.height < 43.5;
           }).map((b) => b.getAttribute('aria-label'));
           const pr = pop.getBoundingClientRect();
+          const cvr = dlg.querySelector('imp-canvas-annotator [data-part="canvas"]').getBoundingClientRect();
           const inVp = pr.left >= 0 && pr.right <= window.innerWidth && pr.top >= 0 && pr.bottom <= window.innerHeight;
+          const clearsCanvasTop = pr.bottom <= cvr.top;
           const focusedInside = pop.contains(document.activeElement);
           dlg.querySelector('[data-action="zoom-in"]').click();
           const afterIn = {
@@ -902,6 +898,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
             count: btns.length,
             small,
             inVp,
+            clearsCanvasTop,
+            popBottom: Math.round(pr.bottom),
+            cvTop: Math.round(cvr.top),
             focusedInside,
             afterIn,
             afterPan,
@@ -912,6 +911,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
           count: number;
           small: Array<string | null>;
           inVp: boolean;
+          clearsCanvasTop: boolean;
+          popBottom: number;
+          cvTop: number;
           focusedInside: boolean;
           afterIn: { label: string; active: string; aria: string | null };
           afterPan: { iconShown: boolean; labelHidden: boolean; aria: string | null };
@@ -922,6 +924,11 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
         assert.equal(popOpen.count, 4, '443x862: popover exposes pan, zoom-out, reset, zoom-in');
         assert.deepEqual(popOpen.small, [], '443x862: popover buttons must stay >= 44x44px');
         assert.equal(popOpen.inVp, true, '443x862: zoom popover must stay inside viewport');
+        assert.equal(
+          popOpen.clearsCanvasTop,
+          true,
+          `443x862: zoom popover must not cover top of screenshot (popBottom=${popOpen.popBottom}, cvTop=${popOpen.cvTop})`,
+        );
         assert.equal(popOpen.focusedInside, true, '443x862: opening zoom popover moves focus inside');
         assert.deepEqual(popOpen.afterIn, { label: '125%', active: 'true', aria: 'Zoom and pan (125%)' });
         assert.deepEqual(popOpen.afterPan, { iconShown: true, labelHidden: true, aria: 'Zoom and pan (125%, pan active)' });
@@ -2214,5 +2221,433 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       interceptFb = false;
       await cdp.send('Fetch.disable').catch(() => {});
     }
+  });
+
+  it('7. keeps top of scrolled screenshot intact: skips/downsamples large media and preserves overlay-scrollbar scroll offset (task-fw-3af257c34e2d8a6c)', async () => {
+    await freshWorkbench(443, 862, 2.44, true);
+
+    // (a) Primary foreignObject capture with loaded 3000x4000 images (hidden pane, offscreen above
+    // viewport, scrolled into y=10..70 above a y=90 scroller, visible 54x54 cover thumb inside an
+    // open popover nested in a clipped ancestor) + offscreen canvas + overlay scrollbar-gutter: stable.
+    const primary = (await evalJson(
+      cdp,
+      `
+      const mkBlobUrl = async (w, h, color) => {
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, w, h);
+        const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+        return URL.createObjectURL(blob);
+      };
+      const bigUrl = await mkBlobUrl(3000, 4000, 'rgb(0, 220, 120)');
+      const waitImg = (img) => img.complete && img.naturalWidth > 0
+        ? Promise.resolve()
+        : new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+
+      const host = document.createElement('div');
+      host.id = 'fb-cap-host';
+      host.style.cssText = 'position:fixed;inset:0;z-index:500;pointer-events:none;background:rgb(20,24,30);';
+
+      // Hidden ancestor pane (display:none) with loaded 3000x4000 image (0x0 rect).
+      const hiddenPane = document.createElement('div');
+      hiddenPane.style.display = 'none';
+      const hiddenImg = document.createElement('img');
+      hiddenImg.src = bigUrl;
+      hiddenPane.append(hiddenImg);
+      host.append(hiddenPane);
+
+      // Solid dark-blue topbar strip (y=0..90), leaving top-right feedback button clickable via pointer-events:none.
+      const header = document.createElement('div');
+      header.style.cssText = 'height:90px;background:rgb(16,32,64);display:flex;align-items:center;padding-left:12px;';
+      const svgIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svgIcon.setAttribute('width', '24');
+      svgIcon.setAttribute('height', '24');
+      const svgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      svgRect.setAttribute('width', '24');
+      svgRect.setAttribute('height', '24');
+      svgRect.setAttribute('fill', 'rgb(0, 255, 255)');
+      svgIcon.append(svgRect);
+      header.append(svgIcon);
+      host.append(header);
+
+      // Scrolled container at y=90..590 with scrollbar-gutter: stable (0px overlay gutter on mobile).
+      const scroller = document.createElement('div');
+      scroller.id = 'fb-cap-scroller';
+      scroller.style.cssText = 'height:500px;overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable;background:rgb(20,24,30);';
+
+      // Offscreen 3000x4000 image (y < 0 once scrolled) whose 180px height must stay preserved.
+      const offImg = document.createElement('img');
+      offImg.src = bigUrl;
+      offImg.style.cssText = 'display:block;width:286px;height:180px;object-fit:cover;';
+      scroller.append(offImg);
+
+      // Offscreen canvas (y < 0 once scrolled) whose 40px height must stay preserved.
+      const offCanvas = document.createElement('canvas');
+      offCanvas.width = 400; offCanvas.height = 400;
+      offCanvas.style.cssText = 'display:block;width:100px;height:40px;';
+      scroller.append(offCanvas);
+
+      // Tightly-fitted wrapping line: fits in 443px but wraps if foreignObject steals a 15px gutter.
+      const tight = document.createElement('div');
+      tight.style.cssText = 'display:flex;flex-wrap:wrap;width:100%;';
+      const t1 = document.createElement('div');
+      t1.style.cssText = 'width:430px;height:20px;flex:0 0 auto;';
+      const t2 = document.createElement('div');
+      t2.style.cssText = 'width:10px;height:20px;flex:0 0 auto;';
+      tight.append(t1, t2);
+      scroller.append(tight);
+
+      // Image scrolled into y=10..70 (inside viewport, but clipped above scroller top y=90).
+      const clippedImg = document.createElement('img');
+      clippedImg.src = bigUrl;
+      clippedImg.style.cssText = 'display:block;width:200px;height:60px;object-fit:cover;';
+      scroller.append(clippedImg);
+
+      // 20px gap -> total before marker = 180 + 40 + 20 + 60 + 20 = 320px.
+      const gap = document.createElement('div');
+      gap.style.cssText = 'height:20px;';
+      scroller.append(gap);
+
+      // Exact-y marker at scrollTop=320 -> sits at y=90..110 (clippedImg sits at y=10..70).
+      const marker = document.createElement('div');
+      marker.style.cssText = 'height:20px;background:rgb(255,0,200);';
+      scroller.append(marker);
+
+      const tail = document.createElement('div');
+      tail.style.cssText = 'height:900px;';
+      scroller.append(tail);
+      host.append(scroller);
+
+      // Open top-layer popover nested inside a tiny overflow:hidden box, holding a 54x54 3000x4000 cover thumb.
+      const tinyClip = document.createElement('div');
+      tinyClip.style.cssText = 'position:relative;width:4px;height:4px;overflow:hidden;';
+      const pop = document.createElement('div');
+      pop.setAttribute('popover', 'manual');
+      pop.style.cssText = 'position:fixed;inset:auto;left:20px;top:640px;margin:0;padding:0;border:0;width:54px;height:54px;overflow:hidden;background:rgb(0,0,0);';
+      const popImg = document.createElement('img');
+      popImg.src = bigUrl;
+      popImg.style.cssText = 'display:block;width:54px;height:54px;object-fit:cover;';
+      pop.append(popImg);
+      tinyClip.append(pop);
+      host.append(tinyClip);
+
+      document.body.append(host);
+      pop.showPopover();
+      await Promise.all([hiddenImg, offImg, clippedImg, popImg].map(waitImg));
+      scroller.scrollTop = 320;
+      const clippedRect = clippedImg.getBoundingClientRect();
+      const markerRect = marker.getBoundingClientRect();
+
+      const syncCalls = [];
+      const calls = [];
+      const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+      const origToBlob = HTMLCanvasElement.prototype.toBlob;
+      HTMLCanvasElement.prototype.toDataURL = function(type, quality) {
+        const out = origToDataURL.call(this, type, quality);
+        syncCalls.push({ w: this.width, h: this.height, type: type || 'image/png', actual: out.slice(0, 16) });
+        return out;
+      };
+      HTMLCanvasElement.prototype.toBlob = function(cb, type, quality) {
+        const entry = { w: this.width, h: this.height, type: type || 'image/png', actual: '' };
+        calls.push(entry);
+        return origToBlob.call(this, (blob) => { entry.actual = blob?.type ?? ''; cb(blob); }, type, quality);
+      };
+      try {
+        document.getElementById('imp-wb-feedback-btn').click();
+        for (let i = 0; i < 120; i++) {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const card = dlg?.querySelector('[data-part="screenshot-card"]');
+          if (dlg?.querySelector('dialog[open]') && card?.dataset.capturing !== 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      } finally {
+        HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+        HTMLCanvasElement.prototype.toBlob = origToBlob;
+      }
+      return {
+        syncCalls,
+        calls,
+        clippedTop: Math.round(clippedRect.top),
+        clippedBottom: Math.round(clippedRect.bottom),
+        markerTop: Math.round(markerRect.top),
+        scrollerGutter: scroller.offsetWidth - scroller.clientWidth,
+        bigUrl,
+      };
+      `,
+    )) as {
+      syncCalls: Array<{ w: number; h: number; type: string; actual: string }>;
+      calls: Array<{ w: number; h: number; type: string; actual: string }>;
+      clippedTop: number;
+      clippedBottom: number;
+      markerTop: number;
+      scrollerGutter: number;
+      bigUrl: string;
+    };
+    await waitFeedbackOpen(cdp, true);
+
+    assert.equal(primary.clippedTop, 10);
+    assert.equal(primary.clippedBottom, 70);
+    assert.equal(primary.markerTop, 90);
+    assert.equal(primary.scrollerGutter, 0);
+    assert.deepEqual(primary.syncCalls, [], `capture must not invoke sync toDataURL, got ${JSON.stringify(primary.syncCalls)}`);
+    assert.deepEqual(
+      primary.calls.map((c) => [c.w, c.h, c.type]),
+      [[108, 144, 'image/webp'], [886, 1724, 'image/png']],
+      `only the visible 54x54 popover thumb (108x144 webp) and final viewport (886x1724 png) should encode, got ${JSON.stringify(primary.calls)}`,
+    );
+
+    const svgPx = await sampleCapturedRgb(cdp, 24, 45);
+    assert.ok(svgPx.r < 30 && svgPx.g > 220 && svgPx.b > 220, `expected foreignObject SVG icon at topbar, got ${JSON.stringify(svgPx)}`);
+    const markerPx = await sampleCapturedRgb(cdp, 100, 95);
+    assert.ok(markerPx.r > 220 && markerPx.g < 30 && markerPx.b > 170, `expected scrolled marker at exact y=95 (no spacer/gutter shift), got ${JSON.stringify(markerPx)}`);
+    const belowMarkerPx = await sampleCapturedRgb(cdp, 100, 120);
+    assert.ok(belowMarkerPx.r < 40 && belowMarkerPx.b < 50, `expected no shifted marker at y=120, got ${JSON.stringify(belowMarkerPx)}`);
+    const popPx = await sampleCapturedRgb(cdp, 47, 667);
+    assert.ok(popPx.r < 30 && popPx.g > 190 && popPx.b > 90, `expected visible popover thumb captured, got ${JSON.stringify(popPx)}`);
+
+    await pressEscape(cdp);
+    await waitFeedbackClosed(cdp);
+    await evalJson(
+      cdp,
+      `
+      URL.revokeObjectURL(${JSON.stringify(primary.bigUrl)});
+      document.getElementById('fb-cap-host')?.remove();
+      `,
+    );
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(badHttp, [], `unexpected HTTP >= 400: ${JSON.stringify(badHttp)}`);
+  });
+
+  it('8. clips fallback 2D capture to ancestor overflow, raw borders, sticky/fixed layers, and true line boxes (task-fw-3af257c34e2d8a6c)', async () => {
+    await freshWorkbench(443, 862, 2.44, true);
+
+    // Forced fallback 2D (SVG data: decode blocked): verifies ancestor overflow clipping
+    // (top, bottom, horizontal), zero phantom border-top at clip edge, border-right painted,
+    // sticky header above scrolled sibling, fixed escaping non-containing scroller vs contained
+    // by transform, inline text after <strong> not overlapping <strong>, no clamped-to-0 text
+    // restart, and secret scrubbing/masking (including tokens straddling the 2,000-char cap).
+    const fb = (await evalJson(
+      cdp,
+      `
+      const host = document.createElement('div');
+      host.id = 'fb-fb2d-host';
+      host.style.cssText = 'position:fixed;left:0;top:0;width:443px;height:862px;z-index:500;pointer-events:none;background:rgb(10,10,10);';
+
+      // Topbar y=0..90 in solid rgb(16,32,64) with a bordered pill at x=20..100, y=20..50.
+      const topbar = document.createElement('div');
+      topbar.style.cssText = 'position:relative;height:90px;background:rgb(16,32,64);';
+      const pill = document.createElement('div');
+      pill.style.cssText = 'position:absolute;left:20px;top:20px;width:80px;height:30px;box-sizing:border-box;border:2px solid rgb(0,255,0);background:rgb(16,32,64);';
+      topbar.append(pill);
+      host.append(topbar);
+
+      // Non-containing (position:static) scroller at y=90..390.
+      const scroller = document.createElement('div');
+      scroller.style.cssText = 'height:300px;overflow-x:hidden;overflow-y:auto;background:rgb(10,10,10);';
+
+      // Sticky header inside scroller (y=90..114 when scrolled), painted only on x=260..420 so
+      // x=0..250 exposes the partially-scrolled red block directly at y=90 (to test phantom border-top).
+      const sticky = document.createElement('div');
+      sticky.style.cssText = 'position:sticky;top:0;margin-left:260px;width:160px;height:24px;background:rgb(0,200,255);';
+      scroller.append(sticky);
+
+      // Tall block straddling y=90 (scrolled up so raw.top = 10, raw.bottom = 170) with bright
+      // yellow border-top (must NOT appear as a phantom border at y=90), red bg, and magenta text
+      // spanning 7 lines (line 1 at y=12 is scrolled off; later lines sit below y=90).
+      const straddle = document.createElement('div');
+      straddle.style.cssText = 'height:160px;box-sizing:border-box;border-top:2px solid rgb(255,255,0);background:rgb(255,0,0);color:rgb(255,0,255);font:16px/20px monospace;';
+      straddle.textContent = 'TOPOFFSENTINEL ' + 'word '.repeat(48) + 'VISIBLETAILSENTINEL';
+      scroller.append(straddle);
+
+      // Inline-sibling wrapped text: invisible-ink <strong> (matches bg) followed by bright magenta
+      // text that wraps onto line 2; magenta must NOT paint inside <strong>'s rect!
+      const inlineRow = document.createElement('div');
+      inlineRow.style.cssText = 'width:320px;margin:16px 0 0 16px;font:16px/22px monospace;color:rgb(255,0,255);background:rgb(10,10,10);';
+      const lead = document.createElement('strong');
+      lead.style.cssText = 'color:rgb(10,10,10);';
+      lead.textContent = 'PREFIXLABEL:';
+      inlineRow.append(lead, document.createTextNode(' alpha beta gamma delta epsilon zeta eta theta iota kappa'));
+      scroller.append(inlineRow);
+
+      // Transform-contained fixed badge trying to poke above scroller into y=0..89 (must be clipped!).
+      const tfBox = document.createElement('div');
+      tfBox.style.cssText = 'transform:translateZ(0);height:10px;';
+      const trappedFixed = document.createElement('div');
+      trappedFixed.style.cssText = 'position:fixed;left:350px;top:-250px;width:40px;height:300px;background:rgb(255,128,0);';
+      tfBox.append(trappedFixed);
+      scroller.append(tfBox);
+
+      // Block straddling bottom of scroller (y=390) in bright red (must NOT leak below y=390).
+      const botSpacer = document.createElement('div');
+      botSpacer.style.cssText = 'height:80px;';
+      scroller.append(botSpacer);
+      const botRed = document.createElement('div');
+      botRed.style.cssText = 'height:200px;background:rgb(255,0,0);';
+      scroller.append(botRed);
+
+      // Viewport-fixed badge inside non-containing scroller (must escape to x=300..330, y=10..40).
+      const escFixed = document.createElement('div');
+      escFixed.style.cssText = 'position:fixed;left:300px;top:10px;width:30px;height:30px;background:rgb(0,255,180);';
+      scroller.append(escFixed);
+
+      host.append(scroller);
+
+      // Horizontal overflow-x:auto row at x=20..120, y=440..480 with a 300px-wide red child.
+      const hRow = document.createElement('div');
+      hRow.style.cssText = 'margin:50px 0 0 20px;width:100px;height:40px;overflow-x:auto;overflow-y:hidden;background:rgb(10,10,10);';
+      const hChild = document.createElement('div');
+      hChild.style.cssText = 'width:300px;height:40px;background:rgb(255,0,0);';
+      hRow.append(hChild);
+      host.append(hRow);
+
+      // Secret element at x=20..140, y=520..560 in bright magenta (must stay masked in fallback 2D).
+      const secret = document.createElement('div');
+      secret.setAttribute('data-secret', 'true');
+      secret.style.cssText = 'position:absolute;left:20px;top:520px;width:120px;height:40px;background:rgb(255,0,255);';
+      secret.textContent = 'sk-supersecret123456';
+      host.append(secret);
+
+      // Single-line text node with a secret token straddling the 2,000-char fallback truncation cap.
+      const longSecret = document.createElement('div');
+      longSecret.style.cssText = 'position:absolute;left:20px;top:580px;width:200px;height:20px;overflow:hidden;white-space:nowrap;font:12px/16px monospace;color:rgb(200,200,200);';
+      longSecret.textContent = 'a '.repeat(998) + 'sk-straddle987654321';
+      host.append(longSecret);
+
+      document.body.append(host);
+      // sticky (24) + 80px into straddle -> scrollTop = 104 puts straddle.top at y=10, bottom at y=170.
+      scroller.scrollTop = 104;
+
+      const leadRect = lead.getBoundingClientRect();
+      const straddleRect = straddle.getBoundingClientRect();
+      const botRedRect = botRed.getBoundingClientRect();
+      const trappedRect = trappedFixed.getBoundingClientRect();
+
+      // Force SVG foreignObject decode to fail so paintViewportFallback2d runs deterministically.
+      const drawnText = [];
+      const origFillText = CanvasRenderingContext2D.prototype.fillText;
+      CanvasRenderingContext2D.prototype.fillText = function(text, ...rest) {
+        drawnText.push(String(text));
+        return origFillText.call(this, text, ...rest);
+      };
+      const desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      Object.defineProperty(HTMLImageElement.prototype, 'src', {
+        ...desc,
+        set(v) {
+          if (typeof v === 'string' && v.startsWith('data:image/svg+xml')) {
+            queueMicrotask(() => this.dispatchEvent(new Event('error')));
+            return;
+          }
+          return desc.set.call(this, v);
+        },
+      });
+      try {
+        document.getElementById('imp-wb-feedback-btn').click();
+        for (let i = 0; i < 120; i++) {
+          const dlg = document.querySelector('#workbench-feedback-dialog');
+          const card = dlg?.querySelector('[data-part="screenshot-card"]');
+          if (dlg?.querySelector('dialog[open]') && card?.dataset.capturing !== 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      } finally {
+        Object.defineProperty(HTMLImageElement.prototype, 'src', desc);
+        CanvasRenderingContext2D.prototype.fillText = origFillText;
+      }
+      return {
+        straddle: [Math.round(straddleRect.top), Math.round(straddleRect.bottom)],
+        botRed: [Math.round(botRedRect.top), Math.round(botRedRect.bottom)],
+        trapped: [Math.round(trappedRect.top), Math.round(trappedRect.bottom)],
+        lead: [Math.round(leadRect.left), Math.round(leadRect.top), Math.round(leadRect.right), Math.round(leadRect.bottom)],
+        drewTopOff: drawnText.some((t) => t.includes('TOPOFFSENTINEL')),
+        drewVisibleTail: drawnText.some((t) => t.includes('VISIBLETAILSENTINEL')),
+        leakedSk: drawnText.some((t) => t.includes('sk-')),
+        drewLongRedacted: drawnText.some((t) => t.startsWith('a a a ') && t.includes('[RED')),
+      };
+      `,
+    )) as {
+      straddle: [number, number];
+      botRed: [number, number];
+      trapped: [number, number];
+      lead: [number, number, number, number];
+      drewTopOff: boolean;
+      drewVisibleTail: boolean;
+      leakedSk: boolean;
+      drewLongRedacted: boolean;
+    };
+    await waitFeedbackOpen(cdp, true);
+
+    assert.equal(fb.straddle[0], 10);
+    assert.ok(fb.botRed[0] < 390 && fb.botRed[1] > 420, `botRed must straddle y=390: ${JSON.stringify(fb.botRed)}`);
+    assert.ok(fb.trapped[0] < 80, `trappedFixed must extend above y=90: ${JSON.stringify(fb.trapped)}`);
+
+    const scan = (await evalJson(
+      cdp,
+      `
+      const annot = document.querySelector('#workbench-feedback-dialog imp-canvas-annotator');
+      const blob = await annot.exportBlob('image/png');
+      const bmp = await createImageBitmap(blob);
+      const cv = document.createElement('canvas');
+      cv.width = bmp.width; cv.height = bmp.height;
+      const ctx = cv.getContext('2d');
+      ctx.drawImage(bmp, 0, 0);
+      const sx = bmp.width / window.innerWidth;
+      const sy = bmp.height / window.innerHeight;
+      const countIn = (x0, y0, x1, y1, pred) => {
+        const px0 = Math.max(0, Math.floor(x0 * sx)), py0 = Math.max(0, Math.floor(y0 * sy));
+        const px1 = Math.min(bmp.width, Math.ceil(x1 * sx)), py1 = Math.min(bmp.height, Math.ceil(y1 * sy));
+        const d = ctx.getImageData(px0, py0, Math.max(1, px1 - px0), Math.max(1, py1 - py0)).data;
+        let n = 0;
+        for (let i = 0; i < d.length; i += 4) if (pred(d[i], d[i + 1], d[i + 2])) n++;
+        return n;
+      };
+      const [lx0, ly0, lx1, ly1] = ${JSON.stringify(fb.lead)};
+      return {
+        topbarRed: countIn(0, 0, 443, 89, (r, g, b) => r > 150 && g < 60 && b < 60),
+        topbarMagenta: countIn(0, 0, 443, 89, (r, g, b) => r > 150 && g < 60 && b > 150),
+        topbarOrange: countIn(345, 0, 395, 89, (r, g, b) => r > 200 && g > 80 && g < 180 && b < 50),
+        phantomYellow: countIn(10, 89, 170, 95, (r, g, b) => r > 200 && g > 200 && b < 60),
+        visibleRed: countIn(20, 100, 120, 150, (r, g, b) => r > 200 && g < 40 && b < 40),
+        stickyCyan: countIn(280, 94, 400, 110, (r, g, b) => r < 40 && g > 160 && b > 200),
+        botRedLeak: countIn(0, 391, 443, 430, (r, g, b) => r > 150 && g < 60 && b < 60),
+        hRedInside: countIn(30, 445, 110, 475, (r, g, b) => r > 200 && g < 40 && b < 40),
+        hRedLeak: countIn(122, 440, 300, 480, (r, g, b) => r > 150 && g < 60 && b < 60),
+        pillRightGreen: countIn(97, 25, 101, 45, (r, g, b) => r < 40 && g > 200 && b < 40),
+        escFixedMint: countIn(305, 15, 325, 35, (r, g, b) => r < 40 && g > 200 && b > 140),
+        leadOverlapMagenta: countIn(lx0 + 2, ly0 + 1, lx1 - 2, ly1 - 1, (r, g, b) => r > 150 && g < 60 && b > 150),
+        afterLeadMagenta: countIn(lx1 + 2, ly0, 336, ly1 + 2, (r, g, b) => r > 150 && g < 60 && b > 150),
+        line2Magenta: countIn(lx0, ly1 + 2, lx1, ly1 + 26, (r, g, b) => r > 150 && g < 60 && b > 150),
+        secretMagenta: countIn(20, 520, 140, 560, (r, g, b) => r > 200 && g < 40 && b > 200),
+      };
+      `,
+    )) as Record<string, number>;
+
+    assert.equal(scan['topbarRed'], 0, `scrolled-past red must not leak into topbar: ${JSON.stringify(scan)}`);
+    assert.equal(scan['topbarMagenta'], 0, `scrolled-past text must not leak into topbar: ${JSON.stringify(scan)}`);
+    assert.equal(fb.drewTopOff, false, 'scrolled-off first line must not restart at clip top');
+    assert.equal(fb.drewVisibleTail, true, 'visible tail of straddling text node must still paint');
+    assert.equal(fb.leakedSk, false, 'secret token straddling truncation cap must be scrubbed before slicing');
+    assert.equal(fb.drewLongRedacted, true, 'straddling secret must be replaced with [REDACTED] before slicing');
+    assert.equal(scan['topbarOrange'], 0, `transform-contained fixed child must not leak into topbar: ${JSON.stringify(scan)}`);
+    assert.equal(scan['phantomYellow'], 0, `clipped element must not draw phantom border-top at y=90: ${JSON.stringify(scan)}`);
+    assert.ok((scan['visibleRed'] ?? 0) > 1000, `visible portion of straddling block must paint: ${JSON.stringify(scan)}`);
+    assert.ok((scan['stickyCyan'] ?? 0) > 500, `sticky header must paint above scrolled sibling: ${JSON.stringify(scan)}`);
+    assert.equal(scan['botRedLeak'], 0, `scrolled-below red must not leak past y=390: ${JSON.stringify(scan)}`);
+    assert.ok((scan['hRedInside'] ?? 0) > 500, `horizontal scroller interior must paint: ${JSON.stringify(scan)}`);
+    assert.equal(scan['hRedLeak'], 0, `horizontal scroller must clip past x=120: ${JSON.stringify(scan)}`);
+    assert.ok((scan['pillRightGreen'] ?? 0) > 20, `fallback 2D must paint border-right: ${JSON.stringify(scan)}`);
+    assert.ok((scan['escFixedMint'] ?? 0) > 200, `viewport-fixed child must escape non-containing scroller: ${JSON.stringify(scan)}`);
+    assert.equal(scan['leadOverlapMagenta'], 0, `wrapped text after <strong> must not overlap <strong>: ${JSON.stringify(scan)}`);
+    assert.ok((scan['afterLeadMagenta'] ?? 0) > 20, `text after <strong> must start on line 1: ${JSON.stringify(scan)}`);
+    assert.ok((scan['line2Magenta'] ?? 0) > 20, `text after <strong> must wrap to line 2 left edge: ${JSON.stringify(scan)}`);
+    assert.equal(scan['secretMagenta'], 0, `secret region must remain masked in fallback 2D: ${JSON.stringify(scan)}`);
+
+    await pressEscape(cdp);
+    await waitFeedbackClosed(cdp);
+    await evalJson(cdp, `document.getElementById('fb-fb2d-host')?.remove();`);
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);
+    assert.deepEqual(badHttp, [], `unexpected HTTP >= 400: ${JSON.stringify(badHttp)}`);
   });
 });

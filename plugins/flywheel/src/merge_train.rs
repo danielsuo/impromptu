@@ -1,29 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
-use impromptu_store::{opt_trimmed_str, CommitOp, Node, Precondition, Store};
+use impromptu_store::{CommitError, CommitOp, Node, Precondition, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::config::{paths_alias_or_nest, FlywheelConfig};
+use crate::config::FlywheelConfig;
 use crate::landing_gate::is_done_status;
 use crate::promote_train::{
-    build_submit_rebound_patch, check_touched_doc_hygiene, classify_batch_tier,
-    classify_presubmit_scope, extract_task_scopes, parse_json_or_summary, run_batch_subcmd,
-    run_task_subcmd_with_extra, scopes_overlap, task_pending_cl_str, task_status,
-    task_submitted_cl_num, BatchTier, BoxFuture, PreSubmitCheckScope, PromoteCmdError,
-    PromoteTrain, SubmitOutcome, SubmitRunReport,
+    build_submit_rebound_patch, classify_batch_tier, classify_presubmit_scope,
+    compute_merge_train_backoff_ms, extract_task_scopes, scopes_overlap, task_has_submitted_field,
+    task_pending_cl_str, task_status, task_submitted_cl_num, truncate_cached_failure_error,
+    BatchTier, BoxFuture, MergeTrainState, PreSubmitCheckScope, PromoteTrain, SubmitOutcome,
+    SubmitRunReport, EVENT_TRACE_PROMOTE_TRAIN,
 };
 use crate::ui_assets::RepoChangedFile;
+
+mod shell;
+pub use shell::ShellIntegrationWorkspaceOps;
 
 fn trim_non_empty(s: &str) -> Option<&str> {
     let trimmed = s.trim();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn format_base_rev(rev: Option<u64>) -> String {
+    rev.map_or_else(|| "unknown".to_string(), |r| r.to_string())
 }
 
 pub const EVENT_BATCH_ASSEMBLED: &str = "flywheel.batch.assembled";
@@ -31,6 +37,34 @@ pub const EVENT_BATCH_PEELED: &str = "flywheel.batch.peeled";
 pub const EVENT_BATCH_VERIFIED: &str = "flywheel.batch.verified";
 pub const EVENT_BATCH_SUBMITTED: &str = "flywheel.batch.submitted";
 pub const EVENT_BATCH_PROMOTED: &str = "flywheel.batch.promoted";
+/// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a merge-train batch fails.
+pub const ACTION_MERGE_TRAIN_FAILED: &str = "merge_train_failed";
+/// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a merge-train batch aborts
+/// without peeling because clean `base_rev` already fails the same verification gate.
+pub const ACTION_MERGE_TRAIN_BASELINE_RED: &str = "merge_train_baseline_red";
+/// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a multi-task merge-train batch
+/// shrinks after a verification timeout, deferring trimmed tasks untouched.
+pub const ACTION_MERGE_TRAIN_SHRUNK: &str = "merge_train_shrunk";
+/// `reason` discriminator emitted on baseline-red [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
+pub const REASON_BASELINE_RED: &str = "baseline_red";
+/// `reason` discriminator emitted on timeout-shrink [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
+pub const REASON_VERIFY_TIMEOUT: &str = "verify_timeout";
+
+const CHECK_DOC_HYGIENE: &str = "doc_hygiene";
+const CHECK_BLOCKING_HEALTH_GATES: &str = "blocking_health_gates";
+const CHECK_VERIFY_JOIN: &str = "verify_join";
+
+/// Maximum hold window (ms) to wait for a P0 candidate's first transient `TempFail` retry before
+/// launching a strictly lower-priority batch without it.
+const MAX_URGENT_RETRY_HOLD_MS: u64 = 60_000;
+/// Maximum number of non-head P0 candidates probed solo when clean `base_rev` is red on a
+/// multi-candidate batch.
+const MAX_P0_SOLO_REPAIR_PROBES: usize = 4;
+
+const PHASE_ASSEMBLING: &str = "assembling";
+const PHASE_VERIFYING: &str = "verifying";
+const PHASE_REBASING: &str = "rebasing";
+const PHASE_SUBMITTING: &str = "submitting";
 
 /// In-memory handoff describing the Batch K promotion currently running on Lane 2 (`promote_lock`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +86,36 @@ pub struct ActivePrepState {
     pub candidate_task_ids: Vec<String>,
     pub pid: u32,
     pub started_at_ms: i64,
+}
+
+/// Typed diagnostic recorded when clean `base_rev` already fails the same verification gate as
+/// `stacked[0]`, aborting/deferring the batch instead of peeling healthy candidates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineRedDiagnostic {
+    pub batch_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_rev: Option<u64>,
+    pub failing_check: String,
+    pub error: String,
+    #[serde(default)]
+    pub deferred_task_ids: Vec<String>,
+    pub detected_at_ms: i64,
+}
+
+impl BaselineRedDiagnostic {
+    pub fn summary(&self) -> String {
+        format!(
+            "{REASON_BASELINE_RED}: clean base_rev {} already fails `{}` ({} task(s) deferred without peeling): {}",
+            format_base_rev(self.base_rev),
+            self.failing_check,
+            self.deferred_task_ids.len(),
+            self.error
+        )
+    }
+    pub fn is_deferred(&self, task: &Node) -> bool {
+        task.updated_at <= self.detected_at_ms
+            && self.deferred_task_ids.iter().any(|id| id == &task.id)
+    }
 }
 
 /// Receipt returned after preparing/resetting the isolated integration workspace.
@@ -115,6 +179,9 @@ pub enum VerifyStackOutcome {
     },
     TempFail {
         error: String,
+        /// `true` when the transient failure came from a wall-clock verification timeout (so
+        /// multi-task stacks shrink instead of backing off the entire batch).
+        timed_out: bool,
     },
 }
 
@@ -177,6 +244,23 @@ pub trait IntegrationWorkspaceOps: Send + Sync {
         cfg: &'a FlywheelConfig,
     ) -> BoxFuture<'a, Result<VerifyStackOutcome, String>>;
 
+    /// Runs a single named verification gate (matching a `failing_check` label previously returned
+    /// by [`Self::verify_merged_stack`]) against the prepared workspace, used during binary-search
+    /// culprit isolation and clean-`base_rev` probing without re-running unrelated gates.
+    /// Defaults to [`Self::verify_merged_stack`].
+    fn verify_stack_check<'a>(
+        &'a self,
+        prep: &'a IntegrationPrepReceipt,
+        stacked: &'a [&'a Node],
+        scope: &'a PreSubmitCheckScope,
+        touched_files: &'a [String],
+        check: &'a str,
+        cfg: &'a FlywheelConfig,
+    ) -> BoxFuture<'a, Result<VerifyStackOutcome, String>> {
+        let _ = check;
+        self.verify_merged_stack(prep, stacked, scope, touched_files, cfg)
+    }
+
     fn check_head_and_rebase<'a>(
         &'a self,
         base_rev: Option<u64>,
@@ -187,487 +271,44 @@ pub trait IntegrationWorkspaceOps: Send + Sync {
     ) -> BoxFuture<'a, Result<HeadRebaseOutcome, String>>;
 }
 
-/// Default shell-backed implementation delegating to `[flywheel.landing].integration_*` and
-/// `pre_submit_verify_cmds`.
-#[derive(Debug, Default)]
-pub struct ShellIntegrationWorkspaceOps;
-
-impl ShellIntegrationWorkspaceOps {
-    fn resolve_repo_root(cfg: &FlywheelConfig) -> PathBuf {
-        cfg.workspace
-            .root
-            .as_deref()
-            .and_then(trim_non_empty)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-
-    fn resolve_workspace_root(cfg: &FlywheelConfig) -> Option<PathBuf> {
-        cfg.landing
-            .integration_workspace_root
-            .as_deref()
-            .and_then(trim_non_empty)
-            .map(PathBuf::from)
-    }
-
-    fn base_env(prep: &IntegrationPrepReceipt, cfg: &FlywheelConfig) -> Vec<(&'static str, String)> {
-        let mut env = vec![(
-            "FLYWHEEL_REPO_ROOT",
-            Self::resolve_repo_root(cfg).display().to_string(),
-        )];
-        if !prep.workspace_root.as_os_str().is_empty() {
-            env.push((
-                "FLYWHEEL_INTEGRATION_WORKSPACE",
-                prep.workspace_root.display().to_string(),
-            ));
-        }
-        if let Some(rev) = prep.base_rev {
-            env.push(("FLYWHEEL_BASE_REV", rev.to_string()));
-        }
-        env
-    }
+struct VerifyFailureCtx {
+    failing_check: String,
+    reason: String,
+    base_rev: Option<u64>,
+    touched_files: Vec<String>,
+    scope: PreSubmitCheckScope,
 }
 
-fn parse_string_list_field(val: &Value, key: &str) -> Vec<String> {
-    val.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(trim_non_empty)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn looks_like_conflict(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("conflict") || lower.contains("merge failed") || lower.contains("already exists")
-}
-
-impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
-    fn reset_and_prepare<'a>(
-        &'a self,
-        base_rev: Option<u64>,
-        cfg: &'a FlywheelConfig,
-    ) -> BoxFuture<'a, Result<IntegrationPrepReceipt, String>> {
-        Box::pin(async move {
-            let repo_root = Self::resolve_repo_root(cfg);
-            let explicit_root = Self::resolve_workspace_root(cfg);
-            let mut root = explicit_root.clone().unwrap_or_default();
-            let mut resolved_rev = base_rev;
-            if let Some(argv) = cfg.landing.integration_prepare_cmd.as_ref() {
-                let mut env = vec![(
-                    "FLYWHEEL_REPO_ROOT",
-                    repo_root.display().to_string(),
-                )];
-                if let Some(ref ws_root) = explicit_root {
-                    env.push((
-                        "FLYWHEEL_INTEGRATION_WORKSPACE",
-                        ws_root.display().to_string(),
-                    ));
-                }
-                if let Some(rev) = base_rev {
-                    env.push(("FLYWHEEL_BASE_REV", rev.to_string()));
-                }
-                let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-                let out = run_batch_subcmd(argv, &env, "integration_prepare", timeout)
-                    .await
-                    .map_err(|e| e.message().to_string())?;
-                if let Ok(val) = serde_json::from_str::<Value>(&out) {
-                    if let Some(ws) = opt_trimmed_str(val.get("workspace_root").and_then(Value::as_str))
-                    {
-                        root = PathBuf::from(ws);
-                    }
-                    if let Some(rev) = val.get("base_rev").and_then(Value::as_u64) {
-                        resolved_rev = Some(rev);
-                    }
-                }
-            } else if explicit_root.is_none() {
-                return Err(
-                    "flywheel.landing.integration_workspace_root or integration_prepare_cmd must be configured"
-                        .to_string(),
-                );
-            }
-            if !root.as_os_str().is_empty() {
-                if cfg.workspace.root.as_deref().and_then(trim_non_empty).is_some()
-                    && paths_alias_or_nest(&root.to_string_lossy(), &repo_root.to_string_lossy())
-                {
-                    return Err(format!(
-                        "refusing to run integration workspace inside live repo root: `{}` overlaps `{}`",
-                        root.display(),
-                        repo_root.display()
-                    ));
-                }
-                if let Some(prom_root) = cfg.promotion.workspace_root.as_deref().and_then(trim_non_empty) {
-                    if paths_alias_or_nest(&root.to_string_lossy(), prom_root) {
-                        return Err(format!(
-                            "refusing to run integration workspace inside promotion workspace root: `{}` overlaps `{prom_root}`",
-                            root.display()
-                        ));
-                    }
-                }
-            }
-            Ok(IntegrationPrepReceipt {
-                workspace_root: root,
-                base_rev: resolved_rev,
-            })
-        })
-    }
-
-    fn prepare_candidate_disjoint<'a>(
-        &'a self,
-        task: &'a Node,
-        cfg: &'a FlywheelConfig,
-    ) -> BoxFuture<'a, Result<CandidatePrepOutcome, String>> {
-        Box::pin(async move {
-            let Some(argv) = cfg.landing.pre_submit_guard_cmd.as_ref() else {
-                return Ok(CandidatePrepOutcome::Ready);
-            };
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-            let scopes = extract_task_scopes(task).join(",");
-            let extra = vec![
-                (
-                    "FLYWHEEL_REPO_ROOT",
-                    Self::resolve_repo_root(cfg).display().to_string(),
-                ),
-                ("FLYWHEEL_FILE_SCOPES", scopes),
-            ];
-            match run_task_subcmd_with_extra(argv, task, &extra, "pre_submit_guard", timeout).await
-            {
-                Ok(_) => Ok(CandidatePrepOutcome::Ready),
-                Err(PromoteCmdError::TempFail(error)) => Ok(CandidatePrepOutcome::TempFail { error }),
-                Err(PromoteCmdError::Fatal(error)) => {
-                    if looks_like_conflict(&error) {
-                        Ok(CandidatePrepOutcome::Conflict {
-                            conflict_files: extract_task_scopes(task),
-                            error,
-                        })
-                    } else {
-                        Ok(CandidatePrepOutcome::Fatal { error })
-                    }
-                }
-            }
-        })
-    }
-
-    fn try_stack_candidate<'a>(
-        &'a self,
-        task: &'a Node,
-        prep: &'a IntegrationPrepReceipt,
-        cfg: &'a FlywheelConfig,
-    ) -> BoxFuture<'a, Result<StackCandidateOutcome, String>> {
-        Box::pin(async move {
-            let Some(argv) = cfg.landing.integration_stack_cmd.as_ref() else {
-                let rev_id = task_pending_cl_str(task).unwrap_or_else(|| task.id.clone());
-                return Ok(StackCandidateOutcome::Merged {
-                    rev_id,
-                    changed_files: extract_task_scopes(task),
-                });
-            };
-            let mut env = Self::base_env(prep, cfg);
-            env.push(("FLYWHEEL_FILE_SCOPES", extract_task_scopes(task).join(",")));
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-            match run_task_subcmd_with_extra(argv, task, &env, "integration_stack", timeout).await {
-                Ok(out) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&out) {
-                        if let Some(submitted_cl) =
-                            val.get("already_submitted_cl").and_then(Value::as_u64)
-                        {
-                            return Ok(StackCandidateOutcome::AlreadySubmitted {
-                                submitted_cl,
-                                receipt: val,
-                            });
-                        }
-                        if val.get("conflict").and_then(Value::as_bool) == Some(true) {
-                            let conflict_files = parse_string_list_field(&val, "conflict_files");
-                            let error = val
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("merge conflict")
-                                .to_string();
-                            return Ok(StackCandidateOutcome::Conflict {
-                                conflict_files,
-                                error,
-                            });
-                        }
-                        let rev_id = opt_trimmed_str(val.get("rev_id").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .or_else(|| task_pending_cl_str(task))
-                            .unwrap_or_else(|| task.id.clone());
-                        let mut changed_files = parse_string_list_field(&val, "changed_files");
-                        if changed_files.is_empty() {
-                            changed_files = extract_task_scopes(task);
-                        }
-                        return Ok(StackCandidateOutcome::Merged {
-                            rev_id,
-                            changed_files,
-                        });
-                    }
-                    Ok(StackCandidateOutcome::Merged {
-                        rev_id: task_pending_cl_str(task).unwrap_or_else(|| task.id.clone()),
-                        changed_files: extract_task_scopes(task),
-                    })
-                }
-                Err(PromoteCmdError::TempFail(error)) => Ok(StackCandidateOutcome::TempFail { error }),
-                Err(PromoteCmdError::Fatal(error)) => {
-                    if looks_like_conflict(&error) {
-                        Ok(StackCandidateOutcome::Conflict {
-                            conflict_files: extract_task_scopes(task),
-                            error,
-                        })
-                    } else {
-                        Ok(StackCandidateOutcome::Fatal { error })
-                    }
-                }
-            }
-        })
-    }
-
-    fn verify_merged_stack<'a>(
-        &'a self,
-        prep: &'a IntegrationPrepReceipt,
-        stacked: &'a [&'a Node],
-        scope: &'a PreSubmitCheckScope,
-        touched_files: &'a [String],
-        cfg: &'a FlywheelConfig,
-    ) -> BoxFuture<'a, Result<VerifyStackOutcome, String>> {
-        Box::pin(async move {
-            let started = std::time::Instant::now();
-            let mut checks = Vec::new();
-            if scope.needs_doc_hygiene_check {
-                if let Err(findings) = check_touched_doc_hygiene(&prep.workspace_root, touched_files)
-                {
-                    return Ok(VerifyStackOutcome::Failed {
-                        failing_check: "doc_hygiene".to_string(),
-                        error: findings.join("; "),
-                    });
-                }
-                checks.push("doc_hygiene".to_string());
-            }
-
-            let has_blocking_health = crate::health::has_enabled_blocking_health_gates(cfg);
-            if cfg.landing.pre_submit_verify_cmds.is_empty() && !has_blocking_health {
-                return Ok(VerifyStackOutcome::Passed {
-                    checks,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                });
-            }
-
-            let repo_files: Vec<RepoChangedFile> = touched_files
-                .iter()
-                .map(|p| RepoChangedFile {
-                    path: p.clone(),
-                    is_deletion: false,
-                })
-                .collect();
-            let plugin_roots: Vec<&str> = cfg
-                .promotion
-                .plugin_roots
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let scope_label = match classify_batch_tier(
-                (!prep.workspace_root.as_os_str().is_empty()).then_some(prep.workspace_root.as_path()),
-                &repo_files,
-                &plugin_roots,
-            ) {
-                BatchTier::DocsOnly => "docs_only",
-                BatchTier::UiOnly => "ui_only",
-                BatchTier::Binary => "code",
-            };
-            let task_ids = stacked
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let pending_cls = stacked
-                .iter()
-                .filter_map(|t| task_pending_cl_str(t))
-                .collect::<Vec<_>>()
-                .join(",");
-            let touched_joined = touched_files.join(",");
-
-            let mut base_env = Self::base_env(prep, cfg);
-            base_env.push(("FLYWHEEL_PRESUBMIT_SCOPE", scope_label.to_string()));
-            base_env.push(("FLYWHEEL_TOUCHED_FILES", touched_joined));
-            base_env.push(("FLYWHEEL_BATCH_TASKS", task_ids));
-            base_env.push(("FLYWHEEL_BATCH_CLS", pending_cls));
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-
-            let mut join_set: JoinSet<(String, Result<String, PromoteCmdError>)> = JoinSet::new();
-            for (idx, argv) in cfg.landing.pre_submit_verify_cmds.iter().enumerate() {
-                let label = argv
-                    .first()
-                    .map(|p| format!("{p}#{idx}"))
-                    .unwrap_or_else(|| format!("verify#{idx}"));
-                checks.push(label.clone());
-                let argv_c = argv.clone();
-                let env_c: Vec<(&'static str, String)> = base_env.clone();
-                join_set.spawn(async move {
-                    let res = run_batch_subcmd(&argv_c, &env_c, &label, timeout).await;
-                    (label, res)
-                });
-            }
-
-            let mut first_fail: Option<(String, String)> = None;
-            let mut first_tempfail: Option<String> = None;
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok((_label, Ok(_))) => {}
-                    Ok((label, Err(PromoteCmdError::TempFail(e)))) => {
-                        if first_tempfail.is_none() {
-                            first_tempfail = Some(format!("{label}: {e}"));
-                        }
-                    }
-                    Ok((label, Err(PromoteCmdError::Fatal(e)))) => {
-                        if first_fail.is_none() {
-                            first_fail = Some((label, e));
-                        }
-                    }
-                    Err(e) => {
-                        if first_fail.is_none() {
-                            first_fail = Some(("verify_join".to_string(), e.to_string()));
-                        }
-                    }
-                }
-            }
-
-            if let Some((failing_check, error)) = first_fail {
-                return Ok(VerifyStackOutcome::Failed {
-                    failing_check,
-                    error,
-                });
-            }
-            if let Some(error) = first_tempfail {
-                return Ok(VerifyStackOutcome::TempFail { error });
-            }
-
-            // Enforce `gate = "blocking"` health ratchets pre-submit on the staged integration
-            // workspace (strictly outside `StoreHooks::commit_gate`).
-            let ws_override =
-                (!prep.workspace_root.as_os_str().is_empty()).then_some(prep.workspace_root.as_path());
-            match crate::health::run_blocking_health_gates_for_workspace(
-                cfg,
-                ws_override,
-                touched_files,
-            )
-            .await
-            {
-                Ok(ran) => {
-                    if ran > 0 {
-                        checks.push("blocking_health_gates".to_string());
-                    }
-                }
-                Err(error) => {
-                    return Ok(VerifyStackOutcome::Failed {
-                        failing_check: "blocking_health_gates".to_string(),
-                        error,
-                    });
-                }
-            }
-
-            Ok(VerifyStackOutcome::Passed {
-                checks,
-                duration_ms: started.elapsed().as_millis() as u64,
-            })
-        })
-    }
-
-    fn check_head_and_rebase<'a>(
-        &'a self,
-        base_rev: Option<u64>,
-        stacked: &'a [&'a Node],
-        touched_files: &'a [String],
-        prep: &'a IntegrationPrepReceipt,
-        cfg: &'a FlywheelConfig,
-    ) -> BoxFuture<'a, Result<HeadRebaseOutcome, String>> {
-        Box::pin(async move {
-            let Some(argv) = cfg.landing.integration_rebase_cmd.as_ref() else {
-                return Ok(HeadRebaseOutcome::FastForward {
-                    head_rev: base_rev.unwrap_or(0),
-                });
-            };
-            let task_ids = stacked
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut env = Self::base_env(prep, cfg);
-            env.push(("FLYWHEEL_BATCH_TASKS", task_ids));
-            env.push(("FLYWHEEL_TOUCHED_FILES", touched_files.join(",")));
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-            match run_batch_subcmd(argv, &env, "integration_rebase", timeout).await {
-                Ok(out) => {
-                    let val: Value = parse_json_or_summary(&out);
-                    let head_rev = val
-                        .get("head_rev")
-                        .and_then(Value::as_u64)
-                        .or(base_rev)
-                        .unwrap_or(0);
-                    let status = opt_trimmed_str(val.get("status").and_then(Value::as_str))
-                        .unwrap_or("fast_forward");
-                    let external_files = parse_string_list_field(&val, "external_files");
-                    match status {
-                        "fast_forward" => Ok(HeadRebaseOutcome::FastForward { head_rev }),
-                        "rebased_clean_no_overlap" => Ok(HeadRebaseOutcome::RebasedCleanNoOverlap {
-                            head_rev,
-                            external_files,
-                        }),
-                        "rebased_needs_reverify" => Ok(HeadRebaseOutcome::RebasedNeedsReverify {
-                            head_rev,
-                            external_files,
-                        }),
-                        "conflict" => {
-                            let conflicting_task_ids =
-                                parse_string_list_field(&val, "conflicting_task_ids");
-                            let conflict_files = parse_string_list_field(&val, "conflict_files");
-                            let error = val
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("rebase conflict against @HEAD")
-                                .to_string();
-                            Ok(HeadRebaseOutcome::Conflict {
-                                head_rev,
-                                conflicting_task_ids,
-                                conflict_files,
-                                error,
-                            })
-                        }
-                        _ => {
-                            if base_rev.is_some_and(|b| head_rev > b) {
-                                if external_files.is_empty()
-                                    || scopes_overlap(touched_files, &external_files)
-                                {
-                                    Ok(HeadRebaseOutcome::RebasedNeedsReverify {
-                                        head_rev,
-                                        external_files,
-                                    })
-                                } else {
-                                    Ok(HeadRebaseOutcome::RebasedCleanNoOverlap {
-                                        head_rev,
-                                        external_files,
-                                    })
-                                }
-                            } else {
-                                Ok(HeadRebaseOutcome::FastForward { head_rev })
-                            }
-                        }
-                    }
-                }
-                Err(PromoteCmdError::TempFail(error)) | Err(PromoteCmdError::Fatal(error)) => {
-                    Ok(HeadRebaseOutcome::TempFail { error })
-                }
-            }
-        })
-    }
+enum BatchFailure<'a> {
+    Error(&'a str),
+    BaselineRed(&'a BaselineRedDiagnostic),
 }
 
 #[derive(Clone, Debug)]
 enum BisectOutcome {
-    Isolated { culprit_idx: usize, reason: String },
-    TempFail { error: String },
+    Isolated {
+        culprit_idx: usize,
+        reason: String,
+    },
+    BaselineRed {
+        base_rev: Option<u64>,
+        failing_check: String,
+        error: String,
+    },
+    /// Clean `base_rev` advanced past the failing revision and the candidate no longer fails the
+    /// gate on that newer revision; rebuild and re-verify the batch once.
+    BaselineAdvanced {
+        base_rev: Option<u64>,
+    },
+    /// A multi-task bisection prefix timed out; shrink the batch to `stacked[..keep_len]` and
+    /// defer the trimmed tail cleanly without marking it as a failure.
+    PrefixTimedOut {
+        keep_len: usize,
+        error: String,
+    },
+    TempFail {
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +323,24 @@ enum PrepareBase {
     Head { min_rev: Option<u64> },
     /// Request an already-resolved floor revision directly (e.g. rebuild or bisection).
     AtLeast(Option<u64>),
+}
+
+struct BatchRunCtx<'a> {
+    batch_id: u64,
+    min_base_rev: Option<u64>,
+    prep_start_ms: i64,
+    active_promote: Option<ActivePromoteBatch>,
+    phase: &'static str,
+    workspace_prepared: bool,
+    prior_baseline_red: Option<BaselineRedDiagnostic>,
+    baseline_recovery: bool,
+    stack_verified: bool,
+    baseline_confirmed_green: bool,
+    shrunk_for_timeout: bool,
+    report: SubmitRunReport,
+    peeled_conflicts: usize,
+    isolated_commit_err: Option<String>,
+    cfg: &'a FlywheelConfig,
 }
 
 /// Speculative Batch K+1 merge-train coordinator owned by Lane 1 (`submit_lock`).
@@ -711,17 +370,18 @@ impl<'a> MergeTrainCoordinator<'a> {
         self.recover_stale_prep_if_needed(cfg).await?;
 
         let now_ms = self.store().now_ms();
-        let initial_candidates = self.load_ready_candidates(cfg, now_ms)?;
-        if initial_candidates.is_empty() {
+        let (mt_state, _) = self.train.load_merge_train_state()?;
+        let in_backoff = mt_state
+            .backoff_until_ms
+            .is_some_and(|until| now_ms < until);
+        if in_backoff && mt_state.baseline_red.is_none() {
             return Ok(SubmitRunReport::default());
         }
 
-        let prep_start_ms = self.store().now_ms();
-        let mut active_promote_snap = self.train.active_promote_snapshot();
+        let active_promote_snap = self.train.active_promote_snapshot();
         let (state, _) = self.train.load_state()?;
-        let pending_promote_max = self
-            .train
-            .load_approved_flywheel_tasks_pub(cfg)?
+        let approved_tasks = self.train.load_approved_flywheel_tasks_pub(cfg)?;
+        let pending_promote_max = approved_tasks
             .iter()
             .filter_map(task_submitted_cl_num)
             .max();
@@ -737,30 +397,164 @@ impl<'a> MergeTrainCoordinator<'a> {
         .flatten()
         .filter(|&rev| rev > 0)
         .max();
-        let batch_id = self.train.next_batch_seq();
 
-        self.set_active_prep(Some(ActivePrepState {
+        let baseline_superseded = mt_state.baseline_red.as_ref().is_some_and(|diag| {
+            matches!((diag.base_rev, min_base_rev), (Some(red), Some(floor)) if floor > red)
+        });
+        let prior_baseline_red = (!baseline_superseded)
+            .then(|| mt_state.baseline_red.clone())
+            .flatten();
+
+        let ready_candidates = self.filter_ready_candidates(&approved_tasks, now_ms);
+        if ready_candidates.is_empty() {
+            return Ok(SubmitRunReport::default());
+        }
+
+        // Prevent retry-cooldown priority inversion: when a non-failing P0 candidate (e.g. a
+        // baseline-repair change) is within its first short `TempFail` retry window, hold strictly
+        // lower-priority batch starts briefly so the P0 enters first instead of being starved
+        // behind a multi-minute P1/P2 batch (never holds past a second consecutive `TempFail`).
+        if self.should_hold_for_imminent_p0(
+            &approved_tasks,
+            &ready_candidates,
+            prior_baseline_red.as_ref(),
+            now_ms,
+            cfg,
+        ) {
+            return Ok(SubmitRunReport::default());
+        }
+
+        let (initial_candidates, baseline_recovery) = match prior_baseline_red.as_ref() {
+            Some(diag) => {
+                let capped: Vec<Node> = match cfg.landing.effective_max_batch_size() {
+                    Some(limit) => {
+                        let mut picked: Vec<Node> = ready_candidates
+                            .iter()
+                            .filter(|t| t.updated_at > diag.detected_at_ms)
+                            .take(limit)
+                            .cloned()
+                            .collect();
+                        for cand in &ready_candidates {
+                            if picked.len() >= limit {
+                                break;
+                            }
+                            if !picked.iter().any(|p| p.id == cand.id) {
+                                picked.push(cand.clone());
+                            }
+                        }
+                        picked
+                    }
+                    None => ready_candidates,
+                };
+                let has_fresh = capped.iter().any(|t| !diag.is_deferred(t));
+                if !has_fresh && in_backoff {
+                    return Ok(SubmitRunReport::default());
+                }
+                (capped, false)
+            }
+            None => {
+                let mut capped = ready_candidates;
+                if let Some(limit) = cfg.landing.effective_max_batch_size() {
+                    capped.truncate(limit);
+                }
+                (capped, false)
+            }
+        };
+
+        let prep_start_ms = self.store().now_ms();
+        let batch_id = self.train.next_batch_seq();
+        let candidate_task_ids: Vec<String> =
+            initial_candidates.iter().map(|t| t.id.clone()).collect();
+        let mut bctx = BatchRunCtx {
+            batch_id,
+            min_base_rev,
+            prep_start_ms,
+            active_promote: active_promote_snap,
+            phase: PHASE_ASSEMBLING,
+            workspace_prepared: false,
+            prior_baseline_red,
+            baseline_recovery,
+            stack_verified: false,
+            baseline_confirmed_green: false,
+            shrunk_for_timeout: false,
+            report: SubmitRunReport::default(),
+            peeled_conflicts: 0,
+            isolated_commit_err: None,
+            cfg,
+        };
+
+        if let Err(err) = self.set_active_prep(Some(ActivePrepState {
             batch_id,
             base_rev: min_base_rev,
-            phase: "assembling".to_string(),
-            candidate_task_ids: initial_candidates.iter().map(|t| t.id.clone()).collect(),
+            phase: bctx.phase.to_string(),
+            candidate_task_ids: candidate_task_ids.clone(),
             pid: std::process::id(),
             started_at_ms: prep_start_ms,
-        }))?;
-
-        let result = self
-            .run_pipeline_inner(
+        })) {
+            self.record_failure(
                 batch_id,
-                min_base_rev,
-                prep_start_ms,
-                &mut active_promote_snap,
-                initial_candidates,
+                bctx.phase,
+                &candidate_task_ids,
+                BatchFailure::Error(&err),
                 cfg,
-            )
-            .await;
+            );
+            return Err(err);
+        }
 
-        let _ = self.set_active_prep(None);
-        result
+        let result = self.run_pipeline_inner(&mut bctx, initial_candidates).await;
+
+        match result {
+            Ok(()) => {
+                if let Some(ref diag) = bctx.report.baseline_red {
+                    self.record_failure(
+                        batch_id,
+                        bctx.phase,
+                        &candidate_task_ids,
+                        BatchFailure::BaselineRed(diag),
+                        cfg,
+                    );
+                    return Ok(bctx.report);
+                }
+                let preserve_red = bctx.prior_baseline_red.is_some()
+                    && !bctx.stack_verified
+                    && !bctx.baseline_confirmed_green
+                    && bctx.report.submitted.is_empty();
+                if let Some(ref iso_err) = bctx.isolated_commit_err {
+                    // Isolated candidates already carry per-candidate bounded cooldown, so
+                    // clear `active_prep` and persist the diagnostic error without setting a
+                    // global `backoff_until_ms` that would block newly arriving healthy P0 tasks
+                    // (while keeping any active `baseline_red` deferral intact if unhealed).
+                    if preserve_red {
+                        self.finish_preserving_baseline_red();
+                    } else {
+                        self.finish_with_isolated_warning(iso_err, bctx.phase);
+                    }
+                    let made_progress = !bctx.report.submitted.is_empty()
+                        || !bctx.report.conflicts.is_empty()
+                        || !bctx.report.tempfails.is_empty();
+                    if !made_progress {
+                        return Err(iso_err.clone());
+                    }
+                    return Ok(bctx.report);
+                }
+                if preserve_red {
+                    self.finish_preserving_baseline_red();
+                } else {
+                    self.finish_clean(bctx.workspace_prepared);
+                }
+                Ok(bctx.report)
+            }
+            Err(err) => {
+                self.record_failure(
+                    batch_id,
+                    bctx.phase,
+                    &candidate_task_ids,
+                    BatchFailure::Error(&err),
+                    cfg,
+                );
+                Err(err)
+            }
+        }
     }
 
     fn store(&self) -> &Store {
@@ -777,7 +571,7 @@ impl<'a> MergeTrainCoordinator<'a> {
             state.updated_at_ms = self.store().now_ms();
             let _ = self.train.save_merge_train_state(&state, ver);
             let _ = self.train.emit_flywheel_event_pub(
-                "trace.flywheel_promote_train",
+                EVENT_TRACE_PROMOTE_TRAIN,
                 &format!("batch:{}", stale.batch_id),
                 json!({
                     "action": "boot_reset_stale_prep",
@@ -791,28 +585,205 @@ impl<'a> MergeTrainCoordinator<'a> {
         Ok(())
     }
 
-    fn set_active_prep(&self, prep: Option<ActivePrepState>) -> Result<(), String> {
+    fn update_merge_train_state(
+        &self,
+        mutate: impl FnOnce(&mut MergeTrainState, i64),
+    ) -> Result<(), String> {
         let (mut state, ver) = self.train.load_merge_train_state()?;
-        state.active_prep = prep;
+        let now_ms = self.store().now_ms();
+        mutate(&mut state, now_ms);
         state.next_batch_seq = self.train.current_batch_seq();
-        state.updated_at_ms = self.store().now_ms();
+        state.updated_at_ms = now_ms;
         self.train.save_merge_train_state(&state, ver)?;
         Ok(())
     }
 
-    fn load_ready_candidates(
+    fn set_active_prep(&self, prep: Option<ActivePrepState>) -> Result<(), String> {
+        self.update_merge_train_state(|state, _| state.active_prep = prep)
+    }
+
+    fn finish_clean(&self, clear_error: bool) {
+        let _ = self.update_merge_train_state(|state, _| {
+            state.active_prep = None;
+            if clear_error {
+                state.clear_error();
+            }
+        });
+    }
+
+    fn finish_preserving_baseline_red(&self) {
+        let _ = self.update_merge_train_state(|state, _| {
+            state.active_prep = None;
+        });
+    }
+
+    fn finish_with_isolated_warning(&self, error: &str, phase: &str) {
+        let _ = self.update_merge_train_state(|state, now_ms| {
+            state.active_prep = None;
+            state.last_error = Some(truncate_cached_failure_error(error));
+            state.last_error_phase = Some(phase.to_string());
+            state.last_error_at_ms = Some(now_ms);
+            state.consecutive_errors = 0;
+            state.backoff_until_ms = None;
+            state.baseline_red = None;
+        });
+    }
+
+    fn record_failure(
         &self,
+        batch_id: u64,
+        phase: &str,
+        fallback_candidates: &[String],
+        failure: BatchFailure<'_>,
         cfg: &FlywheelConfig,
-        now_ms: i64,
-    ) -> Result<Vec<Node>, String> {
-        let tasks = self.train.load_approved_flywheel_tasks_pub(cfg)?;
-        Ok(tasks
-            .into_iter()
+    ) {
+        let (now_ms, raw_error) = match failure {
+            BatchFailure::Error(err) => (
+                self.store().now_ms(),
+                std::borrow::Cow::Borrowed(
+                    trim_non_empty(err).unwrap_or("unknown merge-train error"),
+                ),
+            ),
+            BatchFailure::BaselineRed(diag) => {
+                (diag.detected_at_ms, std::borrow::Cow::Owned(diag.summary()))
+            }
+        };
+        let bounded = truncate_cached_failure_error(&raw_error);
+        let (mut state, ver) = match self.train.load_merge_train_state() {
+            Ok((s, v)) => (s, Some(v)),
+            Err(load_err) => {
+                eprintln!("[flywheel.merge_train] failed loading state to record error: {load_err}");
+                (MergeTrainState::default(), None)
+            }
+        };
+        let active_candidates = state.active_prep.take().map(|p| p.candidate_task_ids);
+        let (action, candidate_task_ids, baseline_red) = match failure {
+            BatchFailure::Error(_) => (
+                ACTION_MERGE_TRAIN_FAILED,
+                active_candidates.unwrap_or_else(|| fallback_candidates.to_vec()),
+                None,
+            ),
+            BatchFailure::BaselineRed(diag) => (
+                ACTION_MERGE_TRAIN_BASELINE_RED,
+                diag.deferred_task_ids.clone(),
+                Some(diag),
+            ),
+        };
+        let consecutive = state.consecutive_errors.saturating_add(1);
+        let delay_ms = compute_merge_train_backoff_ms(cfg.landing.retry_backoff_ms, consecutive);
+        let backoff_until = (delay_ms > 0).then(|| now_ms.saturating_add(delay_ms));
+        state.last_error = Some(bounded.clone());
+        state.last_error_phase = Some(phase.to_string());
+        state.last_error_at_ms = Some(now_ms);
+        state.consecutive_errors = consecutive;
+        state.backoff_until_ms = backoff_until;
+        state.baseline_red = baseline_red.cloned();
+        state.next_batch_seq = self.train.current_batch_seq();
+        state.updated_at_ms = now_ms;
+        if let Some(ver) = ver {
+            if let Err(save_err) = self.train.save_merge_train_state(&state, ver) {
+                eprintln!("[flywheel.merge_train] failed saving error state: {save_err}");
+            }
+        }
+        let mut payload = json!({
+            "action": action,
+            "batch_id": batch_id,
+            "phase": phase,
+            "error": bounded,
+            "failed_at_ms": now_ms,
+            "consecutive_errors": consecutive,
+            "backoff_ms": delay_ms,
+            "backoff_until_ms": backoff_until,
+            "candidate_task_ids": candidate_task_ids,
+        });
+        if let (Some(diag), Some(obj)) = (baseline_red, payload.as_object_mut()) {
+            obj.insert("reason".into(), json!(REASON_BASELINE_RED));
+            obj.insert("base_rev".into(), json!(diag.base_rev));
+            obj.insert("failing_check".into(), json!(diag.failing_check));
+            obj.insert("deferred_task_ids".into(), json!(diag.deferred_task_ids));
+        }
+        let _ = self.emit_batch_event(EVENT_TRACE_PROMOTE_TRAIN, batch_id, payload);
+    }
+
+    fn isolate_candidate_commit(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        task_id: &str,
+        stage: &str,
+        res: Result<(), String>,
+    ) {
+        if let Err(err) = res {
+            let now_ms = self.store().now_ms();
+            self.train.record_candidate_cooldown(task_id, now_ms, bctx.cfg);
+            if !bctx.report.failed.iter().any(|id| id == task_id) {
+                bctx.report.failed.push(task_id.to_string());
+            }
+            let bounded = truncate_cached_failure_error(&err);
+            let _ = self.train.emit_flywheel_event_pub(
+                EVENT_TRACE_PROMOTE_TRAIN,
+                task_id,
+                json!({
+                    "action": "candidate_commit_isolated",
+                    "batch_id": bctx.batch_id,
+                    "task_id": task_id,
+                    "stage": stage,
+                    "error": bounded,
+                }),
+            );
+            if bctx.isolated_commit_err.is_none() {
+                bctx.isolated_commit_err = Some(format!(
+                    "candidate '{task_id}' {stage} commit failed: {bounded}"
+                ));
+            }
+        } else {
+            self.train.clear_candidate_cooldown(task_id);
+        }
+    }
+
+    fn peel_isolated(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        task: &Node,
+        conflict_files: &[String],
+        error: &str,
+        stage: &str,
+    ) {
+        let res = self.peel_candidate(
+            bctx.batch_id,
+            task,
+            conflict_files,
+            error,
+            &mut bctx.report,
+            &mut bctx.peeled_conflicts,
+        );
+        self.isolate_candidate_commit(bctx, &task.id, stage, res);
+    }
+
+    fn apply_outcome_isolated(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        task: &Node,
+        outcome: SubmitOutcome,
+        stage: &str,
+    ) {
+        let res = self
+            .train
+            .apply_submit_outcome(task, outcome, bctx.cfg, &mut bctx.report);
+        self.isolate_candidate_commit(bctx, &task.id, stage, res);
+    }
+
+    fn is_submit_eligible(&self, t: &Node, now_ms: i64) -> bool {
+        !task_has_submitted_field(t)
+            && !crate::landing_gate::is_exempt_from_landing_gate(&t.tags, &t.body)
+            && task_pending_cl_str(t).is_some()
+            && !self.train.is_candidate_cooled_down(&t.id, now_ms)
+    }
+
+    fn filter_ready_candidates(&self, approved: &[Node], now_ms: i64) -> Vec<Node> {
+        approved
+            .iter()
             .filter(|t| {
-                if task_submitted_cl_num(t).is_some()
-                    || crate::landing_gate::is_exempt_from_landing_gate(&t.tags, &t.body)
-                    || task_pending_cl_str(t).is_none()
-                {
+                if !self.is_submit_eligible(t, now_ms) {
                     return false;
                 }
                 let next_retry = t
@@ -822,48 +793,102 @@ impl<'a> MergeTrainCoordinator<'a> {
                     .unwrap_or(0);
                 next_retry <= now_ms
             })
-            .collect())
+            .cloned()
+            .collect()
+    }
+
+    fn load_ready_candidates(
+        &self,
+        cfg: &FlywheelConfig,
+        now_ms: i64,
+    ) -> Result<Vec<Node>, String> {
+        let tasks = self.train.load_approved_flywheel_tasks_pub(cfg)?;
+        let mut ready = self.filter_ready_candidates(&tasks, now_ms);
+        if let Some(limit) = cfg.landing.effective_max_batch_size() {
+            ready.truncate(limit);
+        }
+        Ok(ready)
+    }
+
+    fn should_hold_for_imminent_p0(
+        &self,
+        approved: &[Node],
+        ready: &[Node],
+        prior_baseline_red: Option<&BaselineRedDiagnostic>,
+        now_ms: i64,
+        cfg: &FlywheelConfig,
+    ) -> bool {
+        let min_ready_prio = ready.iter().map(task_priority).min().unwrap_or(2);
+        if min_ready_prio <= 0 {
+            return false;
+        }
+        let hold_cap_ms =
+            i64::try_from(cfg.landing.retry_backoff_ms.min(MAX_URGENT_RETRY_HOLD_MS)).unwrap_or(0);
+        if hold_cap_ms <= 0 {
+            return false;
+        }
+        approved.iter().any(|t| {
+            if task_priority(t) > 0 || !self.is_submit_eligible(t, now_ms) {
+                return false;
+            }
+            if prior_baseline_red.is_some_and(|diag| diag.is_deferred(t)) {
+                return false;
+            }
+            let consecutive_fatal = t
+                .body
+                .get("submit_consecutive_failures")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if consecutive_fatal > 0 || self.train.tempfail_streak(&t.id) > 1 {
+                return false;
+            }
+            let next_retry = t
+                .body
+                .get("submit_next_retry_at_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let remaining = next_retry.saturating_sub(now_ms);
+            remaining > 0 && remaining <= hold_cap_ms
+        })
     }
 
     async fn run_pipeline_inner(
         &self,
-        batch_id: u64,
-        min_base_rev: Option<u64>,
-        prep_start_ms: i64,
-        active_promote_snap: &mut Option<ActivePromoteBatch>,
+        bctx: &mut BatchRunCtx<'_>,
         initial_candidates: Vec<Node>,
-        cfg: &FlywheelConfig,
-    ) -> Result<SubmitRunReport, String> {
-        let mut report = SubmitRunReport::default();
-        let mut peeled_conflicts = 0usize;
+    ) -> Result<(), String> {
+        let batch_id = bctx.batch_id;
+        let prep_start_ms = bctx.prep_start_ms;
+        let cfg = bctx.cfg;
 
         // 1. Disjoint parallel candidate pre-checks (`pre_submit_guard_cmd`).
         let ready_after_prep = self
-            .prepare_candidates_disjoint(batch_id, initial_candidates, cfg, &mut report, &mut peeled_conflicts)
+            .prepare_candidates_disjoint(bctx, initial_candidates)
             .await?;
         if ready_after_prep.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
 
         // 2. Speculatively stack candidates onto latest `@HEAD` (at least `min_base_rev`) in the
-        //    integration workspace, peeling conflicts immediately.
+        //    integration workspace, refreshing `active_prep.base_rev` immediately once resolved
+        //    and peeling conflicts without halting healthy siblings.
+        let min_base_rev = bctx.min_base_rev;
         let (mut prep_receipt, mut stacked) = self
             .assemble_speculative_stack(
-                batch_id,
+                bctx,
                 PrepareBase::Head {
                     min_rev: min_base_rev,
                 },
                 ready_after_prep,
-                cfg,
-                &mut report,
-                &mut peeled_conflicts,
+                true,
             )
             .await?;
+        bctx.workspace_prepared = true;
         if stacked.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
 
-        self.refresh_active_promote(active_promote_snap);
+        self.refresh_active_promote(&mut bctx.active_promote);
         let prep_ms = (self.store().now_ms() - prep_start_ms).max(0) as u64;
         self.emit_batch_event(
             EVENT_BATCH_ASSEMBLED,
@@ -873,11 +898,11 @@ impl<'a> MergeTrainCoordinator<'a> {
                 "base_rev": prep_receipt.base_rev,
                 "candidates": stacked.len(),
                 "tasks": stacked.iter().map(|s| s.task.id.clone()).collect::<Vec<_>>(),
-                "peeled_conflicts": peeled_conflicts,
+                "peeled_conflicts": bctx.peeled_conflicts,
                 "prep_ms": prep_ms,
                 "overlap_ms": compute_overlap_ms(
                     prep_start_ms,
-                    active_promote_snap.as_ref(),
+                    bctx.active_promote.as_ref(),
                     self.train.active_promote_snapshot().is_some(),
                     self.train.last_promote_ended_at_ms(),
                     self.store().now_ms(),
@@ -886,66 +911,56 @@ impl<'a> MergeTrainCoordinator<'a> {
         )?;
 
         // 3. Combined parallel pre-submit verification + binary search culprit peeling.
+        bctx.phase = PHASE_VERIFYING;
         let verify_start_ms = self.store().now_ms();
-        let _ = self.set_active_prep(Some(ActivePrepState {
-            batch_id,
-            base_rev: prep_receipt.base_rev,
-            phase: "verifying".to_string(),
-            candidate_task_ids: stacked.iter().map(|s| s.task.id.clone()).collect(),
-            pid: std::process::id(),
-            started_at_ms: prep_start_ms,
-        }));
-        self.verify_and_peel(
-            batch_id,
-            &mut prep_receipt,
-            &mut stacked,
-            cfg,
-            &mut report,
-            &mut peeled_conflicts,
-        )
-        .await?;
+        let _ = self.update_merge_train_state(|state, _| {
+            state.active_prep = Some(ActivePrepState {
+                batch_id,
+                base_rev: prep_receipt.base_rev,
+                phase: bctx.phase.to_string(),
+                candidate_task_ids: stacked.iter().map(|s| s.task.id.clone()).collect(),
+                pid: std::process::id(),
+                started_at_ms: prep_start_ms,
+            });
+            // Clear prior pre-assembly errors immediately once a batch assembles cleanly, while
+            // keeping later-phase error counts intact until the full batch finishes cleanly.
+            if state.baseline_red.is_none()
+                && state.last_error_phase.as_deref() == Some(PHASE_ASSEMBLING)
+            {
+                state.clear_error();
+            }
+        });
+        self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
+            .await?;
         if stacked.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
 
         // 4. Higher-priority preemption check: if a new P0 (or strictly higher-priority) task
         //    became approved while Batch K+1 was assembling/verifying, prepend it and re-verify
         //    so it lands ahead of lower-priority work.
         if let Some((new_prep, new_stacked)) = self
-            .maybe_preempt_for_higher_priority(
-                batch_id,
-                prep_receipt.base_rev,
-                &stacked,
-                cfg,
-                &mut report,
-                &mut peeled_conflicts,
-            )
+            .maybe_preempt_for_higher_priority(bctx, prep_receipt.base_rev, &stacked)
             .await?
         {
             prep_receipt = new_prep;
             stacked = new_stacked;
             if stacked.is_empty() {
-                return Ok(report);
+                return Ok(());
             }
-            self.verify_and_peel(
-                batch_id,
-                &mut prep_receipt,
-                &mut stacked,
-                cfg,
-                &mut report,
-                &mut peeled_conflicts,
-            )
-            .await?;
+            self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
+                .await?;
             if stacked.is_empty() {
-                return Ok(report);
+                return Ok(());
             }
         }
 
         // 5. Instant `@HEAD` check & incremental rebase.
+        bctx.phase = PHASE_REBASING;
         let _ = self.set_active_prep(Some(ActivePrepState {
             batch_id,
             base_rev: prep_receipt.base_rev,
-            phase: "rebasing".to_string(),
+            phase: bctx.phase.to_string(),
             candidate_task_ids: stacked.iter().map(|s| s.task.id.clone()).collect(),
             pid: std::process::id(),
             started_at_ms: prep_start_ms,
@@ -978,15 +993,8 @@ impl<'a> MergeTrainCoordinator<'a> {
                 prep_receipt.base_rev =
                     Some(prep_receipt.base_rev.map_or(head_rev, |b| b.max(head_rev)));
                 head_rebased = true;
-                self.verify_and_peel(
-                    batch_id,
-                    &mut prep_receipt,
-                    &mut stacked,
-                    cfg,
-                    &mut report,
-                    &mut peeled_conflicts,
-                )
-                .await?;
+                self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
+                    .await?;
             }
             HeadRebaseOutcome::Conflict {
                 head_rev,
@@ -1000,16 +1008,16 @@ impl<'a> MergeTrainCoordinator<'a> {
                 if !conflicting_task_ids.is_empty() {
                     let peel_ids: BTreeSet<String> = conflicting_task_ids.into_iter().collect();
                     let mut kept = Vec::with_capacity(stacked.len());
+                    let reason = format!("@HEAD rebase conflict: {error}");
                     for item in stacked {
                         if peel_ids.contains(&item.task.id) {
-                            self.peel_candidate(
-                                batch_id,
+                            self.peel_isolated(
+                                bctx,
                                 &item.task,
                                 &conflict_files,
-                                &format!("@HEAD rebase conflict: {error}"),
-                                &mut report,
-                                &mut peeled_conflicts,
-                            )?;
+                                &reason,
+                                "rebase_peel",
+                            );
                         } else {
                             kept.push(item);
                         }
@@ -1018,49 +1026,26 @@ impl<'a> MergeTrainCoordinator<'a> {
                 }
                 if !stacked.is_empty() {
                     let rebuilt = self
-                        .rebuild_stack(
-                            batch_id,
-                            prep_receipt.base_rev,
-                            &stacked,
-                            cfg,
-                            &mut report,
-                            &mut peeled_conflicts,
-                        )
+                        .rebuild_stack(bctx, prep_receipt.base_rev, &stacked)
                         .await?;
                     prep_receipt = rebuilt.0;
                     stacked = rebuilt.1;
                     if !stacked.is_empty() {
-                        self.verify_and_peel(
-                            batch_id,
-                            &mut prep_receipt,
-                            &mut stacked,
-                            cfg,
-                            &mut report,
-                            &mut peeled_conflicts,
-                        )
-                        .await?;
+                        self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
+                            .await?;
                     }
                 }
             }
             HeadRebaseOutcome::TempFail { error } => {
-                for item in &stacked {
-                    self.train.apply_submit_outcome(
-                        &item.task,
-                        SubmitOutcome::TempFail {
-                            error: error.clone(),
-                        },
-                        cfg,
-                        &mut report,
-                    )?;
-                }
-                return Ok(report);
+                self.defer_stacked_tempfail(bctx, &mut stacked, &error, "rebase_tempfail");
+                return Ok(());
             }
         }
         if stacked.is_empty() {
-            return Ok(report);
+            return Ok(());
         }
 
-        self.refresh_active_promote(active_promote_snap);
+        self.refresh_active_promote(&mut bctx.active_promote);
         let verify_ms = (self.store().now_ms() - verify_start_ms).max(0) as u64;
         self.emit_batch_event(
             EVENT_BATCH_VERIFIED,
@@ -1070,13 +1055,13 @@ impl<'a> MergeTrainCoordinator<'a> {
                 "base_rev": prep_receipt.base_rev,
                 "candidates": stacked.len(),
                 "tasks": stacked.iter().map(|s| s.task.id.clone()).collect::<Vec<_>>(),
-                "peeled_conflicts": peeled_conflicts,
+                "peeled_conflicts": bctx.peeled_conflicts,
                 "prep_ms": prep_ms,
                 "verify_ms": verify_ms,
                 "head_rebased": head_rebased,
                 "overlap_ms": compute_overlap_ms(
                     prep_start_ms,
-                    active_promote_snap.as_ref(),
+                    bctx.active_promote.as_ref(),
                     self.train.active_promote_snapshot().is_some(),
                     self.train.last_promote_ended_at_ms(),
                     self.store().now_ms(),
@@ -1086,16 +1071,23 @@ impl<'a> MergeTrainCoordinator<'a> {
 
         // 6. Submit green batch back-to-back via `SubmitRunner` (concurrent across disjoint scopes,
         //    serializing overlapping scopes in stack order).
+        bctx.phase = PHASE_SUBMITTING;
+        let _ = self.set_active_prep(Some(ActivePrepState {
+            batch_id,
+            base_rev: prep_receipt.base_rev,
+            phase: bctx.phase.to_string(),
+            candidate_task_ids: stacked.iter().map(|s| s.task.id.clone()).collect(),
+            pid: std::process::id(),
+            started_at_ms: prep_start_ms,
+        }));
         let submit_start_ms = self.store().now_ms();
-        let submitted_cls = self
-            .submit_green_batch(stacked, cfg, &mut report)
-            .await?;
+        let submitted_cls = self.submit_green_batch(bctx, stacked).await?;
 
-        self.refresh_active_promote(active_promote_snap);
+        self.refresh_active_promote(&mut bctx.active_promote);
         let submit_ms = (self.store().now_ms() - submit_start_ms).max(0) as u64;
         let overlap_ms = compute_overlap_ms(
             prep_start_ms,
-            active_promote_snap.as_ref(),
+            bctx.active_promote.as_ref(),
             self.train.active_promote_snapshot().is_some(),
             self.train.last_promote_ended_at_ms(),
             self.store().now_ms(),
@@ -1110,7 +1102,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                     "candidates": submitted_cls.len(),
                     "submitted_cls": submitted_cls,
                     "rev": max_cl,
-                    "peeled_conflicts": peeled_conflicts,
+                    "peeled_conflicts": bctx.peeled_conflicts,
                     "prep_ms": prep_ms,
                     "verify_ms": verify_ms,
                     "submit_ms": submit_ms,
@@ -1120,7 +1112,7 @@ impl<'a> MergeTrainCoordinator<'a> {
             self.train.wake_promote_lane();
         }
 
-        Ok(report)
+        Ok(())
     }
 
     fn refresh_active_promote(&self, snap: &mut Option<ActivePromoteBatch>) {
@@ -1131,12 +1123,10 @@ impl<'a> MergeTrainCoordinator<'a> {
 
     async fn prepare_candidates_disjoint(
         &self,
-        batch_id: u64,
+        bctx: &mut BatchRunCtx<'_>,
         candidates: Vec<Node>,
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
-        peeled_conflicts: &mut usize,
     ) -> Result<Vec<Node>, String> {
+        let cfg = bctx.cfg;
         let max_conc = cfg.landing.max_concurrent_submits.clamp(1, 32) as usize;
         let sem = Arc::new(Semaphore::new(max_conc));
         let mut active_scopes: Vec<(String, Vec<String>)> = Vec::new();
@@ -1196,30 +1186,23 @@ impl<'a> MergeTrainCoordinator<'a> {
                     conflict_files,
                     error,
                 }) => {
-                    self.peel_candidate(
-                        batch_id,
-                        &task,
-                        &conflict_files,
-                        &error,
-                        report,
-                        peeled_conflicts,
-                    )?;
+                    self.peel_isolated(bctx, &task, &conflict_files, &error, "prep_peel");
                 }
                 Ok(CandidatePrepOutcome::TempFail { error }) => {
-                    self.train.apply_submit_outcome(
+                    self.apply_outcome_isolated(
+                        bctx,
                         &task,
                         SubmitOutcome::TempFail { error },
-                        cfg,
-                        report,
-                    )?;
+                        "prep_tempfail",
+                    );
                 }
                 Ok(CandidatePrepOutcome::Fatal { error }) => {
-                    self.train.apply_submit_outcome(
+                    self.apply_outcome_isolated(
+                        bctx,
                         &task,
                         SubmitOutcome::Fatal { error },
-                        cfg,
-                        report,
-                    )?;
+                        "prep_fatal",
+                    );
                 }
                 Err(e) => {
                     if first_err.is_none() {
@@ -1278,14 +1261,23 @@ impl<'a> MergeTrainCoordinator<'a> {
 
     async fn assemble_speculative_stack(
         &self,
-        batch_id: u64,
+        bctx: &mut BatchRunCtx<'_>,
         base: PrepareBase,
         candidates: Vec<Node>,
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
-        peeled_conflicts: &mut usize,
+        publish_base_rev: bool,
     ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), String> {
+        let cfg = bctx.cfg;
         let prep_receipt = self.prepare_workspace(base, cfg).await?;
+        if publish_base_rev {
+            let _ = self.set_active_prep(Some(ActivePrepState {
+                batch_id: bctx.batch_id,
+                base_rev: prep_receipt.base_rev,
+                phase: bctx.phase.to_string(),
+                candidate_task_ids: candidates.iter().map(|t| t.id.clone()).collect(),
+                pid: std::process::id(),
+                started_at_ms: bctx.prep_start_ms,
+            }));
+        }
         let mut stacked = Vec::with_capacity(candidates.len());
 
         for cand in candidates {
@@ -1305,44 +1297,37 @@ impl<'a> MergeTrainCoordinator<'a> {
                     submitted_cl,
                     receipt,
                 } => {
-                    self.train.apply_submit_outcome(
+                    self.apply_outcome_isolated(
+                        bctx,
                         &cand,
                         SubmitOutcome::Submitted {
                             submitted_cl,
                             receipt,
                         },
-                        cfg,
-                        report,
-                    )?;
+                        "already_submitted",
+                    );
                 }
                 StackCandidateOutcome::Conflict {
                     conflict_files,
                     error,
                 } => {
-                    self.peel_candidate(
-                        batch_id,
-                        &cand,
-                        &conflict_files,
-                        &error,
-                        report,
-                        peeled_conflicts,
-                    )?;
+                    self.peel_isolated(bctx, &cand, &conflict_files, &error, "stack_peel");
                 }
                 StackCandidateOutcome::TempFail { error } => {
-                    self.train.apply_submit_outcome(
+                    self.apply_outcome_isolated(
+                        bctx,
                         &cand,
                         SubmitOutcome::TempFail { error },
-                        cfg,
-                        report,
-                    )?;
+                        "stack_tempfail",
+                    );
                 }
                 StackCandidateOutcome::Fatal { error } => {
-                    self.train.apply_submit_outcome(
+                    self.apply_outcome_isolated(
+                        bctx,
                         &cand,
                         SubmitOutcome::Fatal { error },
-                        cfg,
-                        report,
-                    )?;
+                        "stack_fatal",
+                    );
                 }
             }
         }
@@ -1351,34 +1336,266 @@ impl<'a> MergeTrainCoordinator<'a> {
 
     async fn rebuild_stack(
         &self,
-        batch_id: u64,
+        bctx: &mut BatchRunCtx<'_>,
         base_rev: Option<u64>,
         items: &[StackedCandidate],
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
-        peeled_conflicts: &mut usize,
     ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), String> {
         let nodes: Vec<Node> = items.iter().map(|s| s.task.clone()).collect();
-        self.assemble_speculative_stack(
-            batch_id,
-            PrepareBase::AtLeast(base_rev),
-            nodes,
-            cfg,
-            report,
-            peeled_conflicts,
-        )
-        .await
+        self.assemble_speculative_stack(bctx, PrepareBase::AtLeast(base_rev), nodes, false)
+            .await
+    }
+
+    fn defer_stacked_tempfail(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        stacked: &mut Vec<StackedCandidate>,
+        error: &str,
+        stage: &str,
+    ) {
+        for item in stacked.drain(..) {
+            self.apply_outcome_isolated(
+                bctx,
+                &item.task,
+                SubmitOutcome::TempFail {
+                    error: error.to_string(),
+                },
+                stage,
+            );
+        }
+    }
+
+    fn refresh_verifying_prep(
+        &self,
+        bctx: &BatchRunCtx<'_>,
+        base_rev: Option<u64>,
+        stacked: &[StackedCandidate],
+    ) {
+        let _ = self.set_active_prep(Some(ActivePrepState {
+            batch_id: bctx.batch_id,
+            base_rev,
+            phase: bctx.phase.to_string(),
+            candidate_task_ids: stacked.iter().map(|s| s.task.id.clone()).collect(),
+            pid: std::process::id(),
+            started_at_ms: bctx.prep_start_ms,
+        }));
+    }
+
+    async fn shrink_stack_after_verify_timeout(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        prep: &mut IntegrationPrepReceipt,
+        stacked: &mut Vec<StackedCandidate>,
+        keep_len: usize,
+        error: &str,
+    ) -> Result<(), String> {
+        let active_red = bctx
+            .prior_baseline_red
+            .as_ref()
+            .filter(|d| d.base_rev == prep.base_rev);
+        // Drop deferred or lower-priority tasks untouched in `status:approved` (zero penalty/
+        // cooldown). Under an active `baseline_red` mixing already-deferred tasks with fresh
+        // (`!is_deferred`) candidates (such as a newly approved P0/P1 baseline repair behind older
+        // deferred tasks), shed the already-deferred tasks first so the fresh candidate is never
+        // discarded into a repeat timeout/BaselineRed livelock.
+        let deferred_task_ids = partition_timeout_shrink(stacked, keep_len, active_red);
+        for id in &deferred_task_ids {
+            if !bctx.report.deferred.iter().any(|existing| existing == id) {
+                bctx.report.deferred.push(id.clone());
+            }
+        }
+        let kept_task_ids: Vec<String> = stacked.iter().map(|s| s.task.id.clone()).collect();
+        bctx.shrunk_for_timeout = true;
+        let bounded = truncate_cached_failure_error(
+            trim_non_empty(error).unwrap_or("pre-submit verification timed out"),
+        );
+        let _ = self.emit_batch_event(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            bctx.batch_id,
+            json!({
+                "action": ACTION_MERGE_TRAIN_SHRUNK,
+                "reason": REASON_VERIFY_TIMEOUT,
+                "batch_id": bctx.batch_id,
+                "phase": bctx.phase,
+                "base_rev": prep.base_rev,
+                "kept_task_ids": kept_task_ids,
+                "deferred_task_ids": deferred_task_ids,
+                "error": bounded,
+            }),
+        );
+        let (rebuilt_prep, rebuilt_stacked) =
+            self.rebuild_stack(bctx, prep.base_rev, stacked).await?;
+        *prep = rebuilt_prep;
+        *stacked = rebuilt_stacked;
+        if !stacked.is_empty() {
+            self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
+        }
+        Ok(())
+    }
+
+    /// If a brand-new P0 candidate became ready while a strictly lower-priority (`> 0`) stack
+    /// failed verification, switches straight to the P0 head candidate instead of delaying P0
+    /// (such as a baseline repair) behind multi-step lower-priority bisection.
+    async fn try_preempt_failed_verify_with_p0(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        prep: &mut IntegrationPrepReceipt,
+        stacked: &mut Vec<StackedCandidate>,
+    ) -> Result<bool, String> {
+        if stacked.iter().any(|s| task_priority(&s.task) <= 0) {
+            return Ok(false);
+        }
+        let now_ms = self.store().now_ms();
+        let current_ids: BTreeSet<&str> = stacked.iter().map(|s| s.task.id.as_str()).collect();
+        let p0_ready: Vec<Node> = self
+            .load_ready_candidates(bctx.cfg, now_ms)?
+            .into_iter()
+            .filter(|t| {
+                task_priority(t) <= 0
+                    && !current_ids.contains(t.id.as_str())
+                    && !bctx.prior_baseline_red.as_ref().is_some_and(|d| d.is_deferred(t))
+            })
+            .take(1)
+            .collect();
+        if p0_ready.is_empty() {
+            return Ok(false);
+        }
+        let prepared = self.prepare_candidates_disjoint(bctx, p0_ready).await?;
+        if prepared.is_empty() {
+            return Ok(false);
+        }
+        let (new_prep, new_stacked) = self
+            .assemble_speculative_stack(
+                bctx,
+                PrepareBase::Head {
+                    min_rev: prep.base_rev,
+                },
+                prepared,
+                true,
+            )
+            .await?;
+        if new_stacked.is_empty() {
+            return Ok(false);
+        }
+        bctx.baseline_recovery = true;
+        *prep = new_prep;
+        *stacked = new_stacked;
+        self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
+        Ok(true)
+    }
+
+    /// When a multi-task stack hits `BaselineRed` on `failing_check`, checks whether any non-head
+    /// P0 (or fresh `!is_deferred` under an active `baseline_red`) candidate in `stacked[1..]`
+    /// heals `failing_check` solo on clean `base_rev`.
+    async fn try_rescue_stacked_p0_repair(
+        &self,
+        base_rev: Option<u64>,
+        prior_baseline_red: Option<&BaselineRedDiagnostic>,
+        stacked: &[StackedCandidate],
+        failing_check: &str,
+        cfg: &FlywheelConfig,
+    ) -> Result<Option<(IntegrationPrepReceipt, StackedCandidate)>, String> {
+        if stacked.len() <= 1 {
+            return Ok(None);
+        }
+        let active_red = prior_baseline_red.filter(|d| d.base_rev == base_rev);
+        let mut rescue_tail: Vec<&StackedCandidate> = stacked[1..]
+            .iter()
+            .filter(|s| task_priority(&s.task) <= 0)
+            .collect();
+        if let Some(diag) = active_red {
+            rescue_tail.extend(
+                stacked[1..]
+                    .iter()
+                    .filter(|s| task_priority(&s.task) > 0 && !diag.is_deferred(&s.task)),
+            );
+        }
+        for cand in rescue_tail.into_iter().take(MAX_P0_SOLO_REPAIR_PROBES) {
+            let solo_prep = match self
+                .prepare_workspace(PrepareBase::AtLeast(base_rev), cfg)
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => return Ok(None),
+            };
+            let solo = match self
+                .ops
+                .try_stack_candidate(&cand.task, &solo_prep, cfg)
+                .await?
+            {
+                StackCandidateOutcome::Merged { changed_files, .. } => StackedCandidate {
+                    task: cand.task.clone(),
+                    changed_files: if changed_files.is_empty() {
+                        cand.changed_files.clone()
+                    } else {
+                        changed_files
+                    },
+                },
+                _ => continue,
+            };
+            let touched = collect_touched_files(std::slice::from_ref(&solo));
+            let scope = classify_presubmit_scope(&touched);
+            let refs = [&solo.task];
+            if let Ok(VerifyStackOutcome::Passed { .. }) = self
+                .ops
+                .verify_stack_check(&solo_prep, &refs, &scope, &touched, failing_check, cfg)
+                .await
+            {
+                return Ok(Some((solo_prep, solo)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn merge_deferred_task_ids(
+        &self,
+        prior: Option<&BaselineRedDiagnostic>,
+        base_rev: Option<u64>,
+        current_ids: Vec<String>,
+        cfg: &FlywheelConfig,
+    ) -> Vec<String> {
+        let Some(prev) = prior.filter(|d| d.base_rev == base_rev) else {
+            return current_ids;
+        };
+        let now_ms = self.store().now_ms();
+        let still_eligible: Option<BTreeSet<String>> = self
+            .train
+            .load_approved_flywheel_tasks_pub(cfg)
+            .ok()
+            .map(|tasks| {
+                tasks
+                    .into_iter()
+                    .filter(|t| self.is_submit_eligible(t, now_ms))
+                    .map(|t| t.id)
+                    .collect()
+            });
+        let mut merged = Vec::with_capacity(prev.deferred_task_ids.len() + current_ids.len());
+        let mut seen = BTreeSet::new();
+        for id in &prev.deferred_task_ids {
+            if still_eligible.as_ref().is_none_or(|set| set.contains(id))
+                && seen.insert(id.clone())
+            {
+                merged.push(id.clone());
+            }
+        }
+        for id in current_ids {
+            if seen.insert(id.clone()) {
+                merged.push(id);
+            }
+        }
+        merged
     }
 
     async fn verify_and_peel(
         &self,
-        batch_id: u64,
+        bctx: &mut BatchRunCtx<'_>,
         prep: &mut IntegrationPrepReceipt,
         stacked: &mut Vec<StackedCandidate>,
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
-        peeled_conflicts: &mut usize,
     ) -> Result<(), String> {
+        let cfg = bctx.cfg;
+        bctx.stack_verified = false;
+        let mut baseline_advance_retries: u8 = 0;
+        let mut mid_verify_p0_preempted = false;
+        let mut rescued_p0_solo = false;
         while !stacked.is_empty() {
             let touched = collect_touched_files(stacked);
             let scope = classify_presubmit_scope(&touched);
@@ -1388,82 +1605,151 @@ impl<'a> MergeTrainCoordinator<'a> {
                 .verify_merged_stack(prep, &refs, &scope, &touched, cfg)
                 .await?
             {
-                VerifyStackOutcome::Passed { .. } => return Ok(()),
-                VerifyStackOutcome::TempFail { error } => {
-                    for item in stacked.drain(..) {
-                        self.train.apply_submit_outcome(
-                            &item.task,
-                            SubmitOutcome::TempFail {
-                                error: error.clone(),
-                            },
-                            cfg,
-                            report,
-                        )?;
+                VerifyStackOutcome::Passed { .. } => {
+                    bctx.stack_verified = true;
+                    return Ok(());
+                }
+                VerifyStackOutcome::TempFail { error, timed_out } => {
+                    if timed_out && stacked.len() > 1 {
+                        let mid = stacked.len() / 2;
+                        self.shrink_stack_after_verify_timeout(bctx, prep, stacked, mid, &error)
+                            .await?;
+                        continue;
                     }
+                    self.defer_stacked_tempfail(bctx, stacked, &error, "verify_tempfail");
                     return Ok(());
                 }
                 VerifyStackOutcome::Failed {
                     failing_check,
                     error,
                 } => {
-                    if stacked.len() == 1 {
-                        let culprit = stacked.remove(0);
-                        self.peel_candidate(
-                            batch_id,
-                            &culprit.task,
-                            &culprit.changed_files,
-                            &format!("pre-submit verification `{failing_check}` failed: {error}"),
-                            report,
-                            peeled_conflicts,
-                        )?;
-                        return Ok(());
+                    if !mid_verify_p0_preempted {
+                        mid_verify_p0_preempted = true;
+                        if self
+                            .try_preempt_failed_verify_with_p0(bctx, prep, stacked)
+                            .await?
+                        {
+                            continue;
+                        }
                     }
-
-                    // Binary-search culprit isolation on prefixes `stacked[..=mid]`.
+                    let single = stacked.len() == 1;
+                    let initial = VerifyFailureCtx {
+                        reason: format!(
+                            "pre-submit verification `{failing_check}` failed: {error}"
+                        ),
+                        failing_check,
+                        base_rev: prep.base_rev,
+                        touched_files: touched,
+                        scope,
+                    };
+                    // Binary-search culprit isolation on prefixes `stacked[..=mid]`, probing clean
+                    // `base_rev` before peeling index `0` (including single-task batches).
                     let (culprit_idx, culprit_msg) = match self
-                        .binary_isolate_culprit(prep, stacked, &failing_check, &error, cfg)
+                        .binary_isolate_culprit(bctx, prep, stacked, initial, cfg)
                         .await?
                     {
                         BisectOutcome::Isolated {
                             culprit_idx,
                             reason,
                         } => (culprit_idx, reason),
-                        BisectOutcome::TempFail { error } => {
-                            for item in stacked.drain(..) {
-                                self.train.apply_submit_outcome(
-                                    &item.task,
-                                    SubmitOutcome::TempFail {
-                                        error: error.clone(),
-                                    },
-                                    cfg,
-                                    report,
-                                )?;
+                        BisectOutcome::BaselineRed {
+                            base_rev,
+                            failing_check,
+                            error,
+                        } => {
+                            if !rescued_p0_solo {
+                                if let Some((solo_prep, solo)) = self
+                                    .try_rescue_stacked_p0_repair(
+                                        base_rev,
+                                        bctx.prior_baseline_red.as_ref(),
+                                        stacked,
+                                        &failing_check,
+                                        cfg,
+                                    )
+                                    .await?
+                                {
+                                    rescued_p0_solo = true;
+                                    bctx.baseline_recovery = true;
+                                    *prep = solo_prep;
+                                    *stacked = vec![solo];
+                                    self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
+                                    continue;
+                                }
                             }
+                            let mut current_ids: Vec<String> =
+                                stacked.drain(..).map(|item| item.task.id).collect();
+                            if bctx
+                                .prior_baseline_red
+                                .as_ref()
+                                .filter(|d| d.base_rev == base_rev)
+                                .is_none()
+                            {
+                                for id in &bctx.report.deferred {
+                                    if !current_ids.iter().any(|existing| existing == id) {
+                                        current_ids.push(id.clone());
+                                    }
+                                }
+                            }
+                            let deferred_task_ids = self.merge_deferred_task_ids(
+                                bctx.prior_baseline_red.as_ref(),
+                                base_rev,
+                                current_ids,
+                                cfg,
+                            );
+                            let bounded = truncate_cached_failure_error(
+                                trim_non_empty(&error).unwrap_or("baseline verification failed"),
+                            );
+                            bctx.report.baseline_red = Some(BaselineRedDiagnostic {
+                                batch_id: bctx.batch_id,
+                                base_rev,
+                                failing_check,
+                                error: bounded,
+                                deferred_task_ids,
+                                detected_at_ms: self.store().now_ms(),
+                            });
+                            return Ok(());
+                        }
+                        BisectOutcome::BaselineAdvanced { base_rev } => {
+                            if baseline_advance_retries >= 1 {
+                                return Err(format!(
+                                    "base_rev kept advancing while verifying `{}` (latest {}); aborting without peeling",
+                                    stacked[0].task.id,
+                                    format_base_rev(base_rev)
+                                ));
+                            }
+                            baseline_advance_retries += 1;
+                            let (rebuilt_prep, rebuilt_stacked) =
+                                self.rebuild_stack(bctx, base_rev, stacked).await?;
+                            *prep = rebuilt_prep;
+                            *stacked = rebuilt_stacked;
+                            continue;
+                        }
+                        BisectOutcome::PrefixTimedOut { keep_len, error } => {
+                            self.shrink_stack_after_verify_timeout(
+                                bctx, prep, stacked, keep_len, &error,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        BisectOutcome::TempFail { error } => {
+                            self.defer_stacked_tempfail(bctx, stacked, &error, "bisect_tempfail");
                             return Ok(());
                         }
                     };
                     let culprit = stacked.remove(culprit_idx);
-                    self.peel_candidate(
-                        batch_id,
+                    let stage = if single { "verify_peel" } else { "bisect_peel" };
+                    self.peel_isolated(
+                        bctx,
                         &culprit.task,
                         &culprit.changed_files,
                         &culprit_msg,
-                        report,
-                        peeled_conflicts,
-                    )?;
+                        stage,
+                    );
                     if stacked.is_empty() {
                         return Ok(());
                     }
-                    let (rebuilt_prep, rebuilt_stacked) = self
-                        .rebuild_stack(
-                            batch_id,
-                            prep.base_rev,
-                            stacked,
-                            cfg,
-                            report,
-                            peeled_conflicts,
-                        )
-                        .await?;
+                    let (rebuilt_prep, rebuilt_stacked) =
+                        self.rebuild_stack(bctx, prep.base_rev, stacked).await?;
                     *prep = rebuilt_prep;
                     *stacked = rebuilt_stacked;
                 }
@@ -1474,15 +1760,18 @@ impl<'a> MergeTrainCoordinator<'a> {
 
     async fn binary_isolate_culprit(
         &self,
+        bctx: &mut BatchRunCtx<'_>,
         prep: &IntegrationPrepReceipt,
         stacked: &[StackedCandidate],
-        orig_check: &str,
-        orig_error: &str,
+        initial: VerifyFailureCtx,
         cfg: &FlywheelConfig,
     ) -> Result<BisectOutcome, String> {
         let mut lo: usize = 0;
         let mut hi: usize = stacked.len() - 1;
-        let mut culprit_msg = format!("pre-submit verification `{orig_check}` failed: {orig_error}");
+        let target_check = initial.failing_check.clone();
+        let mut culprit_msg = initial.reason.clone();
+        let mut verify_failure = Some(initial);
+        let mut latest_passed_base_rev: Option<u64> = None;
 
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -1511,6 +1800,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                     StackCandidateOutcome::Conflict { error, .. }
                     | StackCandidateOutcome::Fatal { error } => {
                         culprit_msg = format!("stack build failed during bisection: {error}");
+                        verify_failure = None;
                         hi = i;
                         sub_kept.clear();
                         break;
@@ -1529,10 +1819,11 @@ impl<'a> MergeTrainCoordinator<'a> {
             let refs: Vec<&Node> = sub_kept.iter().map(|s| &s.task).collect();
             match self
                 .ops
-                .verify_merged_stack(&sub_prep, &refs, &scope, &touched, cfg)
+                .verify_stack_check(&sub_prep, &refs, &scope, &touched, &target_check, cfg)
                 .await?
             {
                 VerifyStackOutcome::Passed { .. } => {
+                    latest_passed_base_rev = latest_passed_base_rev.max(sub_prep.base_rev);
                     lo = mid + 1;
                 }
                 VerifyStackOutcome::Failed {
@@ -1541,11 +1832,52 @@ impl<'a> MergeTrainCoordinator<'a> {
                 } => {
                     culprit_msg =
                         format!("isolated by batch bisection (`{failing_check}`): {error}");
+                    verify_failure = Some(VerifyFailureCtx {
+                        failing_check,
+                        reason: culprit_msg.clone(),
+                        base_rev: sub_prep.base_rev,
+                        touched_files: touched,
+                        scope,
+                    });
                     hi = mid;
                 }
-                VerifyStackOutcome::TempFail { error } => {
+                VerifyStackOutcome::TempFail { error, timed_out } => {
+                    if timed_out && sub_kept.len() > 1 {
+                        let keep_len = lo.max(prefix.len() / 2);
+                        return Ok(BisectOutcome::PrefixTimedOut { keep_len, error });
+                    }
                     return Ok(BisectOutcome::TempFail { error });
                 }
+            }
+        }
+        if lo == 0 {
+            if let Some(failure) = verify_failure {
+                return self
+                    .probe_baseline_for_candidate(bctx, 0, &stacked[0], failure, cfg)
+                    .await;
+            }
+        } else if let Some(failure) = verify_failure {
+            // If a prefix passed only after `@HEAD` advanced past the revision where the enclosing
+            // suffix failed, rebuild and re-verify on the newer `base_rev` before blaming `lo`.
+            if matches!(
+                (failure.base_rev, latest_passed_base_rev),
+                (Some(fail_rev), Some(pass_rev)) if pass_rev > fail_rev
+            ) {
+                return Ok(BisectOutcome::BaselineAdvanced {
+                    base_rev: latest_passed_base_rev,
+                });
+            }
+            // If `stacked[..lo]` passed under a narrower `BatchTier` than the failing stack
+            // (e.g. `[ui_only, code]` where `ui_only` runs `doctor --ui-only` and skips `rust`, or
+            // `[docs_only, ui_only|code]` where `docs_only` skips `frontend`/`rust`), probe clean
+            // `base_rev` under `failure`'s tier before blaming `stacked[lo]`. Same-tier stacks run
+            // zero extra clean-baseline probes.
+            if failure.failing_check != CHECK_DOC_HYGIENE
+                && prefix_tier_differs_from_failure(prep, &stacked[..lo], &failure, cfg)
+            {
+                return self
+                    .probe_baseline_for_candidate(bctx, lo, &stacked[lo], failure, cfg)
+                    .await;
             }
         }
         Ok(BisectOutcome::Isolated {
@@ -1554,14 +1886,176 @@ impl<'a> MergeTrainCoordinator<'a> {
         })
     }
 
+    async fn probe_baseline_for_candidate(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        culprit_idx: usize,
+        candidate: &StackedCandidate,
+        failure: VerifyFailureCtx,
+        cfg: &FlywheelConfig,
+    ) -> Result<BisectOutcome, String> {
+        let base_prep = self
+            .prepare_workspace(PrepareBase::AtLeast(failure.base_rev), cfg)
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed preparing clean base_rev {} to verify `{}` before peeling `{}`: {err}",
+                    format_base_rev(failure.base_rev),
+                    failure.failing_check,
+                    candidate.task.id
+                )
+            })?;
+        let base_rev_label = format_base_rev(base_prep.base_rev);
+        let outcome = self
+            .ops
+            .verify_stack_check(
+                &base_prep,
+                &[],
+                &failure.scope,
+                &failure.touched_files,
+                &failure.failing_check,
+                cfg,
+            )
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed verifying `{}` on clean base_rev {base_rev_label} before peeling `{}`: {err}",
+                    failure.failing_check, candidate.task.id
+                )
+            })?;
+        match outcome {
+            VerifyStackOutcome::Failed {
+                failing_check,
+                error,
+            } if failing_check == failure.failing_check => Ok(BisectOutcome::BaselineRed {
+                base_rev: base_prep.base_rev,
+                failing_check,
+                error,
+            }),
+            VerifyStackOutcome::Failed {
+                failing_check,
+                error,
+            } => Err(format!(
+                "clean base_rev {base_rev_label} failed `{failing_check}` while probing `{}` before peeling `{}`; aborting without peeling: {error}",
+                failure.failing_check, candidate.task.id
+            )),
+            VerifyStackOutcome::TempFail { error, .. } => Ok(BisectOutcome::TempFail {
+                error: format!(
+                    "clean base_rev {base_rev_label} check `{}` transiently failed: {error}",
+                    failure.failing_check
+                ),
+            }),
+            VerifyStackOutcome::Passed { .. } => {
+                if bctx
+                    .prior_baseline_red
+                    .as_ref()
+                    .is_some_and(|d| d.failing_check == failure.failing_check)
+                {
+                    bctx.baseline_confirmed_green = true;
+                }
+                let advanced = matches!(
+                    (failure.base_rev, base_prep.base_rev),
+                    (Some(prev), Some(curr)) if curr > prev
+                );
+                if !advanced {
+                    return Ok(BisectOutcome::Isolated {
+                        culprit_idx,
+                        reason: failure.reason,
+                    });
+                }
+                self.recheck_candidate_on_advanced_base(
+                    &base_prep,
+                    culprit_idx,
+                    candidate,
+                    failure,
+                    cfg,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn recheck_candidate_on_advanced_base(
+        &self,
+        base_prep: &IntegrationPrepReceipt,
+        culprit_idx: usize,
+        candidate: &StackedCandidate,
+        failure: VerifyFailureCtx,
+        cfg: &FlywheelConfig,
+    ) -> Result<BisectOutcome, String> {
+        let restacked = match self
+            .ops
+            .try_stack_candidate(&candidate.task, base_prep, cfg)
+            .await?
+        {
+            StackCandidateOutcome::Merged { changed_files, .. } => StackedCandidate {
+                task: candidate.task.clone(),
+                changed_files: if changed_files.is_empty() {
+                    candidate.changed_files.clone()
+                } else {
+                    changed_files
+                },
+            },
+            StackCandidateOutcome::AlreadySubmitted { .. } => {
+                return Ok(BisectOutcome::BaselineAdvanced {
+                    base_rev: base_prep.base_rev,
+                });
+            }
+            StackCandidateOutcome::Conflict { error, .. }
+            | StackCandidateOutcome::Fatal { error } => {
+                return Ok(BisectOutcome::Isolated {
+                    culprit_idx,
+                    reason: format!("stack build failed during bisection: {error}"),
+                });
+            }
+            StackCandidateOutcome::TempFail { error } => {
+                return Ok(BisectOutcome::TempFail { error });
+            }
+        };
+        let touched = collect_touched_files(std::slice::from_ref(&restacked));
+        let scope = classify_presubmit_scope(&touched);
+        let refs = [&restacked.task];
+        let rev_label = format_base_rev(base_prep.base_rev);
+        match self
+            .ops
+            .verify_stack_check(
+                base_prep,
+                &refs,
+                &scope,
+                &touched,
+                &failure.failing_check,
+                cfg,
+            )
+            .await?
+        {
+            VerifyStackOutcome::Passed { .. } => Ok(BisectOutcome::BaselineAdvanced {
+                base_rev: base_prep.base_rev,
+            }),
+            VerifyStackOutcome::Failed {
+                failing_check,
+                error,
+            } if failing_check == failure.failing_check => Ok(BisectOutcome::Isolated {
+                culprit_idx,
+                reason: format!(
+                    "pre-submit verification `{failing_check}` failed on base_rev {rev_label}: {error}"
+                ),
+            }),
+            VerifyStackOutcome::Failed {
+                failing_check,
+                error,
+            } => Err(format!(
+                "re-checking `{}` on advanced base_rev {rev_label} failed `{failing_check}` while probing `{}`; aborting without peeling: {error}",
+                candidate.task.id, failure.failing_check
+            )),
+            VerifyStackOutcome::TempFail { error, .. } => Ok(BisectOutcome::TempFail { error }),
+        }
+    }
+
     async fn maybe_preempt_for_higher_priority(
         &self,
-        batch_id: u64,
+        bctx: &mut BatchRunCtx<'_>,
         base_rev: Option<u64>,
         current: &[StackedCandidate],
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
-        peeled_conflicts: &mut usize,
     ) -> Result<Option<(IntegrationPrepReceipt, Vec<StackedCandidate>)>, String> {
         let now_ms = self.store().now_ms();
         let current_ids: BTreeSet<&str> = current.iter().map(|s| s.task.id.as_str()).collect();
@@ -1570,32 +2064,50 @@ impl<'a> MergeTrainCoordinator<'a> {
             .map(|s| task_priority(&s.task))
             .min()
             .unwrap_or(2);
-        let latest = self.load_ready_candidates(cfg, now_ms)?;
-        let urgent: Vec<Node> = latest
+        let latest = self.load_ready_candidates(bctx.cfg, now_ms)?;
+        let mut urgent: Vec<Node> = latest
             .into_iter()
-            .filter(|t| !current_ids.contains(t.id.as_str()) && task_priority(t) < min_existing_prio)
+            .filter(|t| {
+                !current_ids.contains(t.id.as_str())
+                    && task_priority(t) < min_existing_prio
+                    && !bctx.prior_baseline_red.as_ref().is_some_and(|d| d.is_deferred(t))
+            })
             .collect();
         if urgent.is_empty() {
             return Ok(None);
         }
+        // When P0 tasks preempt a P2+ batch, prepend only the P0 tier so intermediate P1 tasks do
+        // not bloat the urgent P0 batch into a verification timeout (P1s drain on the next tick).
+        if let Some(top_prio) = urgent.iter().map(task_priority).min() {
+            if top_prio <= 0 {
+                urgent.retain(|t| task_priority(t) == top_prio);
+            }
+        }
+        if bctx.baseline_recovery {
+            urgent.truncate(1);
+        }
 
-        let urgent_prepared = self
-            .prepare_candidates_disjoint(batch_id, urgent, cfg, report, peeled_conflicts)
-            .await?;
+        let urgent_prepared = self.prepare_candidates_disjoint(bctx, urgent).await?;
         if urgent_prepared.is_empty() {
             return Ok(None);
         }
 
         let mut combined = urgent_prepared;
-        combined.extend(current.iter().map(|s| s.task.clone()));
+        if !bctx.shrunk_for_timeout && !bctx.baseline_recovery {
+            combined.extend(current.iter().map(|s| s.task.clone()));
+        }
+        if let Some(limit) = bctx.cfg.landing.effective_max_batch_size() {
+            combined.truncate(limit);
+        }
+        bctx.report
+            .deferred
+            .retain(|id| !combined.iter().any(|t| &t.id == id));
         let rebuilt = self
             .assemble_speculative_stack(
-                batch_id,
+                bctx,
                 PrepareBase::Head { min_rev: base_rev },
                 combined,
-                cfg,
-                report,
-                peeled_conflicts,
+                true,
             )
             .await?;
         Ok(Some(rebuilt))
@@ -1603,10 +2115,10 @@ impl<'a> MergeTrainCoordinator<'a> {
 
     async fn submit_green_batch(
         &self,
+        bctx: &mut BatchRunCtx<'_>,
         candidates: Vec<StackedCandidate>,
-        cfg: &FlywheelConfig,
-        report: &mut SubmitRunReport,
     ) -> Result<Vec<u64>, String> {
+        let cfg = bctx.cfg;
         let max_conc = cfg.landing.max_concurrent_submits.clamp(1, 32) as usize;
         let sem = Arc::new(Semaphore::new(max_conc));
         let mut active_scopes: Vec<(String, Vec<String>)> = Vec::new();
@@ -1658,14 +2170,7 @@ impl<'a> MergeTrainCoordinator<'a> {
             if let SubmitOutcome::Submitted { submitted_cl, .. } = &outcome {
                 submitted_cls.push(*submitted_cl);
             }
-            if let Err(err) = self
-                .train
-                .apply_submit_outcome(&task, outcome, cfg, report)
-            {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+            self.apply_outcome_isolated(bctx, &task, outcome, "submit_outcome");
         }
 
         if let Some(err) = first_err {
@@ -1683,62 +2188,77 @@ impl<'a> MergeTrainCoordinator<'a> {
         report: &mut SubmitRunReport,
         peeled_conflicts: &mut usize,
     ) -> Result<(), String> {
-        *peeled_conflicts += 1;
-        report.conflicts.push(task.id.clone());
-        let Some(latest) = self.store().node_get(&task.id)? else {
-            return Ok(());
-        };
-        if latest.deleted
-            || is_done_status(&latest.tags, &latest.body)
-            || task_status(&latest).as_deref() != Some("approved")
-            || task_submitted_cl_num(&latest).is_some()
-        {
-            return Ok(());
-        }
-        let now_ms = self.store().now_ms();
-        let mut patch = build_submit_rebound_patch(&latest, error, 0, now_ms);
-        if !conflict_files.is_empty() {
-            if let Some(obj) = patch.as_object_mut() {
-                obj.insert("conflict_files".to_string(), json!(conflict_files));
+        let mut committed_node: Option<Node> = None;
+        for attempt in 0..5 {
+            let Some(latest) = self.store().node_get(&task.id)? else {
+                return Ok(());
+            };
+            if latest.deleted
+                || is_done_status(&latest.tags, &latest.body)
+                || task_status(&latest).as_deref() != Some("approved")
+                || task_has_submitted_field(&latest)
+            {
+                return Ok(());
             }
-        }
-        let mut ops = vec![
-            CommitOp::RemoveTags {
-                id: latest.id.clone(),
-                tags: vec!["status:approved".to_string()],
-                actor: self.train.caller_ref().principal.clone(),
-            },
-            CommitOp::AddTags {
-                id: latest.id.clone(),
-                tags: vec!["status:in_progress".to_string()],
-                actor: self.train.caller_ref().principal.clone(),
-            },
-            CommitOp::PatchNode {
-                id: latest.id.clone(),
-                patch,
-                actor: self.train.caller_ref().principal.clone(),
-            },
-        ];
-        self.train.append_task_note_ops_pub(
-            &latest,
-            &format!(
-                "[flywheel] merge-train peeled {} (batch #{batch_id}): {error} (returned to in_progress)",
-                latest.id
-            ),
-            now_ms,
-            &mut ops,
-        )?;
-        self.store()
-            .commit_as(
+            let now_ms = self.store().now_ms();
+            let mut patch = build_submit_rebound_patch(&latest, error, 0, now_ms);
+            if !conflict_files.is_empty() {
+                if let Some(obj) = patch.as_object_mut() {
+                    obj.insert("conflict_files".to_string(), json!(conflict_files));
+                }
+            }
+            let ops = vec![
+                CommitOp::RemoveTags {
+                    id: latest.id.clone(),
+                    tags: vec!["status:approved".to_string()],
+                    actor: self.train.caller_ref().principal.clone(),
+                },
+                CommitOp::AddTags {
+                    id: latest.id.clone(),
+                    tags: vec!["status:in_progress".to_string()],
+                    actor: self.train.caller_ref().principal.clone(),
+                },
+                CommitOp::PatchNode {
+                    id: latest.id.clone(),
+                    patch,
+                    actor: self.train.caller_ref().principal.clone(),
+                },
+            ];
+            match self.store().commit_as(
                 self.train.caller_ref(),
                 &[Precondition::NodeVersion {
                     id: latest.id.clone(),
                     expected: latest.version,
                 }],
                 &ops,
-            )
-            .map_err(|e| e.to_string())?;
-        self.emit_batch_event(
+            ) {
+                Ok(_) => {
+                    committed_node = Some(latest);
+                    break;
+                }
+                Err(CommitError::PreconditionFailed(_)) if attempt < 4 => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let Some(latest) = committed_node else {
+            return Err(format!(
+                "precondition retry exhausted while peeling candidate '{}'",
+                task.id
+            ));
+        };
+        *peeled_conflicts += 1;
+        self.train.clear_tempfail_streak(&task.id);
+        report.conflicts.push(task.id.clone());
+        let note_ms = self.store().now_ms();
+        self.train.post_task_note_best_effort_pub(
+            &latest,
+            &format!(
+                "[flywheel] merge-train peeled {} (batch #{batch_id}): {error} (returned to in_progress)",
+                latest.id
+            ),
+            note_ms,
+        );
+        let _ = self.emit_batch_event(
             EVENT_BATCH_PEELED,
             batch_id,
             json!({
@@ -1747,7 +2267,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                 "conflict_files": conflict_files,
                 "error": error,
             }),
-        )?;
+        );
         Ok(())
     }
 
@@ -1762,6 +2282,74 @@ fn task_priority(task: &Node) -> i64 {
         .get("priority")
         .and_then(Value::as_i64)
         .unwrap_or(2)
+}
+
+fn partition_timeout_shrink(
+    stacked: &mut Vec<StackedCandidate>,
+    keep_len: usize,
+    prior_baseline_red: Option<&BaselineRedDiagnostic>,
+) -> Vec<String> {
+    if let Some(diag) = prior_baseline_red {
+        let fresh_count = stacked
+            .iter()
+            .filter(|s| !diag.is_deferred(&s.task))
+            .count();
+        if fresh_count > 0 && fresh_count < stacked.len() {
+            let mut retained = Vec::with_capacity(fresh_count);
+            let mut shed = Vec::with_capacity(stacked.len() - fresh_count);
+            for item in stacked.drain(..) {
+                if diag.is_deferred(&item.task) {
+                    shed.push(item.task.id);
+                } else {
+                    retained.push(item);
+                }
+            }
+            *stacked = retained;
+            return shed;
+        }
+    }
+    let keep = keep_len.clamp(1, stacked.len() - 1);
+    stacked.drain(keep..).map(|s| s.task.id).collect()
+}
+
+pub(super) fn classify_stack_tier(
+    workspace_root: Option<&Path>,
+    touched_files: &[String],
+    cfg: &FlywheelConfig,
+) -> BatchTier {
+    let repo_files: Vec<RepoChangedFile> = touched_files
+        .iter()
+        .map(|p| RepoChangedFile {
+            path: p.clone(),
+            is_deletion: false,
+        })
+        .collect();
+    let plugin_roots: Vec<&str> = cfg
+        .promotion
+        .plugin_roots
+        .iter()
+        .map(String::as_str)
+        .collect();
+    classify_batch_tier(workspace_root, &repo_files, &plugin_roots)
+}
+
+fn prefix_tier_differs_from_failure(
+    prep: &IntegrationPrepReceipt,
+    prefix: &[StackedCandidate],
+    failure: &VerifyFailureCtx,
+    cfg: &FlywheelConfig,
+) -> bool {
+    let prefix_files = collect_touched_files(prefix);
+    let prefix_scope = classify_presubmit_scope(&prefix_files);
+    if failure.scope.needs_ui_budget_check && !prefix_scope.needs_ui_budget_check {
+        return true;
+    }
+    let ws_override =
+        (!prep.workspace_root.as_os_str().is_empty()).then_some(prep.workspace_root.as_path());
+    classify_stack_tier(ws_override, &prefix_files, cfg)
+        != classify_stack_tier(ws_override, &failure.touched_files, cfg)
+        || classify_stack_tier(None, &prefix_files, cfg)
+            != classify_stack_tier(None, &failure.touched_files, cfg)
 }
 
 fn candidate_effective_scopes(item: &StackedCandidate) -> Vec<String> {
@@ -1855,166 +2443,5 @@ impl Drop for ActivePromoteGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use impromptu_store::{in_memory_store, Caller};
-    use std::fs;
-    use std::path::Path;
-
-    const BROAD_SCOPES: &[&str] = &["ui/**", "plugins/swarm/**", "vendor/plugins/swarm/**"];
-    const PLUGIN_ROOTS: &[&str] = &["plugins", "vendor/plugins"];
-
-    fn candidate(id: &str, scopes: &[&str], tags: &[&str], changed: &[&str]) -> StackedCandidate {
-        StackedCandidate {
-            task: Node {
-                id: id.to_string(),
-                tags: tags.iter().map(|t| (*t).to_string()).collect(),
-                owner: "agent:lead".to_string(),
-                body: json!({
-                    "pending_cl": "209",
-                    "file_scopes": scopes,
-                }),
-                version: 1,
-                updated_at: 1,
-                deleted: false,
-            },
-            changed_files: changed.iter().map(|f| (*f).to_string()).collect(),
-        }
-    }
-
-    fn to_repo_files(paths: &[String]) -> Vec<RepoChangedFile> {
-        paths
-            .iter()
-            .map(|p| RepoChangedFile::new(p.clone(), false))
-            .collect()
-    }
-
-    fn write_fixture(root: &Path, rel: &str, content: &str) {
-        let full = root.join(rel);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(full, content).unwrap();
-    }
-
-    #[test]
-    fn collect_touched_files_preserves_ui_and_docs_tiers_despite_broad_scopes() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_fixture(tmp.path(), "plugins/swarm/ui/feed.css", ".feed { gap: 4px; }\n");
-        write_fixture(tmp.path(), "vendor/plugins/swarm/ui/panel.css", ".panel { gap: 4px; }\n");
-        write_fixture(tmp.path(), "README.md", "# Docs\n");
-
-        let ui_item = candidate(
-            "t-ui",
-            BROAD_SCOPES,
-            &["task", "scope:plugins/flywheel/**"],
-            &[
-                " vendor/plugins/swarm/ui/panel.css ",
-                "plugins/swarm/ui/feed.css",
-                "",
-                "   ",
-            ],
-        );
-        let ui_touched = collect_touched_files(&[ui_item]);
-        assert_eq!(
-            ui_touched,
-            vec!["plugins/swarm/ui/feed.css", "vendor/plugins/swarm/ui/panel.css"]
-        );
-        let ui_files = to_repo_files(&ui_touched);
-        assert_eq!(classify_batch_tier(None, &ui_files, PLUGIN_ROOTS), BatchTier::UiOnly);
-        assert_eq!(
-            classify_batch_tier(Some(tmp.path()), &ui_files, PLUGIN_ROOTS),
-            BatchTier::UiOnly
-        );
-
-        let doc_item = candidate("t-doc", BROAD_SCOPES, &["task"], &["README.md"]);
-        let doc_touched = collect_touched_files(&[doc_item]);
-        assert_eq!(doc_touched, vec!["README.md"]);
-        let doc_files = to_repo_files(&doc_touched);
-        assert_eq!(classify_batch_tier(None, &doc_files, PLUGIN_ROOTS), BatchTier::DocsOnly);
-        assert_eq!(
-            classify_batch_tier(Some(tmp.path()), &doc_files, PLUGIN_ROOTS),
-            BatchTier::DocsOnly
-        );
-    }
-
-    #[test]
-    fn collect_touched_files_falls_back_to_scopes_only_when_changed_files_empty() {
-        let expected_scopes = vec!["plugins/swarm", "ui", "vendor/plugins/swarm"];
-
-        for changed in [&[][..], &["", "   ", "\t"][..]] {
-            let item = candidate("t-empty", BROAD_SCOPES, &["task"], changed);
-            let touched = collect_touched_files(&[item]);
-            assert_eq!(touched, expected_scopes);
-            assert_eq!(
-                classify_batch_tier(None, &to_repo_files(&touched), PLUGIN_ROOTS),
-                BatchTier::Binary
-            );
-        }
-
-        let ui_item = candidate("t-ui", BROAD_SCOPES, &["task"], &["plugins/swarm/ui/feed.css"]);
-        let empty_sibling = candidate("t-fb", &["plugins/feedback/**"], &["task"], &[]);
-        assert_eq!(
-            collect_touched_files(&[ui_item, empty_sibling]),
-            vec!["plugins/feedback", "plugins/swarm/ui/feed.css"]
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_and_peel_emits_exact_scope_and_touched_files_for_broad_scoped_tasks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let int_ws = tmp.path().join("int_ws");
-        let log_path = tmp.path().join("verify.log");
-        let script_path = tmp.path().join("verify.sh");
-        write_fixture(&int_ws, "plugins/swarm/ui/feed.css", ".feed { gap: 4px; }\n");
-        write_fixture(&int_ws, "vendor/plugins/swarm/ui/panel.css", ".panel { gap: 4px; }\n");
-        write_fixture(&int_ws, "README.md", "# Docs\n");
-        fs::write(
-            &script_path,
-            format!(
-                "#!/bin/sh\nprintf '%s|%s\\n' \"$FLYWHEEL_PRESUBMIT_SCOPE\" \"$FLYWHEEL_TOUCHED_FILES\" > \"{}\"\n",
-                log_path.display()
-            ),
-        )
-        .unwrap();
-
-        let mut cfg = FlywheelConfig::default();
-        cfg.promotion.plugin_roots = PLUGIN_ROOTS.iter().map(|s| (*s).to_string()).collect();
-        cfg.landing.pre_submit_verify_cmds =
-            vec![vec!["/bin/sh".to_string(), script_path.display().to_string()]];
-
-        let train = PromoteTrain::new(
-            in_memory_store(),
-            Caller::new("human:owner"),
-            Arc::new(std::sync::RwLock::new(cfg.clone())),
-        );
-        let coord = MergeTrainCoordinator::new(&train, Arc::new(ShellIntegrationWorkspaceOps));
-
-        let cases: &[(&str, &[&str], &str)] = &[
-            (
-                "t-ui",
-                &["plugins/swarm/ui/feed.css", "vendor/plugins/swarm/ui/panel.css"],
-                "ui_only|plugins/swarm/ui/feed.css,vendor/plugins/swarm/ui/panel.css",
-            ),
-            ("t-doc", &["README.md"], "docs_only|README.md"),
-            ("t-empty", &[], "code|plugins/swarm,ui,vendor/plugins/swarm"),
-        ];
-
-        for (id, changed, expected) in cases {
-            let mut prep = IntegrationPrepReceipt {
-                workspace_root: int_ws.clone(),
-                base_rev: Some(100),
-            };
-            let mut stacked = vec![candidate(id, BROAD_SCOPES, &["task"], changed)];
-            let mut report = SubmitRunReport::default();
-            let mut peeled = 0;
-            coord
-                .verify_and_peel(1, &mut prep, &mut stacked, &cfg, &mut report, &mut peeled)
-                .await
-                .unwrap();
-            assert_eq!(peeled, 0, "unexpected peel for {id}: {report:?}");
-            assert_eq!(stacked.len(), 1, "expected {id} to remain stacked");
-            assert_eq!(fs::read_to_string(&log_path).unwrap().trim(), *expected);
-        }
-    }
-}
+#[path = "merge_train_test.rs"]
+mod tests;

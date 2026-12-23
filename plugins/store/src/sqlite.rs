@@ -2678,6 +2678,29 @@ impl StoreBackend for SqliteBackend {
             single => self.with_conn(|c| self.read_single_conn(c, single.clone())),
         }
     }
+    fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        let cap = limit.clamp(1, 5000) as i64;
+        self.with_conn(|c| match after_id {
+            Some(cursor) => query_rows(
+                c,
+                "SELECT id,tags,owner,body,version,updated_at,deleted FROM nodes WHERE deleted=0 AND id>?1 ORDER BY id ASC LIMIT ?2",
+                vec![Sv::Text(cursor.to_string()), Sv::Integer(cap)],
+                "active_nodes_page",
+                row_to_node,
+            ),
+            None => query_rows(
+                c,
+                "SELECT id,tags,owner,body,version,updated_at,deleted FROM nodes WHERE deleted=0 ORDER BY id ASC LIMIT ?1",
+                vec![Sv::Integer(cap)],
+                "active_nodes_page",
+                row_to_node,
+            ),
+        })
+    }
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
         retry_if(
             || {

@@ -16,7 +16,7 @@ import { acquireChannelMuteStore, formatUnreadCount, isolateChannelMenuTrigger, 
 export { formatUnreadCount, normalizeChannelParam };
 import { createChannelUnreadTrackerCore, createPersistedUnreadTracker, getBusChannelMentions, getBusChannelUnread, setBusChannelUnread, } from './history.js';
 import { notifyChannelMarkedRead, watchBusThreadRead } from './feed_read.js';
-import { buildChannelUnreadAction, buildChannelViewActionMeta, buildChatBreadcrumbSegments, dispatchChatCrumb, getBusChannelUnreadAction, getUnreadMentions, setBusChannelUnreadToggle, syncChannelRowBadges, } from './mentions.js';
+import { buildChannelUnreadAction, buildChannelViewActionMeta, buildChatBreadcrumbSegments, channelBadgeActionSig, dispatchChatCrumb, getBusChannelUnreadAction, getUnreadMentions, guardChannelUnreadToggle, setBusChannelUnreadToggle, syncChannelRowBadges, } from './mentions.js';
 export { buildChannelViewActionMeta, buildChatBreadcrumbSegments };
 export const MAIN_CHANNEL = 'main';
 export const PLUGIN_CHANNEL_TAG = 'plugin_channel';
@@ -254,18 +254,25 @@ export function filterRepliesForRoot(rootChannel, replies, registered) {
         return replies;
     return replies.filter((r) => resolveNodePluginChannel(r.tags, r.channel, registered) === null);
 }
+const threadCrumbOpen = new WeakSet();
 /** Emits deduplicated Chat thread breadcrumbs, restoring the channel leaf (and its unread toggle) on close. */
 export function createThreadCrumbEmitter(host, bus, getVisible) {
     let lastSig = '';
-    return (keys, channel, visibleCount, label, meta, mentions = 0) => {
+    return (keys, channel, visibleCount, label, mentions = 0) => {
         if (!label && !lastSig)
             return;
         const chLabel = getVisible().find((c) => c.id === channel)?.label ?? channel;
-        const sig = label ? `${keys.join('\0')}\x01${channel}\x01${chLabel}\x01${visibleCount > 1 ? 1 : 0}\x01${label}\x01${meta}\x01${mentions}` : '';
+        const sig = label ? `${keys.join('\0')}\x01${channel}\x01${chLabel}\x01${visibleCount > 1 ? 1 : 0}\x01${label}\x01${mentions}` : '';
         if (sig === lastSig)
             return;
         lastSig = sig;
-        dispatchChatCrumb(host, label ? keys : [`channel:${channel}`], buildChatBreadcrumbSegments(channel, visibleCount, label ? { label, ...(meta ? { meta } : {}), ...(mentions > 0 ? { mentionBadge: mentions } : {}) } : null, chLabel, label ? 0 : getBusChannelUnread(bus, channel), label ? 0 : getBusChannelMentions(bus, channel), label ? undefined : getBusChannelUnreadAction(bus, chLabel)));
+        if (label)
+            threadCrumbOpen.add(bus);
+        else
+            threadCrumbOpen.delete(bus);
+        const u = label ? 0 : getBusChannelUnread(bus, channel);
+        const m = label ? 0 : getBusChannelMentions(bus, channel);
+        dispatchChatCrumb(host, label ? keys : [`channel:${channel}`], buildChatBreadcrumbSegments(channel, visibleCount, label ? { label, ...(mentions > 0 ? { mentionBadge: mentions } : {}) } : null, chLabel, u, m, label ? undefined : getBusChannelUnreadAction(bus, chLabel, u, m)));
     };
 }
 /** Resolves the outbound channel for `swarm.message.send` (thread parent wins, else explicit/active visible channel). */
@@ -401,10 +408,7 @@ export function createChannelListController(doc, host, opts) {
     const rowsById = new Map();
     const unreadTracker = opts.unreadTracker ?? createChannelUnreadTracker(opts.bus ? { bus: opts.bus } : undefined);
     const mutes = opts.muteStore ?? (opts.bus ? acquireChannelMuteStore(opts.bus) : null);
-    const unreadToggle = opts.unreadToggle
-        ? { isActive: opts.unreadToggle.isActive, onToggle: () => { if (!opts.signal.aborted)
-                opts.unreadToggle.onToggle(); } }
-        : undefined;
+    const unreadToggle = guardChannelUnreadToggle(opts.unreadToggle, opts.signal);
     if (opts.bus && unreadToggle && !opts.signal.aborted)
         setBusChannelUnreadToggle(opts.bus, unreadToggle);
     let lastChannels = MAIN_ONLY_LIST;
@@ -515,8 +519,8 @@ export function createChannelListController(doc, host, opts) {
         const solo = lastChannels.length <= 1 && !lastHasOpenThread;
         const activeBadge = solo ? (lastUnread.get(lastActive) ?? 0) : 0;
         const activeMentions = solo ? (getUnreadMentions(lastUnread).get(lastActive) ?? 0) : 0;
-        const meta = buildChannelViewActionMeta(activeItem, mountedId, isOpen, sumUnread(lastActive), activeBadge, sumMentions(lastActive), activeMentions);
-        const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${meta.ariaLabel}\0${meta.title}`;
+        const meta = buildChannelViewActionMeta(activeItem, mountedId, isOpen, sumUnread(lastActive), activeBadge, sumMentions(lastActive), activeMentions, solo ? unreadToggle : undefined);
+        const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${channelBadgeActionSig(meta)}\0${meta.ariaLabel}\0${meta.title}`;
         if (sig === lastActionSig)
             return;
         lastActionSig = sig;
@@ -584,11 +588,11 @@ export function createChannelListController(doc, host, opts) {
         row.dataset['key'] = item.id;
         row.dataset['source'] = item.source;
         row.dataset['unread'] = '0';
-        const hash = doc.createElement('span');
-        hash.className = 'swarm-channel-hash';
-        hash.dataset['slot'] = 'leading';
-        hash.setAttribute('aria-hidden', 'true');
-        hash.textContent = '#';
+        const sigil = doc.createElement('span');
+        sigil.className = 'swarm-channel-sigil';
+        sigil.dataset['slot'] = 'leading';
+        sigil.setAttribute('aria-hidden', 'true');
+        sigil.textContent = '>';
         const trailing = doc.createElement('span');
         trailing.dataset['slot'] = 'trailing';
         trailing.hidden = true;
@@ -600,7 +604,7 @@ export function createChannelListController(doc, host, opts) {
         badge.size = 'sm';
         badge.setAttribute('aria-hidden', 'true');
         trailing.append(muteIcon, badge);
-        row.append(hash, trailing);
+        row.append(sigil, trailing);
         row.addEventListener('imp-action', () => {
             if (suppressSelect || opts.signal.aborted)
                 return;
@@ -645,7 +649,7 @@ export function createChannelListController(doc, host, opts) {
             entry.label = item.label;
             entry.row.title = item.label;
             if (entry.moreBtn) {
-                const lbl = `Channel options for #${item.label}`;
+                const lbl = `Channel options for > ${item.label}`;
                 entry.moreBtn.setAttribute('aria-label', lbl);
                 entry.moreBtn.title = lbl;
             }
@@ -654,7 +658,7 @@ export function createChannelListController(doc, host, opts) {
             entry.description = item.description;
             const titlePart = entry.row.querySelector('[data-part="title"]');
             if (titlePart) {
-                titlePart.title = item.description ? `#${item.label} — ${item.description}` : `#${item.label}`;
+                titlePart.title = item.description ? `> ${item.label} — ${item.description}` : `> ${item.label}`;
             }
         }
         if (entry.active !== isActive) {
@@ -667,7 +671,7 @@ export function createChannelListController(doc, host, opts) {
             else
                 entry.row.removeAttribute('aria-current');
         }
-        syncChannelRowBadges(entry, item.label, item.description, unread, getUnreadMentions(lastUnread).get(item.id) ?? 0, formatUnreadCount, muted);
+        syncChannelRowBadges(entry, item.label, item.description, unread, getUnreadMentions(lastUnread).get(item.id) ?? 0, formatUnreadCount, muted, opts.getPendingLabel?.(item.id) ?? '');
     };
     const reconcileGroup = (group, list) => {
         group.wrap.hidden = list.length === 0;
@@ -951,11 +955,15 @@ export function createChannelListController(doc, host, opts) {
             return;
         }
         crumbEnabled = true;
+        if (opts.bus)
+            threadCrumbOpen.delete(opts.bus);
         const label = vis.find((c) => c.id === act)?.label ?? act;
         const unread = lastUnread.get(act) ?? 0;
         const mentions = getUnreadMentions(lastUnread).get(act) ?? 0;
-        const action = buildChannelUnreadAction(label, unreadToggle);
-        const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${action ? (action.pressed ? 1 : 0) : ''}`;
+        const action = buildChannelUnreadAction(label, unreadToggle, unread, mentions);
+        if (vis.length <= 1 && wantsTrigger())
+            syncTrigger();
+        const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${channelBadgeActionSig(action)}`;
         if (sig === lastCrumbSig)
             return;
         lastCrumbSig = sig;
@@ -970,7 +978,7 @@ export function createChannelListController(doc, host, opts) {
             return;
         if (opts.bus)
             setBusChannelUnread(opts.bus, lastUnread);
-        if (crumbEnabled && !lastHasOpenThread)
+        if (crumbEnabled && !lastHasOpenThread && !(opts.bus && threadCrumbOpen.has(opts.bus)))
             syncCrumb(lastActive, lastChannels);
         const count = sumUnread();
         const mentions = sumMentions();

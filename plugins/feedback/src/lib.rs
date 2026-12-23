@@ -7,14 +7,16 @@ pub use domain::{
     build_blob_url, canonical_image_mime, decode_image_data_url, feedback_node_to_item,
     format_feedback_text, is_human_feedback, list_feedback_items, load_all_feedback_nodes,
     mime_from_ext, normalize_feedback_context, parse_node_attachments, sanitize_attachment_inputs,
-    sanitize_feedback_attachments, sanitize_image_filename, set_feedback_status,
+    sanitize_feedback_attachments, sanitize_feedback_node_tags, sanitize_image_filename,
+    set_feedback_status,
     set_feedback_status_typed, sniff_image_ext, submit_feedback_with_attachments,
     update_feedback_status_body, validate_blob_id, validate_bounded_text,
     validate_optional_bounded_text, validate_scope_tokens, DecodedImage, FeedbackAttachment,
     FeedbackAttachmentInput, FeedbackCounts, FeedbackEngine, FeedbackItem, FeedbackListReq,
     FeedbackListResp, FeedbackStatus, FeedbackStatusError, FeedbackStatusReq, FeedbackStatusResp,
     FeedbackSubmitReq, FeedbackSubmitResp, NewFeedback, DEFAULT_FEEDBACK_LIST_LIMIT,
-    FEEDBACK_NODE_KIND, MAX_BODY_CHARS, MAX_FEEDBACK_IMAGES, MAX_FEEDBACK_IMAGE_BYTES,
+    register_feedback_graph_schemas, FEEDBACK_NODE_KIND, FEEDBACK_RECORD_NODE_KIND,
+    MAX_BODY_CHARS, MAX_FEEDBACK_IMAGES, MAX_FEEDBACK_IMAGE_BYTES,
     MAX_FEEDBACK_LIST_LIMIT, MAX_TITLE_CHARS, MAX_TRIAGE_NOTE_CHARS,
 };
 

@@ -7,12 +7,12 @@
       flex-wrap: wrap;
       gap: var(--imp-space-1);
       min-inline-size: 0;
-      margin-inline: calc(var(--imp-space-3) * 2 + 1.5rem) var(--imp-space-3);
+      margin-inline: calc(var(--imp-space-3)*2 + 1.5rem) var(--imp-space-3);
       margin-block-end: var(--imp-space-1);
     }
 
     :scope[data-compact='true'] > :is(.swarm-entry-provenance, .swarm-entry-waiting) {
-      grid-column: 2 / -1;
+      grid-column: 2/-1;
       margin-inline: 0;
     }
   }
@@ -29,7 +29,19 @@
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
+    header > :scope {
+      flex: 1;
+      flex-wrap: nowrap;
+      padding: 0 var(--imp-space-1);
+      border: 0;
+      &, > * { overflow-x: clip; }
+    }
+
     .swarm-origin-missing {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
       color: var(--imp-fg-subtle);
       font-size: var(--imp-fs-2xs);
     }
@@ -53,7 +65,9 @@
       border-radius: var(--imp-radius-full);
       background: none;
       color: var(--imp-fg-muted);
-      font: var(--imp-fw-medium) var(--imp-fs-2xs)/var(--imp-lh-control) var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      line-height: var(--imp-lh-control);
+      white-space: nowrap;
     }
 
     :scope:focus-visible { outline-offset: 1px; }
@@ -63,13 +77,11 @@
       min-inline-size: 0;
       overflow: hidden;
       text-overflow: ellipsis;
-      white-space: nowrap;
     }
-    .swarm-prov-label:has(+ .swarm-prov-detail:not([hidden])) { flex-shrink: 0; }
-    .swarm-prov-detail { opacity: 0.85; }
+    .swarm-prov-detail { flex: 0 9999 auto; opacity: .85; }
   }
 
-  @scope (.swarm-prov-pill, .swarm-wait-pill) {
+  @scope (.swarm-prov-pill, .swarm-wait-pill, .swarm-prov-pop-note) {
     :scope {
       background: var(--imp-surface-1);
       font-variant-numeric: tabular-nums lining-nums;
@@ -82,23 +94,23 @@
     :scope[data-tone='info'] { background: var(--imp-info-soft); color: var(--imp-on-info-soft); }
 
     @media (hover: hover) and (pointer: fine) {
-      :scope:hover { border-color: var(--imp-border); }
+      span:scope:hover { border-color: var(--imp-border); }
     }
 
     .swarm-prov-dot {
       flex: none;
-      inline-size: 0.4375rem;
-      block-size: 0.4375rem;
+      inline-size: .4375rem;
+      block-size: .4375rem;
       border-radius: var(--imp-radius-full);
       background: currentColor;
     }
 
     :scope[data-bucket='queued'] .swarm-prov-dot {
       background: none;
-      border: 1.5px solid currentColor;
+      border: 1.5px solid;
     }
     :scope:is([data-bucket='blocked'], [data-bucket='needs_decision']) .swarm-prov-dot { border-radius: 1px; }
-    :scope[data-bucket='needs_decision'] .swarm-prov-dot { transform: rotate(45deg); }
+    :scope[data-bucket='needs_decision'] .swarm-prov-dot { rotate: 45deg; }
     :scope[data-pulse='true'] .swarm-prov-dot { animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite; }
 
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-prov-dot { animation: none; }
@@ -119,11 +131,12 @@
     :scope {
       gap: 0;
       padding: 0;
-      inline-size: min(30rem, calc(100dvi - var(--imp-space-4) - var(--imp-inset-left) - var(--imp-inset-right)));
+      inline-size: min(30rem, 100dvi - var(--imp-space-4) - var(--imp-inset-left) - var(--imp-inset-right));
       overflow: hidden;
       scrollbar-gutter: auto;
       font-size: var(--imp-fs-xs);
       font-variant-numeric: tabular-nums lining-nums;
+      overflow-wrap: anywhere;
     }
 
     .swarm-prov-pop-bar,
@@ -134,26 +147,24 @@
       min-inline-size: 0;
     }
 
-    .swarm-prov-pop-bar,
     .swarm-prov-pop-bar > button,
     .swarm-prov-pop-body > *,
-    .swarm-prov-pop-row > :is(imp-badge, imp-icon) {
+    .swarm-prov-pop-row > imp-badge {
       flex: none;
     }
 
-    .swarm-prov-pop-bar {
+    .swarm-prov-pop-bar,
+    .swarm-prov-pop-note {
+      flex: none;
       padding: var(--imp-space-2) var(--imp-space-3);
-      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
-    .swarm-prov-pop-bar > div,
-    .swarm-prov-pop-title,
-    .swarm-prov-pop-meta,
-    .swarm-prov-pop-sub,
-    .swarm-prov-pop-muted { min-inline-size: 0; }
+    :scope > *+* { border-block-start: var(--imp-border-width) solid var(--imp-border-subtle); }
 
-    .swarm-prov-pop-bar > button,
-    .swarm-prov-pop-row > imp-icon:last-child { margin-inline-start: auto; }
+    .swarm-prov-pop-note { font-size: var(--imp-fs-2xs); a { color: inherit; } }
+    .swarm-prov-pop-body .swarm-prov-pop-note { border-radius: var(--imp-radius-sm); }
+
+    .swarm-prov-pop-bar > div { flex: 1; min-inline-size: 0; }
 
     .swarm-prov-pop-bar > button {
       inline-size: var(--imp-control-md);
@@ -170,7 +181,7 @@
     }
 
     .swarm-prov-pop-body {
-      flex: 1 1 auto;
+      flex: auto;
       gap: var(--imp-space-2);
       min-block-size: 0;
       max-block-size: min(28rem, 60dvh);
@@ -181,7 +192,7 @@
       touch-action: pan-y;
     }
 
-    .swarm-prov-pop-body > .swarm-prov-pop-head {
+    .swarm-prov-pop-body .swarm-prov-pop-head {
       padding-block-start: var(--imp-space-1);
       color: var(--imp-fg-subtle);
       font-size: var(--imp-fs-2xs);
@@ -209,11 +220,11 @@
     }
 
     .swarm-prov-pop-row > imp-badge { padding-inline: var(--imp-space-2); }
-    .swarm-prov-pop-row > imp-icon:last-child { color: var(--imp-fg-subtle); }
+    .swarm-prov-pop-row > imp-icon:last-child { margin-inline-start: auto; color: var(--imp-fg-subtle); }
 
     .swarm-prov-pop-meta,
-    .swarm-prov-pop-sub,
-    .swarm-prov-pop-muted {
+    .swarm-prov-pop-sub {
+      min-inline-size: 0;
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-2xs);
     }
@@ -224,18 +235,16 @@
       white-space: nowrap;
     }
 
-    .swarm-prov-pop-title { font-weight: var(--imp-fw-medium); }
+    .swarm-prov-pop-title { min-inline-size: 0; font-weight: var(--imp-fw-medium); }
 
-    .swarm-prov-pop-title code {
+    code {
       padding-inline: var(--imp-space-1);
       border-radius: var(--imp-radius-sm);
       background: var(--imp-surface-3);
       font-size: var(--imp-fs-2xs);
     }
 
-    .swarm-prov-pop-muted { padding: var(--imp-space-2); }
-
-    :where(.imp-control) :is(.swarm-prov-pop-title, .swarm-prov-pop-sub) {
+    .imp-control :is(.swarm-prov-pop-title, .swarm-prov-pop-sub) {
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;

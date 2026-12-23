@@ -20,8 +20,8 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
     `status:done` when `pending_cl` lacks a verified `submitted_cl`, or when
     `require_dev_gate && promotion.dev_url.is_some()` and a repo-code task lacks
     a `dev_verified` receipt/tag. Cleanly allows `hold_pending`, exempt
-    resolutions (`already_shipped`, `no_code`, `duplicate`, `wontfix`), and
-    non-code tasks.
+    resolutions (`already_shipped`, `superseded`, `no_code`, `duplicate`,
+    `wontfix`), and non-code tasks.
 -   **`WorkspaceCleaner` (`group = "cleanup"`, `scope = "store"`,
     `kind = "policy"` + `flywheel_cleanup` tool / `flywheel/cleanup` RPC,
     `src/cleanup.rs`)**: Reaps finished ephemeral task workers (never standing

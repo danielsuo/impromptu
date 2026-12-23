@@ -782,19 +782,14 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       dotY: string | null;
       dotRx: string | null;
       bodyD: string | null;
-      brandFg: string | null;
-      brandBg: string | null;
-      brandAccent: string | null;
-      brandW: number;
-      brandH: number;
+      hasTopbarBrand: boolean;
+      descText: string;
     }>(`(() => {
       const groups = document.querySelectorAll('[data-setting-group="ui.logo"]');
       const svg = document.querySelector('[data-part="logo-preview"] svg');
       const ring = svg?.querySelector('[data-logo-part="ring"]');
       const dot = svg?.querySelector('rect[data-logo-part="dot"]');
       const body = svg?.querySelector('path[data-logo-part="fg"]');
-      const brand = document.querySelector('#pane-topbar svg[data-imp-logo-mark="brand"]');
-      const br = brand?.getBoundingClientRect();
       const contrast = document.querySelector('[data-part="logo-contrast"]');
       const svgIcon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
       const appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
@@ -816,11 +811,8 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
         dotY: dot?.getAttribute('y') ?? null,
         dotRx: dot?.getAttribute('rx') ?? null,
         bodyD: body?.getAttribute('d') ?? null,
-        brandFg: brand?.getAttribute('data-logo-fg') ?? null,
-        brandBg: brand?.getAttribute('data-logo-bg') ?? null,
-        brandAccent: brand?.getAttribute('data-logo-accent') ?? null,
-        brandW: Math.round(br?.width ?? 0),
-        brandH: Math.round(br?.height ?? 0),
+        hasTopbarBrand: Boolean(document.querySelector('#pane-topbar [data-imp-logo-mark], #pane-topbar [data-part="brand-mark"]')),
+        descText: groups[0]?.querySelector('.imp-wb-setting-desc')?.textContent?.trim() ?? '',
       };
     })()`);
     assert.equal(initial.groupCount, 1, 'ui.logo_{fg,bg,accent} should render as one grouped row');
@@ -840,49 +832,38 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     assert.equal(initial.dotY, '12');
     assert.equal(initial.dotRx, '1.25');
     assert.equal(initial.bodyD, 'M24 24H36V52H28V30H24Z');
-    assert.equal(initial.brandFg, '#f1f3f8');
-    assert.equal(initial.brandBg, '#21252b');
-    assert.equal(initial.brandAccent, '#f1f3f8');
-    assert.equal(initial.brandW, 20);
-    assert.equal(initial.brandH, 20);
+    assert.equal(initial.hasTopbarBrand, false, 'topbar must not render a brand logo mark');
+    assert.equal(initial.descText, 'Prompt-Cursor lowercase i icon — live tab icon follows the active theme unless overridden.');
     const pwaDefault = await h.cdp.send('Page.getInstallabilityErrors');
     assert.deepEqual(pwaDefault['installabilityErrors'] ?? [], [], 'default M2 B5 logo must have 0 PWA installability errors');
 
-    // 1b. Live theme-reactive topbar brand mark + tab SVG favicon + theme-color across built-in
+    // 1b. Live theme-reactive tab SVG favicon + theme-color across built-in
     // (default M2 Pure Mono Dark, default M1 Light, warm-paper, terminal, high contrast) and custom
-    // themes — without reloading and while keeping static PWA links locked to M2 Pure Mono Dark.
+    // themes — without reloading, with no topbar brand mark, and keeping static PWA links locked to M2 Pure Mono Dark.
     const liveMatrix = await h.evalJs<Array<{
       label: string;
       iconHref: string | null;
       png512Href: string | null;
       themeColor: string | null;
-      brandFg: string | null;
-      brandBg: string | null;
-      brandAccent: string | null;
+      hasTopbarBrand: boolean;
       svgStatus: number;
-      svgOk: boolean;
+      svgText: string;
     }>>(`(async () => {
       const mod = await import('@imp/theme');
       const snap = async (label) => {
         const iconHref = document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null;
         const png512Href = document.querySelector('link[rel="icon"][sizes="512x512"]')?.getAttribute('href') ?? null;
         const themeColor = document.querySelector('meta[name="theme-color"]')?.getAttribute('content') ?? null;
-        const brand = document.querySelector('#pane-topbar svg[data-imp-logo-mark="brand"]');
-        const fg = brand?.getAttribute('data-logo-fg') ?? null;
-        const bg = brand?.getAttribute('data-logo-bg') ?? null;
-        const acc = brand?.getAttribute('data-logo-accent') ?? null;
         const resp = iconHref ? await fetch(iconHref) : null;
-        const txt = resp ? await resp.text() : '';
+        const svgText = resp ? await resp.text() : '';
         return {
           label,
           iconHref,
           png512Href,
           themeColor,
-          brandFg: fg,
-          brandBg: bg,
-          brandAccent: acc,
+          hasTopbarBrand: Boolean(document.querySelector('#pane-topbar [data-imp-logo-mark], #pane-topbar [data-part="brand-mark"]')),
           svgStatus: resp ? resp.status : 0,
-          svgOk: Boolean(fg && bg && acc && txt.includes('fill="' + bg + '"') && txt.includes('rx="1.25" fill="' + acc + '"') && txt.includes('d="M24 24H36V52H28V30H24Z" fill="' + fg + '"')),
+          svgText,
         };
       };
       const out = [];
@@ -924,14 +905,18 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     for (const row of liveMatrix) {
       const exp = expectedLive[row.label]!;
       const expKey = `${exp.fg.slice(1)}-${exp.bg.slice(1)}-${exp.fg.slice(1)}-r3`;
-      assert.equal(row.brandFg, exp.fg, `${row.label} brand fg`);
-      assert.equal(row.brandBg, exp.bg, `${row.label} brand bg`);
-      assert.equal(row.brandAccent, exp.fg, `${row.label} brand mono cursor`);
+      assert.equal(row.hasTopbarBrand, false, `${row.label} topbar omits brand mark`);
       assert.equal(row.iconHref, `/favicon.svg?v=${expKey}`, `${row.label} tab SVG favicon`);
       assert.equal(row.png512Href, '/icon-512.png?v=fafaf9-18181b-fafaf9-r3', `${row.label} static PWA M2`);
       assert.equal(row.themeColor, exp.tc, `${row.label} meta theme-color`);
       assert.equal(row.svgStatus, 200, `${row.label} GET ${String(row.iconHref)}`);
-      assert.equal(row.svgOk, true, `${row.label} served B5 SVG carries exact fills`);
+      assert.equal(
+        row.svgText.includes(`fill="${exp.bg}"`)
+          && row.svgText.includes(`rx="1.25" fill="${exp.fg}"`)
+          && row.svgText.includes(`d="M24 24H36V52H28V30H24Z" fill="${exp.fg}"`),
+        true,
+        `${row.label} served B5 SVG carries exact fills`,
+      );
     }
 
     // 1c. Verify all 7 dynamic PWA routes return HTTP 200 + 0 Chrome PWA installability errors.
@@ -973,7 +958,7 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     })()`);
 
     // 3. Shorthand #RGB in hex input normalizes to #rrggbb (cursor tracks fg when logo_accent unset)
-    // and updates live favicon + topbar mark + static PWA links + manifest; logo_accent tints cursor.
+    // and updates live favicon + static PWA links + manifest; logo_accent tints cursor.
     await h.evalJs(`(async () => {
       const host = document.querySelector('[data-setting-input="ui.logo_fg"]');
       const inp = host.querySelector('input');
@@ -1001,7 +986,7 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     assert.match(tomlAfterSet, /logo_fg\s*=\s*"#ffeedd"/);
     assert.match(tomlAfterSet, /logo_bg\s*=\s*"#1e3a5f"/);
 
-    // 3b. Optional `ui.logo_accent` independently tints the B5 cursor block across header + SVG + PWA.
+    // 3b. Optional `ui.logo_accent` independently tints the B5 cursor block across preview + SVG + PWA.
     await h.evalJs(`(async () => {
       const picker = document.querySelector('[data-setting-color="ui.logo_accent"]');
       picker.value = '#17a3a2';
@@ -1010,7 +995,8 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       for (let i = 0; i < 80; i++) {
         if (
           document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') === '/favicon.svg?v=ffeedd-1e3a5f-17a3a2-r3'
-          && document.querySelector('#pane-topbar svg[data-imp-logo-mark="brand"]')?.getAttribute('data-logo-accent') === '#17a3a2'
+          && document.querySelector('link[rel="icon"][sizes="512x512"]')?.getAttribute('href') === '/icon-512.png?v=ffeedd-1e3a5f-17a3a2-r3'
+          && document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-accent') === '#17a3a2'
         ) return;
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -1062,9 +1048,9 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       await h.waitSettingsReady();
     };
 
-    // 6. Reload preserves customized colors in SSR <link rel="icon">, topbar brand mark, and Settings UI + 0 PWA errors.
+    // 6. Reload preserves customized colors in SSR <link rel="icon"> and Settings UI + 0 PWA errors.
     await reloadAndWait();
-    const afterReload = await h.evalJs<{ iconHref: string | null; png192Href: string | null; png512Href: string | null; appleHref: string | null; fg: string | null; bg: string | null; accent: string | null; brandAccent: string | null }>(`(() => ({
+    const afterReload = await h.evalJs<{ iconHref: string | null; png192Href: string | null; png512Href: string | null; appleHref: string | null; fg: string | null; bg: string | null; accent: string | null; hasTopbarBrand: boolean }>(`(() => ({
       iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,
       png192Href: document.querySelector('link[rel="icon"][sizes="192x192"]')?.getAttribute('href') ?? null,
       png512Href: document.querySelector('link[rel="icon"][sizes="512x512"]')?.getAttribute('href') ?? null,
@@ -1072,7 +1058,7 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       fg: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-fg') ?? null,
       bg: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-bg') ?? null,
       accent: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-accent') ?? null,
-      brandAccent: document.querySelector('#pane-topbar svg[data-imp-logo-mark="brand"]')?.getAttribute('data-logo-accent') ?? null,
+      hasTopbarBrand: Boolean(document.querySelector('#pane-topbar [data-imp-logo-mark], #pane-topbar [data-part="brand-mark"]')),
     }))()`);
     assert.equal(afterReload.iconHref, '/favicon.svg?v=264060-1e3a5f-17a3a2-r3');
     assert.equal(afterReload.png192Href, '/icon-192.png?v=264060-1e3a5f-17a3a2-r3');
@@ -1081,12 +1067,12 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     assert.equal(afterReload.fg, '#264060');
     assert.equal(afterReload.bg, '#1e3a5f');
     assert.equal(afterReload.accent, '#17a3a2');
-    assert.equal(afterReload.brandAccent, '#17a3a2');
+    assert.equal(afterReload.hasTopbarBrand, false);
 
     const pwaCustom = await h.cdp.send('Page.getInstallabilityErrors');
     assert.deepEqual(pwaCustom['installabilityErrors'] ?? [], [], 'custom logo must have 0 PWA installability errors');
 
-    // 7. 1-click Reset clears all 3 overrides, restores M2 static PWA links + active-theme live mark, and persists.
+    // 7. 1-click Reset clears all 3 overrides, restores M2 static PWA links + active-theme live favicon, and persists.
     await h.evalJs(`(async () => {
       const btn = document.querySelector('[data-setting-reset="ui.logo"]');
       (btn.querySelector('button') ?? btn).click();

@@ -300,12 +300,12 @@ pub(crate) fn is_task_owned_message(msg: &Node, task_id: &str) -> bool {
 
 fn is_reply_or_about_edge(edge: &Edge) -> bool {
     let kind = edge.kind.trim();
-    matches!(kind, "" | "reply_to" | "replies_to" | "parent" | "about")
+    matches!(kind, "" | LEGACY_EDGE_REPLY_TO | EDGE_REPLIES_TO | "parent" | "about")
 }
 
 fn is_reply_edge(edge: &Edge) -> bool {
     let kind = edge.kind.trim();
-    matches!(kind, "" | "reply_to" | "replies_to" | "parent")
+    matches!(kind, "" | LEGACY_EDGE_REPLY_TO | EDGE_REPLIES_TO | "parent")
 }
 
 fn task_status_label(task: &Node) -> String {

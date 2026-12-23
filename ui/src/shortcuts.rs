@@ -9,7 +9,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutsConfig {
-    /// Active v2 keymap preset (`minimal` binds only `Mod+Shift+f` and `Mod+Shift+p`).
+    /// Active v2 keymap preset (`minimal` binds only `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
     pub preset: String,
     /// User-defined v2 command-to-chord map (`WORKBENCH.md` §2.5):
     /// `<command_id> = "<1..4-stroke chord>"` (`""` unbinds).

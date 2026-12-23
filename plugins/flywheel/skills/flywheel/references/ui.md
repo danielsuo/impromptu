@@ -40,8 +40,8 @@ must be updated in the same change when contracts move.
     silent secret-masked `workbench.feedback` with lazy
     `<imp-canvas-annotator>`, rolled-up sparse `workbench.settings` over
     `GET/PATCH /api/settings` and `GET /api/settings/raw`, and the strict
-    two-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`) with live
-    `[ui.shortcuts].bindings` reload.
+    three-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) with
+    live `[ui.shortcuts].bindings` reload.
 -   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs (`ui/theme/`,
     `ui/core/`, `ui/components/`, `plugins/*/ui/`)**:
     -   Strict DAG: `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`,

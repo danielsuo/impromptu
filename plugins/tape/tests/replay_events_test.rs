@@ -173,10 +173,26 @@ async fn multi_step_turn_exceeding_24_steps_forwards_uncompacted_outputs() {
     assert_eq!((calls.load(Ordering::SeqCst), ctx.turn_state().turns, r.len()), (25, 1, 26));
     let last_idx = r[25].len() - 1;
     assert_eq!(r[25][..last_idx], ctx.turn_state().messages[..last_idx]);
-    let mut last_req = r[25][last_idx].clone();
+    let prev_content = &r[24][r[24].len() - 1].content;
     assert!(
-        last_req.content.starts_with("now: ") && last_req.content.ends_with(" (UTC)"),
-        "expected trailing now: stamp on outgoing tool-result envelope, got {:?}",
+        prev_content.starts_with("now: ") && prev_content.ends_with(" (UTC)"),
+        "expected bare trailing now: stamp before 25-step drift interval, got {prev_content:?}",
+    );
+    let mut last_req = r[25][last_idx].clone();
+    let (now_line, budget_line) = last_req
+        .content
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("expected now: + step-budget lines at step 26, got {:?}", last_req.content));
+    assert!(
+        now_line.starts_with("now: ") && now_line.ends_with(" (UTC)"),
+        "expected leading now: stamp on outgoing tool-result envelope, got {:?}",
+        last_req.content
+    );
+    assert!(
+        budget_line.starts_with("[turn step budget: step 26/100 (74 remaining; 25 steps without write progress)")
+            && budget_line.ends_with(']')
+            && !budget_line.contains('\n'),
+        "expected single trailing ephemeral step-budget line at step 26, got {:?}",
         last_req.content
     );
     last_req.content.clear();

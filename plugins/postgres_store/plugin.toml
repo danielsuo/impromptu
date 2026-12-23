@@ -1,0 +1,49 @@
+name = "postgres_store"
+version = "0.1.0"
+rpc_version = 1
+description = "PostgreSQL StoreBackend plugin speaking typed store/* core::rpc with LISTEN/NOTIFY push."
+cmd = ["impromptu-postgres-store"]
+handshake = true
+handshake_timeout_ms = 5000
+default_enabled = false
+
+[contracts]
+store = 1
+
+[capabilities]
+allow = []
+allow_in_subagent = true
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "store.postgres"
+"x-category" = "general"
+"x-title" = "PostgreSQL Store"
+"x-description" = "PostgreSQL StoreBackend connection, TLS, pooler, and LISTEN/NOTIFY push settings."
+"x-order" = 21
+
+[config_schema.properties]
+target = { type = ["string", "null"], minLength = 1, title = "Database URL", description = "Primary PostgreSQL connection URI (postgres:// or postgresql://; prefer IMP_POSTGRES_URL when embedding a password).", "x-reload" = "restart", "x-secret" = true, "x-env" = ["IMP_POSTGRES_URL", "IMP_POSTGRES_TARGET", "DATABASE_URL"] }
+database = { type = ["string", "null"], minLength = 1, title = "Database URL (alias)", description = "Alias for target accepting a PostgreSQL connection URI (postgres:// or postgresql://).", "x-reload" = "restart", "x-secret" = true, "x-env" = ["IMP_POSTGRES_DATABASE"] }
+uri = { type = ["string", "null"], minLength = 1, title = "Connection URI (alias)", description = "Alias for target accepting a PostgreSQL connection URI (postgres:// or postgresql://).", "x-reload" = "restart", "x-secret" = true }
+direct_url = { type = ["string", "null"], minLength = 1, title = "Direct LISTEN URL", description = "Optional unpooled direct PostgreSQL URI for LISTEN/NOTIFY when target uses a transaction pooler (Neon -pooler / Supabase :6543).", "x-reload" = "restart", "x-secret" = true, "x-env" = ["IMP_POSTGRES_DIRECT_URL"] }
+scope = { type = "string", minLength = 1, maxLength = 256, default = "default", title = "Tenant scope", description = "Logical Store tenant scope isolated inside the PostgreSQL schema.", "x-reload" = "restart", "x-env" = ["IMP_POSTGRES_SCOPE"] }
+schema = { type = "string", minLength = 1, maxLength = 63, default = "public", title = "PostgreSQL schema", description = "PostgreSQL namespace storing core and ORM Store tables.", "x-reload" = "restart", "x-env" = ["IMP_POSTGRES_SCHEMA"] }
+sslmode = { type = "string", enum = ["disable", "prefer", "require", "verify-ca", "verify-full"], default = "prefer", title = "TLS mode", description = "PostgreSQL TLS mode (pure-Rust rustls; require, verify-ca, and verify-full all enforce full CA + server-hostname verification).", "x-reload" = "restart" }
+sslrootcert = { type = ["string", "null"], minLength = 1, title = "TLS root CA bundle", description = "Optional PEM root certificate bundle path (or 'system' for the OS trust store).", "x-reload" = "restart" }
+channel_binding = { type = "string", enum = ["disable", "prefer", "require"], default = "prefer", title = "SCRAM channel binding", description = "SCRAM-SHA-256-PLUS TLS channel binding policy (disable, prefer, or require).", "x-reload" = "restart" }
+statement_cache_capacity = { type = "integer", minimum = 0, maximum = 4096, default = 128, title = "Statement cache capacity", description = "Per-connection LRU prepared-statement cache capacity (0 executes unnamed extended-protocol queries without named PREPARE for transaction-mode PgBouncer/Supavisor).", "x-reload" = "restart" }
+max_connections = { type = "integer", minimum = 1, maximum = 256, default = 10, title = "Max pool connections", description = "Maximum concurrent PostgreSQL connections per backend instance.", "x-reload" = "restart" }
+listen = { type = "boolean", default = true, title = "Enable LISTEN/NOTIFY", description = "Maintain a dedicated auto-reconnecting LISTEN session for low-latency commit wakeups (writers still emit pg_notify on commit when disabled).", "x-reload" = "restart" }
+poll_ms = { type = "integer", minimum = 0, maximum = 3600000, default = 5000, title = "Catch-up poll interval (ms)", description = "Safety catch-up poll interval in milliseconds alongside LISTEN/NOTIFY, or sole poll cadence when LISTEN is disabled (0 disables periodic polling).", "x-reload" = "restart" }
+connect_timeout_ms = { type = "integer", minimum = 1, maximum = 300000, default = 10000, title = "Connect timeout (ms)", description = "TCP and TLS PostgreSQL connection handshake timeout in milliseconds.", "x-reload" = "restart" }
+notify_channel = { type = "string", minLength = 1, maxLength = 63, default = "impromptu_store_events", title = "NOTIFY channel", description = "PostgreSQL LISTEN/NOTIFY identifier receiving commit wakeup payloads.", "x-reload" = "restart" }
+application_name = { type = "string", minLength = 1, maxLength = 63, default = "impromptu-postgres-store", title = "Application name", description = "PostgreSQL application_name reported in pg_stat_activity.", "x-reload" = "restart" }
+
+[[groups]]
+name = "postgres_store"
+scope = "store"
+kind = "capability"
+description = "Opt-in pure-Rust PostgreSQL graph/event/ORM Store backend with atomic CAS, JSONB/GIN indexing, and live LISTEN/NOTIFY push."
+

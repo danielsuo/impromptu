@@ -1,6 +1,8 @@
 /** @imp/theme public barrel — zero dependencies, zero domain coupling. */
 export {
   BUILTIN_THEME_IDS,
+  DEFAULT_COLOR_SCHEME,
+  DEFAULT_THEME_ID,
   DENSITY_PRESETS,
   MAX_THEME_MANIFEST_BYTES,
   THEME_BOOTSTRAP_SCRIPT,

@@ -25,14 +25,13 @@ emits = [
     "wake.deliver",
     "trace.wake_coalesced",
     "trace.quota_scale_changed",
-    "trace.goal_nudge",
     "trace.spare_quota_dream",
 ]
 lifecycle_emits = ["wait.opened", "wait.resolved"]
 requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
 isolated_edge_kinds = ["forked_from", "claims", "derived_from", "awaits"]
-reads_edges = ["depends_on", "blocks", "relates_to", "replies_to", "superseded_by"]
+reads_edges = ["depends_on", "blocks", "promoted_to", "relates_to", "replies_to", "superseded_by"]
 
 [config_schema]
 type = "object"
@@ -154,17 +153,17 @@ read = [
     "swarm.locks.index",
     "swarm.review.rr_cursor",
     "swarm.wake.cursor.*",
+    "swarm.waiting.aod.*",
     "swarm.attention.*",
     "swarm.spare_quota.*",
-    "swarm.goal_sync.*",
 ]
 write = [
     "swarm.locks.index",
     "swarm.review.rr_cursor",
     "swarm.wake.cursor.*",
+    "swarm.waiting.aod.*",
     "swarm.attention.*",
     "swarm.spare_quota.*",
-    "swarm.goal_sync.*",
 ]
 
 [capabilities]
@@ -181,7 +180,6 @@ emit_allow = [
     "wake.deliver",
     "trace.wake_coalesced",
     "trace.quota_scale_changed",
-    "trace.goal_nudge",
     "trace.spare_quota_dream",
     "store.commit.apply",
 ]
@@ -206,6 +204,8 @@ ttl_ms = { type = "integer", minimum = 1, default = 300000, description = "Heart
 name = "path_locks"
 scope = "store"
 kind = "policy"
+default_enabled = false
+description = "Opt-in shared-tree file/glob lease arbitration (disabled by default for isolated workspaces)."
 requires = ["store"]
 on = ["store.commit.before", "store.commit.after", "cron.tick"]
 emits = ["trace.lock_released", "trace.lock_expired"]
@@ -217,6 +217,7 @@ type = "object"
 additionalProperties = false
 
 [groups.config_schema.properties]
+enabled = { type = "boolean", default = false, description = "Enable path lock lease arbitration for shared-tree mode (opt-in; default false)." }
 default_ttl_ms = { type = "integer", minimum = 1, default = 900000, description = "Default path lock lease TTL in ms before automatic expiry." }
 
 [[groups]]
@@ -265,8 +266,8 @@ on = [
 ]
 emits = ["wake.dispatch"]
 lifecycle_emits = ["wait.opened", "wait.resolved"]
-state_reads = ["node:*", "nodes?*", "edges?*", "tag_entries:*", "swarm.wake.cursor.*"]
-state_writes = ["swarm.wake.cursor.*"]
+state_reads = ["node:*", "nodes?*", "edges?*", "tag_entries:*", "swarm.wake.cursor.*", "swarm.waiting.aod.*"]
+state_writes = ["swarm.wake.cursor.*", "swarm.waiting.aod.*"]
 
 [groups.config_schema]
 type = "object"
@@ -281,7 +282,7 @@ name = "attention_cap"
 scope = "store"
 kind = "policy"
 requires = ["store"]
-on = ["store.commit.before", "wake.dispatch", "cron.tick"]
+on = ["wake.dispatch", "cron.tick"]
 emits = ["wake.deliver", "trace.wake_coalesced"]
 state_reads = ["swarm.attention.*"]
 state_writes = ["swarm.attention.*"]
@@ -291,8 +292,7 @@ type = "object"
 additionalProperties = false
 
 [groups.config_schema.properties]
-window_ms = { type = "integer", minimum = 0, default = 2000, description = "Burst wake coalescing window in ms for non-urgent wakes." }
-max_open_ideas_per_scope = { type = "integer", minimum = 1, default = 10, description = "Maximum open lightbulb ideas permitted per scope." }
+window_ms = { type = "integer", minimum = 0, default = 30000, description = "Burst wake coalescing window in ms for non-urgent wakes." }
 deliver_leading_edge = { type = "boolean", default = true, description = "Deliver the first wake of a quiet window immediately." }
 
 [[groups]]
@@ -345,41 +345,18 @@ model_aliases = { type = "object", additionalProperties = { type = "array", minI
 name = "channel_policy"
 scope = "store"
 kind = "policy"
-description = "Veto task creation/moves onto channel-kind:human channels and enforce channel-scoped leads ownership."
+description = "Validate channel:<topic> node IDs, channel:<topic> tags, and body.channel topic syntax in O(1)."
 requires = ["store"]
 on = ["store.commit.before"]
 emits = []
-state_reads = ["node:*", "edges?kind=leads"]
+state_reads = []
 
 [groups.config_schema]
 type = "object"
 additionalProperties = false
 
 [groups.config_schema.properties]
-primary_lead = { type = "string", default = "agent:lead", description = "Primary lead actor ID retaining board-wide scope when unbound or bound only to primary_channel." }
-primary_channel = { type = "string", default = "channel:main", description = "Primary channel scope whose sole leads binding keeps primary_lead board-wide." }
-
-[[groups]]
-name = "goal_sync"
-scope = "store"
-kind = "policy"
-default_enabled = false
-description = "Enforce goal status and allow_unbound authorization, idempotently auto-bind task step_of edges, and nudge stale active goals on cron.tick."
-requires = ["store"]
-on = ["store.commit.before", "store.commit.after", "cron.tick"]
-emits = ["wake.deliver", "trace.goal_nudge"]
-state_reads = ["node:*", "nodes?*", "edges?*", "swarm.goal_sync.*"]
-state_writes = ["swarm.goal_sync.*"]
-
-[groups.config_schema]
-type = "object"
-additionalProperties = false
-
-[groups.config_schema.properties]
-stale_after_ms = { type = "integer", minimum = 1, default = 3600000, description = "Inactivity threshold in ms before an active goal is flagged stale on cron.tick." }
-nudge_cooldown_ms = { type = "integer", minimum = 1, default = 3600000, description = "Minimum cooldown in ms between freshness nudges for the same goal." }
-max_nudges_per_sweep = { type = "integer", minimum = 0, maximum = 5, default = 5, description = "Maximum freshness nudges emitted in a single cron.tick sweep (hard-capped at 5)." }
-max_nudges_per_window = { type = "integer", minimum = 0, maximum = 20, default = 20, description = "Maximum freshness nudges emitted within the rolling 10-minute window (hard-capped at 20)." }
+enabled = { type = "boolean", default = true, description = "Enable O(1) channel topic validation on commit." }
 
 [[groups]]
 name = "spawn"
@@ -464,11 +441,11 @@ tools = [
     "tags_merge",
     "tags_similar",
     "node_merge",
-    "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
     "store_react",
     "set_waiting_on",
+    "store_migrate",
 ]
 
 [groups.config_schema]
@@ -499,7 +476,7 @@ type = "string"
 
 [[tools]]
 name = "store_reply"
-description = "Post a message reply to the Store main channel or a thread"
+description = "Post a message reply to the Store main channel or a thread (pass waiting_on=[\"human:<id>\"] when asking a human a question, confirmation, or decision; pass waiting_on=[] for non-blocking asks)"
 door = "two_way"
 
 [tools.parameters]
@@ -763,80 +740,6 @@ format = "uint64"
 minimum = 0
 
 [[tools]]
-name = "goal_upsert"
-description = "Create or update a typed goal node and its task --step_of--> node:<goal> and derived_from provenance edges over the Store graph with CAS (pass origin_message_id on human-originated goals)"
-door = "two_way"
-
-[tools.parameters]
-type = "object"
-additionalProperties = false
-title = "GoalUpsertReq"
-
-[tools.parameters.properties]
-
-[tools.parameters.properties.store]
-type = ["string", "null"]
-
-[tools.parameters.properties.id]
-type = ["string", "null"]
-
-[tools.parameters.properties.title]
-type = ["string", "null"]
-maxLength = 160
-
-[tools.parameters.properties.summary]
-type = ["string", "null"]
-maxLength = 1024
-
-[tools.parameters.properties.status]
-anyOf = [
-    { type = "string", enum = ["active", "waiting_on_human", "shipped", "archived"] },
-    { type = "null" },
-]
-
-[tools.parameters.properties.owner]
-type = ["string", "null"]
-
-[tools.parameters.properties.channel]
-type = ["string", "null"]
-
-[tools.parameters.properties.tags]
-type = ["array", "null"]
-items = { type = "string" }
-
-[tools.parameters.properties.add_steps]
-type = ["array", "null"]
-items = { type = "string" }
-
-[tools.parameters.properties.remove_steps]
-type = ["array", "null"]
-items = { type = "string" }
-
-[tools.parameters.properties.origin_message_id]
-type = ["string", "null"]
-
-[tools.parameters.properties.add_origins]
-type = ["array", "null"]
-items = { type = "string" }
-
-[tools.parameters.properties.remove_origins]
-type = ["array", "null"]
-items = { type = "string" }
-
-[tools.parameters.properties.expected_version]
-type = ["integer", "null"]
-format = "uint64"
-minimum = 0
-
-[tools.parameters.properties.include_timeline]
-type = "boolean"
-default = false
-
-[tools.parameters.properties.waiting_on]
-type = ["array", "null"]
-items = { type = "string" }
-
-[[tools]]
 name = "channel_subscribe"
 description = "Subscribe the caller to a channel or thread via a subscribes edge and clear any sticky opt-out"
 door = "two_way"
@@ -961,11 +864,40 @@ minimum = 0
 [tools.parameters.properties.store]
 type = ["string", "null"]
 
+[[tools]]
+name = "store_migrate"
+description = "Idempotently audit (dry_run=true default) and clean up legacy untyped/retired reply edges, dangling edges, stale terminal parked/circuit-open tags, and Store graph anomalies"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "StoreMigrateReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.backup_path]
+type = ["string", "null"]
+
+[tools.parameters.properties.preserve_legacy_change_fields]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.max_violations]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
 [ui]
 entry = "ui/dist/index.js"
 register = "registerSwarmWidgets"
 dist_dir = "ui/dist"
-stylesheets = [
+styles = [
     "ui/dist/feed.css",
     "ui/dist/thread.css",
     "ui/dist/activity_preview.css",
@@ -995,9 +927,11 @@ assets = [
     "ui/dist/activity_preview.js",
     "ui/dist/activity_preview.css",
     "ui/dist/provenance.js",
+    "ui/dist/provenance_detail.js",
     "ui/dist/provenance.css",
     "ui/dist/waiting.js",
     "ui/dist/search_tags.js",
+    "ui/dist/task_blocker.js",
     "ui/dist/feed.js",
     "ui/dist/feed_read.js",
     "ui/dist/feed.css",
@@ -1009,6 +943,7 @@ assets = [
     "ui/dist/agent_crud.js",
     "ui/dist/agent_lifecycle.js",
     "ui/dist/agent_sync.js",
+    "ui/dist/agent_detail_rows.js",
     "ui/dist/agent_detail.js",
     "ui/dist/agents.js",
     "ui/dist/agents.css",
@@ -1040,84 +975,181 @@ exclude_tags = [
 ]
 exclude_tag_prefixes = ["state:", "artifact:", "telemetry:", "quota:", "hook:"]
 
-[[ui.widgets]]
-id = "swarm.feed"
+[[ui.blocks]]
 kind = "swarm.feed"
 title = "Chat"
-mode = "module"
-entry = "ui/dist/feed.js"
-stylesheet = "ui/dist/feed.css"
-export = "createSwarmFeedFactory"
-view = "chat"
-surface = 2
-chrome = "quiet"
-params = ["channel", "q", "focus", "thread"]
-subscribes = ["store.commit.after"]
+description = "Single chronological Omni-Chat stream projected over the shared Store graph."
+icon = "message-circle"
+cardinality = "singleton"
 
-[[ui.widgets]]
-id = "swarm.thread"
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.select", "ui.clipboard", "state.read", "state.write"]
+reads = ["*"]
+writes = ["message", "replies_to", "mentions", "cites", "about", "message_reactions"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "interactive"
+entry = "ui/dist/feed.js"
+
+[[ui.blocks]]
 kind = "swarm.thread"
 title = "Thread"
-mode = "module"
-entry = "ui/dist/thread.js"
-stylesheet = "ui/dist/thread.css"
-export = "createSwarmThreadFactory"
-view = "chat"
-surface = 1
-chrome = "header"
-params = ["thread"]
-subscribes = ["store.commit.after"]
+description = "Collapsible reply thread view over Store reply edges."
+icon = "message-circle"
+cardinality = "singleton_per_target"
 
-[[ui.widgets]]
-id = "swarm.agents_pet"
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.clipboard", "state.read", "state.write"]
+reads = ["*"]
+writes = ["message", "replies_to", "mentions", "cites", "about", "message_reactions"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "float", "fullscreen"]
+offline = "interactive"
+entry = "ui/dist/thread.js"
+
+[[ui.blocks]]
 kind = "swarm.agents_pet"
 title = "Agents"
-mode = "module"
-entry = "ui/dist/agents_pet.js"
-stylesheet = "ui/dist/agents_pet.css"
-export = "createSwarmAgentsPetFactory"
-slot = "bottom-nav"
-target_view = "agents"
-surface = 1
-chrome = "none"
-params = []
-subscribes = ["store.commit.after", "trace.actor_offline"]
+description = "Passive icon-only 4-mood animated cat companion reflecting live agent health."
+icon = "cat"
+cardinality = "singleton"
 
-[[ui.widgets]]
-id = "swarm.agents"
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "state.read"]
+reads = ["*"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome", "glance"]
+offline = "snapshot"
+entry = "ui/dist/agents_pet.js"
+
+[[ui.blocks]]
 kind = "swarm.agents"
 title = "Agents"
-mode = "module"
+description = "Live agent projection roster with attention sorting, instant filters, deep-linkable detail page, and Omni-Chat links."
+icon = "bot"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.select", "state.read"]
+reads = ["*"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
 entry = "ui/dist/agents.js"
-stylesheet = "ui/dist/agents.css"
-export = "createSwarmAgentsFactory"
-view = "agents"
-surface = 2
-chrome = "quiet"
-params = ["q", "status", "focus", "agent"]
-subscribes = ["store.commit.after", "trace.actor_offline"]
 
-[[ui.chrome]]
-id = "swarm.agents_pet"
-region = "bottom-nav"
-order = 40
-widget = "swarm.agents_pet"
-target_view = "agents"
-icon_only = true
+[[ui.pages]]
+id = "chat"
+title = "Chat"
+description = "Open chronological Omni-Chat stream."
+icon = "message-circle"
+aria_label = "Chat"
+nav = "primary"
+nav_order = 20
+default_priority = 10
+mode = "module"
+layout = "split"
+widget = "swarm.feed"
+detail_widget = "swarm.thread"
+detail_title = "Thread"
+detail_param = "thread"
+params = ["channel", "thread", "focus", "q", "filter"]
+scope_param = "channel"
+filter_params = ["q", "filter"]
+keep_inactive_filters = false
+unwind_params = ["thread"]
+slash = "chat"
+omnibox = true
+focus = true
 
-[[ui.omnibox_providers]]
-id = "swarm.omnibox.mentions"
-trigger = "@"
-title = "Mention agent or role"
-entry = "ui/dist/feed.js"
-export = "createSwarmMentionsProvider"
+[ui.pages.split]
+ratios = [0.64, 0.36]
+min_sizes_px = [360, 300]
+persist_key = "swarm.chat.split"
+allow_swap_float = true
+drawer_below_px = 1120
+stack_below_px = 768
 
-[[ui.omnibox_providers]]
-id = "swarm.omnibox.store"
-trigger = "?"
-title = "Channels, threads, tasks, goals, and agents"
-entry = "ui/dist/index.js"
-export = "createSwarmOmniboxProvider"
+[ui.pages.search]
+enabled = true
+label = "Chat"
+placeholder = "Search messages on this page…"
+icon = "message-circle"
+detail_label = "Thread"
+detail_placeholder = "Search this thread…"
+detail_action_id = "search-thread"
+
+[ui.pages.offline]
+node_tag_tiers = [["channel"], ["actor", "agent"], ["message"], ["task", "goal"]]
+row_table_tiers = [["message_reactions"], ["models", "quota_profiles", "quota_snapshots", "usage_events"]]
+row_budget_pct = 25
+edge_budget_pct = 15
+
+[[ui.pages]]
+id = "agents"
+title = "Agents"
+description = "Open live Agents roster & mood status."
+icon = "cat"
+aria_label = "Agents"
+nav = "primary"
+nav_order = 40
+nav_widget = "swarm.agents_pet"
+default_priority = 40
+mode = "module"
+layout = "pane"
+widget = "swarm.agents"
+params = ["agent", "human", "focus", "status", "q"]
+param_defaults = { status = "all" }
+filter_params = ["status", "q"]
+keep_inactive_filters = false
+unwind_params = ["human", "agent", "focus"]
+slash = "agents"
+slash_arg_param = "status"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Agents"
+placeholder = "Search agents on this page…"
+icon = "bot"
+
+[ui.pages.offline]
+node_tag_tiers = [["actor", "agent"], ["task", "goal"], ["channel"]]
+row_table_tiers = [["models", "quota_profiles", "quota_snapshots", "usage_events"]]
+row_budget_pct = 25
+edge_budget_pct = 15
+
+[[ui.layouts]]
+id = "chat"
+title = "Chat"
+description = "Open chronological Omni-Chat stream."
+command = "workbench.view.chat"
+icon = "message-circle"
+
+[[ui.layouts]]
+id = "agents"
+title = "Agents"
+description = "Open live Agents roster & mood status."
+command = "workbench.view.agents"
+icon = "cat"
 
 [[commands]]
 id = "swarm.open_chat"

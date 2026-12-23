@@ -309,12 +309,14 @@ export interface RegisterModelsWidgetsOptions {
   readonly onRefresh?: () => Promise<void> | void;
   readonly onSetDefaultModel?: (modelId: string, previousModelId: string | null) => Promise<void> | void;
   readonly notify?: boolean;
+  readonly isOffline?: () => boolean;
 }
 
 /** Domain-free plugin widget host interface passed by any v2 shell (`ui/core/widgets.ts`). */
 export interface ModelsPluginWidgetHost {
   readonly signal: AbortSignal;
   readonly client?: ImpClient;
+  readonly state?: { readonly sync?: ReadonlySignal<{ readonly phase?: string; readonly authRequired?: boolean }> };
   readonly quotaVersion?: ReadonlySignal<number>;
   readonly catalogVersion?: ReadonlySignal<number>;
   readonly getStoreId?: () => string;
@@ -388,11 +390,47 @@ interface StateFeed {
   readonly snapshot: Signal<QuotaSnapshot>;
   readonly loading: Signal<boolean>;
   readonly error: Signal<string>;
+  readonly offline: ReadonlySignal<boolean>;
   readonly window: Signal<QuotaWindowId>;
   setRefreshError(message: string): void;
   recompute(): QuotaSnapshot;
   reloadNow?(): Promise<void>;
   ensureBucketHistory?(bucketKey: string, window: QuotaWindowId): Promise<void>;
+}
+
+const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
+const QUOTA_SNAP_KEY = 'snap:quota_summary';
+const UNAVAILABLE_OFFLINE = 'Unavailable offline';
+
+interface ModelsOfflineCacheLike {
+  getPage<T = unknown>(key: string): Promise<{ readonly payload: T } | null>;
+  putPage(input: {
+    readonly key: string;
+    readonly scopeKey: string;
+    readonly kind: 'snap';
+    readonly payload: unknown;
+  }): Promise<boolean>;
+}
+
+function getModelsOfflineCache(): ModelsOfflineCacheLike | null {
+  const raw = (globalThis as Record<symbol, unknown>)[OFFLINE_CACHE_KEY];
+  if (!isRecord(raw)) return null;
+  if (typeof raw['getPage'] !== 'function' || typeof raw['putPage'] !== 'function') return null;
+  return raw as unknown as ModelsOfflineCacheLike;
+}
+
+function isSyncAuthRequired(sync: unknown): boolean {
+  return isRecord(sync) && sync['authRequired'] === true;
+}
+
+function isModelsSyncOffline(sync: unknown): boolean {
+  if (!isRecord(sync)) return false;
+  const phase = sync['phase'];
+  return phase === 'offline' || phase === 'reconnecting' || sync['authRequired'] === true;
+}
+
+function makeOfflineOneWayError(): Error & { code: 'E_OFFLINE_ONE_WAY' } {
+  return Object.assign(new Error(UNAVAILABLE_OFFLINE), { code: 'E_OFFLINE_ONE_WAY' as const });
 }
 
 function safeQueryTable(
@@ -486,6 +524,7 @@ function createHttpQuotaFeedSource(opts: {
   readonly catalogVersion?: ReadonlySignal<number>;
   readonly initialWindow?: QuotaWindowId;
   readonly signal?: AbortSignal;
+  readonly isOffline?: () => boolean;
 }): HttpQuotaFeedSource {
   const winSig = signal<QuotaWindowId>(opts.initialWindow ?? '24h');
   const bucketsSig = signal<readonly Record<string, unknown>[]>([]);
@@ -564,7 +603,48 @@ function createHttpQuotaFeedSource(opts: {
 
     if (!hasLoadedSig.peek()) loadingSig.value = true;
     const promise = (async () => {
+      const storeId = opts.getStoreId?.() ?? 'default';
+      const cache = getModelsOfflineCache();
+      const applyCached = async (): Promise<boolean> => {
+        if (!cache || hasLoadedSig.peek()) return false;
+        const hit = await cache.getPage<unknown>(QUOTA_SNAP_KEY).catch(() => null);
+        if (seq !== loadSeq || ac.signal.aborted || !hit || !isRecord(hit.payload)) return false;
+        const p = hit.payload;
+        if (typeof p['store_id'] === 'string' && p['store_id'] !== storeId) return false;
+        const cBuckets = Array.isArray(p['quota_profiles'])
+          ? p['quota_profiles'].filter((b): b is Record<string, unknown> => isRecord(b))
+          : [];
+        const cModels = Array.isArray(p['models'])
+          ? p['models'].filter((m): m is Record<string, unknown> => isRecord(m))
+          : [];
+        const cDefault = typeof p['default_model'] === 'string' && p['default_model'].trim()
+          ? p['default_model'].trim()
+          : null;
+        if (cBuckets.length === 0 && cModels.length === 0) return false;
+        batch(() => {
+          bucketsSig.value = cBuckets;
+          modelsSig.value = cModels;
+          defaultModelSig.value = cDefault;
+          hasLoadedSig.value = true;
+          loadingSig.value = false;
+          fetchErrorSig.value = '';
+        });
+        return true;
+      };
       try {
+        await applyCached();
+        if (seq !== loadSeq || ac.signal.aborted) return;
+        if (opts.isOffline?.()) {
+          if (!hasLoadedSig.peek()) {
+            batch(() => {
+              loadingSig.value = false;
+              fetchErrorSig.value = 'Store connection is offline. Reconnect or retry to load quota telemetry.';
+            });
+          } else {
+            loadingSig.value = false;
+          }
+          return;
+        }
         const summaryUrl = withStoreQuery('/api/quota/summary', { window: win }, opts.getStoreId);
         const catalogUrl = withStoreQuery(
           '/api/models/catalog',
@@ -613,11 +693,30 @@ function createHttpQuotaFeedSource(opts: {
           loadingSig.value = false;
           fetchErrorSig.value = '';
         });
+        if (cache) {
+          void cache.putPage({
+            key: QUOTA_SNAP_KEY,
+            scopeKey: 'snap',
+            kind: 'snap',
+            payload: {
+              store_id: storeId,
+              window: win,
+              quota_profiles: nextBuckets,
+              models: nextModels,
+              default_model: nextDefault,
+            },
+          }).catch(() => false);
+        }
       } catch (err) {
         if (!ac.signal.aborted && seq === loadSeq) {
+          const hit = await applyCached();
+          if (ac.signal.aborted || seq !== loadSeq || hit) return;
+          const off = Boolean(opts.isOffline?.());
           batch(() => {
             loadingSig.value = false;
-            fetchErrorSig.value = err instanceof Error ? err.message : String(err);
+            if (!(off && hasLoadedSig.peek())) {
+              fetchErrorSig.value = err instanceof Error ? err.message : String(err);
+            }
           });
         }
       } finally {
@@ -635,7 +734,7 @@ function createHttpQuotaFeedSource(opts: {
 
   const ensureBucketHistory = async (bucketKey: string, win: QuotaWindowId): Promise<void> => {
     const clean = bucketKey.trim();
-    if (!clean) return;
+    if (!clean || opts.isOffline?.()) return;
     const qVer = opts.quotaVersion?.peek() ?? 0;
     const cacheKey = `${clean}\0${win}\0${qVer}`;
     if (historyByBucket.get(clean)?.key === cacheKey) return;
@@ -851,6 +950,8 @@ function createStateFeed(
   // Track only `sync.phase` (not `lastSeq` or outbox counts) so unrelated Store events such as
   // `models.refresh` and `quota.refresh.started` do not recompute snapshots or churn Quota DOM.
   const syncPhaseSig = computed(() => state.sync?.value?.phase);
+  const syncAuthSig = computed(() => isSyncAuthRequired(state.sync?.value));
+  const offlineSig = computed(() => isModelsSyncOffline(state.sync?.value));
 
   const compute = (): QuotaSnapshot => {
     void tickSig.value;
@@ -891,10 +992,20 @@ function createStateFeed(
       models = http.models.value;
       samples = http.historySamples.value;
       usage = uRes?.items ?? [];
-      isLoading = http.loading.value && !http.hasLoaded.value;
+      const hasRows = buckets.length > 0 || models.length > 0;
+      const syncPhase = syncPhaseSig.value;
+      const authReq = syncAuthSig.value;
+      const isOff = syncPhase === 'offline' || syncPhase === 'reconnecting';
+      isLoading = http.loading.value && !http.hasLoaded.value && !isOff && !authReq;
       const httpErr = http.fetchError.value;
-      if (httpErr && !isLoading) {
-        syncErr = httpErr;
+      if (!isLoading) {
+        if (!hasRows && (syncPhase === 'offline' || authReq)) {
+          syncErr = authReq
+            ? 'Authentication required to load quota telemetry.'
+            : 'Store connection is offline. Reconnect or retry to load quota telemetry.';
+        } else if (httpErr && !(hasRows && isOff)) {
+          syncErr = httpErr;
+        }
       }
     } else {
       buckets = bRes?.items ?? [];
@@ -903,24 +1014,24 @@ function createStateFeed(
       usage = uRes?.items ?? [];
       const hasRows = buckets.length > 0 || models.length > 0;
       const syncPhase = buckets.length > 0 ? undefined : syncPhaseSig.value;
+      const authReq = buckets.length > 0 ? false : syncAuthSig.value;
       const syncFailed =
-        syncPhase === 'offline' || syncPhase === 'error' || syncPhase === 'paused_auth';
+        syncPhase === 'offline' || syncPhase === 'error' || authReq;
       const isPending = (r: QueryResult | null): boolean =>
-        r?.completeness === 'loading' || (r?.completeness === 'partial-cache' && !syncFailed);
+        !syncFailed && (r?.completeness === 'loading' || r?.completeness === 'partial-cache');
       isLoading =
         (!hasRows &&
           (isPending(bRes) ||
             isPending(mRes) ||
-            syncPhase === 'hydrating' ||
-            syncPhase === 'connecting')) ||
+            (!syncFailed && (syncPhase === 'hydrating' || syncPhase === 'connecting')))) ||
         (buckets.length === 0 && isPending(bRes));
 
       if (!hasRows && !isLoading && syncFailed) {
         syncErr =
-          syncPhase === 'offline'
-            ? 'Store connection is offline. Reconnect or retry to load quota telemetry.'
-            : syncPhase === 'paused_auth'
-              ? 'Authentication required to load quota telemetry.'
+          authReq
+            ? 'Authentication required to load quota telemetry.'
+            : syncPhase === 'offline'
+              ? 'Store connection is offline. Reconnect or retry to load quota telemetry.'
               : 'Unable to sync quota telemetry from Store.';
       }
     }
@@ -999,13 +1110,25 @@ function createStateFeed(
     const stop = effect(() => {
       compute();
     });
-    lifeSignal.addEventListener('abort', stop, { once: true });
+    let prevOff = offlineSig.peek();
+    const stopReconnect = http
+      ? effect(() => {
+          const off = offlineSig.value;
+          const wasOff = prevOff;
+          prevOff = off;
+          if (wasOff && !off) {
+            void http.reload({ window: winSig.peek(), includeCatalog: true });
+          }
+        })
+      : null;
+    lifeSignal.addEventListener('abort', () => { stop(); stopReconnect?.(); }, { once: true });
   }
 
   return {
     snapshot: snapSig,
     loading: loadingSig,
     error: errorSig,
+    offline: offlineSig,
     window: winSig,
     setRefreshError,
     recompute: compute,
@@ -1146,6 +1269,10 @@ async function runDispatchRefresh(
   opts: RegisterModelsWidgetsOptions | undefined,
 ): Promise<void> {
   if (refreshing.value || ctx.signal.aborted) return;
+  if (opts?.isOffline?.() || isModelsSyncOffline(ctx.state?.sync?.peek())) {
+    if (opts?.notify !== false) toast({ message: UNAVAILABLE_OFFLINE, tone: 'warn', duration: 3000 });
+    return;
+  }
   const beforeStamp = newestTelemetryStamp(feed.snapshot.value);
   const beforePools = feed.snapshot.value.buckets.length;
   refreshing.value = true;
@@ -1203,7 +1330,7 @@ async function runDispatchRefresh(
 async function applyDefaultModelChange(
   modelId: string,
   previousModelId: string | null,
-  ctx: Pick<WidgetContext, 'dispatch' | 'signal'>,
+  ctx: Pick<WidgetContext, 'dispatch' | 'signal'> & { readonly state?: UiState },
   opts: RegisterModelsWidgetsOptions | undefined,
   recompute: () => void,
   fromUndo = false,
@@ -1211,6 +1338,9 @@ async function applyDefaultModelChange(
 ): Promise<void> {
   const id = modelId.trim();
   if (!id || ctx.signal.aborted) return;
+  if (opts?.isOffline?.() || isModelsSyncOffline(ctx.state?.sync?.peek())) {
+    throw makeOfflineOneWayError();
+  }
   if (opts?.onSetDefaultModel) {
     await opts.onSetDefaultModel(id, previousModelId);
   } else {
@@ -1247,7 +1377,7 @@ async function applyDefaultModelChange(
 function runDefaultModelChangeSafely(
   modelId: string,
   previousModelId: string | null,
-  ctx: Pick<WidgetContext, 'dispatch' | 'signal'>,
+  ctx: Pick<WidgetContext, 'dispatch' | 'signal'> & { readonly state?: UiState },
   opts: RegisterModelsWidgetsOptions | undefined,
   recompute: () => void,
   fromUndo = false,
@@ -1308,6 +1438,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: ModelsPluginWid
     replace: true,
     ...(host?.signal ? { signal: host.signal } : {}),
     ...(host?.client ? { client: host.client } : {}),
+    ...(host?.state?.sync ? { isOffline: () => isModelsSyncOffline(host.state!.sync!.peek()) } : {}),
     ...(host?.quotaVersion ? { quotaVersion: host.quotaVersion } : {}),
     ...(host?.catalogVersion ? { catalogVersion: host.catalogVersion } : {}),
     ...(host?.getStoreId ? { getStoreId: host.getStoreId } : {}),
@@ -1360,6 +1491,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         ...(opts.quotaVersion ? { quotaVersion: opts.quotaVersion } : {}),
         ...(opts.catalogVersion ? { catalogVersion: opts.catalogVersion } : {}),
         ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(opts.isOffline ? { isOffline: opts.isOffline } : {}),
       })
     : null;
   if (httpSource && !opts?.signal?.aborted) {
@@ -1405,6 +1537,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       const stop = effect(() => {
         pill.snapshot = feed.snapshot.value;
         pill.refreshing = refreshing.value;
+        pill.offline = feed.offline.value;
       });
       ctx.signal.addEventListener(
         'abort',
@@ -1526,6 +1659,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         const snap = feed.snapshot.value;
         const isLoading = feed.loading.value;
         view.refreshing = refreshing.value;
+        view.offline = feed.offline.value;
         view.error = feed.error.value;
         view.window = feed.window.value;
         if (explicitRouteScope === undefined && !routeHasFilterOrFocus && !userSelectedScope) {
@@ -1672,6 +1806,9 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
             capabilities: ['plugin.action:models'],
             argsSchema: { type: 'object', additionalProperties: false },
             run: async () => {
+              if (opts?.isOffline?.() || isModelsSyncOffline(ctx.state?.sync?.peek())) {
+                throw makeOfflineOneWayError();
+              }
               await runDispatchRefresh(ctx, refreshing, feed, opts);
             },
           });
@@ -2085,6 +2222,7 @@ export function createModelsQuotaContribution(opts?: ModelsQuotaContributionOpti
         const stop = effect(() => {
           pill.snapshot = feed.snapshot.value;
           pill.refreshing = refreshing.value;
+          pill.offline = feed.offline.value;
         });
         pill.addEventListener(
           'imp-quota-refresh',
@@ -2118,6 +2256,7 @@ export function createModelsQuotaContribution(opts?: ModelsQuotaContributionOpti
           const snap = feed.snapshot.value;
           const isLoading = feed.loading.value;
           view.refreshing = refreshing.value;
+          view.offline = feed.offline.value;
           view.error = feed.error.value;
           view.window = feed.window.value;
           if (isLoading) {

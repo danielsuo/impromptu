@@ -1183,7 +1183,7 @@ static_importmap = json.dumps(
 )
 static_csp = (
     f"default-src 'self'; script-src 'self' {csp_sha256(theme_bootstrap)} {csp_sha256(static_importmap)}; "
-    "style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; "
+    "style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; "
     "worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
 )
 shell_html_bytes = (

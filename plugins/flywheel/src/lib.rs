@@ -20,6 +20,7 @@ pub mod promote_train;
 pub mod shift_left;
 pub mod source;
 pub mod triage;
+mod triage_context;
 pub mod triage_hot;
 pub mod ui_assets;
 pub mod ui_fast;
@@ -28,6 +29,10 @@ pub mod ui_overlay;
 /// Compile-time embedded `/plugin-assets/flywheel/<sha16>/*` bundle for standalone `imp` binaries.
 pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
+    (
+        "ui/dist/flywheel_health_render.js",
+        include_bytes!("../ui/dist/flywheel_health_render.js"),
+    ),
     ("ui/dist/flywheel_render.js", include_bytes!("../ui/dist/flywheel_render.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/flywheel.css", include_bytes!("../ui/flywheel.css")),
@@ -72,21 +77,80 @@ pub use coordination_health::{
     RULE_SKILL_STALE_RULE,
 };
 
+/// Idempotently registers all `plugins/flywheel` node and edge schemas (`flywheel_binding`,
+/// `shift_left_state`, `flywheel_health_snapshot`, media pipeline kinds, and `flywheel_binding` /
+/// `member_of` / `addresses` edges) onto `reg` (zero extra commit hooks).
+pub fn register_flywheel_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    use impromptu_store::{EdgeKind, EdgeSchema, NodeKind, NodeSchema};
+    for kind in [
+        triage::FLYWHEEL_BINDING_TAG,
+        shift_left::SHIFT_LEFT_STATE_TAG,
+        health::FLYWHEEL_HEALTH_SNAPSHOT_TAG,
+        media::store::KIND_MEDIA_CURSOR,
+        media::store::KIND_MEDIA_ITEM,
+        media::store::KIND_MEDIA_CLUSTER,
+        media::store::KIND_MEDIA_PROPOSAL,
+        media::store::KIND_MEDIA_BUDGET,
+        media::store::KIND_MEDIA_CALIBRATION,
+    ] {
+        let schema = NodeSchema::new(NodeKind::new(kind)?);
+        if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    let edges = [
+        EdgeSchema::new(
+            EdgeKind::new(triage::FLYWHEEL_BINDING_TAG)?,
+            [NodeKind::new(triage::FLYWHEEL_BINDING_TAG)?],
+            [NodeKind::new("task")?],
+        ),
+        EdgeSchema::new(
+            EdgeKind::new(media::store::EDGE_MEMBER_OF)?,
+            [NodeKind::new(media::store::KIND_MEDIA_ITEM)?],
+            [NodeKind::new(media::store::KIND_MEDIA_CLUSTER)?],
+        ),
+        EdgeSchema::any(EdgeKind::new("addresses")?),
+    ];
+    for schema in edges {
+        if reg.edge_schema(schema.kind.as_str()).is_none_or(|cur| cur != &schema) {
+            reg.register_edge(schema)?;
+        }
+    }
+    Ok(())
+}
+
+/// Registers `plugins/flywheel` graph schemas onto `store` when `ProtectedWrites` is active.
+pub fn register_flywheel_schemas_on_store(store: &impromptu_store::Store) -> Result<(), String> {
+    if store.hooks().is_none() {
+        return Ok(());
+    }
+    store.register_graph_schemas(register_flywheel_graph_schemas)
+}
+
 pub use efficiency::{
     evaluate_runtime_efficiency, render_efficiency_text, EfficiencyAuditOptions,
     DEFAULT_EFFICIENCY_WINDOW_HOURS, DEFAULT_MIN_CALL_SAMPLES, DEFAULT_MIN_TASK_SAMPLES,
     RUNTIME_EFFICIENCY_KIND, RUNTIME_EFFICIENCY_SUITE_ID,
 };
 pub use health::{
-    cron_matches_utc_minute, evaluate_ratchet, load_health_snapshots, parse_health_report_json,
-    query_health_status, run_blocking_health_gates, run_health_suites, suite_matches_paths,
-    validate_cron_expr, ActiveViolationState, FlywheelHealthSnapshot, HealthHistoryPoint,
-    HealthMetric, HealthReport, HealthRunReport, HealthRunReq, HealthSeverity, HealthStatus,
-    HealthStatusReport, HealthSuiteRunResult, HealthSuiteStatus, HealthViolation,
-    MetricDirection, SuiteExecOutcome, BLOCKING_HEALTH_GATE_TIMEOUT_SECS,
-    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, EVENT_TRACE_FLYWHEEL_HEALTH,
-    FLYWHEEL_HEALTH_SNAPSHOT_PREFIX, FLYWHEEL_HEALTH_SNAPSHOT_TAG, METHOD_FLYWHEEL_HEALTH_RUN,
-    METHOD_FLYWHEEL_HEALTH_STATUS, TOOL_FLYWHEEL_HEALTH_RUN, TOOL_FLYWHEEL_HEALTH_STATUS,
+    classify_metric, cron_cadence_interval_ms, cron_matches_utc_minute, evaluate_ratchet,
+    evaluate_suite_freshness, infer_baseline_capped, load_health_snapshots, metric_has_goal_gap,
+    next_cron_fire_after_ms, parse_health_report_json, query_health_status,
+    record_promotion_health_relevance, resolve_promoted_fix_health_suites,
+    run_blocking_health_gates, run_health_suites, suite_has_ratchet, suite_matches_paths,
+    validate_cron_expr, ActiveViolationState, FlywheelHealthSnapshot, HealthDisplayStatus,
+    HealthFreshnessState, HealthHistoryPoint, HealthMetric, HealthMetricCheckState, HealthReport,
+    HealthRunReport, HealthRunReq, HealthRunTrigger, HealthSeverity, HealthStatus,
+    HealthStatusReport, HealthSuiteCounts, HealthSuiteFreshness, HealthSuiteRunResult,
+    HealthSuiteStatus, HealthViolation, MetricDirection, PendingPostFixRecheck,
+    PostFixRecheckScheduler, SuiteExecOutcome, SuiteFreshnessInput,
+    BLOCKING_HEALTH_GATE_TIMEOUT_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+    EVENT_TRACE_FLYWHEEL_HEALTH, FLYWHEEL_HEALTH_SNAPSHOT_PREFIX, FLYWHEEL_HEALTH_SNAPSHOT_TAG,
+    MAX_CONCURRENT_POST_FIX_RECHECKS, METHOD_FLYWHEEL_HEALTH_RUN, METHOD_FLYWHEEL_HEALTH_STATUS,
+    MIN_CRON_FRESHNESS_BUDGET_MS, PATH_FRESHNESS_GRACE_MS, POST_FIX_RECHECK_DEBOUNCE_MS,
+    TOOL_FLYWHEEL_HEALTH_RUN, TOOL_FLYWHEEL_HEALTH_STATUS,
 };
 pub use landing_gate::{LandingGate, EVENT_TRACE_LANDING_BLOCKED, LANDING_GATE_NAME};
 pub use media::{
@@ -99,10 +163,12 @@ pub use media::{
     TOOL_FLYWHEEL_MEDIA_POLL, TOOL_FLYWHEEL_MEDIA_STATUS,
 };
 pub use merge_train::{
-    ActivePrepState, ActivePromoteBatch, CandidatePrepOutcome, HeadRebaseOutcome,
-    IntegrationPrepReceipt, IntegrationWorkspaceOps, MergeTrainCoordinator,
-    ShellIntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome, EVENT_BATCH_ASSEMBLED,
-    EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED, EVENT_BATCH_VERIFIED,
+    ActivePrepState, ActivePromoteBatch, BaselineRedDiagnostic, CandidatePrepOutcome,
+    HeadRebaseOutcome, IntegrationPrepReceipt, IntegrationWorkspaceOps, MergeTrainCoordinator,
+    ShellIntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome,
+    ACTION_MERGE_TRAIN_BASELINE_RED, ACTION_MERGE_TRAIN_FAILED, ACTION_MERGE_TRAIN_SHRUNK,
+    EVENT_BATCH_ASSEMBLED, EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED,
+    EVENT_BATCH_VERIFIED, REASON_BASELINE_RED, REASON_VERIFY_TIMEOUT,
 };
 pub use pipeline::{
     build_configured_executors, FlywheelPipeline, FlywheelSyncReport, SyncSourcesReq,
@@ -115,9 +181,9 @@ pub use promote_train::{
     PreSubmitCheckScope, PromoteCmdError, PromoteRunner, PromoteStepOutcome, PromoteTier,
     PromoteTrain, PromoteTrainState, PromoterStagingLayout, SubmitOutcome, SubmitRunReport,
     SubmitRunner, DEFAULT_PRESUBMIT_CHECK_TIMEOUT_SECS, EVENT_TASK_PROMOTED,
-    EVENT_TRACE_PROMOTE_TRAIN, PROMOTER_BIN_DIR_NAME, PROMOTER_DEPLOY_LOCK_FILENAME,
-    PROMOTER_STAGE_DIR_NAME, PROMOTER_UI_ASSETS_DIR_NAME, PROMOTER_VERIFIED_STAMP_FILENAME,
-    STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
+    EVENT_TRACE_PROMOTE_TRAIN, MAX_MERGE_TRAIN_BACKOFF_MS, PROMOTER_BIN_DIR_NAME,
+    PROMOTER_DEPLOY_LOCK_FILENAME, PROMOTER_STAGE_DIR_NAME, PROMOTER_UI_ASSETS_DIR_NAME,
+    PROMOTER_VERIFIED_STAMP_FILENAME, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
 };
 pub use shift_left::{
     query_shift_left_status, shift_left_now_ms, ShiftLeftEntry, ShiftLeftLedger,
@@ -136,11 +202,14 @@ pub use triage::{
     author_matches_trusted, binding_node_id, build_triage_conflict_payload,
     cl_revision_fingerprint, commit_binding_cas, handle_triage_rpc, is_human_principal,
     issue_revision_fingerprint, load_all_bindings, load_binding_node, normalize_author,
-    pr_revision_fingerprint, serialize_triage_binding, verify_human_triage_caller, ExecutionHandle,
-    ExecutionPhase, ExecutionUpdate, FlywheelBinding, FlywheelTriage, LandedArtifact, SourceItem,
-    SourceItemKind, TriageAction, TriageAuditEntry, TriageReq, TriageResp, TriageRpcError,
+    pr_revision_fingerprint, reconcile_after_health_run, reconcile_clean_health_bindings,
+    reconcile_health_run_report, serialize_triage_binding,
+    verify_human_triage_caller, ExecutionHandle, ExecutionPhase, ExecutionUpdate, FlywheelBinding,
+    FlywheelTriage, HealthBindingAutoResolution, LandedArtifact, SourceItem, SourceItemKind,
+    TriageAction, TriageAuditEntry, TriageCounts, TriageReq, TriageResp, TriageRpcError,
     TriageRpcInput, TriageRpcOutput, TriageState, EVENT_TRACE_FLYWHEEL_TRIAGE,
-    FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG, METHOD_FLYWHEEL_TRIAGE,
+    FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG, HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE,
+    METHOD_FLYWHEEL_TRIAGE,
 };
 pub use triage_hot::build_triage_list_payload;
 pub use ui_overlay::{
@@ -746,14 +815,19 @@ fn build_health_run_tool(slot: &StoreSlot) -> Func {
             async move {
                 let store = slot.get_or_open()?;
                 let (cfg, caller) = slot.current_config_and_caller();
-                let report = run_health_suites(
+                let now_ms = impromptu_store::epoch_now_ms();
+                let mut report =
+                    run_health_suites(&store, &caller, &cfg, &req, now_ms).await?;
+                if let Err(e) = reconcile_health_run_report(
                     &store,
                     &caller,
                     &cfg,
-                    &req,
-                    impromptu_store::epoch_now_ms(),
-                )
-                .await?;
+                    req.suite_id.as_deref(),
+                    now_ms,
+                    &mut report,
+                ) {
+                    eprintln!("[flywheel] health binding reconciliation failed: {e}");
+                }
                 Ok(Output {
                     value: serde_json::to_value(&report)
                         .map_err(|e| format!("encode health run report: {e}"))?,
@@ -1975,15 +2049,21 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                         .get_or_open()
                         .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?,
                 };
-                run_health_suites(
+                let now_ms = impromptu_store::epoch_now_ms();
+                let mut report = run_health_suites(&store, &caller, &cfg, &req, now_ms)
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                if let Err(e) = reconcile_health_run_report(
                     &store,
                     &caller,
                     &cfg,
-                    &req,
-                    impromptu_store::epoch_now_ms(),
-                )
-                .await
-                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+                    req.suite_id.as_deref(),
+                    now_ms,
+                    &mut report,
+                ) {
+                    eprintln!("[flywheel] health binding reconciliation failed: {e}");
+                }
+                Ok(report)
             }
         })
         .rpc_method(METHOD_FLYWHEEL_HEALTH_STATUS, move |_req: Value| {

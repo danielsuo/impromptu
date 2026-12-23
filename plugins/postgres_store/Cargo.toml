@@ -1,0 +1,53 @@
+[package]
+name = "impromptu_postgres_store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = ["postgres-client"]
+postgres-client = [
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+]
+
+[[bin]]
+name = "impromptu-postgres-store"
+path = "src/bin/postgres_store.rs"
+
+[[test]]
+name = "config_and_schema_test"
+path = "tests/config_and_schema_test.rs"
+
+[[test]]
+name = "backend_parity_test"
+path = "tests/backend_parity_test.rs"
+
+[[test]]
+name = "rpc_and_listen_test"
+path = "tests/rpc_and_listen_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

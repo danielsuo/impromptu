@@ -277,7 +277,7 @@ public struct RegistryPrefs: Equatable, Sendable {
     public var autoOpenLastInstance: Bool
 
     public init(
-        theme: ThemePreference = .system,
+        theme: ThemePreference = .dark,
         biometricLock: Bool = false,
         autoOpenLastInstance: Bool = true
     ) {

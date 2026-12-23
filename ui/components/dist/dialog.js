@@ -252,23 +252,24 @@ export class ImpDialog extends HTMLElement {
             return;
         this._restoreFocus = true;
         this._afterExit = null;
+        this._syncVv();
         if (!this._locked) {
             setLock(this.ownerDocument, true);
             this._locked = true;
         }
         const fresh = !this._scopeAc;
+        let sc = null;
         if (fresh) {
-            const [sc, win, host, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, this, () => { if (this.open)
+            const [nextSc, win, host, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, this, () => { if (this.open)
                     this._syncVv(); }];
+            sc = nextSc;
             // `pushFocusScope` reads `restoreFocus` on scope abort; expose a getter so `close(..., { restoreFocus: false })` applies.
             pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible)
-                        this.close('escape'); } } : {}), signal: sc.signal });
-            win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
+                        this.close('escape'); } } : {}), signal: nextSc.signal });
+            win?.addEventListener('resize', upd, { passive: true, signal: nextSc.signal });
             for (const ev of ['resize', 'scroll'])
-                win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
-            attachKeyboardScrollAnchor(dlg, { signal: sc.signal });
+                win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: nextSc.signal });
         }
-        this._syncVv();
         dlg.hidden = false;
         if (!dlg.open) {
             try {
@@ -279,6 +280,8 @@ export class ImpDialog extends HTMLElement {
             }
         }
         this._sig.set(true);
+        if (sc)
+            attachKeyboardScrollAnchor(dlg, { signal: sc.signal });
         if (fresh || !dlg.contains(this.ownerDocument.activeElement)) {
             const tgt = dlg.querySelector('[autofocus]') ?? Array.from(dlg.querySelectorAll(TAB)).find((e) => e !== this._closeBtn && e.tabIndex >= 0 && isElementVisible(e)) ?? (this._closeBtn && !this._closeBtn.hidden ? this._closeBtn : dlg);
             tgt.focus({ preventScroll: true });

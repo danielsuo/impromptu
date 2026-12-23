@@ -4881,7 +4881,6 @@ done
         attention_cap: AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         },
         ..Default::default()
@@ -5507,7 +5506,6 @@ async fn paged_out_single_flight_stop_revert_and_failed_page_in_retry_backoff_es
         attention_cap: AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         },
         ..Default::default()

@@ -249,8 +249,29 @@ fn scan_named_file_into(dir: &Path, file_name: &str, h: &mut Sha256) {
     }
 }
 
+fn manifest_declares_ui_or_widgets(dir: &Path) -> bool {
+    let manifest = dir.join("plugin.toml");
+    if !std::fs::symlink_metadata(&manifest)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= 2 * 1024 * 1024)
+    {
+        return false;
+    }
+    std::fs::read_to_string(&manifest).is_ok_and(|raw| {
+        raw.lines().any(|line| {
+            let t = line.trim();
+            t == "[ui]"
+                || t.starts_with("[ui.")
+                || t.starts_with("[[ui.")
+                || t.starts_with("[[widgets]]")
+        })
+    })
+}
+
 fn push_plugin_dir_if_ui(dir: &Path, out: &mut BTreeSet<PathBuf>) {
-    if dir.join("ui").is_dir() || dir.join("assets").is_dir() {
+    if dir.join("ui").is_dir()
+        || dir.join("assets").is_dir()
+        || manifest_declares_ui_or_widgets(dir)
+    {
         out.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
     }
 }
@@ -336,6 +357,12 @@ fn scan_plugin_ui_files_split(
         }
     }
     let mut files: Vec<(String, PathBuf, std::fs::Metadata)> = Vec::new();
+    let manifest_path = plugin_dir.join("plugin.toml");
+    if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            files.push(("plugin.toml".to_string(), manifest_path, meta));
+        }
+    }
     while let Some((dir, rel_prefix)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;

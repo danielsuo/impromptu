@@ -93,6 +93,12 @@ class FakeClassList {
   contains(t: string): boolean {
     return this.set().has(t);
   }
+  toggle(t: string, force?: boolean): boolean {
+    const next = force ?? !this.contains(t);
+    if (next) this.add(t);
+    else this.remove(t);
+    return next;
+  }
 }
 
 const ceRegistry = new Map<string, new () => FakeNode>();
@@ -188,23 +194,35 @@ class FakeNode {
   }
   get value(): string { return this._value; }
   set value(v: string) { this._value = v ?? ''; }
+  private _datasetKey(k: string): string | null {
+    if (!k.startsWith('data-')) return null;
+    return k.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+  }
   setAttribute(k: string, v: string): void {
     this.attrs.set(k, String(v));
+    const dk = this._datasetKey(k);
+    if (dk) this.dataset[dk] = String(v);
     if (k === 'class') this.className = String(v);
     if (k === 'hidden') this.hidden = true;
     if (k === 'open') this.open = true;
   }
   getAttribute(k: string): string | null {
     if (k === 'class') return this.className || null;
+    const dk = this._datasetKey(k);
+    if (dk && Object.prototype.hasOwnProperty.call(this.dataset, dk)) return String(this.dataset[dk]);
     return this.attrs.get(k) ?? null;
   }
   hasAttribute(k: string): boolean {
     if (k === 'hidden') return this.hidden;
     if (k === 'open') return this.open;
+    const dk = this._datasetKey(k);
+    if (dk && Object.prototype.hasOwnProperty.call(this.dataset, dk)) return true;
     return this.attrs.has(k);
   }
   removeAttribute(k: string): void {
     this.attrs.delete(k);
+    const dk = this._datasetKey(k);
+    if (dk) delete this.dataset[dk];
     if (k === 'hidden') this.hidden = false;
     if (k === 'open') this.open = false;
   }
@@ -595,7 +613,7 @@ describe('plugins/tasks/ui markdown rendering & uniform typography contract', ()
 
     const navs: Record<string, unknown>[] = [];
     const host = mountHost();
-    const { ctx, ac, paramsSig } = makeCtx({ tab: 'attention' });
+    const { ctx, ac, paramsSig } = makeCtx({ tab: 'global' });
     const board = tasksMod.mountTasksBoard(host as unknown as HTMLElement, ctx, {
       client,
       getViewerUserName: () => 'alice',
@@ -640,18 +658,11 @@ describe('plugins/tasks/ui markdown rendering & uniform typography contract', ()
     assert.equal(propCard.querySelector('.imp-tasks-proposal-title')?.querySelector('code')?.textContent, 'tasks');
     assert.equal(propCard.querySelector('.imp-tasks-chip-row')?.querySelector('code')?.textContent, 'auth.rs');
 
-    // Global tab: root card title (plain button, no <a>), flattened summary, frontier title & active_form, SSE stability.
+    // Global tab: leaf card title (plain button, no <a>) & SSE stability.
     paramsSig.value = { tab: 'global' };
-    const rootCard = host.querySelector('[data-task-id="t-root"]')!;
-    const rootTitle = rootCard.querySelector('.imp-tasks-card-title-btn')!;
-    assert.equal(rootTitle.tagName, 'BUTTON');
-    assert.equal(rootTitle.querySelector('code')?.textContent, 'core/api');
-    const rootSub = rootCard.querySelector('.imp-tasks-card-sub')!;
-    assert.equal(rootSub.textContent, 'Summary Keep foo fast');
-    assert.equal(rootSub.querySelector('code')?.textContent, 'foo');
-    assert.equal(rootSub.querySelector('em')?.textContent, 'fast');
-    const frontier = rootCard.querySelector('.imp-tasks-frontier-item')!;
-    assert.deepEqual(frontier.querySelectorAll('code').map((c) => c.textContent), ['rpc.rs', 'doctor.sh']);
+    const depTitle = host.querySelector('[data-task-id="t-dep"]')!.querySelector('.imp-tasks-card-title-btn')!;
+    assert.equal(depTitle.tagName, 'BUTTON');
+    assert.equal(depTitle.querySelector('code')?.textContent, 'auth.rs');
 
     const scrollEl = host.querySelector('.imp-tasks-scroll')!;
     const contentEl = host.querySelector('.imp-tasks-content')!;
@@ -680,10 +691,19 @@ describe('plugins/tasks/ui markdown rendering & uniform typography contract', ()
     assert.equal(depChip.querySelector('code')?.textContent, 'auth.rs');
     assert.equal(depChip.querySelectorAll('a').length, 0);
 
-    // Drilled view: breadcrumb + focus banner title.
-    paramsSig.value = { tab: 'global', focus: 't-root' };
+    // Explore focused workstream: breadcrumb, container title, flattened summary, and mini-DAG node title (no nested <a>).
+    paramsSig.value = { tab: 'explore', focus: 't-root' };
+    await board.refresh();
     assert.equal(host.querySelector('.imp-tasks-breadcrumbs')?.querySelector('code')?.textContent, 'core/api');
     assert.equal(host.querySelector('.imp-tasks-focus-title')?.querySelector('code')?.textContent, 'core/api');
+    const wsCard = host.querySelector('[data-workstream-id="t-root"]')!;
+    const rootSub = wsCard.querySelector('.imp-tasks-card-sub')!;
+    assert.equal(rootSub.textContent, 'Summary Keep foo fast');
+    assert.equal(rootSub.querySelector('code')?.textContent, 'foo');
+    assert.equal(rootSub.querySelector('em')?.textContent, 'fast');
+    const dagNode = wsCard.querySelector('.imp-tasks-dag-node')!;
+    assert.equal(dagNode.querySelector('code')?.textContent, 'rpc.rs');
+    assert.equal(dagNode.querySelectorAll('a').length, 0);
 
     ac.abort();
     host.remove();
@@ -857,7 +877,7 @@ describe('plugins/tasks/ui markdown rendering & uniform typography contract', ()
   });
 
   it('5. enforces single uniform markdown CSS contract and zero unsafe HTML in plugins/tasks/ui', () => {
-    for (const file of ['index.ts', 'tasks_model.ts', 'tasks_offline.ts', 'tasks_board.ts', 'tasks_detail.ts']) {
+    for (const file of ['index.ts', 'tasks_model.ts', 'tasks_offline.ts', 'tasks_views.ts', 'tasks_board.ts', 'tasks_detail.ts']) {
       const src = readFileSync(resolve(TASKS_UI, file), 'utf8');
       assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${file}: zero raw HTML injection`);
       assert.equal(/\bResizeObserver\b/.test(src), false, `${file}: zero new ResizeObserver loops`);

@@ -43,11 +43,17 @@ Impromptu UI composes three clean layers without coupling domain policy into
 
 -   **Use `create-layout`** (this skill): `.layout.json` layouts, Workbench
     pane composition, OOP `plugin.toml` `[[widgets]]` & `[[layouts]]`,
-    `/widget_frame`, `@imp/components` wiring, `preserveDom`, `<=768px` mobile
-    tab-collapse, and `ui_construct` (`ViewSpec`).
+    `/widget_frame`, `@imp/components` wiring, `preserveDom`, and `<=768px`
+    mobile tab-collapse.
 -   **Load sibling `ui/skills/` for**:
+    -   End-to-end View Class & View Instance design, dashboard UX, 6-path Store
+        data modeling, `ViewSpec` / `UiDocument` scaffolding & validation, and
+        add/move/edit/fork/delete lifecycle -> **`views`**
+        (`ui/skills/views/SKILL.md`), paired with **`ui-construct`**
+        (`ui/skills/ui-construct/SKILL.md`) for live 4-stage SSE choreography.
     -   Table rollups, SVG curves, theme-matched `<select>`/trees, split detail
-        panes -> **`ui-widgets`** (`ui/skills/ui-widgets/SKILL.md`).
+        panes, and sandboxed `<imp-frame>` (`window.impFrame`) widget contracts
+        -> **`ui-widgets`** (`ui/skills/ui-widgets/SKILL.md`).
     -   Latched pull-to-refresh, `0ms` optimistic dismiss, keyboard/palette, URL
         state, scroll/focus retention -> **`ui-interactions`**.
     -   Aesthetic brief, UI copy, semantic HTML, ARIA/a11y, `Intl.*`, audits ->

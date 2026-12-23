@@ -8,18 +8,25 @@ import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
 import { DEFAULT_FRAME_CAPABILITIES } from '@imp/components/frame.js';
 import { defineIcon } from '@imp/components/icon.js';
+import { defineInput } from '@imp/components/input.js';
 import { defineMarkdown } from '@imp/components/markdown.js';
 import { defineMessage } from '@imp/components/message.js';
 import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
+import { showToast } from '@imp/components/toast.js';
+import { restoreFailedDraft, retrySwarmSend, } from './bus.js';
 import { computeFeedThreadUnread } from './feed_read.js';
+import { formatPendingBadge, getSwarmOutboxState, isSwarmOutboxState, syncInlineOutboxBar, } from './outbox.js';
 import { acquireChannelReadStore, bindClientImage, markAttachmentOffline, markSummariesRead } from './history.js';
-import { MAX_INLINE_FRAME_PX, bindButtonRole, buildSandboxFramePayload, createMentionChip, extractAuxRefs, isSyntheticPrincipal, linkifyMarkdownMentions, normalizeMarkdownAuxLinks, parseRichMessageBody, resolveAuxRef, setMentionText, tokenizeSwarmInline, visibleAboutRefs, } from './graph.js';
+import { EDGE_ABOUT, EDGE_CITES, EDGE_MENTIONS, EDGE_REPLIES_TO, MAX_INLINE_FRAME_PX, bindButtonRole, buildSandboxFramePayload, createMentionChip, extractAuxRefs, isSyntheticPrincipal, linkifyMarkdownMentions, normalizeMarkdownAuxLinks, parseRichMessageBody, resolveAuxRef, setMentionText, tokenizeSwarmInline, visibleAboutRefs, } from './graph.js';
 import { CHAT_MARK_READ_EVENT, filterRepliesForRoot } from './channels.js';
 import { clampUnreadCount, escapeMessageAttr, formatReplyBarMeta, getUnreadMentions, isDirectSelfMention, sameCountMap, syncEntryMentionState, updateReplyBarEl, } from './mentions.js';
 import { THREAD_READ_STORAGE_KEY, acquireThreadReadStore, } from './message_status.js';
 export { formatReplyBarMeta };
 export * from './bus.js';
+export const SWARM_CHAT_WRITES = Object.freeze([
+    'message', 'channel:*', EDGE_REPLIES_TO, EDGE_MENTIONS, EDGE_CITES, EDGE_ABOUT, 'message_reactions',
+]);
 const KIND_ICON = {
     doc: 'file', report: 'file', plot: 'gauge', dataset: 'folder', snapshot: 'eye',
     decision: 'check-circle', runbook: 'terminal', note: 'edit', artifact: 'link',
@@ -29,19 +36,6 @@ import '@imp/components/dialog.js';
 import '@imp/components/frame.js';
 import '@imp/components/popover.js';
 import '@imp/components/tooltip.js';
-function randomHex128() {
-    const buf = new Uint8Array(16);
-    globalThis.crypto.getRandomValues(buf);
-    return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-function ctEq(a, b) {
-    if (a.length !== b.length)
-        return false;
-    let d = 0;
-    for (let i = 0; i < a.length; i++)
-        d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    return d === 0;
-}
 export function ensureMessageComponents() {
     defineAvatar();
     defineBadge();
@@ -50,6 +44,32 @@ export function ensureMessageComponents() {
     defineMarkdown();
     defineMessage();
 }
+export function createMessageOutboxHooks(doc, state, bus, dispatch, onRestoreDraft) {
+    return {
+        outboxState: getSwarmOutboxState(bus) ?? (isSwarmOutboxState(state) ? state : null),
+        onNotify: (message, tone) => showToast({ message, tone, durationMs: 2_500, document: doc }),
+        onRetry: (m) => { if (m.clientOpId)
+            void retrySwarmSend(state, bus, m.clientOpId, m); },
+        onRestoreDraft: async (m) => {
+            if (m.clientOpId) {
+                const cached = bus.sendCache.get(m.clientOpId);
+                if (cached && cached.text !== m.body)
+                    bus.sendCache.set(m.clientOpId, { ...cached, text: m.body });
+            }
+            const { restored } = await restoreFailedDraft(state, bus, m, {
+                dispatch,
+                ...(onRestoreDraft ? { onRestoreDraft } : {}),
+            });
+            showToast({
+                message: restored ? 'Draft restored' : 'Omnibox unavailable — failed message kept',
+                tone: restored ? 'neutral' : 'warn',
+                durationMs: 2_500,
+                document: doc,
+            });
+            return restored;
+        },
+    };
+}
 export function makeIconEl(doc, name, cls) {
     const ic = doc.createElement('imp-icon');
     ic.setAttribute('name', name);
@@ -57,67 +77,6 @@ export function makeIconEl(doc, name, cls) {
     if (cls)
         ic.className = cls;
     return ic;
-}
-const frameChordRouters = new WeakMap();
-/** Registers a frame on a single shared per-widget `window` `message` router, pruning detached/GC'd frames. */
-function registerFrameChordSlot(win, signal, slot) {
-    if (signal.aborted)
-        return;
-    let slots = frameChordRouters.get(signal);
-    if (!slots) {
-        slots = [];
-        const active = slots;
-        frameChordRouters.set(signal, active);
-        const onMsg = (ev) => {
-            if (ev.origin !== 'null' || active.length === 0)
-                return;
-            const d = ev.data;
-            if (!d || typeof d !== 'object' || Array.isArray(d))
-                return;
-            const rec = d;
-            if (rec['v'] !== 1 || rec['type'] !== 'swarm.frame.chord' || typeof rec['token'] !== 'string')
-                return;
-            const chord = rec['chord'];
-            if (chord !== 'Mod+Shift+p' && chord !== 'Mod+Shift+f' && chord !== 'Escape')
-                return;
-            const tok = rec['token'];
-            for (let i = active.length - 1; i >= 0; i--) {
-                const entry = active[i];
-                const f = entry.frameRef.deref();
-                if (!f) {
-                    active.splice(i, 1);
-                    continue;
-                }
-                if (!f.isConnected) {
-                    active.splice(i, 1);
-                    continue;
-                }
-                const iframe = f.querySelector('iframe');
-                if (!iframe?.contentWindow || ev.source !== iframe.contentWindow)
-                    continue;
-                if (ctEq(tok, entry.token)) {
-                    f.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { chord } }));
-                    entry.onChord({ chord, frame: f });
-                }
-                return;
-            }
-        };
-        win.addEventListener('message', onMsg, { signal });
-        signal.addEventListener('abort', () => { active.length = 0; }, { once: true });
-    }
-    else if (slots.length >= 16) {
-        const active = slots;
-        queueMicrotask(() => {
-            if (signal.aborted)
-                return;
-            for (let i = active.length - 1; i >= 0; i--) {
-                const f = active[i].frameRef.deref();
-                if (!f || !f.isConnected)
-                    active.splice(i, 1);
-            }
-        });
-    }
-    slots.push(slot);
 }
 /** Creates an isolated `<imp-frame>` (`capabilities: [], tainted: true`, `[48, 720]`, 1-paint theme sync & chord escape). */
 export function createSandboxedEmbedFrame(doc, kind, rawHtml, title, hooks, maxHeight = MAX_INLINE_FRAME_PX) {
@@ -130,16 +89,14 @@ export function createSandboxedEmbedFrame(doc, kind, rawHtml, title, hooks, maxH
     frame.maxHeight = maxHeight;
     if (hooks.frameBridge)
         frame.hostBridge = hooks.frameBridge;
-    const win = doc.defaultView;
-    const parentOrigin = win?.location?.origin && win.location.origin !== 'null' ? win.location.origin : '';
-    const escapeToken = randomHex128();
-    const payload = buildSandboxFramePayload(kind, rawHtml, { escapeToken, parentOrigin, maxHeight });
-    if (win && parentOrigin) {
-        registerFrameChordSlot(win, hooks.signal, {
-            token: escapeToken,
-            frameRef: new WeakRef(frame),
-            onChord: hooks.onFrameChord,
-        });
+    const payload = buildSandboxFramePayload(kind, rawHtml, { maxHeight });
+    if (!hooks.signal.aborted) {
+        frame.addEventListener('imp-frame-chord', (ev) => {
+            const chord = ev.detail?.chord;
+            if (chord === 'Mod+Shift+p' || chord === 'Mod+Shift+f' || chord === 'Escape') {
+                hooks.onFrameChord({ chord, frame });
+            }
+        }, { signal: hooks.signal });
     }
     frame.srcHtml = payload.srcHtml;
     frame.srcModule = payload.srcModule;
@@ -590,6 +547,8 @@ function tryPatchMessageRow(prev, nextMeta, hooks, nowMs) {
     if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks))
         return false;
     syncEntryMentionState(prev, nextMeta.mentionsSelf, nextMeta.unreadMention, b.author);
+    if (b.pending)
+        syncInlineOutboxBar(prev.ownerDocument, prev, b, hooks);
     if (bodySame) {
         mountedMessageMeta.set(prev, nextMeta);
         return true;
@@ -748,20 +707,25 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
         else {
             im.appendChild(renderRichBody(doc, msg, hooks));
         }
-        im.addEventListener('imp-retry', () => { if (!hooks.signal.aborted)
-            hooks.onRetry?.(msg); });
-        im.addEventListener('imp-reply', () => { if (!hooks.signal.aborted)
-            hooks.onOpenThread?.(msg.id, 'reply', article); });
-        if (hooks.onOpenProfile && realAuthor) {
+        const canOpenProfile = Boolean(hooks.onOpenProfile && realAuthor);
+        if (canOpenProfile)
             im.authorInteractive = true;
-            im.addEventListener('imp-action', (ev) => {
-                if (ev.detail?.id !== 'author')
-                    return;
-                ev.stopPropagation();
-                if (!hooks.signal.aborted)
-                    hooks.onOpenProfile?.(msg.author, msg.authorKind);
-            });
-        }
+        im.addEventListener('imp-action', (ev) => {
+            if (ev.target && ev.target !== im)
+                return;
+            const id = ev.detail?.id;
+            if (id !== 'retry' && id !== 'reply' && !(id === 'author' && canOpenProfile))
+                return;
+            ev.stopPropagation();
+            if (hooks.signal.aborted)
+                return;
+            if (id === 'retry')
+                hooks.onRetry?.(msg);
+            else if (id === 'reply')
+                hooks.onOpenThread?.(msg.id, 'reply', article);
+            else
+                hooks.onOpenProfile?.(msg.author, msg.authorKind);
+        });
         // Stamp full local timestamp lazily on hover/focus so 50k virtual scroll avoids eager Intl formatting per row.
         const stampFullTs = () => {
             if (!im.hasAttribute('data-full-time'))
@@ -785,40 +749,22 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
         body.dataset['impSelectScope'] = '';
         attachMessageSelectScope(doc, hooks.signal);
         if (msg.pending) {
+            const bi = formatPendingBadge(msg.pendingStatus);
             const pb = doc.createElement('imp-badge');
             pb.variant = 'soft';
             pb.size = 'sm';
-            pb.tone = 'neutral';
+            pb.tone = bi.tone;
             pb.dataset['part'] = 'pending-badge';
-            pb.textContent = 'Queued';
+            pb.textContent = bi.label;
             body.appendChild(pb);
         }
         article.append(gutter, body);
     }
-    // Failed delivery recovery strip (1-tap Retry + Restore draft, 0 lost prose).
-    if (msg.status === 'failed') {
-        const failBar = doc.createElement('div');
-        failBar.className = 'swarm-fail-bar';
-        failBar.dataset['part'] = 'fail-bar';
-        const reason = Object.assign(doc.createElement('span'), {
-            className: 'swarm-fail-text',
-            textContent: msg.errorMessage ? `Failed · ${msg.errorMessage}` : 'Failed to send',
-        });
-        const retryBtn = doc.createElement('imp-button');
-        retryBtn.variant = 'outline';
-        retryBtn.size = 'sm';
-        retryBtn.tone = 'danger';
-        retryBtn.dataset['action'] = 'retry';
-        retryBtn.textContent = 'Retry';
-        retryBtn.addEventListener('click', (ev) => { ev.stopPropagation(); hooks.onRetry?.(msg); }, { signal: hooks.signal });
-        const restoreBtn = doc.createElement('imp-button');
-        restoreBtn.variant = 'ghost';
-        restoreBtn.size = 'sm';
-        restoreBtn.dataset['action'] = 'restore-draft';
-        restoreBtn.textContent = 'Restore draft';
-        restoreBtn.addEventListener('click', (ev) => { ev.stopPropagation(); hooks.onRestoreDraft?.(msg); }, { signal: hooks.signal });
-        failBar.append(reason, retryBtn, restoreBtn);
-        article.appendChild(failBar);
+    // Inline Queued / Sending… / Needs review / Failed recovery strip (specs/offline.md §5.4).
+    if (msg.pending || msg.status === 'failed') {
+        if (hooks.outboxState)
+            defineInput();
+        syncInlineOutboxBar(doc, article, msg, hooks);
     }
     // Optional reply thread affordance (top-level Omni-Chat messages only):
     // single inline pill showing `N replies` when replied, or the chat-bubble starter at 0 replies.

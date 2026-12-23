@@ -3649,19 +3649,19 @@ if not ui_only:
     # 11k (G1-OSS): specs/**/*.md internal-symbol leak guard & .github/workflows/release.yml local path existence
     specs_dir = root / "specs"
     spec_targets = sorted(p for p in specs_dir.rglob("*.md") if p.is_file()) if specs_dir.is_dir() else []
+    spec_leak_re = re.compile(
+        r"//(?:" + "de" + r"pot|" + "experi" + r"mental|" + "proto" + r"types|" + "third_" + r"party)/"
+        r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle3(?:/|\b)"
+        r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle/"
+        r"|corp\." + "goo" + r"gle"
+        r"|" + "goo" + r"gleplex\.com"
+        r"|(?<![A-Za-z0-9_./-])cl/[0-9]{6,}\b"
+        r"|(?<![A-Za-z0-9_./-])b/[0-9]{6,}\b"
+        r"|\b(?:" + "span" + r"ner|bee" + r"keeper|bl" + r"imp"
+        r"|ci" + r"tc|stu" + r"bby|bo" + r"rgcfg|gc" + r"ert|pi" + r"per)\b",
+        re.IGNORECASE,
+    )
     if spec_targets:
-        spec_leak_re = re.compile(
-            r"//(?:" + "de" + r"pot|" + "experi" + r"mental|" + "proto" + r"types|" + "third_" + r"party)/"
-            r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle3(?:/|\b)"
-            r"|(?<![A-Za-z0-9_.-])" + "goo" + r"gle/"
-            r"|corp\." + "goo" + r"gle"
-            r"|" + "goo" + r"gleplex\.com"
-            r"|(?<![A-Za-z0-9_./-])cl/[0-9]{6,}\b"
-            r"|(?<![A-Za-z0-9_./-])b/[0-9]{6,}\b"
-            r"|\b(?:" + "span" + r"ner|bee" + r"keeper|bl" + r"imp"
-            r"|ci" + r"tc|stu" + r"bby|bo" + r"rgcfg|gc" + r"ert|pi" + r"per)\b",
-            re.IGNORECASE,
-        )
         for spec_md in spec_targets:
             rel_spec = spec_md.relative_to(root).as_posix()
             for lineno, line in enumerate(spec_md.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
@@ -4140,15 +4140,16 @@ if not ui_only:
                         add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"cited in-repo path `{_tok}` does not exist on disk")
 
     # 11p (D5): lean Cargo.toml external-crate ceiling & audit check (workspace + member manifests).
-    MAX_WORKSPACE_EXTERNAL_CRATES = 38
+    MAX_WORKSPACE_EXTERNAL_CRATES = 42
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
         "arc-swap", "async-trait", "axum", "base64", "boa_engine", "chrono",
         "clap", "dirs", "flate2", "globset", "grep-matcher", "grep-regex",
         "grep-searcher", "hex", "ignore", "infer", "json5", "nix", "notify",
-        "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "schemars",
-        "serde", "serde_json", "serde_yaml", "sha2", "shellexpand", "shlex",
-        "subtle", "tempfile", "tokio", "tokio-stream", "tokio-util", "toml",
-        "toml_edit", "walkdir",
+        "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "rustls",
+        "rustls-platform-verifier", "schemars", "serde", "serde_json",
+        "serde_yaml", "sha2", "shellexpand", "shlex", "subtle", "tempfile",
+        "tokio", "tokio-postgres", "tokio-postgres-rustls", "tokio-stream",
+        "tokio-util", "toml", "toml_edit", "walkdir",
     })
     MAX_MEMBER_DIRECT_PROD_CRATES = 2
     AUDITED_MEMBER_DIRECT_PROD_CRATES = frozenset({"strsim", "url"})
@@ -4387,6 +4388,418 @@ if not ui_only:
                             break
                 ci += 1
 
+    # 11k-mobile: lockstep Cargo/mobile version sync & .github/workflows/{ios,android}.yml invariants.
+    # Pure stdlib (no PyYAML or extra sidecar files) so isolated doctor.sh fixtures stay hermetic.
+    _mob_semver_re = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+    _mob_ios_cfg = root / "mobile" / "ios" / "Config" / "Signing.xcconfig"
+    _mob_android_props = root / "mobile" / "android" / "gradle.properties"
+    _mob_cargo = root / "Cargo.toml"
+
+    def _read_ws_pkg_versions(cargo_path: Path) -> list[str]:
+        if not cargo_path.is_file():
+            return []
+        in_sec = False
+        vals: list[str] = []
+        for raw in cargo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if re.match(r"^[ \t]*\[\[.*\]\][ \t]*(?:#.*)?$", raw):
+                in_sec = False
+                continue
+            mh = re.match(r"^[ \t]*\[([^\[\]]+)\][ \t]*(?:#.*)?$", raw)
+            if mh:
+                in_sec = re.sub(r"[ \t]*\.[ \t]*", ".", mh.group(1).strip()) == "workspace.package"
+                continue
+            if in_sec:
+                mv = re.match(r"""^[ \t]*version[ \t]*=[ \t]*(["'])([^"']+)\1[ \t]*(?:#.*)?$""", raw)
+                if mv:
+                    vals.append(mv.group(2))
+        return vals
+
+    def _read_kv_versions(path: Path, pat: re.Pattern[str], comments: tuple[str, ...]) -> list[str]:
+        vals: list[str] = []
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if raw.lstrip(" \t").startswith(comments):
+                continue
+            mv = pat.match(raw)
+            if mv:
+                vals.append(mv.group(1))
+        return vals
+
+    _ws_vers = _read_ws_pkg_versions(_mob_cargo)
+    _ws_ver: str | None = None
+    if len(_ws_vers) > 1:
+        add_finding("mobile-version-sync", "Cargo.toml", f"expected 1 [workspace.package].version, found {len(_ws_vers)}")
+    elif len(_ws_vers) == 1:
+        if not _mob_semver_re.fullmatch(_ws_vers[0]):
+            add_finding("mobile-version-sync", "Cargo.toml", f"invalid [workspace.package].version `{_ws_vers[0]}` (expected X.Y.Z)")
+        else:
+            _ws_ver = _ws_vers[0]
+
+    _mob_ver_targets = [
+        (
+            _mob_ios_cfg,
+            "mobile/ios/Config/Signing.xcconfig",
+            "MARKETING_VERSION",
+            re.compile(r"^[ \t]*MARKETING_VERSION[ \t]*=[ \t]*([^/\r\n]*?)[ \t]*(?://.*)?$"),
+            ("//",),
+        ),
+        (
+            _mob_android_props,
+            "mobile/android/gradle.properties",
+            "VERSION_NAME",
+            re.compile(r"^[ \t]*VERSION_NAME[ \t]*=[ \t]*(.*?)[ \t]*$"),
+            ("#", "!"),
+        ),
+    ]
+    _present_mob_vers = [t for t in _mob_ver_targets if t[0].is_file()]
+    if _present_mob_vers and not _ws_vers:
+        add_finding("mobile-version-sync", "Cargo.toml", "missing [workspace.package].version required for mobile version lockstep")
+    for _vp, _vrel, _vkey, _vpat, _vcomments in _present_mob_vers:
+        _found_v = _read_kv_versions(_vp, _vpat, _vcomments)
+        if len(_found_v) != 1:
+            add_finding("mobile-version-sync", _vrel, f"expected exactly 1 {_vkey} entry, found {len(_found_v)}")
+        elif not _mob_semver_re.fullmatch(_found_v[0]):
+            add_finding("mobile-version-sync", _vrel, f"invalid {_vkey} `{_found_v[0]}` (expected X.Y.Z)")
+        elif _ws_ver is not None and _found_v[0] != _ws_ver:
+            add_finding(
+                "mobile-version-sync",
+                _vrel,
+                f"{_vkey} `{_found_v[0]}` drifts from Cargo.toml [workspace.package].version `{_ws_ver}`",
+            )
+
+    _wf_dir = root / ".github" / "workflows"
+    _ios_wf = _wf_dir / "ios.yml"
+    _android_wf = _wf_dir / "android.yml"
+    _check_mob_wfs = (
+        _ios_wf.is_file()
+        or _android_wf.is_file()
+        or (_wf_dir.is_dir() and ((mobile_dir / "ios").is_dir() or (mobile_dir / "android").is_dir()))
+    )
+    if _check_mob_wfs:
+        _wf_sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        _wf_leak_re = spec_leak_re
+
+        def _strip_yaml_comment(val: str) -> str:
+            in_q: str | None = None
+            for i, ch in enumerate(val):
+                if in_q is not None:
+                    if ch == in_q:
+                        in_q = None
+                elif ch in ("'", '"'):
+                    in_q = ch
+                elif ch == "#" and (i == 0 or val[i - 1].isspace()):
+                    return val[:i].strip()
+            return val.strip()
+
+        def _unquote_yaml(val: str) -> str:
+            s = _strip_yaml_comment(val)
+            if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+                return s[1:-1]
+            return s
+
+        def _parse_yaml_list_inline(val: str) -> list[str]:
+            s = _strip_yaml_comment(val)
+            if s.startswith("[") and s.endswith("]"):
+                return [_unquote_yaml(x) for x in s[1:-1].split(",") if x.strip()]
+            return []
+
+        def _audit_mobile_workflow(
+            wf_path: Path,
+            wf_rel: str,
+            release_job: str,
+            touched_key: str,
+            build_num_key: str,
+            version_key: str,
+            required_script: str,
+            require_gradlew_gate: bool,
+        ) -> None:
+            if not wf_path.is_file():
+                add_finding("mobile-workflow-contract", wf_rel, "missing required mobile workflow")
+                return
+            lines = wf_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            top_section = ""
+            on_sub = ""
+            on_list = ""
+            has_push = False
+            has_dispatch = False
+            push_branches: set[str] = set()
+            push_tags: set[str] = set()
+            push_has_paths = False
+            top_perms: dict[str, str] | None = None
+            top_perms_scalar = ""
+            top_conc: dict[str, str] = {}
+            jobs: dict[str, dict[str, object]] = {}
+            cur_job = ""
+            job_sub = ""
+            in_run = False
+            run_indent = 0
+            run_lines: list[tuple[int, str, str]] = []
+            checkouts: list[dict[str, object]] = []
+            cur_step_indent: int | None = None
+            cur_checkout: dict[str, object] | None = None
+            in_checkout_with = False
+            has_build_num = False
+            has_version_key = False
+            full_text = "\n".join(lines)
+
+            for ln, raw in enumerate(lines, 1):
+                ml = _wf_leak_re.search(raw)
+                if ml:
+                    add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", f"forbidden internal reference `{ml.group(0)}`")
+                stripped = raw.strip()
+                indent = len(raw) - len(raw.lstrip(" "))
+                if in_run:
+                    if stripped and indent <= run_indent:
+                        in_run = False
+                    else:
+                        run_lines.append((ln, cur_job, raw))
+                        if "${{" in raw:
+                            add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", "inline `${{ ... }}` expression forbidden in run block")
+                        continue
+                if not stripped or stripped.startswith("#"):
+                    continue
+
+                if indent == 0:
+                    cur_job = ""
+                    job_sub = ""
+                    on_sub = ""
+                    on_list = ""
+                    cur_step_indent = None
+                    cur_checkout = None
+                    in_checkout_with = False
+                    mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                    if not mk:
+                        top_section = ""
+                        continue
+                    top_section, rest = mk.group(1), _strip_yaml_comment(mk.group(2))
+                    if top_section == "permissions":
+                        if rest:
+                            top_perms_scalar = rest
+                        else:
+                            top_perms = {}
+                    continue
+
+                if top_section == "on":
+                    if indent == 2:
+                        on_list = ""
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                        on_sub = mk.group(1) if mk else ""
+                        if on_sub == "push":
+                            has_push = True
+                        elif on_sub == "workflow_dispatch":
+                            has_dispatch = True
+                    elif on_sub == "push" and indent == 4:
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                        if mk:
+                            pk, pv = mk.group(1), mk.group(2)
+                            on_list = pk
+                            if pk in ("paths", "paths-ignore"):
+                                push_has_paths = True
+                            elif pk == "branches":
+                                push_branches.update(_parse_yaml_list_inline(pv))
+                            elif pk == "tags":
+                                push_tags.update(_parse_yaml_list_inline(pv))
+                    elif on_sub == "push" and indent >= 6 and stripped.startswith("- "):
+                        item = _unquote_yaml(stripped[2:])
+                        if on_list == "branches":
+                            push_branches.add(item)
+                        elif on_list == "tags":
+                            push_tags.add(item)
+                elif top_section == "permissions" and indent == 2 and top_perms is not None:
+                    mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                    if mk:
+                        top_perms[mk.group(1)] = _unquote_yaml(mk.group(2))
+                elif top_section == "concurrency" and indent == 2:
+                    mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                    if mk:
+                        top_conc[mk.group(1)] = _unquote_yaml(mk.group(2))
+                elif top_section == "jobs":
+                    if indent == 2:
+                        job_sub = ""
+                        cur_step_indent = None
+                        cur_checkout = None
+                        in_checkout_with = False
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*$", _strip_yaml_comment(stripped))
+                        cur_job = mk.group(1) if mk else ""
+                        if cur_job:
+                            jobs[cur_job] = {
+                                "if": "",
+                                "perms": None,
+                                "perms_scalar": "",
+                                "conc": {},
+                                "env_text": [],
+                                "run_text": [],
+                            }
+                    elif cur_job and indent == 4:
+                        cur_step_indent = None
+                        cur_checkout = None
+                        in_checkout_with = False
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                        if mk:
+                            job_sub, jv = mk.group(1), _strip_yaml_comment(mk.group(2))
+                            jd = jobs[cur_job]
+                            if job_sub == "if":
+                                jd["if"] = _unquote_yaml(jv)
+                            elif job_sub == "permissions":
+                                if jv:
+                                    jd["perms_scalar"] = jv
+                                else:
+                                    jd["perms"] = {}
+                    elif cur_job and indent == 6 and job_sub == "permissions":
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                        jp = jobs[cur_job]["perms"]
+                        if mk and isinstance(jp, dict):
+                            jp[mk.group(1)] = _unquote_yaml(mk.group(2))
+                    elif cur_job and indent == 6 and job_sub == "concurrency":
+                        mk = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                        jc = jobs[cur_job]["conc"]
+                        if mk and isinstance(jc, dict):
+                            jc[mk.group(1)] = _unquote_yaml(mk.group(2))
+                    elif cur_job and job_sub == "steps" and indent >= 6:
+                        step_body = stripped
+                        if stripped.startswith("- ") and (cur_step_indent is None or indent <= cur_step_indent):
+                            cur_step_indent = indent
+                            cur_checkout = None
+                            in_checkout_with = False
+                            step_body = stripped[2:].lstrip()
+                        elif cur_step_indent is not None and indent <= cur_step_indent + 2:
+                            in_checkout_with = False
+                        if cur_job:
+                            jobs[cur_job]["env_text"].append(stripped)  # type: ignore[union-attr]
+                        if re.match(rf"^{re.escape(build_num_key)}:\s*\$\{{\{{\s*github\.run_number\s*\}}\}}$", _strip_yaml_comment(step_body)):
+                            has_build_num = True
+                        if re.match(rf"^{re.escape(version_key)}:", step_body):
+                            has_version_key = True
+                        mu = re.match(r"^uses:\s*(.+)$", step_body)
+                        if mu:
+                            action_ref = _unquote_yaml(mu.group(1))
+                            if not _wf_sha_re.fullmatch(action_ref):
+                                add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", f"action `{action_ref}` must be pinned to a 40-hex commit SHA")
+                            if action_ref.startswith("actions/checkout@"):
+                                cur_checkout = {"ln": ln, "job": cur_job, "persist": None, "fetch_depth": None}
+                                checkouts.append(cur_checkout)
+                        elif cur_checkout is not None and _strip_yaml_comment(step_body) == "with:":
+                            in_checkout_with = True
+                        elif cur_checkout is not None and in_checkout_with:
+                            mw = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", step_body)
+                            if mw:
+                                wk, wv = mw.group(1), _unquote_yaml(mw.group(2))
+                                if wk == "persist-credentials":
+                                    cur_checkout["persist"] = wv
+                                elif wk == "fetch-depth":
+                                    cur_checkout["fetch_depth"] = wv
+                        mr = re.match(r"^run:\s*(.*)$", step_body)
+                        if mr:
+                            rr = _strip_yaml_comment(mr.group(1))
+                            if rr in ("|", "|-", "|+", ">", ">-", ">+"):
+                                in_run = True
+                                run_indent = indent
+                            else:
+                                run_lines.append((ln, cur_job, rr))
+                                if "${{" in rr:
+                                    add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", "inline `${{ ... }}` expression forbidden in run block")
+
+            for ln, jn, rtxt in run_lines:
+                if jn in jobs:
+                    jobs[jn]["run_text"].append(rtxt)  # type: ignore[union-attr]
+                if version_key in rtxt:
+                    has_version_key = True
+                for tok in re.findall(r"(?<![A-Za-z0-9_./-])(\./[A-Za-z0-9_./-]+)", rtxt):
+                    if tok == "./mobile/android/gradlew" or tok.endswith("/"):
+                        continue
+                    if not (root / tok[2:]).exists():
+                        add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", f"missing local path `{tok}`")
+
+            if not has_push or "main" not in push_branches or "mobile-v*" not in push_tags:
+                add_finding("mobile-workflow-contract", wf_rel, "on.push must include branch `main` and tag `mobile-v*`")
+            if push_has_paths:
+                add_finding("mobile-workflow-contract", wf_rel, "on.push must omit paths/paths-ignore (use changes job so mobile-v* tags are never filtered)")
+            if not has_dispatch:
+                add_finding("mobile-workflow-contract", wf_rel, "missing `workflow_dispatch` trigger")
+            if top_perms_scalar or top_perms != {"contents": "read"}:
+                add_finding("mobile-workflow-contract", wf_rel, "top-level permissions must be strictly `contents: read`")
+            top_cip = top_conc.get("cancel-in-progress", "")
+            if top_cip not in ("false", "${{ github.event_name == 'pull_request' }}"):
+                add_finding("mobile-workflow-contract", wf_rel, f"top-level concurrency.cancel-in-progress `{top_cip}` must only cancel pull_request (or be false)")
+            if "github.run_id" not in top_conc.get("group", ""):
+                add_finding("mobile-workflow-contract", wf_rel, "top-level concurrency.group must isolate non-PR runs with `github.run_id`")
+
+            for jn, jd in sorted(jobs.items()):
+                if jd["perms_scalar"] or jd["perms"] != {"contents": "read"}:
+                    add_finding("mobile-workflow-contract", wf_rel, f"job `{jn}` permissions must be strictly `contents: read`")
+
+            for req_job in ("changes", "build-and-test", release_job):
+                if req_job not in jobs:
+                    add_finding("mobile-workflow-contract", wf_rel, f"missing required job `{req_job}`")
+
+            for co in checkouts:
+                if co["persist"] != "false":
+                    add_finding("mobile-workflow-contract", f"{wf_rel}:{co['ln']}", "actions/checkout must set `persist-credentials: false`")
+
+            if "changes" in jobs:
+                ch_env = "\n".join(jobs["changes"]["env_text"])  # type: ignore[arg-type]
+                ch_run = "\n".join(jobs["changes"]["run_text"])  # type: ignore[arg-type]
+                if not any(co["job"] == "changes" and co["fetch_depth"] == "0" for co in checkouts):
+                    add_finding("mobile-workflow-contract", wf_rel, "job `changes` checkout must set `fetch-depth: 0`")
+                for needle in ("github.event.before", "github.sha", "github.event.forced"):
+                    if needle not in ch_env:
+                        add_finding("mobile-workflow-contract", wf_rel, f"job `changes` must pass `{needle}`")
+                for needle in ("./mobile/scripts/release_meta.py", "detect-changes", "check-sync"):
+                    if needle not in ch_run:
+                        add_finding("mobile-workflow-contract", wf_rel, f"job `changes` must invoke `{needle}`")
+
+            for guarded_job in ("build-and-test", release_job):
+                if guarded_job not in jobs:
+                    continue
+                jc = jobs[guarded_job]["conc"]
+                if not isinstance(jc, dict) or not jc.get("group") or jc.get("cancel-in-progress") != "false":
+                    add_finding("mobile-workflow-contract", wf_rel, f"job `{guarded_job}` must set concurrency group with `cancel-in-progress: false`")
+                jif = str(jobs[guarded_job]["if"])
+                for needle in (
+                    "refs/heads/main",
+                    f"needs.changes.outputs.{touched_key} == 'true'",
+                    "startsWith(github.ref, 'refs/tags/mobile-v')",
+                    "workflow_dispatch",
+                ):
+                    if needle not in jif:
+                        add_finding("mobile-workflow-contract", wf_rel, f"job `{guarded_job}` if-condition missing `{needle}`")
+                if guarded_job == release_job and "pull_request" in jif:
+                    add_finding("mobile-workflow-contract", wf_rel, f"release job `{release_job}` must not trigger on pull_request")
+                if guarded_job == release_job and require_gradlew_gate and "has_gradlew == 'true'" not in jif:
+                    add_finding("mobile-workflow-contract", wf_rel, f"release job `{release_job}` must gate on `has_gradlew == 'true'`")
+
+            if not has_build_num:
+                add_finding("mobile-workflow-contract", wf_rel, f"missing monotonic `{build_num_key}: ${{{{ github.run_number }}}}`")
+            if not has_version_key:
+                add_finding("mobile-workflow-contract", wf_rel, f"missing `{version_key}` wiring")
+            if required_script not in full_text:
+                add_finding("mobile-workflow-contract", wf_rel, f"must invoke `{required_script}`")
+
+        _audit_mobile_workflow(
+            _ios_wf, ".github/workflows/ios.yml", "testflight", "ios_touched",
+            "CURRENT_PROJECT_VERSION", "MARKETING_VERSION",
+            "./mobile/ios/scripts/archive_testflight.sh", False,
+        )
+        _audit_mobile_workflow(
+            _android_wf, ".github/workflows/android.yml", "play-internal", "android_touched",
+            "VERSION_CODE", "VERSION_NAME",
+            "./mobile/scripts/build_android.sh", True,
+        )
+
+    # 11p2: mobile-theme-parity — fail fast if mobile/ theme assets, Concept B5 AppIcon.png,
+    # Zone A token hygiene, native LaunchBackground wiring, or shared UI release triggers drift
+    # from canonical ui/theme/{theme.ts,tokens.css,themes/*.css} and ui/src/logo.rs.
+    _sync_theme_py = root / "mobile" / "scripts" / "sync_theme.py"
+    if _sync_theme_py.is_file():
+        import importlib.util as _ilu
+        _st_spec = _ilu.spec_from_file_location("_imp_sync_theme", _sync_theme_py)
+        if _st_spec is not None and _st_spec.loader is not None:
+            _st_mod = _ilu.module_from_spec(_st_spec)
+            _st_spec.loader.exec_module(_st_mod)
+            for _st_finding in _st_mod.audit_parity(root, check_bundle=False):
+                add_finding("mobile-theme-parity", "mobile/scripts/sync_theme.py", str(_st_finding))
+        else:
+            add_finding("mobile-theme-parity", "mobile/scripts/sync_theme.py", "unable to load sync_theme.py")
+
     # 11q: flywheel-rollback-attribution (shift-left guard for incident:canary_rollback:binary).
     # Every non-test rollback/canary-failure JSON payload in plugins/flywheel/src/ must carry
     # non-tier, non-null `culprit_class` and `failed_targets` so unrelated failures never
@@ -4479,6 +4892,77 @@ if not ui_only:
 #   (b) two-phase expand-contract across pending .git/.jj diffs: a single change or mutable
 #       stack may not drop a route/method that was both mounted and probed in the base rev,
 #       because the already-installed promoter binary still probes the candidate on it.
+def _find_matching_delim(clean: str, start: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    pos = start
+    n = len(clean)
+    while pos < n:
+        ch = clean[pos]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return pos
+        pos += 1
+    return -1
+
+
+def _split_top_level_args(clean: str, start: int, end: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    seg_start = start
+    for pos in range(start, end):
+        ch = clean[pos]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            spans.append((seg_start, pos))
+            seg_start = pos + 1
+    spans.append((seg_start, end))
+    return spans
+
+
+def _skip_ws(text: str, pos: int, end: int | None = None) -> int:
+    lim = len(text) if end is None else end
+    while pos < lim and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _skip_angles(text: str, start: int, end: int) -> int:
+    """Given `text[start] == '<'`, return index past matching `>` or -1."""
+    if start >= end or text[start] != "<":
+        return -1
+    depth = 1
+    grp = 0
+    pos = start + 1
+    while pos < end:
+        if text[pos : pos + 2] in ("=>", "->"):
+            pos += 2
+            continue
+        ch = text[pos]
+        if ch in "([{":
+            grp += 1
+        elif ch in ")]}":
+            if grp == 0:
+                return -1
+            grp -= 1
+        elif grp == 0:
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                depth -= 1
+                if depth == 0:
+                    return pos + 1
+            elif ch == ";":
+                return -1
+        pos += 1
+    return -1
+
+
 if _has_ui_router and _probe_vcs_specs:
     _PROBE_PATH_RE = re.compile(
         r"^/(?:healthz|readyz|api/[A-Za-z0-9_./{}-]+|\.well-known/[A-Za-z0-9_./{}-]+)$"
@@ -4533,37 +5017,6 @@ if _has_ui_router and _probe_vcs_specs:
     _MASK_DIFF_ADD_RE = re.compile(r"#\[\s*cfg\b|/\*")
     _LEAD_BRACKET_RE = re.compile(r"\s*&?\s*\[")
     _LEAD_SEMI_RE = re.compile(r"\s*;")
-
-    def _find_matching_delim(clean: str, start: int, open_ch: str, close_ch: str) -> int:
-        depth = 1
-        pos = start
-        n = len(clean)
-        while pos < n:
-            ch = clean[pos]
-            if ch == open_ch:
-                depth += 1
-            elif ch == close_ch:
-                depth -= 1
-                if depth == 0:
-                    return pos
-            pos += 1
-        return -1
-
-    def _split_top_level_args(clean: str, start: int, end: int) -> list[tuple[int, int]]:
-        spans: list[tuple[int, int]] = []
-        depth = 0
-        seg_start = start
-        for pos in range(start, end):
-            ch = clean[pos]
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-            elif ch == "," and depth == 0:
-                spans.append((seg_start, pos))
-                seg_start = pos + 1
-        spans.append((seg_start, end))
-        return spans
 
     def _rust_nontest_views(raw: str) -> tuple[str, str]:
         no_comments, clean = _strip_rust_views(raw, need_no_comments=True)
@@ -5029,6 +5482,1469 @@ if _has_ui_router and _probe_vcs_specs:
                         f"then remove the legacy route in a follow-up change)",
                     )
 
+# 11s: review-gate-quorum-compat (shift-left guard for cross-stack ReviewGate default-quorum
+# drift and stale downstream store-plugin test fixtures).
+# Runs in full mode when plugins/swarm/src/review_gate.rs exists and exits non-zero even under
+# STRICT_ARCH=0 (so stacked merge-train checks block unreviewed fixture regressions).
+# Enforces:
+#   (a) DEFAULT_REQUIRED_APPROVALS parity across plugins/swarm/src/review_gate.rs (sole owner),
+#       plugins/swarm/plugin.toml (`review_gate` group schema default), and
+#       plugins/tasks/src/review.rs (when present);
+#   (b) when default quorum > 0, no ReviewGate-gated OSS or downstream `<stack>` test function
+#       (in-proc `install_hook_plugin`, local store-returning helper, or OOP `[plugins.swarm]`
+#       `enabled = true` + store open) expects a `status:approved`/`status:done` transition to
+#       succeed while omitting `required_approvals` with fewer than quorum visible approvals, or
+#       downgrading to `required_approvals: 0` as a non-human caller after an earlier put with
+#       omitted or positive quorum.
+_rg_src_path = root / "plugins" / "swarm" / "src" / "review_gate.rs"
+if not ui_only and _rg_src_path.is_file():
+    _RG_CAT = "review-gate-quorum-compat"
+    _RG_CONST_RE = re.compile(
+        r"\bpub\s+const\s+DEFAULT_REQUIRED_APPROVALS\s*:\s*(?:u\d+|usize)\s*=\s*([0-9][0-9_]*)\s*;"
+    )
+    _rg_src_clean = strip_rust_literals_and_comments(
+        _rg_src_path.read_text(encoding="utf-8", errors="ignore")
+    )
+    _rg_m_const = _RG_CONST_RE.search(_rg_src_clean)
+    _rg_default_q: int | None = None
+    if _rg_m_const is None:
+        add_finding(
+            _RG_CAT,
+            "plugins/swarm/src/review_gate.rs",
+            "missing integer-literal `pub const DEFAULT_REQUIRED_APPROVALS`",
+        )
+    else:
+        _rg_default_q = int(_rg_m_const.group(1).replace("_", ""))
+        _rg_manifest_path = root / "plugins" / "swarm" / "plugin.toml"
+        if _rg_manifest_path.is_file():
+            _rg_mdata = _parse_manifest_toml(_rg_manifest_path)
+            if isinstance(_rg_mdata, dict):
+                _rg_grp = next(
+                    (
+                        g
+                        for g in (_rg_mdata.get("groups") or [])
+                        if isinstance(g, dict) and g.get("name") == "review_gate"
+                    ),
+                    None,
+                )
+                _rg_prop = None
+                if isinstance(_rg_grp, dict):
+                    _rg_schema = _rg_grp.get("config_schema")
+                    _rg_props = _rg_schema.get("properties") if isinstance(_rg_schema, dict) else None
+                    if isinstance(_rg_props, dict):
+                        _rg_prop = _rg_props.get("default_required_approvals")
+                _rg_mval = _rg_prop.get("default") if isinstance(_rg_prop, dict) else None
+                if not (isinstance(_rg_mval, int) and not isinstance(_rg_mval, bool) and _rg_mval >= 0):
+                    add_finding(
+                        _RG_CAT,
+                        "plugins/swarm/plugin.toml",
+                        "missing non-negative integer `review_gate` `default_required_approvals.default` "
+                        f"(expected {_rg_default_q} to match plugins/swarm/src/review_gate.rs)",
+                    )
+                elif _rg_mval != _rg_default_q:
+                    add_finding(
+                        _RG_CAT,
+                        "plugins/swarm/plugin.toml",
+                        f"`review_gate` `default_required_approvals.default` ({_rg_mval}) drifts from "
+                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                    )
+            elif tomllib is not None:
+                add_finding(
+                    _RG_CAT,
+                    "plugins/swarm/plugin.toml",
+                    "failed to parse TOML while checking `review_gate` `default_required_approvals.default`",
+                )
+            else:
+                _rg_mtxt = _rg_manifest_path.read_text(encoding="utf-8", errors="ignore")
+                _rg_mf = re.search(
+                    r"(?m)^\s*default_required_approvals\s*=\s*\{[^}\n]*\bdefault\s*=\s*(\d+)\b",
+                    _rg_mtxt,
+                )
+                if _rg_mf is None or int(_rg_mf.group(1)) != _rg_default_q:
+                    add_finding(
+                        _RG_CAT,
+                        "plugins/swarm/plugin.toml",
+                        "`review_gate` `default_required_approvals.default` drifts from "
+                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                    )
+
+        _rg_tasks_path = root / "plugins" / "tasks" / "src" / "review.rs"
+        if _rg_tasks_path.is_file():
+            _rg_tasks_clean = strip_rust_literals_and_comments(
+                _rg_tasks_path.read_text(encoding="utf-8", errors="ignore")
+            )
+            _rg_tm = _RG_CONST_RE.search(_rg_tasks_clean)
+            if _rg_tm is None:
+                add_finding(
+                    _RG_CAT,
+                    "plugins/tasks/src/review.rs",
+                    "missing integer-literal `pub const DEFAULT_REQUIRED_APPROVALS` "
+                    f"(expected {_rg_default_q} to match plugins/swarm/src/review_gate.rs)",
+                )
+            else:
+                _rg_tval = int(_rg_tm.group(1).replace("_", ""))
+                if _rg_tval != _rg_default_q:
+                    _rg_tln = _rg_tasks_clean.count("\n", 0, _rg_tm.start()) + 1
+                    add_finding(
+                        _RG_CAT,
+                        f"plugins/tasks/src/review.rs:{_rg_tln}",
+                        f"`DEFAULT_REQUIRED_APPROVALS` ({_rg_tval}) drifts from "
+                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                    )
+
+    if _rg_default_q is not None and _rg_default_q > 0:
+        _RG_FILE_DONE_RE = re.compile(
+            r'STATUS_DONE|STATUS_APPROVED|status:done|status:approved|"status"\s*:\s*"(?:done|approved)"'
+        )
+        _RG_OOP_OPEN_RE = re.compile(
+            r"\b(?:METHOD_STORE_OPEN|METHOD_STORE_COMMIT|load_oop_store_plugins"
+            r"|[A-Za-z0-9_]*StoreOpenParams|open_store_with_config)\b"
+        )
+        _RG_OOP_RPC_RE = re.compile(
+            r"\b(?:METHOD_STORE_OPEN|METHOD_STORE_COMMIT|[A-Za-z0-9_]*StoreOpenParams)\b"
+        )
+        _RG_PLUGIN_TYPE_RE = re.compile(r"\b(?:Swarm|ReviewGate)\b")
+        _RG_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*([(<])")
+        _RG_NON_WS_RE = re.compile(r"\S")
+        _RG_STMT_TOK_RE = re.compile(r"[()\[\]{};]")
+        _RG_BRACKET_TOK_RE = re.compile(r"[()\[\]{}]")
+        _RG_ITEM_KW_RE = re.compile(
+            r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+)*"
+            r"(?:fn|struct|enum|impl|mod|trait)\b"
+        )
+        _RG_MACRO_BRACE_RE = re.compile(
+            r"(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*!\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*)?\{"
+        )
+        _RG_CTRL_KW_RE = re.compile(r"(for|if|while|loop|else|match|unsafe|async)\b")
+        _RG_FOR_ITER_RE = re.compile(r"for\b.*?\bin\b", re.S)
+        _RG_RANGE_RE = re.compile(r"^(\d+)\s*\.\.(=?)\s*(\d+)$")
+        _RG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        _RG_BARE_STR_RE = re.compile(r'^"([^"\\\n]*)"$')
+        _RG_STR_OPEN_RE = re.compile(r'b?r#*"|b?"')
+        _RG_INSTALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*install_hook_plugin\s*\(")
+        _RG_TOGGLE_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*set_plugin_groups_enabled\s*\(")
+        _RG_WITH_REQ_RE = re.compile(r"\bwith_required_approvals\s*\(\s*([^)]*)\)")
+        _RG_DEF_REQ_RE = re.compile(r'"?default_required_approvals"?\s*[:=]\s*([^,}\n;)]+)')
+        _RG_STRUCT_OPEN_RE = re.compile(r"\bReviewGate\s*\{")
+        _RG_JSON_RG_RE = re.compile(r'"review_gate"\s*:\s*\{([^{}]*)\}')
+        _RG_DISABLED_RE = re.compile(
+            r"\breview_gate\s*\.\s*enabled\s*=\s*false\b"
+            r'|\bdisabled\b[^;]{0,160}(?:"review_gate"|\bREVIEW_GATE_NAME\b)'
+        )
+        _RG_FROM_CFG_RE = re.compile(r"\bfrom_config_value\s*\(\s*&?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+        _RG_LET_RE = re.compile(r"^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[^=]+)?=\s*")
+        _RG_LET_TUP_RE = re.compile(r"^\s*let\s*\(([^()]+)\)\s*(?::\s*[^=]+)?=\s*")
+        _RG_MUT_CFG_RE = re.compile(
+            r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:review_gate|default_required_approvals|disabled|enabled)\b"
+        )
+        _RG_UNHOOKED_NEW_RE = re.compile(
+            r"^(?:[A-Za-z0-9_]+::)*(?:in_memory_store|Store::from_backend|Store::open[A-Za-z0-9_]*|Store::new)\s*\("
+        )
+        _RG_CLONE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*clone\s*\(\s*\)\s*$")
+        _RG_CALL_HEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        _RG_RPC_ARG_RE = re.compile(r"^(?:client|peer|rpc|conn)$")
+        _RG_BACKEND_COMMIT_RE = re.compile(
+            r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*backend\s*\(\s*\)\s*\.\s*commit\s*\("
+        )
+        _RG_STORE_METH_RE = re.compile(
+            r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*"
+            r"(node_put|node_delete|commit_as|commit|edge_put_kind|edge_put|tag_add|add_tags"
+            r"|node_patch|patch_node|call_typed|call)\s*(?:::\s*<[^()]*>\s*)?\("
+        )
+        _RG_ERR_OUTER_RE = re.compile(r"\.\s*(?:is_err|unwrap_err|expect_err)\b")
+        _RG_OK_OUTER_RE = re.compile(r"\.\s*(?:unwrap|expect|is_ok)\b|\?\s*$")
+        _RG_OP_STRUCT_RE = re.compile(
+            r"\b(PutNode|NodePutReq|PatchNode|AddTags|RemoveTags|DeleteNode|PutEdge|DeleteEdge"
+            r"|TaskReviewReq|TaskReviewArgs|TaskCreateReq|TaskCreateArgs|TaskUpdateReq|TaskUpdateArgs)\s*\{"
+        )
+        _RG_EDGE_CALL_RE = re.compile(r"\.\s*(?:edge_put_kind|edge_put)\s*\(")
+        _RG_PUT_HELPER_NAME_RE = re.compile(
+            r"^(?:put|seed|insert|make|upsert|write)_(?:node|op|task|task_node|task_op)$"
+        )
+        _RG_PUT_HELPER_RE = re.compile(
+            r"(?<![.\w])((?:put|seed|insert|make|upsert|write)_(?:node|op|task|task_node|task_op))\s*\("
+        )
+        _RG_JSON_OBJ_RE = re.compile(r"^\s*(?:serde_json::)?json!\s*\(\s*\{")
+        _RG_ID_LIT_RE = re.compile(
+            r"^(?:Some\s*\(\s*|(?:[A-Za-z_][A-Za-z0-9_]*::)*Handle::Node\s*\(\s*|&\s*|String::from\s*\(\s*)*"
+            r'"([^"\\\n]+)"'
+            r"(?:\s*\.\s*(?:into|to_string|to_owned|as_str|clone)\s*\(\s*\)|\s*\))*$"
+        )
+        _RG_TAG_STATUS_MAP = (
+            ("done", re.compile(r'\bSTATUS_DONE(?:_TAG)?\b|"status:done"')),
+            ("approved", re.compile(r'\bSTATUS_APPROVED(?:_TAG)?\b|"status:approved"')),
+            ("todo", re.compile(r'\bSTATUS_TODO(?:_TAG)?\b|"status:todo"')),
+            ("in_review", re.compile(r'\bSTATUS_IN_REVIEW(?:_TAG)?\b|"status:in_review"')),
+            ("in_progress", re.compile(r'\bSTATUS_IN_PROGRESS(?:_TAG)?\b|"status:in_progress"')),
+            ("blocked", re.compile(r'\bSTATUS_BLOCKED(?:_TAG)?\b|"status:blocked"')),
+            ("archived", re.compile(r'\bSTATUS_ARCHIVED(?:_TAG)?\b|"status:archived"')),
+            ("needs_decision", re.compile(r'\bSTATUS_NEEDS_DECISION(?:_TAG)?\b|"status:needs_decision"')),
+        )
+        _RG_SUBTASK_KIND_RE = re.compile(r'\bEDGE_(?:KIND_)?SUBTASK_OF\b|"subtask_of"')
+        _RG_APPROVE_KIND_RE = re.compile(r'\bEDGE_(?:KIND_)?APPROVES\b|"approves"')
+        _RG_QUAL = r"(?:[A-Za-z_][A-Za-z0-9_]*::)*"
+        _RG_FT_KEY_RE = re.compile(
+            rf'^(?:"fast_track_approval"|{_RG_QUAL}BODY_FAST_TRACK_APPROVAL)$'
+        )
+        _RG_SINGLE_COLON_RE = re.compile(r"(?<!:):(?!:)")
+        _RG_STORE_CALLER_RE = re.compile(
+            rf'^(?:"store"|{_RG_QUAL}STORE_PRINCIPAL|{_RG_QUAL}Caller::store\s*\(\s*\)'
+            rf'|{_RG_QUAL}Caller::new\s*\(\s*(?:"store"|{_RG_QUAL}STORE_PRINCIPAL)\s*\))$'
+        )
+        _RG_HUMAN_CALLER_RE = re.compile(
+            rf'^(?:"human(?::[^"]*)?"|{_RG_QUAL}Caller::human\s*\(.*\)'
+            rf'|{_RG_QUAL}Caller::new\s*\(\s*(?:"human(?::[^"]*)?"|format!\s*\(\s*"human:.*)\)'
+            r"|human(?:_caller)?\s*\(.*\))$",
+            re.S,
+        )
+        _RG_TOML_HDR_RE = re.compile(r"(?m)^[ \t]*\[{1,2}([A-Za-z0-9_.]+)\]{1,2}[ \t]*(?:#[^\n]*)?$")
+        _RG_TOML_ENABLED_RE = re.compile(r"(?m)^[ \t]*enabled[ \t]*=[ \t]*(true|false)\b")
+        _RG_TOML_DEF_REQ_RE = re.compile(r"(?m)^[ \t]*default_required_approvals[ \t]*=[ \t]*([^\s#]+)")
+        _RG_TOML_DIS_RG_RE = re.compile(r'(?m)^[ \t]*disabled[ \t]*=[ \t]*\[[^\]]*["\']review_gate["\']')
+        _RG_TOML_SECS = frozenset(
+            {"plugins.swarm", "plugins.review_gate", "plugins.swarm.review_gate", "swarm.review_gate"}
+        )
+        _RG_OP_ORDER = {"DeleteNode": 0, "RemoveTags": 1, "PutNode": 2, "NodePutReq": 2, "HelperPut": 2, "PatchNode": 3, "AddTags": 4}
+        _RG_STACK_SKIP_DIRS = frozenset({"target", ".git", "__pycache__", "node_modules", "dist"})
+
+        _RG_DELIM_PAIR_RES = {
+            ("(", ")"): re.compile(r"[()]"),
+            ("[", "]"): re.compile(r"[\[\]]"),
+            ("{", "}"): re.compile(r"[{}]"),
+            ("<", ">"): re.compile(r"[<>]"),
+        }
+        _RG_SPLIT_ARG_TOK_RE = re.compile(r"[()\[\]{},]")
+
+        def _rg_find_matching_delim(clean: str, start: int, open_ch: str, close_ch: str) -> int:
+            rx = _RG_DELIM_PAIR_RES.get((open_ch, close_ch))
+            if rx is None:
+                rx = re.compile(f"[{re.escape(open_ch)}{re.escape(close_ch)}]")
+            depth = 1
+            for m in rx.finditer(clean, start):
+                if m.group(0) == open_ch:
+                    depth += 1
+                else:
+                    depth -= 1
+                    if depth == 0:
+                        return m.start()
+            return -1
+
+        def _rg_split_top_level_args(clean: str, start: int, end: int) -> list[tuple[int, int]]:
+            spans: list[tuple[int, int]] = []
+            depth = 0
+            seg_start = start
+            for m in _RG_SPLIT_ARG_TOK_RE.finditer(clean, start, end):
+                ch = m.group(0)
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif depth == 0:
+                    spans.append((seg_start, m.start()))
+                    seg_start = m.start() + 1
+            spans.append((seg_start, end))
+            return spans
+
+        def _rg_trim_pair(nc_s: str, cl_s: str) -> tuple[str, str]:
+            """Trim whitespace using `nc_s` bounds so masked literals keep 1:1 offsets."""
+            lo = len(nc_s) - len(nc_s.lstrip())
+            hi = len(nc_s.rstrip())
+            return nc_s[lo:hi], cl_s[lo:hi]
+
+        def _rg_blank_nested(s: str) -> str:
+            out: list[str] = []
+            depth = 0
+            last = 0
+            for m in _RG_BRACKET_TOK_RE.finditer(s):
+                ch = m.group(0)
+                if ch in "([{":
+                    if depth == 0:
+                        out.append(s[last : m.end()])
+                    depth += 1
+                else:
+                    depth -= 1
+                    if depth == 0:
+                        out.append(ch)
+                        last = m.end()
+            if depth == 0:
+                out.append(s[last:])
+            return "".join(out)
+
+        def _rg_find_hdr_brace(clean: str, pos: int, end: int) -> int:
+            depth = 0
+            for m in _RG_STMT_TOK_RE.finditer(clean, pos, end):
+                ch = m.group(0)
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth -= 1
+                elif ch == "{" and depth == 0:
+                    return m.start()
+                elif ch == ";" and depth == 0:
+                    return -1
+            return -1
+
+        def _rg_extract_fns(clean: str) -> list[tuple[str, str, str, int, int]]:
+            fns: list[tuple[str, str, str, int, int]] = []
+            n = len(clean)
+            for m in _RG_FN_RE.finditer(clean):
+                name = m.group(1)
+                if m.group(2) == "<":
+                    g_end = _rg_find_matching_delim(clean, m.end(), "<", ">")
+                    if g_end == -1:
+                        continue
+                    mw = _RG_NON_WS_RE.search(clean, g_end + 1, n)
+                    if mw is None or clean[mw.start()] != "(":
+                        continue
+                    p_start = mw.start() + 1
+                else:
+                    p_start = m.end()
+                p_end = _rg_find_matching_delim(clean, p_start, "(", ")")
+                if p_end == -1:
+                    continue
+                b_open = _rg_find_hdr_brace(clean, p_end + 1, n)
+                if b_open == -1:
+                    continue
+                b_close = _rg_find_matching_delim(clean, b_open + 1, "{", "}")
+                if b_close == -1:
+                    continue
+                fns.append((name, clean[p_start:p_end], clean[p_end + 1 : b_open], b_open + 1, b_close))
+            return fns
+
+        def _rg_iter_match_arms(
+            nc: str, clean: str, start: int, end: int, mult: int, default_q: int, out: list[tuple[int, int, int]]
+        ) -> None:
+            pos = start
+            while pos < end:
+                arr = clean.find("=>", pos, end)
+                if arr == -1:
+                    break
+                mw = _RG_NON_WS_RE.search(clean, arr + 2, end)
+                if mw is None:
+                    break
+                ap = mw.start()
+                if clean[ap] == "{":
+                    bc = _rg_find_matching_delim(clean, ap + 1, "{", "}")
+                    if bc == -1 or bc > end:
+                        break
+                    _rg_iter_stmts(nc, clean, ap + 1, bc, mult, default_q, out)
+                    pos = bc + 1
+                else:
+                    depth = 0
+                    a_end = end
+                    for mt in _RG_SPLIT_ARG_TOK_RE.finditer(clean, ap, end):
+                        ch = mt.group(0)
+                        if ch in "([{":
+                            depth += 1
+                        elif ch in ")]}":
+                            depth -= 1
+                        elif depth == 0:
+                            a_end = mt.start()
+                            break
+                    _rg_iter_stmts(nc, clean, ap, a_end, mult, default_q, out)
+                    pos = a_end + 1
+
+        def _rg_iter_stmts(
+            nc: str, clean: str, start: int, end: int, mult: int, default_q: int, out: list[tuple[int, int, int]]
+        ) -> None:
+            pos = start
+            while pos < end:
+                mw = _RG_NON_WS_RE.search(clean, pos, end)
+                if mw is None:
+                    break
+                pos = mw.start()
+                if clean[pos] == ";":
+                    pos += 1
+                    continue
+                if clean.startswith("#[", pos) or clean.startswith("#![", pos):
+                    br = clean.find("[", pos)
+                    bc = _rg_find_matching_delim(clean, br + 1, "[", "]")
+                    if bc == -1 or bc >= end:
+                        break
+                    pos = bc + 1
+                    continue
+                if clean[pos] == "{":
+                    bc = _rg_find_matching_delim(clean, pos + 1, "{", "}")
+                    if bc == -1 or bc > end:
+                        break
+                    _rg_iter_stmts(nc, clean, pos + 1, bc, mult, default_q, out)
+                    pos = bc + 1
+                    continue
+                mi = _RG_ITEM_KW_RE.match(clean, pos)
+                if mi is not None:
+                    bo = _rg_find_hdr_brace(clean, mi.end(), end)
+                    if bo != -1:
+                        bc = _rg_find_matching_delim(clean, bo + 1, "{", "}")
+                        if bc == -1:
+                            break
+                        pos = bc + 1
+                        continue
+                mmb = _RG_MACRO_BRACE_RE.match(clean, pos)
+                if mmb is not None:
+                    bc = _rg_find_matching_delim(clean, mmb.end(), "{", "}")
+                    if bc == -1 or bc > end:
+                        break
+                    pos = bc + 1
+                    continue
+                mc = _RG_CTRL_KW_RE.match(clean, pos)
+                if mc is not None:
+                    kw = mc.group(1)
+                    bo = _rg_find_hdr_brace(clean, mc.end(), end)
+                    if bo != -1 and kw in ("if", "while", "else"):
+                        # Skip struct-pattern braces in `if let Foo { .. } = expr { ... }`.
+                        while bo != -1 and re.match(r"^\s*(?:if\s+)?let\b", clean[mc.end() : bo]) and "=" not in clean[mc.end() : bo]:
+                            pbc = _rg_find_matching_delim(clean, bo + 1, "{", "}")
+                            if pbc == -1 or pbc >= end:
+                                bo = -1
+                                break
+                            bo = _rg_find_hdr_brace(clean, pbc + 1, end)
+                    if bo != -1 and (kw != "async" or clean[mc.end() : bo].strip() in ("", "move")):
+                        bc = _rg_find_matching_delim(clean, bo + 1, "{", "}")
+                        if bc == -1 or bc > end:
+                            break
+                        if kw == "for":
+                            hdr_cl = clean[pos:bo]
+                            hdr_nc = nc[pos:bo]
+                            mf = _RG_FOR_ITER_RE.match(hdr_cl)
+                            sub_m = max(2, default_q)
+                            if mf is not None:
+                                it_nc, it_cl = _rg_trim_pair(hdr_nc[mf.end() :], hdr_cl[mf.end() :])
+                                mr = _RG_RANGE_RE.match(it_cl)
+                                if mr is not None:
+                                    lo, eq, hi = int(mr.group(1)), mr.group(2), int(mr.group(3))
+                                    sub_m = max(0, hi - lo + (1 if eq else 0))
+                                else:
+                                    mp = re.match(r"^(?:&\s*(?:mut\s+)?|vec!\s*)", it_cl)
+                                    if mp:
+                                        it_nc, it_cl = it_nc[mp.end() :], it_cl[mp.end() :]
+                                    if it_cl.startswith("[") and it_cl.endswith("]"):
+                                        parts = _rg_split_top_level_args(it_cl, 1, len(it_cl) - 1)
+                                        sub_m = sum(1 for a, b in parts if it_nc[a:b].strip())
+                            _rg_iter_stmts(nc, clean, bo + 1, bc, mult * sub_m, default_q, out)
+                        elif kw == "match":
+                            _rg_iter_match_arms(nc, clean, bo + 1, bc, mult, default_q, out)
+                        else:
+                            _rg_iter_stmts(nc, clean, bo + 1, bc, mult, default_q, out)
+                        pos = bc + 1
+                        continue
+                depth = 0
+                s_end = end
+                for mt in _RG_STMT_TOK_RE.finditer(clean, pos, end):
+                    ch = mt.group(0)
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif depth == 0:
+                        s_end = mt.start()
+                        break
+                if s_end > pos:
+                    out.append((pos, s_end, mult))
+                pos = s_end + 1
+
+        def _rg_iter_str_lits(fnc: str):
+            pos = 0
+            n = len(fnc)
+            while pos < n:
+                m = _RG_STR_OPEN_RE.search(fnc, pos)
+                if m is None:
+                    break
+                s = m.start()
+                tok = m.group(0)
+                if tok[0] in ("r", "b") and s > 0 and (fnc[s - 1].isalnum() or fnc[s - 1] == "_"):
+                    pos = m.end() - 1
+                    continue
+                if "r" in tok:
+                    end_seq = '"' + ("#" * tok.count("#"))
+                    idx = fnc.find(end_seq, m.end())
+                    if idx == -1:
+                        yield fnc[m.end() :], True
+                        break
+                    yield fnc[m.end() : idx], True
+                    pos = idx + len(end_seq)
+                else:
+                    p = m.end()
+                    while p < n:
+                        ms = _RUST_STR_RE.search(fnc, p)
+                        if ms is None:
+                            p = n
+                            break
+                        if ms.group(0) == "\\":
+                            p = min(n, ms.start() + 2)
+                        else:
+                            yield fnc[m.end() : ms.start()], False
+                            p = ms.start() + 1
+                            break
+                    pos = p
+
+        def _rg_parse_oop_quorum(fnc: str, fcl: str, default_q: int) -> int:
+            if "[plugins.swarm]" not in fnc and "[plugins.review_gate]" not in fnc:
+                return 0
+            if not _RG_OOP_OPEN_RE.search(fcl):
+                return 0
+            swarm_on = False
+            rg_q: int | None = None
+            rg_off = False
+            for lit, is_raw in _rg_iter_str_lits(fnc):
+                if "[plugins." not in lit and "[swarm.review_gate]" not in lit:
+                    continue
+                text = lit if is_raw else lit.replace("\\n", "\n").replace('\\"', '"')
+                hdrs = list(_RG_TOML_HDR_RE.finditer(text))
+                for hi, ms in enumerate(hdrs):
+                    sec = ms.group(1)
+                    if sec not in _RG_TOML_SECS:
+                        continue
+                    sec_end = hdrs[hi + 1].start() if hi + 1 < len(hdrs) else len(text)
+                    body = text[ms.end() : sec_end]
+                    if sec == "plugins.swarm":
+                        me = _RG_TOML_ENABLED_RE.search(body)
+                        if me and me.group(1) == "true":
+                            swarm_on = True
+                        if _RG_TOML_DIS_RG_RE.search(body):
+                            rg_off = True
+                    else:
+                        me = _RG_TOML_ENABLED_RE.search(body)
+                        if me and me.group(1) == "false":
+                            rg_off = True
+                        elif me and me.group(1) == "true":
+                            swarm_on = True
+                        md = _RG_TOML_DEF_REQ_RE.search(body)
+                        if md:
+                            rg_q = int(md.group(1)) if md.group(1).isdigit() else 0
+            if not swarm_on or rg_off:
+                return 0
+            return default_q if rg_q is None else rg_q
+
+        def _rg_expr_quorum(
+            expr_nc: str, expr_cl: str, default_q: int, is_known_type: bool = False
+        ) -> tuple[bool, int]:
+            """Return (is_review_gate_or_swarm, effective_quorum_or_0_if_disabled_or_dynamic)."""
+            if not is_known_type and not _RG_PLUGIN_TYPE_RE.search(expr_cl):
+                return False, 0
+            if _RG_DISABLED_RE.search(expr_nc):
+                return True, 0
+            for ms in _RG_STRUCT_OPEN_RE.finditer(expr_cl):
+                bc = _rg_find_matching_delim(expr_cl, ms.end(), "{", "}")
+                if bc != -1 and re.search(r"\benabled\s*:\s*false\b", _rg_blank_nested(expr_cl[ms.end() : bc])):
+                    return True, 0
+            for mj in _RG_JSON_RG_RE.finditer(expr_nc):
+                if re.search(r'"enabled"\s*:\s*false\b', mj.group(1)):
+                    return True, 0
+            mw = _RG_WITH_REQ_RE.search(expr_cl)
+            if mw:
+                val = mw.group(1).strip()
+                return True, (int(val) if val.isdigit() else 0)
+            mds = list(_RG_DEF_REQ_RE.finditer(expr_nc))
+            if mds:
+                val = mds[-1].group(1).strip()
+                return True, (int(val) if val.isdigit() else 0)
+            return True, default_q
+
+        def _rg_strip_ref(s: str) -> str:
+            return re.sub(r"^(?:&\s*(?:mut\s+)?)+", "", s.strip()).strip()
+
+        def _rg_extract_id_lit(nc_s: str, cl_s: str) -> str | None:
+            if "format!" in cl_s:
+                return None
+            m = _RG_ID_LIT_RE.match(nc_s.strip())
+            return m.group(1) if m else None
+
+        def _rg_parse_fields(nc: str, cl: str, start: int, end: int) -> dict[str, tuple[str, str]]:
+            fields: dict[str, tuple[str, str]] = {}
+            for a, b in _rg_split_top_level_args(cl, start, end):
+                seg_cl = cl[a:b]
+                st_cl = seg_cl.strip()
+                if not st_cl or st_cl.startswith(".."):
+                    continue
+                col = seg_cl.find(":")
+                if col == -1:
+                    if _RG_IDENT_RE.match(st_cl):
+                        fields[st_cl] = (st_cl, st_cl)
+                    continue
+                k = seg_cl[:col].strip()
+                if _RG_IDENT_RE.match(k):
+                    fields[k] = _rg_trim_pair(nc[a + col + 1 : b], seg_cl[col + 1 :])
+            return fields
+
+        def _rg_parse_tags(nc_s: str, cl_s: str) -> tuple[bool, bool, set[str]]:
+            if not re.match(r"^(?:&\s*|vec!\s*)*\[", cl_s.strip()):
+                return False, False, set()
+            has_task = bool(re.search(r'"task"|\bTAG_TASK\b', nc_s))
+            sts = {name for name, rx in _RG_TAG_STATUS_MAP if rx.search(nc_s)}
+            return True, has_task, sts
+
+        def _rg_parse_json_body(nc_s: str, cl_s: str) -> tuple[bool, object, set[str], bool]:
+            """Return (is_json_obj, req ('absent'|'omitted'|'unknown'|int), statuses, has_ft)."""
+            mj = _RG_JSON_OBJ_RE.match(cl_s)
+            if mj is None:
+                return False, "unknown", set(), False
+            bc = _rg_find_matching_delim(cl_s, mj.end(), "{", "}")
+            if bc == -1:
+                return False, "unknown", set(), False
+            req: object = "absent"
+            sts: set[str] = set()
+            has_ft = False
+            for a, b in _rg_split_top_level_args(cl_s, mj.end(), bc):
+                seg_cl = cl_s[a:b]
+                mc = _RG_SINGLE_COLON_RE.search(seg_cl)
+                if mc is None:
+                    continue
+                col = mc.start()
+                k_nc = nc_s[a : a + col].strip()
+                v_nc = nc_s[a + col + 1 : b].strip()
+                if k_nc == '"required_approvals"':
+                    if v_nc.isdigit():
+                        req = int(v_nc)
+                    elif v_nc == "null":
+                        req = "omitted"
+                    else:
+                        req = "unknown"
+                elif k_nc == '"status"':
+                    ms = _RG_BARE_STR_RE.match(v_nc)
+                    if ms:
+                        sts.add(ms.group(1))
+                elif _RG_FT_KEY_RE.match(k_nc) and v_nc != "null":
+                    has_ft = True
+            return True, req, sts, has_ft
+
+        def _rg_store_ret_slots(ret_sig: str) -> list[int] | None:
+            arr = ret_sig.find("->")
+            if arr == -1:
+                return None
+            rt = ret_sig[arr + 2 :]
+            wh = re.search(r"\bwhere\b", rt)
+            if wh:
+                rt = rt[: wh.start()]
+            rt = rt.strip()
+            if not re.search(r"\bStore\b", rt):
+                return None
+            if rt.startswith("(") and rt.endswith(")"):
+                slots = []
+                for idx, (a, b) in enumerate(_rg_split_top_level_args(rt, 1, len(rt) - 1)):
+                    part = rt[a:b].strip()
+                    if part in ("Store", "Arc<Store>") or part.endswith("::Store"):
+                        slots.append(idx)
+                return slots or None
+            if (
+                rt in ("Store", "Arc<Store>")
+                or rt.endswith("::Store")
+                or re.match(r"^Result\s*<\s*(?:[A-Za-z0-9_]+::)*Store\s*,", rt)
+            ):
+                return [-1]
+            return None
+
+        def _rg_unwrap_stmt_expr(s_nc: str, s_cl: str) -> tuple[str, str, str | None, bool]:
+            ml = _RG_LET_RE.match(s_cl)
+            if ml:
+                enc, ecl = _rg_trim_pair(s_nc[ml.end() :], s_cl[ml.end() :])
+                return enc, ecl, ml.group(1), False
+            ma = re.match(r"^\s*assert!\s*\(", s_cl)
+            if ma:
+                pc = _rg_find_matching_delim(s_cl, ma.end(), "(", ")")
+                if pc != -1:
+                    a, b = _rg_split_top_level_args(s_cl, ma.end(), pc)[0]
+                    enc, ecl = _rg_trim_pair(s_nc[a:b], s_cl[a:b])
+                    neg = False
+                    if ecl.startswith("!"):
+                        neg = True
+                        enc, ecl = _rg_trim_pair(enc[1:], ecl[1:])
+                    return enc, ecl, None, neg
+            enc, ecl = _rg_trim_pair(s_nc, s_cl)
+            return enc, ecl, None, False
+
+        def _rg_stmt_outcome(
+            stmts: list[tuple[int, int, int]],
+            idx: int,
+            cl: str,
+            expr_cl: str,
+            bound: str | None,
+            neg: bool,
+        ) -> str:
+            outer = _rg_blank_nested(expr_cl)
+            if re.match(r"^matches!\s*\(", outer):
+                if re.search(r"\bErr\b", expr_cl):
+                    return "err" if not neg else "ok"
+                if re.search(r"\bOk\b", expr_cl):
+                    return "ok" if not neg else "err"
+            if _RG_ERR_OUTER_RE.search(outer):
+                return "ok" if neg else "err"
+            if _RG_OK_OUTER_RE.search(outer):
+                return "err" if neg else "ok"
+            if bound and bound != "_":
+                vr = re.escape(bound)
+                err_rx = re.compile(
+                    rf"\b{vr}\s*\.\s*(?:is_err|unwrap_err|expect_err)\b"
+                    rf"|\bmatches!\s*\(\s*&?\s*{vr}\s*,\s*Err\b"
+                    rf"|!\s*{vr}\s*\.\s*is_ok\b"
+                    rf"|\bErr\s*\([^)]*\)\s*=\s*&?\s*{vr}\b"
+                )
+                ok_rx = re.compile(rf"\b{vr}\s*\.\s*(?:unwrap|expect|is_ok)\b|\b{vr}\s*\?")
+                rebind_rx = re.compile(rf"^\s*let\s+(?:mut\s+)?{vr}\b")
+                for j in range(idx + 1, min(len(stmts), idx + 8)):
+                    ja, jb, _ = stmts[j]
+                    jcl = cl[ja:jb]
+                    if err_rx.search(jcl):
+                        return "err"
+                    if ok_rx.search(jcl):
+                        return "ok"
+                    if rebind_rx.match(jcl):
+                        break
+            return "unknown"
+
+        def _rg_classify_caller(
+            c_nc: str,
+            store_callers: set[str],
+            human_callers: set[str],
+            store_caller_fns: set[str],
+            human_caller_fns: set[str],
+        ) -> str:
+            s = c_nc.strip()
+            while True:
+                prev = s
+                s = re.sub(r"^(?:&\s*(?:mut\s+)?)+", "", s)
+                s = re.sub(r"\s*\.\s*(?:clone|as_str|into|to_string|to_owned)\s*\(\s*\)$", "", s)
+                ms = re.match(r"^Some\s*\((.*)\)$", s, re.S)
+                if ms:
+                    s = ms.group(1).strip()
+                if s == prev:
+                    break
+            if s in store_callers or _RG_STORE_CALLER_RE.match(s):
+                return "store"
+            if s in human_callers or _RG_HUMAN_CALLER_RE.match(s):
+                return "human"
+            mc = _RG_CALL_HEAD_RE.match(s)
+            if mc:
+                fn = mc.group(1)
+                if fn in store_caller_fns:
+                    return "store"
+                if fn in human_caller_fns:
+                    return "human"
+            return "other"
+
+        def _rg_scan_file(
+            rel: str, raw: str, default_q: int, cached_clean: str | None = None
+        ) -> list[tuple[str, str]]:
+            has_inproc_hint = "install_hook_plugin" in raw and ("Swarm" in raw or "ReviewGate" in raw)
+            has_oop_hint = (
+                ("[plugins.swarm]" in raw or "[plugins.review_gate]" in raw)
+                and bool(_RG_OOP_OPEN_RE.search(raw))
+            )
+            if not (has_inproc_hint or has_oop_hint):
+                return []
+            if not (
+                "STATUS_DONE" in raw
+                or "STATUS_APPROVED" in raw
+                or "status:done" in raw
+                or "status:approved" in raw
+                or '"done"' in raw
+                or '"approved"' in raw
+            ) or not _RG_FILE_DONE_RE.search(raw):
+                return []
+            if cached_clean is not None and not (
+                (has_inproc_hint and "install_hook_plugin" in cached_clean and _RG_PLUGIN_TYPE_RE.search(cached_clean))
+                or (has_oop_hint and _RG_OOP_OPEN_RE.search(cached_clean))
+            ):
+                return []
+            nc, cl = _strip_rust_views(raw, need_no_comments=True)
+            if cached_clean is None and not (
+                (has_inproc_hint and "install_hook_plugin" in cl and _RG_PLUGIN_TYPE_RE.search(cl))
+                or (has_oop_hint and _RG_OOP_OPEN_RE.search(cl))
+            ):
+                return []
+            fns = _rg_extract_fns(cl)
+            if not fns:
+                return []
+
+            store_caller_fns: set[str] = set()
+            human_caller_fns: set[str] = set()
+            approve_helpers: dict[str, set[int] | None] = {}
+            put_helper_meta: dict[str, tuple[bool, bool, str]] = {}
+            store_helpers: dict[str, tuple[int, list[int]]] = {}
+            fn_stmts_cache: dict[int, list[tuple[int, int, int]]] = {}
+
+            def get_stmts(fi: int) -> list[tuple[int, int, int]]:
+                res = fn_stmts_cache.get(fi)
+                if res is None:
+                    _, _, _, bs, be = fns[fi]
+                    res = []
+                    _rg_iter_stmts(nc, cl, bs, be, 1, default_q, res)
+                    fn_stmts_cache[fi] = res
+                return res
+
+            def resolve_install(
+                arg_nc: str, arg_cl: str, var_exprs: dict[str, tuple[str, str]], swarm_params: set[str]
+            ) -> tuple[bool, int]:
+                ac = _rg_strip_ref(arg_cl)
+                an = _rg_strip_ref(arg_nc)
+                if _RG_IDENT_RE.match(ac):
+                    if ac in var_exprs:
+                        vn, vc = var_exprs[ac]
+                        return _rg_expr_quorum(vn, vc, default_q, is_known_type=ac in swarm_params)
+                    if ac in swarm_params:
+                        return True, default_q
+                    return False, 0
+                mfc = _RG_FROM_CFG_RE.search(ac)
+                if mfc and mfc.group(1) in var_exprs:
+                    vn, vc = var_exprs[mfc.group(1)]
+                    an = an + "\n" + vn
+                    ac = ac + "\n" + vc
+                return _rg_expr_quorum(an, ac, default_q)
+
+            # Pass 1: classify local caller, approval, put, and store-returning helpers.
+            for fi, (name, params, ret_sig, bs, be) in enumerate(fns):
+                fnc = nc[bs:be]
+                fcl = cl[bs:be]
+                if "->" in ret_sig and re.search(r"->\s*(?:[A-Za-z0-9_]+::)*Caller\b", ret_sig):
+                    if re.search(r'Caller::store\s*\(|STORE_PRINCIPAL|Caller::new\s*\(\s*"store"', fnc):
+                        store_caller_fns.add(name)
+                    elif re.search(r'"human(?::[^"]*)?"', fnc):
+                        human_caller_fns.add(name)
+                if params.strip() and not re.search(r"\bverdict\b", params):
+                    has_app = bool(re.search(r"\bReviewVerdict::Approve\b", fcl)) or (
+                        bool(_RG_APPROVE_KIND_RE.search(fnc))
+                        and bool(re.search(r"\b(?:edge_put_kind|edge_put|PutEdge)\b", fcl))
+                        and not re.search(r"\bDeleteEdge\b", fcl)
+                    )
+                    if has_app and not re.search(r'"task"|\bTAG_TASK\b', fnc):
+                        pnames = [
+                            params[a:b].split(":", 1)[0].strip().removeprefix("mut ").strip()
+                            for a, b in _rg_split_top_level_args(params, 0, len(params))
+                        ]
+                        idxs = {
+                            pi
+                            for pi, pn in enumerate(pnames)
+                            if pn
+                            and re.search(
+                                rf"\b(?:Handle::Node\s*\(\s*{re.escape(pn)}\b|task_id\s*:\s*{re.escape(pn)}\b)",
+                                fcl,
+                            )
+                        }
+                        approve_helpers[name] = idxs or None
+                if _RG_PUT_HELPER_NAME_RE.match(name):
+                    ret_unit = "->" not in ret_sig or not re.search(r"\bResult\b|\bCommitOp\b", ret_sig)
+                    injects_req = "required_approvals" in fnc
+                    fixed_caller = "other"
+                    if re.search(r'Caller::store\s*\(|STORE_PRINCIPAL|Caller::new\s*\(\s*"store"', fnc):
+                        fixed_caller = "store"
+                    elif re.search(r'Caller::new\s*\(\s*"human|human(?:_caller)?\s*\(', fnc):
+                        fixed_caller = "human"
+                    put_helper_meta[name] = (ret_unit, injects_req, fixed_caller)
+
+            for _pass in range(2):
+                for fi, (name, params, ret_sig, bs, be) in enumerate(fns):
+                    slots = _rg_store_ret_slots(ret_sig)
+                    if slots is None:
+                        continue
+                    fnc = nc[bs:be]
+                    fcl = cl[bs:be]
+                    swarm_params = set()
+                    for a, b in _rg_split_top_level_args(params, 0, len(params)):
+                        seg = params[a:b]
+                        if ":" in seg:
+                            pn, pt = seg.split(":", 1)
+                            if _RG_PLUGIN_TYPE_RE.search(pt):
+                                swarm_params.add(pn.strip().removeprefix("mut ").strip())
+                    var_exprs: dict[str, tuple[str, str]] = {}
+                    q_found = 0
+                    oop_q = _rg_parse_oop_quorum(fnc, fcl, default_q)
+                    if oop_q > 0 and "load_oop_store_plugins" in fcl:
+                        q_found = oop_q
+                    if "install_hook_plugin" in fcl:
+                        for sa, sb, _ in get_stmts(fi):
+                            snc, scl = nc[sa:sb], cl[sa:sb]
+                            ml = _RG_LET_RE.match(scl)
+                            if ml:
+                                var_exprs[ml.group(1)] = (snc[ml.end() :], scl[ml.end() :])
+                            else:
+                                mm = _RG_MUT_CFG_RE.match(scl)
+                                if mm and mm.group(1) in var_exprs:
+                                    pn, pc_s = var_exprs[mm.group(1)]
+                                    var_exprs[mm.group(1)] = (pn + "\n" + snc, pc_s + "\n" + scl)
+                            mi = _RG_INSTALL_RE.search(scl)
+                            if mi:
+                                pc = _rg_find_matching_delim(scl, mi.end(), "(", ")")
+                                if pc != -1:
+                                    is_rg, q = resolve_install(
+                                        snc[mi.end() : pc], scl[mi.end() : pc], var_exprs, swarm_params
+                                    )
+                                    if is_rg:
+                                        q_found = q
+                    if q_found == 0:
+                        for hname, (hq, _) in store_helpers.items():
+                            if hq > 0 and hname != name and re.search(rf"\b{re.escape(hname)}\s*\(", fcl):
+                                if not re.search(
+                                    r'"review_gate"|\bREVIEW_GATE_NAME\b|default_required_approvals\s*[:=]\s*0',
+                                    fnc,
+                                ):
+                                    q_found = hq
+                    store_helpers[name] = (q_found, slots)
+
+            gated_helper_names = {k for k, (q, _) in store_helpers.items() if q > 0}
+            gated_helper_re = (
+                re.compile(r"\b(?:" + "|".join(re.escape(k) for k in sorted(gated_helper_names)) + r")\s*\(")
+                if gated_helper_names
+                else None
+            )
+            app_helper_re = (
+                re.compile(r"(?<![.\w])(" + "|".join(re.escape(k) for k in sorted(approve_helpers)) + r")\s*\(")
+                if approve_helpers
+                else None
+            )
+
+            findings: list[tuple[str, str]] = []
+
+            # Pass 2: scan ReviewGate-gated functions in statement order.
+            for fi, (_name, _params, _ret_sig, bs, be) in enumerate(fns):
+                fnc = nc[bs:be]
+                fcl = cl[bs:be]
+                if not _RG_FILE_DONE_RE.search(fnc):
+                    continue
+                has_install = "install_hook_plugin" in fcl
+                has_gh = gated_helper_re is not None and bool(gated_helper_re.search(fcl))
+                oop_q = _rg_parse_oop_quorum(fnc, fcl, default_q)
+                if not (has_install or has_gh or oop_q > 0):
+                    continue
+                oop_rpc_q = oop_q if (oop_q > 0 and _RG_OOP_RPC_RE.search(fcl)) else 0
+
+                store_quorum: dict[str, int] = {}
+                store_base_quorum: dict[str, int] = {}
+                store_mult: dict[str, int] = {}
+                store_alias: dict[str, str] = {}
+                if oop_rpc_q > 0:
+                    store_quorum["__oop__"] = oop_rpc_q
+                    store_base_quorum["__oop__"] = oop_rpc_q
+                    store_mult["__oop__"] = 1
+                var_exprs = {}
+                store_callers: set[str] = set()
+                human_callers: set[str] = set()
+                tasks: dict[tuple[str, str], dict] = {}
+
+                def canon(sk: str) -> str:
+                    return store_alias.get(sk, sk)
+
+                def reset_store(v: str, q: int, cur_mult: int) -> None:
+                    store_alias.pop(v, None)
+                    store_quorum[v] = q
+                    store_base_quorum[v] = q
+                    store_mult[v] = max(1, cur_mult)
+                    for k in [k for k in tasks if k[0] == v]:
+                        del tasks[k]
+
+                def get_task(sk: str, tid: str) -> dict:
+                    key = (canon(sk), tid)
+                    st = tasks.get(key)
+                    if st is None:
+                        st = {
+                            "is_task": False,
+                            "req": "unknown",
+                            "status": set(),
+                            "approvals": 0,
+                            "is_container": False,
+                            "has_ft": False,
+                            "existed": False,
+                        }
+                        tasks[key] = st
+                    return st
+
+                def helper_call_quorum(args_nc: str, args_cl: str, base_q: int) -> int:
+                    if base_q <= 0:
+                        return 0
+                    if re.search(r'"review_gate"|\bREVIEW_GATE_NAME\b', args_nc) and not re.search(
+                        r'"default_required_approvals"\s*:\s*[1-9]', args_nc
+                    ):
+                        return 0
+                    is_rg, q = _rg_expr_quorum(args_nc, args_cl, base_q, is_known_type=False)
+                    if is_rg:
+                        return q
+                    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", args_cl):
+                        if tok in var_exprs:
+                            vn, vc = var_exprs[tok]
+                            is_rg, q = _rg_expr_quorum(vn, vc, base_q, is_known_type=False)
+                            if is_rg:
+                                return q
+                    return base_q
+
+                stmts = get_stmts(fi)
+                for si, (sa, sb, mult) in enumerate(stmts):
+                    snc = nc[sa:sb]
+                    scl = cl[sa:sb]
+
+                    mt = _RG_LET_TUP_RE.match(scl)
+                    if mt:
+                        rhs_nc, rhs_cl = _rg_trim_pair(snc[mt.end() :], scl[mt.end() :])
+                        mc = _RG_CALL_HEAD_RE.match(rhs_cl)
+                        if mc and mc.group(1) in store_helpers:
+                            hq, slots = store_helpers[mc.group(1)]
+                            pc = _rg_find_matching_delim(rhs_cl, mc.end(), "(", ")")
+                            anc = rhs_nc[mc.end() : pc] if pc != -1 else ""
+                            acl = rhs_cl[mc.end() : pc] if pc != -1 else ""
+                            eq = helper_call_quorum(anc, acl, hq)
+                            names = [x.strip().removeprefix("mut ").strip() for x in mt.group(1).split(",")]
+                            for sl in slots:
+                                if 0 <= sl < len(names) and _RG_IDENT_RE.match(names[sl]):
+                                    reset_store(names[sl], eq, mult)
+
+                    ml = _RG_LET_RE.match(scl)
+                    if ml:
+                        vname = ml.group(1)
+                        rhs_nc, rhs_cl = _rg_trim_pair(snc[ml.end() :], scl[ml.end() :])
+                        if vname != "_":
+                            var_exprs[vname] = (rhs_nc, rhs_cl)
+                            store_callers.discard(vname)
+                            human_callers.discard(vname)
+                            ck = _rg_classify_caller(
+                                rhs_nc, store_callers, human_callers, store_caller_fns, human_caller_fns
+                            )
+                            if ck == "store":
+                                store_callers.add(vname)
+                            elif ck == "human":
+                                human_callers.add(vname)
+                            if _RG_UNHOOKED_NEW_RE.match(rhs_cl):
+                                reset_store(vname, 0, mult)
+                            else:
+                                mcl = _RG_CLONE_RE.match(rhs_cl)
+                                if mcl and mcl.group(1) in store_quorum:
+                                    src = canon(mcl.group(1))
+                                    store_alias[vname] = src
+                                    store_quorum[vname] = store_quorum[src]
+                                else:
+                                    mc = _RG_CALL_HEAD_RE.match(rhs_cl)
+                                    if mc and mc.group(1) in store_helpers:
+                                        hq, slots = store_helpers[mc.group(1)]
+                                        if -1 in slots:
+                                            pc = _rg_find_matching_delim(rhs_cl, mc.end(), "(", ")")
+                                            anc = rhs_nc[mc.end() : pc] if pc != -1 else ""
+                                            acl = rhs_cl[mc.end() : pc] if pc != -1 else ""
+                                            reset_store(vname, helper_call_quorum(anc, acl, hq), mult)
+                    else:
+                        mm = _RG_MUT_CFG_RE.match(scl)
+                        if mm and mm.group(1) in var_exprs:
+                            pn, pc_s = var_exprs[mm.group(1)]
+                            var_exprs[mm.group(1)] = (pn + "\n" + snc, pc_s + "\n" + scl)
+
+                    expr_nc, expr_cl, bound, neg = _rg_unwrap_stmt_expr(snc, scl)
+
+                    mi = _RG_INSTALL_RE.search(scl)
+                    if mi:
+                        if _rg_stmt_outcome(stmts, si, cl, expr_cl, bound, neg) != "err":
+                            pc = _rg_find_matching_delim(scl, mi.end(), "(", ")")
+                            if pc != -1:
+                                is_rg, q = resolve_install(snc[mi.end() : pc], scl[mi.end() : pc], var_exprs, set())
+                                if is_rg:
+                                    sv = canon(mi.group(1))
+                                    store_quorum[sv] = q
+                                    store_base_quorum[sv] = q
+                                    store_mult.setdefault(sv, max(1, mult))
+                        continue
+                    if oop_q > 0 and "load_oop_store_plugins" in scl:
+                        if _rg_stmt_outcome(stmts, si, cl, expr_cl, bound, neg) != "err":
+                            mlo = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", expr_cl)
+                            if mlo and mlo.group(1) in store_quorum:
+                                sv = canon(mlo.group(1))
+                                store_quorum[sv] = oop_q
+                                store_base_quorum[sv] = oop_q
+                        continue
+                    mtg = _RG_TOGGLE_RE.search(scl)
+                    if mtg:
+                        if _rg_stmt_outcome(stmts, si, cl, expr_cl, bound, neg) != "err":
+                            pc = _rg_find_matching_delim(scl, mtg.end(), "(", ")")
+                            targs = _rg_split_top_level_args(scl, mtg.end(), pc) if pc != -1 else []
+                            if len(targs) >= 2 and mtg.group(1) in store_quorum:
+                                g_nc = snc[targs[0][0] : targs[0][1]]
+                                g_cl = scl[targs[0][0] : targs[0][1]].strip()
+                                flag = scl[targs[1][0] : targs[1][1]].strip()
+                                touches_rg = (
+                                    not re.match(r"^(?:&\s*|vec!\s*)*\[", g_cl)
+                                    or bool(re.search(r'"review_gate"|\bREVIEW_GATE_NAME\b', g_nc))
+                                )
+                                if touches_rg:
+                                    sv = canon(mtg.group(1))
+                                    if flag == "false":
+                                        store_quorum[sv] = 0
+                                    elif flag == "true":
+                                        store_quorum[sv] = store_base_quorum.get(sv, 0)
+                        continue
+
+                    store_key: str | None = None
+                    is_backend = False
+                    caller_kind = "other"
+                    called_fn: str | None = None
+                    delete_tid: str | None = None
+
+                    mb = _RG_BACKEND_COMMIT_RE.match(expr_cl)
+                    if mb:
+                        rv = mb.group(1)
+                        if rv in store_quorum:
+                            store_key = canon(rv)
+                            is_backend = True
+                            caller_kind = "backend"
+                    else:
+                        msm = _RG_STORE_METH_RE.match(expr_cl)
+                        if msm:
+                            rv, meth = msm.group(1), msm.group(2)
+                            pc = _rg_find_matching_delim(expr_cl, msm.end(), "(", ")")
+                            args = _rg_split_top_level_args(expr_cl, msm.end(), pc) if pc != -1 else []
+                            if meth in ("call_typed", "call"):
+                                if oop_rpc_q > 0 and "METHOD_STORE_COMMIT" in expr_cl:
+                                    store_key = "__oop__"
+                                    mcp = re.search(r"\bStoreCommitParams\s*\{", expr_cl)
+                                    if mcp:
+                                        bc = _rg_find_matching_delim(expr_cl, mcp.end(), "{", "}")
+                                        if bc != -1:
+                                            flds = _rg_parse_fields(expr_nc, expr_cl, mcp.end(), bc)
+                                            if "caller" in flds:
+                                                caller_kind = _rg_classify_caller(
+                                                    flds["caller"][0],
+                                                    store_callers,
+                                                    human_callers,
+                                                    store_caller_fns,
+                                                    human_caller_fns,
+                                                )
+                            elif rv in store_quorum:
+                                store_key = canon(rv)
+                                if args:
+                                    a0, b0 = args[0]
+                                    caller_kind = _rg_classify_caller(
+                                        expr_nc[a0:b0],
+                                        store_callers,
+                                        human_callers,
+                                        store_caller_fns,
+                                        human_caller_fns,
+                                    )
+                                if meth == "node_delete" and len(args) >= 2:
+                                    a1, b1 = args[1]
+                                    delete_tid = _rg_extract_id_lit(expr_nc[a1:b1], expr_cl[a1:b1])
+                        else:
+                            mch = _RG_CALL_HEAD_RE.match(expr_cl)
+                            if mch:
+                                called_fn = mch.group(1)
+                                pc = _rg_find_matching_delim(expr_cl, mch.end(), "(", ")")
+                                args = _rg_split_top_level_args(expr_cl, mch.end(), pc) if pc != -1 else []
+                                if args:
+                                    a0, b0 = args[0]
+                                    a0_id = re.sub(
+                                        r"\s*\.\s*clone\s*\(\s*\)$", "", _rg_strip_ref(expr_cl[a0:b0])
+                                    )
+                                    if a0_id in store_quorum:
+                                        store_key = canon(a0_id)
+                                        if len(args) >= 2:
+                                            a1, b1 = args[1]
+                                            caller_kind = _rg_classify_caller(
+                                                expr_nc[a1:b1],
+                                                store_callers,
+                                                human_callers,
+                                                store_caller_fns,
+                                                human_caller_fns,
+                                            )
+                                    elif oop_rpc_q > 0:
+                                        store_key = "__oop__"
+                                        ci = 1 if (_RG_RPC_ARG_RE.match(a0_id) and len(args) >= 2) else 0
+                                        ca, cb = args[ci]
+                                        caller_kind = _rg_classify_caller(
+                                            expr_nc[ca:cb],
+                                            store_callers,
+                                            human_callers,
+                                            store_caller_fns,
+                                            human_caller_fns,
+                                        )
+
+                    if store_key is None:
+                        continue
+
+                    outcome = _rg_stmt_outcome(stmts, si, cl, expr_cl, bound, neg)
+                    if outcome == "err":
+                        continue
+                    if delete_tid:
+                        tasks.pop((store_key, delete_tid), None)
+                        continue
+
+                    eff_mult = 0 if mult <= 0 else max(1, mult // store_mult.get(store_key, 1))
+
+                    # Apply edges & approvals first (same-batch parity with ReviewGate::on_before).
+                    node_ops: list[tuple[str, str, int, dict[str, tuple[str, str]]]] = []
+                    for mo in _RG_OP_STRUCT_RE.finditer(expr_cl):
+                        kind = mo.group(1)
+                        bc = _rg_find_matching_delim(expr_cl, mo.end(), "{", "}")
+                        if bc == -1:
+                            continue
+                        flds = _rg_parse_fields(expr_nc, expr_cl, mo.end(), bc)
+                        if kind == "PutEdge":
+                            kf, df = flds.get("kind"), flds.get("dst")
+                            if kf and df:
+                                tid = _rg_extract_id_lit(df[0], df[1])
+                                if tid:
+                                    if _RG_SUBTASK_KIND_RE.search(kf[0]):
+                                        get_task(store_key, tid)["is_container"] = True
+                                    elif _RG_APPROVE_KIND_RE.search(kf[0]):
+                                        get_task(store_key, tid)["approvals"] += eff_mult
+                        elif kind in ("TaskReviewReq", "TaskReviewArgs"):
+                            tf, vf = flds.get("task_id"), flds.get("verdict")
+                            if tf and vf and (
+                                re.search(r"\bReviewVerdict::Approve\b", vf[0])
+                                or _rg_extract_id_lit(vf[0], vf[1]) == "approve"
+                            ):
+                                tid = _rg_extract_id_lit(tf[0], tf[1])
+                                if tid:
+                                    get_task(store_key, tid)["approvals"] += eff_mult
+                        elif kind != "DeleteEdge":
+                            node_ops.append((kind, "", mo.start(), flds))
+
+                    for me in _RG_EDGE_CALL_RE.finditer(expr_cl):
+                        pc = _rg_find_matching_delim(expr_cl, me.end(), "(", ")")
+                        if pc == -1:
+                            continue
+                        eargs = [
+                            (a, b) for a, b in _rg_split_top_level_args(expr_cl, me.end(), pc) if expr_nc[a:b].strip()
+                        ]
+                        if len(eargs) >= 4:
+                            da, db = eargs[-2]
+                            ka, kb = eargs[-1]
+                            tid = _rg_extract_id_lit(expr_nc[da:db], expr_cl[da:db])
+                            knc = expr_nc[ka:kb]
+                            if tid:
+                                if _RG_SUBTASK_KIND_RE.search(knc):
+                                    get_task(store_key, tid)["is_container"] = True
+                                elif _RG_APPROVE_KIND_RE.search(knc):
+                                    get_task(store_key, tid)["approvals"] += eff_mult
+
+                    if app_helper_re is not None:
+                        for mah in app_helper_re.finditer(expr_cl):
+                            hname = mah.group(1)
+                            pc = _rg_find_matching_delim(expr_cl, mah.end(), "(", ")")
+                            if pc == -1:
+                                continue
+                            hargs = [
+                                (a, b)
+                                for a, b in _rg_split_top_level_args(expr_cl, mah.end(), pc)
+                                if expr_nc[a:b].strip()
+                            ]
+                            idxs = approve_helpers[hname]
+                            for ai, (a, b) in enumerate(hargs):
+                                if idxs is not None and ai not in idxs:
+                                    continue
+                                tid = _rg_extract_id_lit(expr_nc[a:b], expr_cl[a:b])
+                                if tid:
+                                    get_task(store_key, tid)["approvals"] += eff_mult
+
+                    for mph in _RG_PUT_HELPER_RE.finditer(expr_cl):
+                        hname = mph.group(1)
+                        pc = _rg_find_matching_delim(expr_cl, mph.end(), "(", ")")
+                        if pc == -1:
+                            continue
+                        hargs = [
+                            (a, b) for a, b in _rg_split_top_level_args(expr_cl, mph.end(), pc) if expr_nc[a:b].strip()
+                        ]
+                        for ai in range(len(hargs) - 2):
+                            ta, tb = hargs[ai + 1]
+                            is_lit, has_task, _ = _rg_parse_tags(expr_nc[ta:tb], expr_cl[ta:tb])
+                            if not (is_lit and has_task):
+                                continue
+                            ia, ib = hargs[ai]
+                            if not _rg_extract_id_lit(expr_nc[ia:ib], expr_cl[ia:ib]):
+                                continue
+                            ba, bb = hargs[ai + 2]
+                            node_ops.append((
+                                "HelperPut",
+                                hname,
+                                mph.start(),
+                                {
+                                    "id": _rg_trim_pair(expr_nc[ia:ib], expr_cl[ia:ib]),
+                                    "tags": _rg_trim_pair(expr_nc[ta:tb], expr_cl[ta:tb]),
+                                    "body": _rg_trim_pair(expr_nc[ba:bb], expr_cl[ba:bb]),
+                                },
+                            ))
+                            break
+
+                    if not node_ops:
+                        continue
+
+                    if len(node_ops) > 1:
+                        node_ops.sort(key=lambda op: (_RG_OP_ORDER.get(op[0], 2), op[2]))
+                    batch_prev: dict[str, tuple[bool, object, set[str]]] = {}
+                    q = store_quorum.get(store_key, 0)
+                    for kind, hname, _off, flds in node_ops:
+                        if kind == "DeleteNode":
+                            idf = flds.get("id")
+                            tid = _rg_extract_id_lit(idf[0], idf[1]) if idf else None
+                            if tid:
+                                tasks.pop((store_key, tid), None)
+                                batch_prev.pop(tid, None)
+                            continue
+                        if kind == "RemoveTags":
+                            idf, tf = flds.get("id"), flds.get("tags")
+                            tid = _rg_extract_id_lit(idf[0], idf[1]) if idf else None
+                            if tid and tf:
+                                st = get_task(store_key, tid)
+                                batch_prev.setdefault(tid, (st["existed"], st["req"], set(st["status"])))
+                                _, _, rsts = _rg_parse_tags(tf[0], tf[1])
+                                st["status"] -= rsts
+                            continue
+                        if kind in ("TaskCreateReq", "TaskCreateArgs"):
+                            idf = flds.get("id")
+                            tid = _rg_extract_id_lit(idf[0], idf[1]) if idf else None
+                            if tid:
+                                st = get_task(store_key, tid)
+                                st["is_task"] = True
+                                st["existed"] = True
+                                rf = flds.get("required_approvals")
+                                if rf is None or rf[0] == "None":
+                                    st["req"] = "omitted"
+                                else:
+                                    mr = re.match(r"^Some\s*\(\s*(\d+)\s*\)$", rf[0])
+                                    st["req"] = int(mr.group(1)) if mr else "unknown"
+                            continue
+                        if kind in ("TaskUpdateReq", "TaskUpdateArgs"):
+                            idf = flds.get("task_id") or flds.get("id")
+                            tid = _rg_extract_id_lit(idf[0], idf[1]) if idf else None
+                            if tid:
+                                rf = flds.get("required_approvals")
+                                if rf and rf[0] != "None":
+                                    mr = re.match(r"^Some\s*\(\s*(\d+)\s*\)$", rf[0])
+                                    get_task(store_key, tid)["req"] = int(mr.group(1)) if mr else "unknown"
+                            continue
+
+                        idf = flds.get("id")
+                        tid = _rg_extract_id_lit(idf[0], idf[1]) if idf else None
+                        if not tid:
+                            continue
+                        st = get_task(store_key, tid)
+                        prev_existed, prev_req, prev_sts = batch_prev.setdefault(
+                            tid, (st["existed"], st["req"], set(st["status"]))
+                        )
+                        eff_outcome = outcome
+                        eff_caller = caller_kind
+
+                        if kind in ("PutNode", "NodePutReq", "HelperPut"):
+                            tf, bf = flds.get("tags"), flds.get("body")
+                            if not tf or not bf:
+                                continue
+                            t_lit, has_task, t_sts = _rg_parse_tags(tf[0], tf[1])
+                            if not t_lit:
+                                st["req"] = "unknown"
+                                continue
+                            if not has_task:
+                                continue
+                            _, raw_req, b_sts, has_ft = _rg_parse_json_body(bf[0], bf[1])
+                            next_req: object = "omitted" if raw_req == "absent" else raw_req
+                            if kind == "HelperPut":
+                                if hname in put_helper_meta:
+                                    ret_unit, injects_req, fixed_caller = put_helper_meta[hname]
+                                    if injects_req and next_req == "omitted":
+                                        next_req = "unknown"
+                                    if eff_outcome == "unknown" and ret_unit and called_fn == hname and bound is None:
+                                        eff_outcome = "ok"
+                                    if eff_caller == "other" and fixed_caller != "other":
+                                        eff_caller = fixed_caller
+                                elif hname in var_exprs and "required_approvals" in var_exprs[hname][0] and next_req == "omitted":
+                                    next_req = "unknown"
+                            next_sts = t_sts | b_sts
+                        elif kind == "PatchNode":
+                            if not st["is_task"]:
+                                continue
+                            pf = flds.get("patch")
+                            if not pf:
+                                continue
+                            p_lit, p_req, p_sts, p_ft = _rg_parse_json_body(pf[0], pf[1])
+                            next_req = (st["req"] if p_req == "absent" else p_req) if p_lit else "unknown"
+                            next_sts = p_sts if p_sts else set(st["status"])
+                            has_ft = st["has_ft"] or p_ft
+                        else:  # AddTags
+                            if not st["is_task"]:
+                                continue
+                            tf = flds.get("tags")
+                            if not tf:
+                                continue
+                            t_lit, _, a_sts = _rg_parse_tags(tf[0], tf[1])
+                            if not t_lit:
+                                continue
+                            next_req = st["req"]
+                            next_sts = set(st["status"]) | a_sts
+                            has_ft = st["has_ft"]
+
+                        entered = [s for s in ("done", "approved") if s in next_sts and s not in prev_sts]
+                        if (
+                            entered
+                            and q > 0
+                            and eff_outcome == "ok"
+                            and not is_backend
+                            and eff_caller != "store"
+                            and not st["is_container"]
+                            and not has_ft
+                        ):
+                            gated = entered[0]
+                            apps = st["approvals"]
+                            ln = cl.count("\n", 0, sa) + 1
+                            if next_req == "omitted" and apps < q:
+                                findings.append((
+                                    f"{rel}:{ln}",
+                                    f"task `{tid}` enters `status:{gated}` under ReviewGate (default quorum {q}) "
+                                    f"without explicit `required_approvals` ({apps}/{q} visible approval(s))",
+                                ))
+                            elif (
+                                next_req == 0
+                                and eff_caller != "human"
+                                and prev_existed
+                                and (prev_req == "omitted" or (isinstance(prev_req, int) and prev_req > 0))
+                            ):
+                                eff_prev = q if prev_req == "omitted" else prev_req
+                                if apps < eff_prev:
+                                    pdesc = f"omitted (default {q})" if prev_req == "omitted" else str(prev_req)
+                                    findings.append((
+                                        f"{rel}:{ln}",
+                                        f"non-human caller downgrades task `{tid}` to `required_approvals: 0` entering "
+                                        f"`status:{gated}` after prior {pdesc} quorum ({apps}/{eff_prev} visible approval(s))",
+                                    ))
+
+                        st["is_task"] = True
+                        st["existed"] = True
+                        st["req"] = next_req
+                        st["status"] = next_sts
+                        st["has_ft"] = has_ft
+
+            return findings
+
+        for _rg_rel, _rg_raw_lines, _rg_clean_lines, _rg_tmask, _rg_is_test in rust_cache:
+            if not _rg_is_test:
+                continue
+            _rg_raw = "\n".join(_rg_raw_lines)
+            if not (
+                ("install_hook_plugin" in _rg_raw and ("Swarm" in _rg_raw or "ReviewGate" in _rg_raw))
+                or "[plugins.swarm]" in _rg_raw
+                or "[plugins.review_gate]" in _rg_raw
+            ):
+                continue
+            if (root / _rg_rel).is_symlink():
+                continue
+            for _rg_loc, _rg_msg in _rg_scan_file(
+                _rg_rel, _rg_raw, _rg_default_q, "\n".join(_rg_clean_lines)
+            ):
+                add_finding(_RG_CAT, _rg_loc, _rg_msg)
+
+        for _rg_sdir in _discover_stack_dirs(root):
+            _rg_eval_tasks = f"{_rg_sdir.name}/eval/tasks"
+            for _rg_dp, _rg_dns, _rg_fns in os.walk(_rg_sdir, followlinks=False):
+                _rg_dpath = Path(_rg_dp)
+                _rg_rel_d = _rg_dpath.relative_to(root).as_posix()
+                _rg_dns[:] = sorted(
+                    d
+                    for d in _rg_dns
+                    if d not in _RG_STACK_SKIP_DIRS
+                    and f"{_rg_rel_d}/{d}" != _rg_eval_tasks
+                    and not (_rg_dpath / d).is_symlink()
+                )
+                for _rg_fn in sorted(_rg_fns):
+                    if not _rg_fn.endswith(".rs"):
+                        continue
+                    _rg_rel = f"{_rg_rel_d}/{_rg_fn}"
+                    if not is_test_rs_file(_rg_rel):
+                        continue
+                    _rg_p = _rg_dpath / _rg_fn
+                    if _rg_p.is_symlink():
+                        continue
+                    _rg_raw = _rg_p.read_text(encoding="utf-8", errors="ignore")
+                    for _rg_loc, _rg_msg in _rg_scan_file(_rg_rel, _rg_raw, _rg_default_q):
+                        add_finding(_RG_CAT, _rg_loc, _rg_msg)
+
 # 12: Path-encoded execution-zone guards (*_hot.rs & *_render.ts).
 # Single source of truth in verifiers/_path_guards.py (shared with downstream).
 # Record a fail-closed finding (rather than aborting before printing earlier
@@ -5049,9 +6965,11 @@ else:
     if str(_pg_dir) not in sys.path:
         sys.path.insert(0, str(_pg_dir))
     from _path_guards import (  # noqa: E402
+        mask_ts,
         scan_commit_before_hooks,
         scan_path_encoded_files,
         scan_role_prompt_budgets,
+        scan_ts_canonical_edge_kind_parity,
         scan_typed_edge_writes,
     )
 
@@ -5073,8 +6991,8 @@ else:
     #     allowlist on `store.commit.before` hooks (zero new before-commit hooks
     #     or in-gate subprocesses; removing hooks always passes).
     #   - 13b `[typed-edge-writes]`: ban untyped (`kind: None`/`""`) and legacy
-    #     `"reply_to"` edge writes in `plugins/` & `ui/` production sources
-    #     (read-compat matchers, delete cleanups, and tests remain allowed).
+    #     `"reply_to"` edge writes in `plugins/`, `ui/`, & `mobile/` production
+    #     sources (read-compat matchers, delete cleanups, and tests stay allowed).
     #   - 13c `[role-prompt-budget]`: enforce `<= 60` lines / `<= 800` tokens on
     #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
     #     capped separately).
@@ -5087,7 +7005,11 @@ else:
         _rp_findings, _, _ = scan_role_prompt_budgets(root)
         for _ax_cat, _ax_loc, _ax_msg in _rp_findings:
             add_finding(_ax_cat, _ax_loc, _ax_msg)
-    _edge_tops = [ui_dir] + plugin_ui_dirs if ui_only else [root / "plugins", ui_dir]
+    _edge_tops = (
+        [ui_dir, root / "mobile"] + plugin_ui_dirs
+        if ui_only
+        else [root / "plugins", ui_dir, root / "mobile"]
+    )
     for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
         root,
         _edge_tops,
@@ -5095,6 +7017,1028 @@ else:
         include_ts=True,
     ):
         add_finding(_ax_cat, _ax_loc, _ax_msg)
+    for _ax_cat, _ax_loc, _ax_msg in scan_ts_canonical_edge_kind_parity(
+        root,
+        check_rust_parity=not ui_only,
+    ):
+        add_finding(_ax_cat, _ax_loc, _ax_msg)
+
+    # 14a: ts-predicate-mutation (shift-left guard for defect:correctness).
+    # Runs in both full and --ui-only modes and hard-fails under STRICT_ARCH=0.
+    # Forbids `++`/`--` and compound assignments on captured bindings or
+    # non-local/parameter properties inside inline callbacks passed to pure
+    # array predicate/comparator methods (e.g. `xt.filter((_, i) => !(i % ++st))`).
+    _TS_PRED_METHODS = r"filter|some|every|find|findIndex|findLast|findLastIndex|sort|toSorted"
+    _TS_MUT_OPS = r"\+\+|--|>>>=|<<=|>>=|\*\*=|&&=|\|\|=|\?\?=|[+\-*/%&|^]="
+    _TS_MUT_OP_RE = re.compile(_TS_MUT_OPS)
+    _TS_PRED_RAW_RE = re.compile(rf"(?:\.|\*/|\n)\s*(?:{_TS_PRED_METHODS})\s*(?=[<(/])")
+    _TS_PRED_CALL_RE = re.compile(rf"\.\s*({_TS_PRED_METHODS})\s*(?=[<(])")
+    _TS_PRE_JUMP_RE = re.compile(rf"{_TS_MUT_OPS}|[()'\"`/]")
+    _TS_SIMPLE_TPL_RE = re.compile(r"\$\{[A-Za-z_$][\w$.]*\}")
+    _TS_SIMPLE_RE_LIT = re.compile(
+        r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\[\n\\])*\]|[^/\n\\\[])+/[A-Za-z]*"
+    )
+    _TS_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+    _TS_DECL_START_RE = re.compile(r"\s*(?:[A-Za-z_$][\w$]*|[{[])")
+    _TS_SCAN_TOK_RE = re.compile(
+        rf"(?P<mut>{_TS_MUT_OPS})"
+        r"|(?P<sarrow>[A-Za-z_$][\w$]*)(?=\s*=>)"
+        r"|\b(?P<kw>async|function|for|catch|let|const|var)\b"
+        r"|(?P<punct>[{(<])"
+    )
+    _TS_PREFIX_KW = frozenset({
+        "await", "case", "delete", "do", "else", "in", "instanceof",
+        "new", "of", "return", "throw", "typeof", "void", "yield",
+    })
+    _TS_CTRL_PAREN_KW = frozenset({"if", "for", "while", "with"})
+    _TS_ASI_CONT_CHARS = frozenset(",=+-*/%&|^!?:.<>(")
+    _TS_SKIP_DIRS = frozenset({"dist", "node_modules", "target", "tests", ".git", ".jj", "__pycache__"})
+
+    def _find_open_delim_left(text: str, close_pos: int, open_ch: str, close_ch: str) -> int:
+        depth = 1
+        pos = close_pos - 1
+        while pos >= 0:
+            ch = text[pos]
+            if ch == close_ch:
+                depth += 1
+            elif ch == open_ch:
+                depth -= 1
+                if depth == 0:
+                    return pos
+            pos -= 1
+        return -1
+
+    def _is_member_kw(text: str, pos: int) -> bool:
+        j = pos - 1
+        while j >= 0 and text[j].isspace():
+            j -= 1
+        return j >= 0 and text[j] == "."
+
+    def _ts_maybe_has_pred_mut(raw: str) -> bool:
+        """Sound fast prefilter; returns True whenever mask_ts must inspect `raw`."""
+        if not _TS_MUT_OP_RE.search(raw) or not _TS_PRED_RAW_RE.search(raw):
+            return False
+        n = len(raw)
+        for m in _TS_PRED_RAW_RE.finditer(raw):
+            i = m.end()
+            if i >= n or raw[i] != "(":
+                return True
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                jm = _TS_PRE_JUMP_RE.search(raw, i)
+                if jm is None:
+                    return True
+                tok = jm.group(0)
+                js = jm.start()
+                if tok == "(":
+                    depth += 1
+                    i = js + 1
+                elif tok == ")":
+                    depth -= 1
+                    i = js + 1
+                elif tok in ("'", '"'):
+                    j = raw.find(tok, js + 1)
+                    if j == -1 or "\\" in raw[js + 1 : j] or "\n" in raw[js + 1 : j]:
+                        return True
+                    i = j + 1
+                elif tok == "`":
+                    j = raw.find("`", js + 1)
+                    if j == -1:
+                        return True
+                    seg = raw[js + 1 : j]
+                    if "\\" in seg or ("${" in seg and "${" in _TS_SIMPLE_TPL_RE.sub("", seg)):
+                        return True
+                    i = j + 1
+                elif tok == "/":
+                    nxt = raw[js + 1 : js + 2]
+                    if nxt == "/":
+                        j = raw.find("\n", js + 2)
+                        i = n if j == -1 else j + 1
+                    elif nxt == "*":
+                        j = raw.find("*/", js + 2)
+                        if j == -1:
+                            return True
+                        i = j + 2
+                    else:
+                        # Same-line lookback avoids crossing `//` comments; `*/` ends in `/` and falls back.
+                        pk = js - 1
+                        while pk >= 0 and raw[pk] in (" ", "\t"):
+                            pk -= 1
+                        if pk >= 0 and (
+                            raw[pk] in "([,=:|&?{;"
+                            or (pk >= 1 and raw[pk - 1 : pk + 1] == "=>")
+                        ):
+                            rm = _TS_SIMPLE_RE_LIT.match(raw, js)
+                            if rm is None:
+                                return True
+                            i = rm.end()
+                        elif pk >= 0 and (raw[pk].isalnum() or raw[pk] in "_$"):
+                            ps = pk
+                            while ps > 0 and (raw[ps - 1].isalnum() or raw[ps - 1] in "_$"):
+                                ps -= 1
+                            word = raw[ps : pk + 1]
+                            if word in _TS_PREFIX_KW or word == "default":
+                                return True
+                            i = js + 1
+                        else:
+                            return True
+                else:
+                    return True
+            if depth != 0:
+                return True
+        return False
+
+    def _split_ts_decl_list(text: str, start: int, end: int) -> list[tuple[int, int]]:
+        """Split comma-separated TS params/declarators, respecting types & parens."""
+        spans: list[tuple[int, int]] = []
+        grp = 0
+        ang = 0
+        in_type = False
+        in_init = False
+        seg = start
+        pos = start
+        while pos < end:
+            two = text[pos : pos + 2]
+            if two == "=>":
+                pos += 2
+                continue
+            ch = text[pos]
+            if ch in "([{":
+                grp += 1
+            elif ch in ")]}":
+                grp = max(0, grp - 1)
+            elif grp == 0:
+                if in_type and ch == "<":
+                    ang += 1
+                elif in_type and ch == ">" and ang > 0:
+                    ang -= 1
+                elif ang == 0:
+                    if ch == ":" and not in_init:
+                        in_type = True
+                    elif ch == "=" and not in_init and text[pos + 1 : pos + 2] not in ("=", ">"):
+                        in_type = False
+                        in_init = True
+                    elif ch == ",":
+                        spans.append((seg, pos))
+                        seg = pos + 1
+                        in_type = False
+                        in_init = False
+            pos += 1
+        spans.append((seg, end))
+        return spans
+
+    def _find_ts_top_char(text: str, start: int, end: int, target: str) -> int:
+        grp = 0
+        ang = 0
+        in_type = False
+        pos = start
+        while pos < end:
+            if text[pos : pos + 2] == "=>":
+                pos += 2
+                continue
+            ch = text[pos]
+            if ch in "([{":
+                grp += 1
+            elif ch in ")]}":
+                grp = max(0, grp - 1)
+            elif grp == 0:
+                if in_type and ch == "<":
+                    ang += 1
+                elif in_type and ch == ">" and ang > 0:
+                    ang -= 1
+                elif ang == 0:
+                    if ch == target:
+                        if target != "=" or (
+                            text[pos + 1 : pos + 2] not in ("=", ">")
+                            and (pos == start or text[pos - 1] not in ("=", "!", "<", ">"))
+                        ):
+                            return pos
+                    if ch == ":" and target == "=":
+                        in_type = True
+            pos += 1
+        return -1
+
+    def _extract_ts_pattern_names(pat: str) -> set[str]:
+        s = pat.strip()
+        if s.startswith("..."):
+            s = s[3:].strip()
+        s = s.rstrip("?!").strip()
+        if not s:
+            return set()
+        if s[0] == "{" and s[-1] == "}":
+            out: set[str] = set()
+            for a, b in _split_top_level_args(s, 1, len(s) - 1):
+                item = s[a:b].strip()
+                if not item:
+                    continue
+                if item.startswith("..."):
+                    item = item[3:].strip()
+                eq = _find_ts_top_char(item, 0, len(item), "=")
+                if eq != -1:
+                    item = item[:eq].strip()
+                col = _find_ts_top_char(item, 0, len(item), ":")
+                if col != -1:
+                    out.update(_extract_ts_pattern_names(item[col + 1 :]))
+                elif _TS_IDENT_RE.fullmatch(item):
+                    out.add(item)
+            return out
+        if s[0] == "[" and s[-1] == "]":
+            out = set()
+            for a, b in _split_top_level_args(s, 1, len(s) - 1):
+                item = s[a:b].strip()
+                if not item:
+                    continue
+                eq = _find_ts_top_char(item, 0, len(item), "=")
+                if eq != -1:
+                    item = item[:eq].strip()
+                out.update(_extract_ts_pattern_names(item))
+            return out
+        return {s} if _TS_IDENT_RE.fullmatch(s) else set()
+
+    def _extract_ts_binding_item(text: str, s: int, e: int) -> set[str]:
+        eq = _find_ts_top_char(text, s, e, "=")
+        lhs_end = eq if eq != -1 else e
+        col = _find_ts_top_char(text, s, lhs_end, ":")
+        pat_end = col if col != -1 else lhs_end
+        return _extract_ts_pattern_names(text[s:pat_end])
+
+    def _find_ts_stmt_end(text: str, start: int, end: int) -> int:
+        grp = 0
+        prev_ch = ""
+        pos = start
+        while pos < end:
+            ch = text[pos]
+            if ch in "([{":
+                grp += 1
+                prev_ch = ch
+            elif ch in ")]}":
+                if grp == 0:
+                    return pos
+                grp -= 1
+                prev_ch = ch
+            elif grp == 0 and ch == ";":
+                return pos + 1
+            elif grp == 0 and ch == "\n" and prev_ch and prev_ch not in _TS_ASI_CONT_CHARS:
+                nxt = _skip_ws(text, pos + 1, end)
+                if nxt >= end or text[nxt] not in (".", ",", "?", ":", ")", "]", ";"):
+                    return pos + 1
+            elif not ch.isspace():
+                prev_ch = ch
+            pos += 1
+        return end
+
+    def _find_ts_expr_end(text: str, start: int, end: int) -> int:
+        grp = 0
+        q_depth = 0
+        pos = start
+        while pos < end:
+            ch = text[pos]
+            if ch in "([{":
+                grp += 1
+            elif ch in ")]}":
+                if grp == 0:
+                    return pos
+                grp -= 1
+            elif grp == 0:
+                if ch in (",", ";"):
+                    return pos
+                if ch == "?" and text[pos + 1 : pos + 2] not in (".", "?"):
+                    q_depth += 1
+                elif ch == ":":
+                    if q_depth == 0:
+                        return pos
+                    q_depth -= 1
+            pos += 1
+        return end
+
+    def _try_parse_ts_fn_at(
+        ncs: str, start: int, end: int, *, require_full: bool
+    ) -> tuple[str | None, tuple[int, int], tuple[int, int], int] | None:
+        """Parse an inline TS arrow or function expression at `start`."""
+        p = _skip_ws(ncs, start, end)
+        if p >= end:
+            return None
+        if ncs.startswith("async", p) and (p + 5 == end or not (ncs[p + 5].isalnum() or ncs[p + 5] in "_$")):
+            after = _skip_ws(ncs, p + 5, end)
+            if not ncs.startswith("=>", after):
+                p = after
+        if ncs.startswith("function", p) and (p + 8 == end or not (ncs[p + 8].isalnum() or ncs[p + 8] in "_$")):
+            p = _skip_ws(ncs, p + 8, end)
+            if p < end and ncs[p] == "*":
+                p = _skip_ws(ncs, p + 1, end)
+            fn_name: str | None = None
+            nm = _TS_IDENT_RE.match(ncs, p, end)
+            if nm is not None:
+                fn_name = nm.group(0)
+                p = _skip_ws(ncs, nm.end(), end)
+            if p < end and ncs[p] == "<":
+                p = _skip_angles(ncs, p, end)
+                if p == -1:
+                    return None
+                p = _skip_ws(ncs, p, end)
+            if p >= end or ncs[p] != "(":
+                return None
+            pclose = _find_matching_delim(ncs, p + 1, "(", ")")
+            if pclose == -1 or pclose >= end:
+                return None
+            params_span = (p + 1, pclose)
+            q = _skip_ws(ncs, pclose + 1, end)
+            if q < end and ncs[q] == ":":
+                q += 1
+                grp = 0
+                ang = 0
+                while q < end:
+                    if ncs[q : q + 2] == "=>":
+                        q += 2
+                        continue
+                    ch = ncs[q]
+                    if ch in "([":
+                        grp += 1
+                    elif ch in ")]":
+                        if grp == 0:
+                            return None
+                        grp -= 1
+                    elif grp == 0 and ch == "<":
+                        ang += 1
+                    elif grp == 0 and ch == ">" and ang > 0:
+                        ang -= 1
+                    elif grp == 0 and ang == 0 and ch == "{":
+                        bclose = _find_matching_delim(ncs, q + 1, "{", "}")
+                        if bclose == -1 or bclose >= end:
+                            return None
+                        after_b = _skip_ws(ncs, bclose + 1, end)
+                        # Return-type object literal (e.g. `: { a: number } { ... }`).
+                        if after_b < end and ncs[after_b] in ("{", "|", "&", "["):
+                            q = bclose + 1
+                            continue
+                        break
+                    elif grp == 0 and ang == 0 and ch == ";":
+                        return None
+                    q += 1
+            if q >= end or ncs[q] != "{":
+                return None
+            bclose = _find_matching_delim(ncs, q + 1, "{", "}")
+            if bclose == -1 or bclose >= end:
+                return None
+            if require_full and _skip_ws(ncs, bclose + 1, end) != end:
+                return None
+            return (fn_name, params_span, (q + 1, bclose), bclose + 1)
+
+        if p < end and ncs[p] == "<":
+            p = _skip_angles(ncs, p, end)
+            if p == -1:
+                return None
+            p = _skip_ws(ncs, p, end)
+        if p < end and ncs[p] == "(":
+            pclose = _find_matching_delim(ncs, p + 1, "(", ")")
+            if pclose == -1 or pclose >= end:
+                return None
+            params_span = (p + 1, pclose)
+            q = _skip_ws(ncs, pclose + 1, end)
+            if q < end and ncs[q] == ":":
+                q += 1
+                grp = 0
+                ang = 0
+                while q < end:
+                    if ncs[q : q + 2] == "=>":
+                        if grp == 0 and ang == 0:
+                            break
+                        q += 2
+                        continue
+                    ch = ncs[q]
+                    if ch in "([{":
+                        grp += 1
+                    elif ch in ")]}":
+                        if grp == 0:
+                            return None
+                        grp -= 1
+                    elif grp == 0 and ch == "<":
+                        ang += 1
+                    elif grp == 0 and ch == ">" and ang > 0:
+                        ang -= 1
+                    elif grp == 0 and ang == 0 and ch in (";", ","):
+                        return None
+                    q += 1
+            if not ncs.startswith("=>", q):
+                return None
+            bs = _skip_ws(ncs, q + 2, end)
+        else:
+            im = _TS_IDENT_RE.match(ncs, p, end)
+            if im is None:
+                return None
+            q = _skip_ws(ncs, im.end(), end)
+            if not ncs.startswith("=>", q):
+                return None
+            params_span = (im.start(), im.end())
+            bs = _skip_ws(ncs, q + 2, end)
+
+        if bs < end and ncs[bs] == "{":
+            bclose = _find_matching_delim(ncs, bs + 1, "{", "}")
+            if bclose == -1 or bclose >= end:
+                return None
+            if require_full and _skip_ws(ncs, bclose + 1, end) != end:
+                return None
+            return (None, params_span, (bs + 1, bclose), bclose + 1)
+        be = end if require_full else _find_ts_expr_end(ncs, bs, end)
+        return (None, params_span, (bs, be), be)
+
+    def _parse_ts_for_header_decl(ncs: str, hs: int, he: int) -> tuple[str, int, int, int] | None:
+        p = _skip_ws(ncs, hs, he)
+        km = re.match(r"(let|const|var)\b", ncs[p:he])
+        if km is None or not _TS_DECL_START_RE.match(ncs, p + km.end(), he):
+            return None
+        ds = p + km.end()
+        semi = _find_ts_top_char(ncs, ds, he, ";")
+        if semi != -1:
+            return (km.group(1), ds, semi, semi + 1)
+        grp = 0
+        q = ds
+        while q < he:
+            ch = ncs[q]
+            if ch in "([{":
+                grp += 1
+            elif ch in ")]}":
+                grp = max(0, grp - 1)
+            elif grp == 0:
+                om = re.match(r"\b(of|in)\b", ncs[q:he])
+                if om is not None and (q == ds or not (ncs[q - 1].isalnum() or ncs[q - 1] in "_$")):
+                    return (km.group(1), ds, q, q + om.end())
+            q += 1
+        return None
+
+    def _collect_ts_hoisted_vars(ncs: str, start: int, end: int) -> set[str]:
+        if "var" not in ncs[start:end]:
+            return set()
+        out: set[str] = set()
+        pos = start
+        while pos < end:
+            tm = _TS_SCAN_TOK_RE.search(ncs, pos, end)
+            if tm is None:
+                break
+            ts = tm.start()
+            kw = tm.group("kw")
+            if tm.group("sarrow") or kw in ("async", "function") or tm.group("punct") in ("(", "<"):
+                if not (kw and _is_member_kw(ncs, ts)):
+                    fn = _try_parse_ts_fn_at(ncs, ts, end, require_full=False)
+                    if fn is not None:
+                        pos = fn[3]
+                        continue
+            elif kw == "var" and not _is_member_kw(ncs, ts) and _TS_DECL_START_RE.match(ncs, tm.end(), end):
+                de = _find_ts_stmt_end(ncs, tm.end(), end)
+                hdr = _parse_ts_for_header_decl(ncs, ts, de)
+                d_end = hdr[2] if hdr is not None else (de - 1 if de > tm.end() and ncs[de - 1] == ";" else de)
+                for a, b in _split_ts_decl_list(ncs, tm.end(), d_end):
+                    out.update(_extract_ts_binding_item(ncs, a, b))
+                pos = tm.end()
+                continue
+            pos = tm.end()
+        return out
+
+    def _parse_ts_lvalue_right(ncs: str, pos: int, end: int) -> tuple[str, bool, str]:
+        p = _skip_ws(ncs, pos, end)
+        while p < end and ncs[p] == "(":
+            pc = _find_matching_delim(ncs, p + 1, "(", ")")
+            if pc == -1:
+                break
+            inner_root, inner_mem, inner_txt = _parse_ts_lvalue_right(ncs, p + 1, pc)
+            after = _skip_ws(ncs, pc + 1, end)
+            if after < end and ncs[after] in (".", "["):
+                return (inner_root, True, inner_txt + "...")
+            return (inner_root, inner_mem, inner_txt)
+        im = _TS_IDENT_RE.match(ncs, p, end)
+        if im is None:
+            return ("", True, "<expr>")
+        root = im.group(0)
+        is_member = False
+        q = im.end()
+        while q < end:
+            w = _skip_ws(ncs, q, end)
+            if w < end and ncs[w] == "!" and ncs[w + 1 : w + 2] != "=":
+                q = w + 1
+            elif w < end and (ncs[w] == "." or ncs[w : w + 2] == "?."):
+                w += 2 if ncs[w] == "?" else 1
+                w = _skip_ws(ncs, w, end)
+                if w < end and ncs[w] == "#":
+                    w += 1
+                pm = _TS_IDENT_RE.match(ncs, w, end)
+                if pm is None:
+                    break
+                is_member = True
+                q = pm.end()
+            elif w < end and ncs[w] == "[":
+                bc = _find_matching_delim(ncs, w + 1, "[", "]")
+                if bc == -1:
+                    break
+                is_member = True
+                q = bc + 1
+            elif w < end and ncs[w] == "(":
+                pc = _find_matching_delim(ncs, w + 1, "(", ")")
+                if pc == -1:
+                    break
+                root = ""
+                is_member = True
+                q = pc + 1
+            else:
+                break
+        return (root, is_member, ncs[p:q].strip())
+
+    def _parse_ts_lvalue_left(ncs: str, pos: int) -> tuple[str, bool, str]:
+        end_pos = pos
+        while end_pos > 0 and ncs[end_pos - 1].isspace():
+            end_pos -= 1
+        q = end_pos
+        is_member = False
+        while q > 0:
+            while q > 0 and ncs[q - 1].isspace():
+                q -= 1
+            while q > 0 and ncs[q - 1] == "!":
+                q -= 1
+            if q == 0:
+                break
+            ch = ncs[q - 1]
+            if ch == "]":
+                bo = _find_open_delim_left(ncs, q - 1, "[", "]")
+                if bo == -1:
+                    return ("", True, "<expr>")
+                is_member = True
+                q = bo
+                if q >= 2 and ncs[q - 2 : q] == "?.":
+                    q -= 2
+            elif ch == ")":
+                po = _find_open_delim_left(ncs, q - 1, "(", ")")
+                if po == -1:
+                    return ("", True, "<expr>")
+                prev = po - 1
+                while prev >= 0 and ncs[prev].isspace():
+                    prev -= 1
+                if prev >= 0 and (ncs[prev].isalnum() or ncs[prev] in "_$])."):
+                    return ("", True, ncs[po:end_pos].strip())
+                inner_root, inner_mem, inner_txt = _parse_ts_lvalue_left(ncs, q - 1)
+                return (inner_root, is_member or inner_mem, inner_txt)
+            elif ch.isalnum() or ch in "_$":
+                s = q - 1
+                while s > 0 and (ncs[s - 1].isalnum() or ncs[s - 1] in "_$"):
+                    s -= 1
+                ident = ncs[s:q]
+                if s > 0 and ncs[s - 1] == "#":
+                    s -= 1
+                prev = s - 1
+                while prev >= 0 and ncs[prev].isspace():
+                    prev -= 1
+                if prev >= 0 and ncs[prev] == "." and (prev == 0 or ncs[prev - 1] != "."):
+                    is_member = True
+                    q = prev - 1 if prev > 0 and ncs[prev - 1] == "?" else prev
+                else:
+                    return (ident, is_member, ncs[s:end_pos].strip())
+            else:
+                break
+        return ("", True, "<expr>")
+
+    def _is_ts_postfix_update(nc: str, ncs: str, op_pos: int) -> bool:
+        j = op_pos - 1
+        while j >= 0 and nc[j] in (" ", "\t"):
+            j -= 1
+        # Distinguish TS non-null assertion (`x!++`, postfix) from logical NOT (`!++x`, prefix).
+        while j >= 0 and nc[j] == "!" and ncs[j] == "!":
+            j -= 1
+            while j >= 0 and nc[j] in (" ", "\t"):
+                j -= 1
+        if j < 0 or ncs[j] != nc[j]:
+            return False
+        ch = ncs[j]
+        if ch == "]":
+            return True
+        if ch.isalnum() or ch in "_$":
+            s = j
+            while s > 0 and (ncs[s - 1].isalnum() or ncs[s - 1] in "_$"):
+                s -= 1
+            return ncs[s : j + 1] not in _TS_PREFIX_KW or _is_member_kw(ncs, s)
+        if ch == ")":
+            po = _find_open_delim_left(ncs, j, "(", ")")
+            if po == -1:
+                return False
+            k = po - 1
+            while k >= 0 and ncs[k].isspace():
+                k -= 1
+            if k >= 0 and (ncs[k].isalnum() or ncs[k] in "_$"):
+                s = k
+                while s > 0 and (ncs[s - 1].isalnum() or ncs[s - 1] in "_$"):
+                    s -= 1
+                if ncs[s : k + 1] in _TS_CTRL_PAREN_KW:
+                    return False
+            return True
+        return False
+
+    def _scan_ts_predicate_mutations(rel: str, raw: str) -> None:
+        if not _ts_maybe_has_pred_mut(raw):
+            return
+        nc, ncs = mask_ts(raw)
+        n = len(ncs)
+        reported: set[int] = set()
+
+        def scan_fn(
+            method: str,
+            fn_name: str | None,
+            params_span: tuple[int, int],
+            body_span: tuple[int, int],
+            outer_params: set[str],
+            outer_locals: set[str],
+        ) -> None:
+            own_params: set[str] = set()
+            ps, pe = params_span
+            for a, b in _split_ts_decl_list(ncs, ps, pe):
+                own_params.update(_extract_ts_binding_item(ncs, a, b))
+            fn_params = outer_params | own_params
+            fn_locals = outer_locals - own_params
+            if fn_name and fn_name not in own_params:
+                fn_locals.add(fn_name)
+            scan_region(method, ps, pe, fn_params, fn_locals)
+            bs, be = body_span
+            fn_locals.update(_collect_ts_hoisted_vars(ncs, bs, be))
+            scan_region(method, bs, be, fn_params, fn_locals)
+
+        def scan_region(
+            method: str, start: int, end: int, params: set[str], locals_in: set[str]
+        ) -> None:
+            if not _TS_MUT_OP_RE.search(ncs, start, end):
+                return
+            block_locals = set(locals_in)
+            pos = start
+            while pos < end:
+                tm = _TS_SCAN_TOK_RE.search(ncs, pos, end)
+                if tm is None:
+                    break
+                ts, te = tm.start(), tm.end()
+                mut = tm.group("mut")
+                if mut is not None:
+                    if mut in ("++", "--") and not _is_ts_postfix_update(nc, ncs, ts):
+                        root_id, is_mem, target = _parse_ts_lvalue_right(ncs, te, end)
+                    else:
+                        root_id, is_mem, target = _parse_ts_lvalue_left(ncs, ts)
+                    allowed = bool(root_id) and (
+                        root_id in block_locals or (not is_mem and root_id in params)
+                    )
+                    if not allowed and ts not in reported:
+                        reported.add(ts)
+                        ln = ncs.count("\n", 0, ts) + 1
+                        add_finding(
+                            "ts-predicate-mutation",
+                            f"{rel}:{ln}",
+                            f"`.{method}()` callback mutates non-local `{target}` via `{mut}` "
+                            f"(hoist the update outside the callback or use a callback-local binding / explicit loop)",
+                        )
+                    pos = te
+                    continue
+                kw = tm.group("kw")
+                punct = tm.group("punct")
+                if tm.group("sarrow") or kw in ("async", "function") or punct in ("(", "<"):
+                    if not (kw and _is_member_kw(ncs, ts)):
+                        fn = _try_parse_ts_fn_at(ncs, ts, end, require_full=False)
+                        if fn is not None:
+                            if fn[0]:
+                                block_locals.add(fn[0])
+                            scan_fn(method, fn[0], fn[1], fn[2], params, block_locals)
+                            pos = fn[3]
+                            continue
+                    pos = te
+                    continue
+                if punct == "{":
+                    bc = _find_matching_delim(ncs, te, "{", "}")
+                    if bc != -1 and bc < end:
+                        scan_region(method, te, bc, params, block_locals)
+                        pos = bc + 1
+                        continue
+                    pos = te
+                    continue
+                if kw == "for" and not _is_member_kw(ncs, ts):
+                    p = _skip_ws(ncs, te, end)
+                    if ncs.startswith("await", p) and (p + 5 == end or not (ncs[p + 5].isalnum() or ncs[p + 5] in "_$")):
+                        p = _skip_ws(ncs, p + 5, end)
+                    if p < end and ncs[p] == "(":
+                        pc = _find_matching_delim(ncs, p + 1, "(", ")")
+                        if pc != -1 and pc < end:
+                            for_locals = set(block_locals)
+                            hdr = _parse_ts_for_header_decl(ncs, p + 1, pc)
+                            if hdr is not None:
+                                _, ds, de, rest = hdr
+                                for a, b in _split_ts_decl_list(ncs, ds, de):
+                                    scan_region(method, a, b, params, for_locals)
+                                    for_locals.update(_extract_ts_binding_item(ncs, a, b))
+                                scan_region(method, rest, pc, params, for_locals)
+                            else:
+                                scan_region(method, p + 1, pc, params, for_locals)
+                            bp = _skip_ws(ncs, pc + 1, end)
+                            if bp < end and ncs[bp] == "{":
+                                bc = _find_matching_delim(ncs, bp + 1, "{", "}")
+                                if bc != -1 and bc < end:
+                                    scan_region(method, bp + 1, bc, params, for_locals)
+                                    pos = bc + 1
+                                    continue
+                            se = _find_ts_stmt_end(ncs, bp, end)
+                            scan_region(method, bp, se, params, for_locals)
+                            pos = se
+                            continue
+                elif kw == "catch" and not _is_member_kw(ncs, ts):
+                    p = _skip_ws(ncs, te, end)
+                    if p < end and ncs[p] == "(":
+                        pc = _find_matching_delim(ncs, p + 1, "(", ")")
+                        if pc != -1 and pc < end:
+                            bp = _skip_ws(ncs, pc + 1, end)
+                            if bp < end and ncs[bp] == "{":
+                                bc = _find_matching_delim(ncs, bp + 1, "{", "}")
+                                if bc != -1 and bc < end:
+                                    catch_locals = set(block_locals)
+                                    catch_locals.update(_extract_ts_binding_item(ncs, p + 1, pc))
+                                    scan_region(method, bp + 1, bc, params, catch_locals)
+                                    pos = bc + 1
+                                    continue
+                elif kw in ("let", "const", "var") and not _is_member_kw(ncs, ts) and _TS_DECL_START_RE.match(ncs, te, end):
+                    se = _find_ts_stmt_end(ncs, te, end)
+                    d_end = se - 1 if se > te and ncs[se - 1] == ";" else se
+                    for a, b in _split_ts_decl_list(ncs, te, d_end):
+                        scan_region(method, a, b, params, block_locals)
+                        block_locals.update(_extract_ts_binding_item(ncs, a, b))
+                    pos = se
+                    continue
+                pos = te
+
+        for m in _TS_PRED_CALL_RE.finditer(ncs):
+            p = m.end()
+            if p < n and ncs[p] == "<":
+                p = _skip_angles(ncs, p, n)
+                if p == -1:
+                    continue
+                p = _skip_ws(ncs, p, n)
+            if p >= n or ncs[p] != "(":
+                continue
+            close = _find_matching_delim(ncs, p + 1, "(", ")")
+            if close == -1:
+                continue
+            a0, a1 = _split_top_level_args(ncs, p + 1, close)[0]
+            if not _TS_MUT_OP_RE.search(ncs, a0, a1):
+                continue
+            a0 = _skip_ws(ncs, a0, a1)
+            while a1 > a0 and ncs[a1 - 1].isspace():
+                a1 -= 1
+            while a0 < a1 and ncs[a0] == "(" and _find_matching_delim(ncs, a0 + 1, "(", ")") == a1 - 1:
+                a0 = _skip_ws(ncs, a0 + 1, a1 - 1)
+                a1 -= 1
+                while a1 > a0 and ncs[a1 - 1].isspace():
+                    a1 -= 1
+            fn = _try_parse_ts_fn_at(ncs, a0, a1, require_full=True)
+            if fn is not None:
+                scan_fn(m.group(1), fn[0], fn[1], fn[2], set(), set())
+
+    _ts_pred_roots: list[Path] = [ui_dir, mobile_dir / "src"] + list(plugin_ui_dirs)
+    for _sd in _discover_stack_dirs(root):
+        _sp = _sd / "plugins"
+        if _sp.is_dir() and not _sp.is_symlink():
+            for _pdir in sorted(_sp.iterdir(), key=lambda p: p.name):
+                if _pdir.is_symlink() or not _pdir.is_dir():
+                    continue
+                _pui = _pdir / "ui"
+                if _pui.is_dir() and not _pui.is_symlink():
+                    _ts_pred_roots.append(_pui)
+    _ts_pred_files: list[tuple[str, str]] = []
+    for _troot in _ts_pred_roots:
+        if not _troot.is_dir() or _troot.is_symlink():
+            continue
+        _stack = [(str(_troot), _troot.relative_to(root).as_posix())]
+        while _stack:
+            _dpath, _drel = _stack.pop()
+            with os.scandir(_dpath) as _it:
+                for _ent in _it:
+                    _nm = _ent.name
+                    if _ent.is_dir(follow_symlinks=False):
+                        if _nm not in _TS_SKIP_DIRS:
+                            _stack.append((_ent.path, f"{_drel}/{_nm}"))
+                    elif (
+                        _nm.endswith((".ts", ".tsx"))
+                        and not _nm.endswith((".d.ts", ".test.ts", ".test.tsx"))
+                        and _ent.is_file(follow_symlinks=False)
+                    ):
+                        _ts_pred_files.append((f"{_drel}/{_nm}", _ent.path))
+    _ts_pred_files.sort()
+    for _trel, _tpath in _ts_pred_files:
+        with open(_tpath, encoding="utf-8", errors="ignore") as _fh:
+            _scan_ts_predicate_mutations(_trel, _fh.read())
+
+# 14b: cursor-parse-fail-open (shift-left guard for defect:correctness).
+# Runs in full mode and hard-fails under STRICT_ARCH=0. Rejects non-test Rust
+# `*cursor` method chains that swallow `str::parse` errors into `.unwrap_or*()`
+# instead of returning a validation error (e.g. `.transpose()?.unwrap_or(0)`).
+if not ui_only:
+    _RS_CURSOR_RECV_RE = re.compile(r"\b((?:[A-Za-z_][A-Za-z0-9_]*_)?cursor)\s*(?=\.)")
+    _RS_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    _RS_PARSE_RE = re.compile(r"(?:\.\s*parse|\bstr\s*::\s*parse)\b")
+    _RS_RESULT_OK_RE = re.compile(r"^\s*Result\s*::\s*ok\s*$|\.\s*ok\s*\(\s*\)")
+    _RS_UNWRAP_OR = frozenset({"unwrap_or", "unwrap_or_default", "unwrap_or_else"})
+    _RS_PASSTHROUGH = frozenset({
+        "map_err", "inspect", "inspect_err", "flatten", "filter", "copied",
+        "cloned", "as_ref", "as_deref", "as_mut", "trim", "trim_start",
+        "trim_end", "strip_prefix", "strip_suffix", "to_string", "to_owned",
+        "clone", "as_str",
+    })
+    _RS_CURSOR_SKIP_DIRS = frozenset({"target", ".git", ".jj", "__pycache__", "node_modules", "tests"})
+
+    def _rs_skip_turbofish(text: str, pos: int) -> int:
+        p = _skip_ws(text, pos)
+        if text[p : p + 2] != "::":
+            return p
+        q = _skip_ws(text, p + 2)
+        if q >= len(text) or text[q] != "<":
+            return p
+        after = _skip_angles(text, q, len(text))
+        return -1 if after == -1 else _skip_ws(text, after)
+
+    def _rs_next_chain_step(text: str, pos: int) -> tuple[str, str | None, bool, int] | None:
+        p = _skip_ws(text, pos)
+        if p >= len(text) or text[p] != "." or text[p : p + 2] == "..":
+            return None
+        p = _skip_ws(text, p + 1)
+        im = _RS_IDENT_RE.match(text, p)
+        if im is None:
+            return None
+        meth = im.group(0)
+        p = _rs_skip_turbofish(text, im.end())
+        if p == -1:
+            return None
+        arg: str | None = None
+        if p < len(text) and text[p] == "(":
+            close = _find_matching_delim(text, p + 1, "(", ")")
+            if close == -1:
+                return None
+            arg = text[p + 1 : close]
+            p = _skip_ws(text, close + 1)
+        has_try = p < len(text) and text[p] == "?"
+        if has_try:
+            p += 1
+        return (meth, arg, has_try, p)
+
+    def _rs_arg_parse_kind(arg: str) -> str:
+        if "parse" not in arg:
+            return "none"
+        rank = {"none": 0, "res": 1, "ok": 2, "unwrap": 3}
+        best = "none"
+        for pm in _RS_PARSE_RE.finditer(arg):
+            is_method = pm.group(0).startswith(".")
+            p = _rs_skip_turbofish(arg, pm.end())
+            if p == -1:
+                continue
+            if p < len(arg) and arg[p] == "(":
+                close = _find_matching_delim(arg, p + 1, "(", ")")
+                if close == -1:
+                    continue
+                if is_method and arg[p + 1 : close].strip():
+                    continue
+                p = _skip_ws(arg, close + 1)
+            elif is_method:
+                continue
+            else:
+                if rank["res"] > rank[best]:
+                    best = "res"
+                continue
+            if p < len(arg) and arg[p] == "?":
+                continue
+            st = "res"
+            while True:
+                step = _rs_next_chain_step(arg, p)
+                if step is None:
+                    break
+                meth, sarg, has_try, p = step
+                if sarg is None:
+                    break
+                if meth in _RS_UNWRAP_OR:
+                    return "unwrap"
+                if meth == "ok" and st == "res":
+                    st = "ok"
+                elif meth in ("ok_or", "ok_or_else") and st == "ok":
+                    st = "none" if has_try else "res"
+                elif meth in ("map", "map_err", "and_then", "inspect", "inspect_err", "filter", "flatten"):
+                    if st == "res" and has_try:
+                        st = "none"
+                else:
+                    st = "none"
+                if st == "none":
+                    break
+            if rank[st] > rank[best]:
+                best = st
+        return best
+
+    def _scan_rs_cursor_parse(rel: str, clean: str) -> None:
+        if "cursor" not in clean or "parse" not in clean or "unwrap_or" not in clean:
+            return
+        for m in _RS_CURSOR_RECV_RE.finditer(clean):
+            recv = m.group(1)
+            pos = m.end()
+            state = "init"
+            while True:
+                step = _rs_next_chain_step(clean, pos)
+                if step is None:
+                    break
+                meth, arg, has_try, pos = step
+                if arg is None:
+                    if meth == "await" or state == "init":
+                        continue
+                    break
+                if meth == "parse" and not arg.strip():
+                    state = "init" if has_try else "parse_res"
+                elif meth in _RS_UNWRAP_OR:
+                    if state in ("parse_res", "swallowed_opt"):
+                        ln = clean.count("\n", 0, m.start()) + 1
+                        add_finding(
+                            "cursor-parse-fail-open",
+                            f"{rel}:{ln}",
+                            f"`{recv}` chain swallows `.parse()` error via `.{meth}()` "
+                            f"(validate malformed cursors fail-closed, e.g. `.transpose()?.unwrap_or(0)` or `.map_err(...)?`)",
+                        )
+                        break
+                    if state == "opt_parse_res":
+                        state = "init" if has_try else "parse_res"
+                elif meth == "ok":
+                    if state == "parse_res":
+                        state = "init" if has_try else "swallowed_opt"
+                elif meth in ("ok_or", "ok_or_else"):
+                    if state == "swallowed_opt":
+                        state = "init" if has_try else "parse_res"
+                    elif has_try:
+                        state = "init"
+                elif meth == "transpose":
+                    if state == "opt_parse_res":
+                        state = "init" if has_try else "parse_res"
+                elif meth in ("map", "and_then", "filter_map", "map_or", "map_or_else"):
+                    kind = _rs_arg_parse_kind(arg)
+                    if kind == "unwrap":
+                        ln = clean.count("\n", 0, m.start()) + 1
+                        add_finding(
+                            "cursor-parse-fail-open",
+                            f"{rel}:{ln}",
+                            f"`{recv}` chain swallows `.parse()` error via `.unwrap_or*()` inside `.{meth}()` "
+                            f"(validate malformed cursors fail-closed, e.g. `.transpose()?.unwrap_or(0)` or `.map_err(...)?`)",
+                        )
+                        break
+                    if kind == "ok":
+                        state = "init" if has_try else "swallowed_opt"
+                    elif kind == "res":
+                        if meth == "map" and state == "init":
+                            state = "opt_parse_res"
+                        else:
+                            state = "init" if has_try else "parse_res"
+                    elif (
+                        state == "opt_parse_res"
+                        and meth in ("and_then", "map", "filter_map")
+                        and _RS_RESULT_OK_RE.search(arg)
+                    ):
+                        state = "init" if has_try else "swallowed_opt"
+                    elif has_try and state in ("parse_res", "swallowed_opt"):
+                        state = "init"
+                elif meth in _RS_PASSTHROUGH:
+                    if has_try and state in ("parse_res", "swallowed_opt"):
+                        state = "init"
+                elif state != "init":
+                    state = "init"
+
+    for _rrel, _rraw, _rclean, _rtmask, _ris_test in rust_cache:
+        if _ris_test:
+            continue
+        if not any("cursor" in _ln for _ln in _rclean):
+            continue
+        _nt = "\n".join("" if _rtmask[_i] else _rclean[_i] for _i in range(len(_rclean)))
+        if "parse" not in _nt or "unwrap_or" not in _nt:
+            continue
+        if (root / _rrel).is_symlink():
+            continue
+        _scan_rs_cursor_parse(_rrel, _nt)
+
+    _stack_rs_files: list[tuple[str, str]] = []
+    for _sd in _discover_stack_dirs(root):
+        _sp = _sd / "plugins"
+        if not _sp.is_dir() or _sp.is_symlink():
+            continue
+        _rstack = [(str(_sp), _sp.relative_to(root).as_posix())]
+        while _rstack:
+            _dpath, _drel = _rstack.pop()
+            with os.scandir(_dpath) as _it:
+                for _ent in _it:
+                    _nm = _ent.name
+                    if _ent.is_dir(follow_symlinks=False):
+                        if _nm not in _RS_CURSOR_SKIP_DIRS:
+                            _rstack.append((_ent.path, f"{_drel}/{_nm}"))
+                    elif _nm.endswith(".rs") and _ent.is_file(follow_symlinks=False):
+                        _rel = f"{_drel}/{_nm}"
+                        if not is_test_rs_file(_rel):
+                            _stack_rs_files.append((_rel, _ent.path))
+    _stack_rs_files.sort()
+    for _srel, _spath in _stack_rs_files:
+        with open(_spath, encoding="utf-8", errors="ignore") as _fh:
+            _sraw = _fh.read()
+        if "cursor" not in _sraw or "parse" not in _sraw or "unwrap_or" not in _sraw:
+            continue
+        _scl = strip_rust_literals_and_comments(_sraw).splitlines()
+        _stm = cfg_test_line_mask(_scl)
+        _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
+        _scan_rs_cursor_parse(_srel, _snt)
 
 if arch_warnings:
     by_warn: dict[str, list[tuple[str, str]]] = {}
@@ -5107,9 +8051,12 @@ if arch_warnings:
 
 _HARD_FAIL_CATEGORIES = frozenset({
     "probe-route-compat",
+    "review-gate-quorum-compat",
     "commit-before-ratchet",
     "typed-edge-writes",
     "role-prompt-budget",
+    "ts-predicate-mutation",
+    "cursor-parse-fail-open",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")

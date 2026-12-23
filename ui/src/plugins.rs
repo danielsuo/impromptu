@@ -11,7 +11,11 @@ use impromptu_store::rpc::{
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{lock_or_recover, Event};
-use impromptu_core::plugin::{discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant, lookup_builtin_plugin, plugin_spec_from_manifest_toml, PluginPolicyConfig, PluginsConfig};
+use impromptu_core::plugin::{
+    discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant,
+    lookup_builtin_plugin, plugin_spec_from_manifest, plugin_spec_from_manifest_toml,
+    PluginManifest, PluginPolicyConfig, PluginsConfig,
+};
 use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRunState, PluginRuntimeStatus};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::plugin_bridge::{
@@ -20,12 +24,15 @@ use impromptu_services::plugin_bridge::{
     publish_plugin_descriptors, row_to_json, seed_plugins_into_store, table_decl_to_spec,
     PluginRecord, RowFormat,
 };
-use impromptu_store::{NodeQuery, RowData, SqlVal, Store, TableQuery, VersionedRow};
+use impromptu_store::{
+    NodeQuery, RowData, SqlVal, Store, StoreRead, StoreReadResult, StoreRecord, TableQuery,
+    TableSpec, VersionedRow,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 
 const MAX_PLUGIN_ASSET_BYTES: u64 = 2 * 1024 * 1024;
@@ -439,6 +446,161 @@ pub(crate) fn load_spec_for_entry(
     )
 }
 
+const MAX_MANIFEST_ENABLE_CACHE_ENTRIES: usize = 256;
+
+type ManifestFileStamp = (
+    crate::services::PathMetaStamp,
+    Option<crate::services::PathMetaStamp>,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ManifestEnableKey {
+    Builtin(String),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
+struct CachedManifestEnable {
+    stamp: Option<ManifestFileStamp>,
+    spec: Option<Arc<PluginSpec>>,
+}
+
+static MANIFEST_ENABLE_CACHE: OnceLock<Mutex<HashMap<ManifestEnableKey, CachedManifestEnable>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static MANIFEST_ENABLE_PARSES: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+#[cfg(test)]
+static MANIFEST_ENABLE_CLEARS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn manifest_enable_cache() -> &'static Mutex<HashMap<ManifestEnableKey, CachedManifestEnable>> {
+    MANIFEST_ENABLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_manifest_enable_cache() {
+    lock_or_recover(manifest_enable_cache()).clear();
+    #[cfg(test)]
+    MANIFEST_ENABLE_CLEARS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn manifest_enable_parses_for(path: &Path) -> u64 {
+    let map = MANIFEST_ENABLE_PARSES.get_or_init(|| Mutex::new(HashMap::new()));
+    lock_or_recover(map).get(path).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn manifest_enable_clears() -> u64 {
+    MANIFEST_ENABLE_CLEARS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn manifest_path_for_entry(raw_path: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.file_name().and_then(|s| s.to_str()) == Some("plugin.toml") && !p.is_dir() {
+        let dir = p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        Some((dir, p.to_path_buf()))
+    } else {
+        Some((p.to_path_buf(), p.join("plugin.toml")))
+    }
+}
+
+fn manifest_file_stamp(path: &Path) -> Option<ManifestFileStamp> {
+    let ls = crate::services::path_lstat_stamp(path)?;
+    let target = if ls.is_symlink() {
+        std::fs::metadata(path).ok().map(|m| crate::services::PathMetaStamp::from_metadata(&m))
+    } else {
+        None
+    };
+    Some((ls, target))
+}
+
+fn normalize_enable_spec(mut spec: PluginSpec) -> Arc<PluginSpec> {
+    // `default_enabled = false` in `plugin.toml` only seeds the initial Store record
+    // state (still toggleable via `/api/plugins/<name>/toggle`); here we test whether
+    // operator `config.toml` itself disables the plugin.
+    if spec.default_enabled == Some(false) {
+        spec.default_enabled = Some(true);
+        if spec.groups.is_empty() {
+            spec.group_configs.remove(&spec.name);
+        }
+    }
+    Arc::new(spec)
+}
+
+fn store_manifest_enable(
+    key: ManifestEnableKey,
+    stamp: Option<ManifestFileStamp>,
+    spec: Option<Arc<PluginSpec>>,
+) {
+    let mut cache = lock_or_recover(manifest_enable_cache());
+    if !cache.contains_key(&key) && cache.len() >= MAX_MANIFEST_ENABLE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, CachedManifestEnable { stamp, spec });
+}
+
+/// Loads a `PluginSpec` solely for `is_spec_enabled_in_config` without re-reading `config.toml`
+/// or walking colocated asset directories (`scan_colocated = false`), cached by `PathMetaStamp`.
+fn load_cached_enable_spec(name: &str, raw_path: &str, src: &str) -> Option<Arc<PluginSpec>> {
+    if raw_path.is_empty() {
+        if src != "builtin" {
+            return None;
+        }
+        let manifest_toml = builtin_manifest_toml(name)?;
+        let key = ManifestEnableKey::Builtin(name.to_string());
+        if let Some(hit) = lock_or_recover(manifest_enable_cache()).get(&key) {
+            return hit.spec.clone();
+        }
+        let spec = plugin_spec_from_manifest_toml(
+            name,
+            manifest_toml,
+            PathBuf::new(),
+            &PluginPolicyConfig::default(),
+        )
+        .ok()
+        .map(normalize_enable_spec);
+        store_manifest_enable(key, None, spec.clone());
+        return spec;
+    }
+
+    let (root_dir, manifest_path) = manifest_path_for_entry(raw_path)?;
+    // Capture metadata before reading so a concurrent edit invalidates on the next lookup.
+    let stamp = manifest_file_stamp(&manifest_path)?;
+    let key = ManifestEnableKey::File(manifest_path.clone());
+    if let Some(hit) = lock_or_recover(manifest_enable_cache()).get(&key) {
+        if hit.stamp == Some(stamp) {
+            return hit.spec.clone();
+        }
+    }
+    #[cfg(test)]
+    {
+        let map = MANIFEST_ENABLE_PARSES.get_or_init(|| Mutex::new(HashMap::new()));
+        *lock_or_recover(map).entry(manifest_path.clone()).or_insert(0) += 1;
+    }
+    let spec = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| impromptu_core::config::parse_toml_str::<PluginManifest>(&raw).ok())
+        .and_then(|manifest| {
+            let dir_name = root_dir.file_name().and_then(|s| s.to_str()).unwrap_or("plugin");
+            let raw_name = manifest.name.as_deref().unwrap_or(dir_name).to_string();
+            plugin_spec_from_manifest(
+                &raw_name,
+                manifest,
+                root_dir,
+                &PluginPolicyConfig::default(),
+            )
+            .ok()
+        })
+        .map(normalize_enable_spec);
+    store_manifest_enable(key, Some(stamp), spec.clone());
+    spec
+}
+
 /// Evaluates whether a plugin binary entry as a whole is disabled in `config.toml`.
 ///
 /// For unsplit plugins this mirrors `collect_disabled_group_names`; for multi-group (`[[groups]]`)
@@ -450,7 +612,7 @@ pub(crate) fn is_plugin_entry_config_disabled(
     name: &str,
     path: Option<&str>,
     source: Option<&str>,
-    cfg_path: Option<&Path>,
+    _cfg_path: Option<&Path>,
     root_obj: Option<&serde_json::Map<String, Value>>,
     cfg_disabled: &BTreeSet<String>,
 ) -> bool {
@@ -459,29 +621,8 @@ pub(crate) fn is_plugin_entry_config_disabled(
     };
     let raw_path = path.map(str::trim).unwrap_or("");
     let src = source.unwrap_or("");
-    let can_load = if raw_path.is_empty() {
-        src == "builtin" && builtin_manifest_toml(name).is_some()
-    } else {
-        manifest_path_exists(raw_path)
-    };
-    if can_load {
-        if let Ok(mut spec) = load_spec_for_entry(name, raw_path, src, cfg_path) {
-            // `default_enabled = false` in `plugin.toml` only seeds the initial Store record
-            // state (still toggleable via `/api/plugins/<name>/toggle`); here we test whether
-            // operator `config.toml` itself disables the plugin.
-            if spec.default_enabled == Some(false) {
-                spec.default_enabled = Some(true);
-                if spec.groups.is_empty() {
-                    spec.group_configs.remove(&spec.name);
-                }
-            }
-            return !impromptu_core::plugin::is_spec_enabled_in_config(
-                &spec,
-                Some(root),
-                None,
-                None,
-            );
-        }
+    if let Some(spec) = load_cached_enable_spec(name, raw_path, src) {
+        return !impromptu_core::plugin::is_spec_enabled_in_config(&spec, Some(root), None, None);
     }
     cfg_disabled.contains(name)
 }
@@ -528,19 +669,94 @@ fn collect_disabled_names<'a>(
     out
 }
 
-pub(crate) fn disabled_plugin_names(
-    store: &Store,
-    cfg_path: Option<&Path>,
-) -> Result<BTreeSet<String>, String> {
-    let rows = store.table_query_versioned::<PluginRecord>(TableQuery::new())?;
-    disabled_plugin_names_from_records(&rows, cfg_path)
+/// Validation stamp captured alongside [`disabled_plugin_names_with_stamp`] so read caches can
+/// detect `silent: true` `plugins` table writes and `plugin.toml` edits without re-parsing TOML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisabledPluginsStamp {
+    pub(crate) table_present: bool,
+    pub(crate) rows_hash: u64,
+    pub(crate) manifest_paths: Vec<PathBuf>,
+    pub(crate) manifest_stamp: u64,
 }
 
-pub(crate) fn disabled_plugin_names_from_records(
+fn plugin_row_text<'a>(row: &'a RowData, col: &str) -> &'a str {
+    match row.columns.get(col) {
+        Some(SqlVal::Text(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+fn plugin_row_bool(row: &RowData, col: &str) -> Option<bool> {
+    match row.columns.get(col) {
+        Some(SqlVal::Bool(b)) => Some(*b),
+        Some(SqlVal::Int(i)) => Some(*i != 0),
+        _ => None,
+    }
+}
+
+type PluginEnableRow<'a> = (&'a str, &'a str, &'a str, Option<bool>, Option<bool>);
+
+/// Order-independent hash of the `plugins` columns governing enablement, normalizing SQLite
+/// introspected `Int(0/1)` booleans to match schema-typed `Bool` reads.
+pub(crate) fn hash_plugin_table_rows(rows: &[RowData]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut items: Vec<PluginEnableRow<'_>> = rows
+        .iter()
+        .map(|r| {
+            (
+                plugin_row_text(r, "name"),
+                plugin_row_text(r, "path"),
+                plugin_row_text(r, "source"),
+                plugin_row_bool(r, "enabled"),
+                plugin_row_bool(r, "removed"),
+            )
+        })
+        .collect();
+    items.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    items.hash(&mut h);
+    h.finish()
+}
+
+fn try_read_plugins_table_rows(store: &Store) -> Result<(bool, Vec<RowData>), String> {
+    let spec = TableSpec::from(&PluginRecord::SCHEMA);
+    let req = StoreRead::TableQuery {
+        table: PluginRecord::SCHEMA.name.to_string(),
+        query: TableQuery::new(),
+    };
+    match store.try_read_table_spec(&spec, req)? {
+        Some(StoreReadResult::TableRows(rows)) => Ok((true, rows)),
+        None => Ok((false, Vec::new())),
+        Some(_) => Err(format!(
+            "unexpected read result for table '{}'",
+            PluginRecord::SCHEMA.name
+        )),
+    }
+}
+
+pub(crate) fn read_plugins_table_stamp(store: &Store) -> Result<(bool, u64), String> {
+    let (present, rows) = try_read_plugins_table_rows(store)?;
+    Ok((present, hash_plugin_table_rows(&rows)))
+}
+
+fn decode_plugin_records(raw_rows: &[RowData]) -> Result<Vec<VersionedRow<PluginRecord>>, String> {
+    raw_rows
+        .iter()
+        .map(|row| {
+            Ok(VersionedRow {
+                record: PluginRecord::from_row(row)?,
+                version: row.version.unwrap_or(0),
+                updated_at: row.updated_at.unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn collect_disabled_from_records(
     rows: &[VersionedRow<PluginRecord>],
     cfg_path: Option<&Path>,
-) -> Result<BTreeSet<String>, String> {
-    let root_obj = load_plugin_config_root(cfg_path)?;
+    root_obj: Option<&serde_json::Map<String, Value>>,
+) -> BTreeSet<String> {
     let entries = rows.iter().map(|r| {
         (
             r.name.as_str(),
@@ -550,7 +766,70 @@ pub(crate) fn disabled_plugin_names_from_records(
             r.removed,
         )
     });
-    Ok(collect_disabled_names(entries, cfg_path, root_obj.as_ref()))
+    collect_disabled_names(entries, cfg_path, root_obj)
+}
+
+pub(crate) fn disabled_plugin_names(
+    store: &Store,
+    cfg_path: Option<&Path>,
+) -> Result<BTreeSet<String>, String> {
+    let (_, raw_rows) = try_read_plugins_table_rows(store)?;
+    let rows = decode_plugin_records(&raw_rows)?;
+    disabled_plugin_names_from_records(&rows, cfg_path)
+}
+
+pub(crate) fn disabled_plugin_names_with_stamp(
+    store: &Store,
+    cfg_path: Option<&Path>,
+) -> Result<(BTreeSet<String>, DisabledPluginsStamp), String> {
+    let (table_present, raw_rows) = try_read_plugins_table_rows(store)?;
+    let rows_hash = hash_plugin_table_rows(&raw_rows);
+    let rows = decode_plugin_records(&raw_rows)?;
+    let root_obj = load_plugin_config_root(cfg_path)?;
+    let manifest_paths: Vec<PathBuf> = if root_obj.is_some() {
+        rows.iter()
+            .filter(|r| r.enabled && !r.removed)
+            .filter_map(|r| manifest_path_for_entry(&r.path).map(|(_, mp)| mp))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let manifest_stamp = if manifest_paths.is_empty() {
+        0
+    } else {
+        crate::services::hash_plugin_registry_paths(&manifest_paths)
+    };
+    let disabled = collect_disabled_from_records(&rows, cfg_path, root_obj.as_ref());
+    Ok((
+        disabled,
+        DisabledPluginsStamp {
+            table_present,
+            rows_hash,
+            manifest_paths,
+            manifest_stamp,
+        },
+    ))
+}
+
+pub(crate) fn disabled_plugin_names_or_warn_with_stamp(
+    store: &Store,
+    cfg_path: Option<&Path>,
+) -> (BTreeSet<String>, Option<DisabledPluginsStamp>) {
+    match disabled_plugin_names_with_stamp(store, cfg_path) {
+        Ok((set, stamp)) => (set, Some(stamp)),
+        Err(err) => {
+            eprintln!("[ui/plugins] warning: failed to resolve disabled plugins: {err}");
+            (BTreeSet::new(), None)
+        }
+    }
+}
+
+pub(crate) fn disabled_plugin_names_from_records(
+    rows: &[VersionedRow<PluginRecord>],
+    cfg_path: Option<&Path>,
+) -> Result<BTreeSet<String>, String> {
+    let root_obj = load_plugin_config_root(cfg_path)?;
+    Ok(collect_disabled_from_records(rows, cfg_path, root_obj.as_ref()))
 }
 
 pub(crate) fn disabled_plugin_names_or_warn(
@@ -2324,8 +2603,10 @@ impl DesiredPluginSource for UiDesiredPluginSource {
             .filter(|r| {
                 // Host-managed builtin tools live in the agent runtime, except `tape` (`traces.db`
                 // query RPCs), `models` (interactive `models.refresh`), `flywheel` (interactive
-                // `/api/flywheel/health/run` RPCs and widget actions), and any launchable builtin
-                // that declaratively exposes `[[ui.attachment_sources]]` RPCs for the omnibox.
+                // `/api/flywheel/health/run` RPCs and widget actions), `diff`/`workspace` (for
+                // `/api/diff/*` and `ws:<id>` delegation), and any launchable builtin that
+                // declaratively exposes `[[ui.attachment_sources]]` or `[contracts]`
+                // `diff_provider = 1` / `review_provider = 1`.
                 let ui_hosted_builtin = r.name == "tape"
                     || (r.name == "models"
                         && (impromptu_core::plugin::lookup_builtin_plugin("models").is_some()
@@ -2335,12 +2616,17 @@ impl DesiredPluginSource for UiDesiredPluginSource {
                         && (impromptu_core::plugin::lookup_builtin_plugin("flywheel").is_some()
                             || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-flywheel")
                                 .is_some()
-                            || crate::api_attachments::is_builtin_plugin_launchable(
+                            || crate::attachments::is_builtin_plugin_launchable(
                                 &r.record,
                                 self.cfg_path.as_deref(),
                             )))
-                    || (crate::api_attachments::plugin_record_declares_attachment_sources(&r.record)
-                        && crate::api_attachments::is_builtin_plugin_launchable(
+                    || ((matches!(r.name.as_str(), "diff" | "workspace")
+                        || crate::diff_rpc::plugin_record_declares_diff_contract(
+                            &r.record,
+                            self.cfg_path.as_deref(),
+                        )
+                        || crate::attachments::plugin_record_declares_attachment_sources(&r.record))
+                        && crate::attachments::is_builtin_plugin_launchable(
                             &r.record,
                             self.cfg_path.as_deref(),
                         ));

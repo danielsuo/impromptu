@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build, archive, and export/upload the Impromptu iOS companion app to TestFlight.
+# Requires macOS with Xcode 27+ and the iOS 27+ SDK (App Store Connect ITMS-90725).
 #
 # Configuration (environment variables; never pass private key material in argv):
 #   DEVELOPMENT_TEAM          10-char Apple Developer Team ID (or set in Config/Local.xcconfig)
@@ -44,7 +45,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       echo
       echo "Usage: mobile/ios/scripts/archive_testflight.sh [--export-only] [--skip-web-sync] [--output-dir <DIR>] [--dry-run]"
       exit 0
@@ -174,17 +175,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   exit 0
 fi
 
-if ! command -v xcodebuild >/dev/null 2>&1; then
-  echo "error: xcodebuild is required (run on macOS with Xcode 26+)." >&2
-  exit 1
-fi
-XCODE_VERSION_LINE="$(xcodebuild -version 2>/dev/null | head -n 1 || true)"
-if [[ "${XCODE_VERSION_LINE}" =~ ^Xcode[[:space:]]+([0-9]+) ]]; then
-  if (( 10#${BASH_REMATCH[1]} < 26 )); then
-    echo "error: App Store Connect requires Xcode 26 or later (found: ${XCODE_VERSION_LINE})." >&2
-    exit 1
-  fi
-fi
+bash "${SCRIPT_DIR}/select_xcode.sh" --check-only
 
 if [[ "${SKIP_WEB_SYNC}" != "1" ]]; then
   bash "${SCRIPT_DIR}/sync_web_phase.sh" --sync-only

@@ -653,10 +653,11 @@ fn parse_task_node(
         id: n.id.clone(),
         title: b.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
         status,
+        exempt_resolution: crate::landing_gate::extract_exempt_resolution(&n.tags, b),
         tags: n.tags.clone(),
         created_ms: b.get("created_ms").and_then(Value::as_i64),
         updated_ms: b.get("updated_at_ms").and_then(Value::as_i64).unwrap_or(n.updated_at),
-        submitted_cl: b.get("submitted_cl").and_then(Value::as_u64),
+        submitted_cl: crate::landing_gate::extract_submitted_token(b),
         submitted_at_ms: b.get("submitted_at_ms").and_then(Value::as_i64),
         dispatched_model: b
             .get("dispatched_model")

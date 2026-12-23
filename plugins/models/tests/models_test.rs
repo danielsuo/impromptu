@@ -4315,7 +4315,19 @@ max_calls_per_turn = 4
         let ui = &val["ui"];
         assert_eq!(ui["entry"], "ui/dist/index.js");
         assert_eq!(ui["styles"], serde_json::json!(["ui/quota.css"]));
-        assert_eq!(ui["widgets"], serde_json::json!(["models.quota_pill", "models.quota"]));
+        assert!(
+            ui.get("widgets").is_none(),
+            "legacy [ui].widgets must be migrated to [[ui.blocks]]"
+        );
+        let blocks = ui["blocks"].as_array().expect("[[ui.blocks]] array");
+        let block_kinds: Vec<&str> = blocks.iter().filter_map(|b| b["kind"].as_str()).collect();
+        assert_eq!(block_kinds, vec!["models.quota_pill", "models.quota"]);
+        assert_eq!(blocks[0]["representations"][0]["paradigm"], "imp.module@1");
+        assert_eq!(
+            blocks[0]["representations"][0]["display_modes"],
+            serde_json::json!(["chrome", "glance"])
+        );
+        assert_eq!(blocks[1]["representations"][0]["paradigm"], "imp.module@1");
         assert_eq!(ui["providers"], serde_json::json!(["models.omnibox.models"]));
         assert_eq!(ui["route"], "?view=quota");
         assert_eq!(
@@ -4331,13 +4343,22 @@ max_calls_per_turn = 4
         );
         assert!(ui["capabilities"].get("writes").is_none());
 
-        let chrome = ui["chrome"].as_array().expect("[[ui.chrome]] array");
-        assert_eq!(chrome.len(), 1);
-        assert_eq!(chrome[0]["id"], "quota");
-        assert_eq!(chrome[0]["region"], "bottom-nav");
-        assert_eq!(chrome[0]["order"], 50);
-        assert_eq!(chrome[0]["widget"], "models.quota_pill");
-        assert_eq!(chrome[0]["view"], "quota");
+        let pages = ui["pages"].as_array().expect("[[ui.pages]] array");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["id"], "quota");
+        assert_eq!(pages[0]["nav"], "primary");
+        assert_eq!(pages[0]["nav_order"], 50);
+        assert_eq!(pages[0]["default_priority"], 50);
+        assert_eq!(pages[0]["nav_widget"], "models.quota_pill");
+        assert_eq!(pages[0]["widget"], "models.quota");
+        assert_eq!(pages[0]["offline"]["row_budget_pct"], 75);
+        assert_eq!(pages[0]["offline"]["edge_budget_pct"], 5);
+        let aliases = pages[0]["aliases"].as_array().expect("quota page aliases");
+        let alias_ids: Vec<&str> = aliases.iter().filter_map(|a| a["id"].as_str()).collect();
+        assert_eq!(alias_ids, vec!["guardrails", "slots", "models"]);
+        let layouts = ui["layouts"].as_array().expect("[[ui.layouts]] array");
+        let layout_ids: Vec<&str> = layouts.iter().filter_map(|l| l["id"].as_str()).collect();
+        assert_eq!(layout_ids, vec!["quota", "slots", "models", "guardrails"]);
 
         let ui_cmds = ui["commands"].as_array().expect("[[ui.commands]] array");
         let ui_cmd_ids: Vec<&str> = ui_cmds.iter().filter_map(|c| c["id"].as_str()).collect();

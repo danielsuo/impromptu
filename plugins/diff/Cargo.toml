@@ -1,0 +1,36 @@
+[package]
+name = "impromptu_diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-diff"
+path = "src/bin/impromptu_diff.rs"
+
+[[test]]
+name = "diff_test"
+path = "tests/diff_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

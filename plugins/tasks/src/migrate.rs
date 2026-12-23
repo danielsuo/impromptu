@@ -3,7 +3,7 @@
 
 use crate::badge::load_nodes_by_tag_paginated;
 use crate::dag::compute_container_status;
-use crate::engine::now_unix_ms;
+use crate::engine::{canonicalize_legacy_change_fields, now_unix_ms};
 use crate::types::{
     build_dag_epoch_bump, build_seq_put_op, has_open_decision, has_tag, is_container_node,
     parse_node_handle, parse_task_seq, read_dag_epoch_state, read_seq_state, status_of_node,
@@ -15,19 +15,29 @@ use crate::types::{
     TASKS_DAG_EPOCH_NODE_ID, TASKS_MIGRATION_V1_NODE_ID, TASKS_SEQ_NODE_ID,
 };
 use impromptu_store::{
-    normalize_tag, Caller, CommitError, CommitOp, Edge, Handle, Node, Precondition, Store,
-    OMITTED_ACTOR,
+    is_human_principal, is_store_principal, normalize_tag, Caller, CommitError, CommitOp, Edge,
+    Handle, Node, Precondition, Store, OMITTED_ACTOR,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_CAS_RETRIES: usize = 8;
-const LEGACY_KIND_TAG: &str = "goal";
+pub(crate) const LEGACY_KIND_TAG: &str = "goal";
 const LEGACY_SWARM_SEQ_NODE_ID: &str = "swarm:task_seq";
-const LEGACY_EDGE_STEP_OF: &str = "step_of";
+pub(crate) const LEGACY_EDGE_STEP_OF: &str = "step_of";
 const LEGACY_EDGE_BLOCKS: &str = "blocks";
+/// Read-only legacy reply edge alias for pre-backfill `origin_thread_id` resolution.
+pub(crate) const LEGACY_EDGE_REPLY_TO: &str = "reply_to";
 const LEGACY_WRAPPER_PREFIX_A: &str = "goal-auto-";
 const LEGACY_WRAPPER_PREFIX_B: &str = "goal-autoh-";
+
+fn stamp_quiet(body: &mut Value, actor: &str, cur_ver: u64) {
+    if (is_store_principal(actor) || is_human_principal(actor)) && cur_ver >= 1 {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("_consolidated_at_version".into(), json!(cur_ver + 1));
+        }
+    }
+}
 
 pub struct TaskMigrator;
 
@@ -39,6 +49,7 @@ impl TaskMigrator {
     ) -> Result<TaskMigrateResp, String> {
         let dry_run = req.dry_run.unwrap_or(false);
         let backfill_prose = req.backfill_prose_origins.unwrap_or(false);
+        let preserve_legacy = req.preserve_legacy_change_fields.unwrap_or(false);
         let actor = caller.principal.as_str();
         let now_ms = now_unix_ms();
 
@@ -114,7 +125,7 @@ impl TaskMigrator {
             let Some(node) = nodes_by_id.get(nid) else {
                 continue;
             };
-            if node.deleted || has_tag(&node.tags, TAG_SUPERSEDED) {
+            if node.deleted {
                 continue;
             }
             let was_legacy_goal = has_tag(&node.tags, LEGACY_KIND_TAG);
@@ -124,7 +135,7 @@ impl TaskMigrator {
                 .any(|p| p == nid)
                 || is_container_node(node);
 
-            if migrate_node_in_place(
+            let (wrote, cf) = migrate_node_in_place(
                 store,
                 caller,
                 nid,
@@ -132,11 +143,14 @@ impl TaskMigrator {
                     has_children,
                     already_subtask_container: already_container,
                     backfill_prose,
+                    preserve_legacy,
                     now_ms,
                     dry_run,
                 },
-            )? {
+            )?;
+            if wrote {
                 resp.writes += 1;
+                resp.change_fields_migrated += cf;
                 if was_legacy_goal {
                     resp.migrated_goals += 1;
                 } else {
@@ -570,6 +584,7 @@ fn archive_orphan_wrapper(
                 json!(TaskResolution::OrphanWrapper.as_str()),
             );
         }
+        stamp_quiet(&mut body, caller.principal.as_str(), latest.version);
         ops.push(CommitOp::PutNode {
             id: Some(wid.to_string()),
             tags,
@@ -800,6 +815,7 @@ fn collapse_single_child_wrapper(
                 c_obj.remove("goal_id");
             }
         }
+        stamp_quiet(&mut c_body, caller.principal.as_str(), c.version);
         ops.push(CommitOp::PutNode {
             id: Some(child_id.to_string()),
             tags: c_tags,
@@ -1025,6 +1041,7 @@ fn collapse_single_child_wrapper(
             w_obj.insert("status".into(), json!(TaskStatus::Archived.as_str()));
             w_obj.insert("resolution".into(), json!(TaskResolution::Superseded.as_str()));
         }
+        stamp_quiet(&mut w_body, caller.principal.as_str(), w.version);
         ops.push(CommitOp::PutNode {
             id: Some(wid.to_string()),
             tags: w_tags,
@@ -1105,6 +1122,7 @@ struct MigrateNodeOpts {
     has_children: bool,
     already_subtask_container: bool,
     backfill_prose: bool,
+    preserve_legacy: bool,
     now_ms: i64,
     dry_run: bool,
 }
@@ -1114,28 +1132,30 @@ fn migrate_node_in_place(
     caller: &Caller,
     nid: &str,
     opts: MigrateNodeOpts,
-) -> Result<bool, String> {
+) -> Result<(bool, usize), String> {
     let MigrateNodeOpts {
-        has_children,
-        already_subtask_container,
-        backfill_prose,
-        now_ms,
-        dry_run,
+        has_children, already_subtask_container, backfill_prose, preserve_legacy, now_ms, dry_run,
     } = opts;
     let actor = caller.principal.as_str();
     for _ in 0..MAX_CAS_RETRIES {
-        let Some(latest) = store.node_get(nid)? else {
-            return Ok(false);
-        };
-        if latest.deleted || has_tag(&latest.tags, TAG_SUPERSEDED) {
-            return Ok(false);
-        }
-
+        let Some(latest) = store.node_get(nid)? else { return Ok((false, 0)); };
+        if latest.deleted { return Ok((false, 0)); }
         let mut new_tags = latest.tags.clone();
         let mut body = latest.body.clone();
-        let Some(obj) = body.as_object_mut() else {
-            return Ok(false);
-        };
+        let Some(obj) = body.as_object_mut() else { return Ok((false, 0)); };
+        let cf = canonicalize_legacy_change_fields(obj, preserve_legacy);
+        if has_tag(&latest.tags, TAG_SUPERSEDED) {
+            if cf == 0 { return Ok((false, 0)); }
+            if dry_run { return Ok((true, cf)); }
+            stamp_quiet(&mut body, actor, latest.version);
+            let pre = [Precondition::NodeVersion { id: nid.into(), expected: latest.version }];
+            let op = CommitOp::PutNode { id: Some(nid.into()), tags: new_tags, owner: OMITTED_ACTOR.into(), body };
+            match store.commit_as(caller, &pre, &[op]) {
+                Ok(_) => return Ok((true, cf)),
+                Err(CommitError::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
 
         let was_goal = has_tag(&new_tags, LEGACY_KIND_TAG);
         new_tags.retain(|t| !t.eq_ignore_ascii_case(LEGACY_KIND_TAG));
@@ -1143,15 +1163,14 @@ fn migrate_node_in_place(
             new_tags.push(TAG_TASK.to_string());
         }
 
-        // Map legacy status strings and sync `status:<variant>`.
-        let raw_status = status_tags_in(&latest.tags)
-            .into_iter()
-            .next()
-            .or_else(|| {
-                obj.get("status")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-            });
+        // Map legacy status strings and sync `status:<variant>` (preferring body.status on multi-tag ties).
+        let st_tags = status_tags_in(&latest.tags);
+        let body_st = obj.get("status").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        let raw_status = if st_tags.len() > 1 {
+            body_st.filter(|b| st_tags.contains(b)).or_else(|| st_tags.into_iter().next())
+        } else {
+            st_tags.into_iter().next().or(body_st)
+        };
 
         let mapped_status = match raw_status.as_deref() {
             Some("waiting_on_human") => {
@@ -1183,6 +1202,13 @@ fn migrate_node_in_place(
                     );
                 }
                 TaskStatus::NeedsDecision
+            }
+            // Stage shipped parent goals via `todo` so Step 5/6 TaskDag rolls them up to `done`
+            // as `store` without tripping ReviewGate's leaf-task approval quorum.
+            Some("shipped") | Some("resolved")
+                if was_goal && has_children && !is_store_principal(actor) =>
+            {
+                TaskStatus::Todo
             }
             Some("shipped") | Some("resolved") => TaskStatus::Done,
             Some("archived") => TaskStatus::Archived,
@@ -1232,10 +1258,18 @@ fn migrate_node_in_place(
             .map(str::to_string)
         {
             if is_activity_or_audit_thread(store, &tid)? {
-                if !obj.contains_key("activity_thread_id") {
-                    obj.insert("activity_thread_id".into(), json!(tid));
+                // Keep `thread_id` when already mirrored in `activity_thread_id` so an active
+                // flywheel channel hook does not rewrite it back on every pass.
+                let mirrored = obj
+                    .get("activity_thread_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.trim() == tid);
+                if !mirrored {
+                    if !obj.contains_key("activity_thread_id") {
+                        obj.insert("activity_thread_id".into(), json!(tid));
+                    }
+                    obj.remove("thread_id");
                 }
-                obj.remove("thread_id");
             }
         }
         if !obj.contains_key("discussion_thread_id") {
@@ -1274,14 +1308,15 @@ fn migrate_node_in_place(
         let body_changed = Value::Object(obj.clone()) != latest.body;
         let tags_changed = new_tags != prev_norm;
         if !body_changed && !tags_changed && origin_adds.is_empty() {
-            return Ok(false);
+            return Ok((false, 0));
         }
         if dry_run {
-            return Ok(true);
+            return Ok((true, cf));
         }
 
         let mut ops = Vec::new();
         if body_changed || tags_changed {
+            stamp_quiet(&mut body, actor, latest.version);
             ops.push(CommitOp::PutNode {
                 id: Some(nid.to_string()),
                 tags: new_tags,
@@ -1310,7 +1345,7 @@ fn migrate_node_in_place(
             }],
             &ops,
         ) {
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok((true, cf)),
             Err(CommitError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -2129,6 +2164,7 @@ fn recompute_container_rollups(
                 if let Some(obj) = tbody.as_object_mut() {
                     obj.insert("migrated_at_ms".into(), json!(now_ms));
                 }
+                stamp_quiet(&mut tbody, caller.principal.as_str(), latest.version);
                 match store.commit_as(
                     caller,
                     &[Precondition::NodeVersion {
@@ -2191,6 +2227,7 @@ fn recompute_container_rollups(
                             serde_json::to_value(&want_rollup).map_err(|e| e.to_string())?,
                         );
                     }
+                    stamp_quiet(&mut nbody, caller.principal.as_str(), latest.version);
                     match store.commit_as(
                         caller,
                         &[Precondition::NodeVersion {
@@ -2424,7 +2461,7 @@ fn write_migration_marker(
         }];
         let op = CommitOp::PutNode {
             id: Some(TASKS_MIGRATION_V1_NODE_ID.to_string()),
-            tags: vec![TAG_STATE.to_string()],
+            tags: vec![crate::types::TAG_TASK_MIGRATION.to_string(), TAG_STATE.to_string()],
             owner,
             body: json!({
                 "version": 1,

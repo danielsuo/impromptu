@@ -64,6 +64,8 @@ pub fn badge_aria_label(preset: BadgePreset, count: usize) -> String {
     }
     match preset {
         BadgePreset::InProgress => format!("Tasks · {count} in progress"),
+        BadgePreset::NeedsYou => format!("Tasks · {count} need you"),
+        BadgePreset::WaitingOnMe => format!("Tasks · {count} waiting on you"),
         BadgePreset::NeedsDecision => format!("Tasks · {count} waiting on decision"),
         BadgePreset::Attention => format!("Tasks · {count} need attention"),
         BadgePreset::Active => format!("Tasks · {count} active"),
@@ -200,6 +202,106 @@ pub fn load_nodes_by_tag_paginated_with_limit(
     Ok(nodes)
 }
 
+/// Batch-reads live and soft-deleted nodes for `ids` into a `BTreeMap` via `StoreRead::Snapshot`.
+pub fn snapshot_nodes_map(store: &Store, ids: &[String]) -> Result<BTreeMap<String, Node>, String> {
+    let ordered: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut out = BTreeMap::new();
+    for chunk in ordered.chunks(MAX_SNAPSHOT_READS) {
+        let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
+        let StoreReadResult::Snapshot(snap) = store.read(StoreRead::Snapshot { reads })? else {
+            return Err("unexpected Snapshot result".into());
+        };
+        for (id, res) in chunk.iter().zip(snap.results) {
+            if let StoreReadResult::Node(Some(node)) = res {
+                out.insert(id.clone(), node);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Loads non-deleted nodes carrying `primary_tag` without any of `exclude_tags`, using a
+/// single-RPC `NodeQuery` fast path below 500 matches and capping the `NodeTagEntries` fallback
+/// at `max_entries` unique node IDs (reporting `truncated = true` when more entries exist).
+pub fn load_nodes_by_tag_bounded(
+    store: &Store,
+    primary_tag: &str,
+    exclude_tags: &[&str],
+    max_entries: usize,
+) -> Result<(Vec<Node>, bool), String> {
+    let excl: Vec<String> = exclude_tags.iter().map(|s| (*s).to_string()).collect();
+    let mut fast = store.node_query(NodeQuery {
+        tags: vec![primary_tag.to_string()],
+        exclude_tags: excl.clone(),
+        limit: Some(FAST_NODES_CLAMP),
+        ..Default::default()
+    })?;
+    if fast.len() < FAST_NODES_CLAMP {
+        if fast.len() > max_entries {
+            fast.truncate(max_entries);
+            return Ok((fast, true));
+        }
+        return Ok((fast, false));
+    }
+
+    let mut ids = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut before_ts: Option<i64> = None;
+    let mut before_id: Option<String> = None;
+    let mut truncated = false;
+    loop {
+        let remaining = max_entries.saturating_sub(ids.len());
+        let probe_limit = remaining.saturating_add(1).clamp(1, NODE_TAG_PAGE_LIMIT);
+        let entries = store.tag_entries_page(
+            primary_tag,
+            before_ts,
+            before_id.as_deref(),
+            Some(probe_limit),
+        )?;
+        let Some(last) = entries.last() else { break };
+        let next_ts = last.created_at;
+        let next_id = last.node_id.clone();
+        let batch_len = entries.len();
+        for ent in entries {
+            if seen_ids.insert(ent.node_id.clone()) {
+                if ids.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                ids.push(ent.node_id);
+            }
+        }
+        if truncated || batch_len < probe_limit {
+            break;
+        }
+        if before_ts == Some(next_ts) && before_id.as_deref() == Some(next_id.as_str()) {
+            truncated = true;
+            break;
+        }
+        before_ts = Some(next_ts);
+        before_id = Some(next_id);
+    }
+
+    let mut map = snapshot_nodes_map(store, &ids)?;
+    let nodes = ids
+        .into_iter()
+        .filter_map(|id| map.remove(&id))
+        .filter(|node| {
+            !node.deleted
+                && has_tag(&node.tags, primary_tag)
+                && !excl.iter().any(|t| has_tag(&node.tags, t))
+        })
+        .collect();
+    Ok((nodes, truncated))
+}
+
 pub fn load_active_tasks(store: &Store) -> Result<Vec<Node>, String> {
     load_nodes_by_tag_paginated(store, TAG_TASK, ACTIVE_TASK_EXCLUDE_TAGS)
 }
@@ -224,6 +326,14 @@ fn is_cancelled_str(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.eq_ignore_ascii_case(TaskResolution::Cancelled.as_str())
         || trimmed.eq_ignore_ascii_case("canceled")
+}
+
+pub(crate) fn has_terminal_done_resolution(node: &Node) -> bool {
+    node.body
+        .get("resolution")
+        .and_then(|v| v.as_str())
+        .and_then(TaskResolution::parse)
+        .is_some_and(TaskResolution::is_terminal_done)
 }
 
 fn is_cancelled_or_parked_task(node: &Node) -> bool {
@@ -324,15 +434,19 @@ pub fn evaluate_badge_from_nodes(
         let is_leaf = !is_container;
         let is_root = !parent_by_child.contains_key(&node.id);
 
+        let terminal_resolved_blocked =
+            st == TaskStatus::Blocked && has_terminal_done_resolution(node);
         let own_decision =
             has_open_decision(&node.body) || (is_leaf && st == TaskStatus::NeedsDecision);
         let owner_blocked = is_leaf
             && cfg.include_owner_blocked
             && st == TaskStatus::Blocked
+            && !terminal_resolved_blocked
             && blocked_kind_of(node) == Some(BlockedKind::Owner);
         let needs_decision_hit = own_decision || owner_blocked;
         let attention_extra = is_leaf
             && st == TaskStatus::Blocked
+            && !terminal_resolved_blocked
             && (has_tag(&node.tags, TAG_CIRCUIT_OPEN)
                 || blocked_kind_of(node) == Some(BlockedKind::External));
 
@@ -346,7 +460,7 @@ pub fn evaluate_badge_from_nodes(
             BadgeScope::All => true,
         };
 
-        let inactive = is_cancelled_or_parked_task(node);
+        let inactive = is_cancelled_or_parked_task(node) || terminal_resolved_blocked;
         if scope_match && !inactive {
             match st {
                 TaskStatus::InProgress => in_progress_count += 1,
@@ -357,8 +471,12 @@ pub fn evaluate_badge_from_nodes(
 
         let matched = match cfg.preset {
             BadgePreset::InProgress => scope_match && st == TaskStatus::InProgress && !inactive,
-            BadgePreset::NeedsDecision => !st.is_terminal() && needs_decision_hit,
-            BadgePreset::Attention => !st.is_terminal() && (needs_decision_hit || attention_extra),
+            BadgePreset::NeedsDecision | BadgePreset::WaitingOnMe => {
+                !st.is_terminal() && needs_decision_hit
+            }
+            BadgePreset::Attention | BadgePreset::NeedsYou => {
+                !st.is_terminal() && (needs_decision_hit || attention_extra)
+            }
             BadgePreset::Active => scope_match && st.is_active(),
             BadgePreset::Open => scope_match && !st.is_terminal(),
             BadgePreset::Custom => {
@@ -376,7 +494,13 @@ pub fn evaluate_badge_from_nodes(
         }
     }
 
-    if matches!(cfg.preset, BadgePreset::NeedsDecision | BadgePreset::Attention) {
+    if matches!(
+        cfg.preset,
+        BadgePreset::NeedsDecision
+            | BadgePreset::WaitingOnMe
+            | BadgePreset::Attention
+            | BadgePreset::NeedsYou
+    ) {
         count += proposal_count;
     }
 

@@ -281,6 +281,31 @@ ${swCss}
       taskId: 'task-43',
     });
 
+    const seedUnread = initSearch.get('seed_unread') === '1' || window.sessionStorage.getItem('t6346_seed_unread') === '1';
+    if (seedUnread) {
+      addMsg('msg-read-ment', 'agent:lead', 'Earlier read ping @alex', 420_000, { channel: 'main', tags: ['channel:main'] });
+      const readSeq = seq;
+      const addSeedReply = (id, author, text, offsetMs, parentId) => {
+        seq += 1;
+        ops.push({
+          PutNode: {
+            id,
+            tags: ['message', 'channel:main'],
+            body: { author, text, seq, created_at: baseTs + offsetMs, channel: 'main', thread_id: parentId, reply_to: parentId },
+          },
+        });
+        ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + parentId } });
+      };
+      addSeedReply('msg-u-rep-m', 'agent:lead', 'Ping @alex on main thread', 480_000, 'msg-main-1');
+      addSeedReply('msg-u-rep-plain', 'agent:worker1', 'Plain follow-up without ping', 540_000, 'msg-read-ment');
+      addMsg('msg-u-root-m', 'agent:lead', 'Direct @alex review needed', 600_000, { channel: 'main', tags: ['channel:main'] });
+      addMsg('msg-u-root-plain', 'agent:worker1', 'Routine status with \`@alex\`', 660_000, { channel: 'main', tags: ['channel:main'] });
+      addMsg('msg-u-fw-m', 'agent:lead', 'Ops ping @alex', 720_000, { channel: 'imp::flywheel', tags: ['channel:imp::flywheel'] });
+      const readSeed = { v: 1, sid: 'default', b: readSeq, bf: true, t: {} };
+      memState.local('persisted', 'widget:swarm.feed:swarm.channel.read', null).value = readSeed;
+      memState.local('persisted', 'widget:swarm.feed:swarm.thread.read', null).value = readSeed;
+    }
+
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6346', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
     await projectFlywheelChannel();
@@ -1451,16 +1476,22 @@ describe(
       };
 
       const searchBtnSel = '#pane-topbar [data-action="toggle-chat-filter"]';
+      const activeEditSel = '[data-part="active-filters"]:not([hidden]) [data-action="edit-active-filter"][data-scope-id="chat"]';
       const pressEscape = async (): Promise<void> => {
         await cdp!.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
         await cdp!.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27});
       };
       const openPageSearch = async (): Promise<void> => {
-        await clickCenter(cdp!, searchBtnSel);
+        const hasPill = await cdp!.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(activeEditSel)}))`);
+        if (hasPill) {
+          await clickCenter(cdp!, activeEditSel);
+        } else {
+          await cdp!.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
+        }
         await waitFor(
           cdp!,
-          '(() => { const p = document.querySelector("#imp-wb-page-search[open][mode=\\"search\\"] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0); })()',
-          'page-scoped search overlay open',
+          '(() => { const p = document.querySelector("#workbench-omnibox[data-page-search] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0); })()',
+          'omnibox ? page search open',
         );
       };
       const measureFilterLayout = async () =>
@@ -1497,15 +1528,15 @@ describe(
           const bar = document.querySelector('.swarm-feed-bar');
           const pill = document.querySelector('.swarm-feed-filter');
           const nav = document.querySelector('#pane-topbar button[data-view-action="true"]');
-          const searchBtn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
-          const pip = searchBtn?.querySelector('[data-part="action-indicator"]');
+          const searchBtn = document.querySelector(${JSON.stringify(searchBtnSel)});
+          const activeEdit = document.querySelector(${JSON.stringify(activeEditSel)});
           const stream = document.querySelector('.swarm-feed-stream');
           const reply = document.querySelector('.swarm-feed article[data-message-id="msg-main-1"] .swarm-entry-actions');
           const ind = nav ? nav.querySelector('.imp-wb-breadcrumb-label') : null;
           const pr = rect(pill);
           const br = rect(bar);
           const nr = rect(nav);
-          const sbr = rect(searchBtn);
+          const sbr = rect(activeEdit);
           const sr = rect(stream);
           const rr = rect(reply);
           const de = document.documentElement;
@@ -1515,8 +1546,8 @@ describe(
             pillInBar: Boolean(bar && pill && bar.contains(pill)),
             pillVisible: Boolean(pill && (!pill.hidden || pill.open || (pr && (pr.width > 0 || pr.height > 0)))),
             pillText: pill ? (pill.value ?? '') : '',
-            indicatorLit: Boolean(pip && !pip.hidden),
-            searchExpanded: searchBtn?.getAttribute('aria-expanded') ?? null,
+            indicatorLit: !searchBtn && Boolean(activeEdit && sbr && sbr.width > 0 && sbr.height > 0),
+            searchExpanded: activeEdit?.getAttribute('aria-expanded') ?? null,
             navRect: nr,
             searchRect: sbr,
             docOverflow: de.scrollWidth - de.clientWidth,
@@ -1565,11 +1596,11 @@ describe(
       // Also verify page-search overlay query chip and terminal dark theme token updates cleanly.
       await openPageSearch();
       const readChipColors = () => cdp!.eval<{bg: string; fg: string; border: string; text: string}>(`(() => {
-        const chip = document.querySelector('#imp-wb-page-search [data-part="page-filter-query"]');
+        const chip = document.querySelector('#workbench-omnibox[data-page-search] [data-part="page-filter-query"]');
         const lbl = chip?.querySelector('.imp-wb-page-search-query-label');
         const cs = getComputedStyle(chip);
         const pcs = getComputedStyle(chip, '::before');
-        const strip = getComputedStyle(document.querySelector('#imp-wb-page-search [data-part="page-filters"]'));
+        const strip = getComputedStyle(document.querySelector('#workbench-omnibox[data-page-search] [data-part="page-filters"]'));
         return { bg: pcs.backgroundColor, fg: cs.color, border: strip.borderBlockEndColor, text: lbl?.textContent ?? '' };
       })()`);
       const cLight = await readChipColors();
@@ -1582,7 +1613,7 @@ describe(
       assert.notEqual(cDark.border, cLight.border, 'terminal dark must update filter strip border token');
       await maybeShot(cdp, 'filter_1680x1822_terminal_dark');
       await pressEscape();
-      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search")', 'close page search after theme check');
+      await waitFor(cdp, '!document.querySelector("#workbench-omnibox[data-page-search]")', 'close page search after theme check');
       await cdp.eval(`document.documentElement.dataset.scheme = 'light'`);
 
       // 2. Check 1440x900 split view (top + scrolled), 768x1024 tablet, and 375x812 mobile (short + long query).
@@ -1638,8 +1669,8 @@ describe(
         assert.ok(m.docOverflow <= 0 && m.navOverflow <= 0, `${vp.name} overflow: doc=${m.docOverflow} nav=${m.navOverflow}`);
         await openPageSearch();
         const qg = await cdp.eval<{w: number; h: number; fitsPop: boolean; ellipsis: boolean; iconInside: boolean; popOv: number; docOv: number}>(`(() => {
-          const pop = document.querySelector('#imp-wb-page-search [data-part="popup"]');
-          const chip = document.querySelector('#imp-wb-page-search [data-part="page-filter-query"]');
+          const pop = document.querySelector('#workbench-omnibox[data-page-search] [data-part="popup"]');
+          const chip = document.querySelector('#workbench-omnibox[data-page-search] [data-part="page-filter-query"]');
           const lbl = chip.querySelector('.imp-wb-page-search-query-label');
           const ic = chip.querySelector('imp-icon');
           const pr = pop.getBoundingClientRect();
@@ -1657,7 +1688,7 @@ describe(
         assert.ok(qg.w >= 44 && qg.h >= 44 && qg.fitsPop && qg.ellipsis && qg.iconInside && qg.popOv <= 0 && qg.docOv <= 0, `${vp.name} long query chip: ${JSON.stringify(qg)}`);
         await maybeShot(cdp, `filter_${vp.name}_long`);
         await pressEscape();
-        await waitFor(cdp, '!document.querySelector("#imp-wb-page-search")', `${vp.name} close page search`);
+        await waitFor(cdp, '!document.querySelector("#workbench-omnibox[data-page-search]")', `${vp.name} close page search`);
       }
 
       // 4. Focus preservation across live Store/SSE updates + click clear + @mention/about: + Escape clear.
@@ -1667,7 +1698,7 @@ describe(
       await openPageSearch();
       await cdp.eval(`(() => {
         window.__pillRef = document.querySelector('.swarm-feed-filter');
-        window.__omniRef = document.querySelector('#imp-wb-page-search');
+        window.__omniRef = document.querySelector('#workbench-omnibox[data-page-search]');
         window.__omniRef.inputElement.focus();
       })()`);
       await cdp.eval(`(async () => {
@@ -1686,7 +1717,7 @@ describe(
       })()`);
       await waitFrames(cdp, 5);
       const focusKept = await cdp.eval<{sameBox: boolean; sameOmni: boolean; focused: boolean}>(`(() => {
-        const o = document.querySelector('#imp-wb-page-search');
+        const o = document.querySelector('#workbench-omnibox[data-page-search]');
         return {
           sameBox: document.querySelector('.swarm-feed-filter') === window.__pillRef,
           sameOmni: o === window.__omniRef,
@@ -1696,17 +1727,17 @@ describe(
       assert.deepEqual(focusKept, {sameBox: true, sameOmni: true, focused: true}, 'page-search DOM node and focus preserved across live Store update');
 
       // Clearing via page-search query chip clears q without opening docked bar; Escape closes overlay WITHOUT closing thread.
-      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
+      await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-query"]');
       await waitFor(
         cdp,
-        'window.__t6346.wb.params.peek().q === "" && document.querySelector(".swarm-feed-filter")?.hidden === true && Boolean(document.querySelector("#imp-wb-page-search[open]"))',
+        'window.__t6346.wb.params.peek().q === "" && document.querySelector(".swarm-feed-filter")?.hidden === true && Boolean(document.querySelector("#workbench-omnibox[data-page-search]"))',
         'query chip clears filter while keeping overlay open and docked bar hidden',
       );
       assert.equal(await cdp.eval<string | null>('new URLSearchParams(window.location.search).get("q")'), null, 'q removed from URL');
       await pressEscape();
       await waitFor(
         cdp,
-        '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0',
+        '!document.querySelector("#workbench-omnibox[data-page-search]") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0',
         'Escape closes overlay and keeps feed bar collapsed at 0px',
       );
       assert.equal(await cdp.eval<string>('window.__t6346.wb.params.peek().thread'), 'msg-main-1', 'Escape on page search preserves open thread');
@@ -1726,8 +1757,8 @@ describe(
       await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', q: '@alex' })`);
       await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === "@alex"', 'filter query syncs URL q');
       await openPageSearch();
-      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-filters"]');
-      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-feed-filter")?.value === "" && !document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-filter")?.hidden === true', 'clicking omnibox Clear clears URL q and dismisses overlay with docked box hidden');
+      await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-filters"]');
+      await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null && document.querySelector(".swarm-feed-filter")?.value === "" && !document.querySelector("#workbench-omnibox[data-page-search]") && document.querySelector(".swarm-feed-filter")?.hidden === true', 'clicking omnibox Clear clears URL q and dismisses overlay with docked box hidden');
 
       await cdp.eval(`document.querySelector('.swarm-feed-stream')?.scrollToItem?.('msg-main-chip', { align: 'center' })`);
       await waitFor(cdp, 'Boolean(document.querySelector(\'.swarm-feed article[data-message-id="msg-main-chip"] .swarm-link-chip\'))', 'about chip mounted');
@@ -1770,10 +1801,10 @@ describe(
       assert.equal(mSingle.overlapsFeedStream, false, 'single-channel search chrome never overlaps feed stream');
       assert.equal(mSingle.overlapsReplyPill, false, 'single-channel search chrome never overlaps 11 replies');
       await openPageSearch();
-      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
+      await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-query"]');
       await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null', 'single-channel clear removes q');
       await pressEscape();
-      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true', 'single-channel bar stays collapsed after clear');
+      await waitFor(cdp, '!document.querySelector("#workbench-omnibox[data-page-search]") && document.querySelector(".swarm-feed-bar")?.hidden === true', 'single-channel bar stays collapsed after clear');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
@@ -2135,17 +2166,20 @@ describe(
         const cur = document.querySelector('#pane-topbar [data-part="breadcrumb-current"]');
         const bar = document.querySelector('.swarm-feed-bar');
         const searchBtn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
+        const activeEdit = document.querySelector('[data-part="active-filters"]:not([hidden]) [data-action="edit-active-filter"][data-scope-id="chat"]');
+        const rightBtn = document.querySelector('#pane-topbar button[data-action="reload-ui"], #imp-wb-feedback-btn');
         const tr = document.querySelector(${JSON.stringify(trigSel)}).getBoundingClientRect();
         const cr = cur.getBoundingClientRect();
-        const sr = searchBtn.getBoundingClientRect();
+        const sr = activeEdit.getBoundingClientRect();
+        const rr = rightBtn?.getBoundingClientRect();
         const cs = getComputedStyle(cur);
         return {
           topOv: top.scrollWidth - top.clientWidth,
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           barHidden: Boolean(bar?.hidden) && bar.getBoundingClientRect().height === 0,
-          indicatorLit: searchBtn.querySelector('[data-part="action-indicator"]')?.hidden === false,
+          indicatorLit: !searchBtn && sr.width > 0 && sr.height > 0,
           crumbEllipsis: cs.textOverflow === 'ellipsis' && cur.scrollWidth > cur.clientWidth,
-          overlap: tr.right > cr.left + 0.5 || cr.right > sr.left + 0.5,
+          overlap: tr.right > cr.left + 0.5 || Boolean(rr && cr.right > rr.left + 0.5),
           trigW: tr.width,
           trigH: tr.height,
           searchW: sr.width,
@@ -2153,12 +2187,12 @@ describe(
         };
       })()`);
       assert.ok(longBar.topOv <= 0 && longBar.docOv <= 0 && longBar.barHidden && longBar.indicatorLit && longBar.crumbEllipsis && !longBar.overlap && longBar.trigW >= 44 && longBar.trigH >= 44 && longBar.searchW >= 44 && longBar.searchH >= 44, `long channel + filter on 375px: ${JSON.stringify(longBar)}`);
-      await clickCenter(cdp, '#pane-topbar [data-action="toggle-chat-filter"]');
-      await waitFor(cdp, '(() => { const p = document.querySelector("#imp-wb-page-search[open] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0 && p.querySelector("[data-action=\\"clear-page-query\\"]")); })()', 'page search query chip ready');
-      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-query"]');
+      await clickCenter(cdp, '[data-action="edit-active-filter"][data-scope-id="chat"]');
+      await waitFor(cdp, '(() => { const p = document.querySelector("#workbench-omnibox[data-page-search] [data-part=\\"popup\\"]"); return Boolean(p && p.dataset.state === "open" && p.getAnimations().length === 0 && p.querySelector("[data-action=\\"clear-page-query\\"]")); })()', 'page search query chip ready');
+      await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-query"]');
       await waitFor(cdp, 'new URLSearchParams(window.location.search).get("q") === null', 'clearing filter on non-main channel removes q');
       await pressKey('Escape', 'Escape', 27);
-      await waitFor(cdp, '!document.querySelector("#imp-wb-page-search") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0', 'closing search on non-main channel keeps feed bar at 0px');
+      await waitFor(cdp, '!document.querySelector("#workbench-omnibox[data-page-search]") && document.querySelector(".swarm-feed-bar")?.hidden === true && document.querySelector(".swarm-feed-bar")?.getBoundingClientRect().height === 0', 'closing search on non-main channel keeps feed bar at 0px');
 
       // 7. Leaving chat view closes drawer, releases scroll lock, and renders a plain non-button title on non-Chat views;
       //    switching back via desktop rail Chat switches to Chat first without popping the drawer, then top-left Chat opens it.
@@ -2888,11 +2922,12 @@ describe(
           return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
         };
         const cr = (el) => { const s = getComputedStyle(el); const a = lum(s.color), b = lum(s.backgroundColor); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+        const pillOf = (sel) => { const el = document.querySelector(sel); return el?.querySelector('imp-badge') ?? el; };
         const els = [
           document.querySelector('#imp-wb-btn-chat [data-part="count"]'),
           document.querySelector('#pane-topbar [data-part="breadcrumb-indicator"]'),
-          document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]'),
-          document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]'),
+          pillOf('#pane-topbar [data-part="breadcrumb-mention-badge"]'),
+          pillOf('#pane-topbar [data-part="breadcrumb-badge"]'),
           document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention-self="true"]'),
           document.querySelector('[data-message-id="msg-t197-m1"] .swarm-mention-chip[data-mention="w1"]'),
         ];
@@ -3078,11 +3113,11 @@ describe(
       await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]"))', 'create dialog open');
       await clickCenter(cdp, '[data-action="submit-channel-form"]');
       await waitFor(cdp, 'Boolean(document.querySelector("[data-part=\\"channel-name-field\\"]")?.error)', 'empty name rejected inline');
-      await setField('[data-field="channel-name"]', '#MAIN');
+      await setField('[data-field="channel-name"]', '>MAIN');
       await clickCenter(cdp, '[data-action="submit-channel-form"]');
       await waitFor(cdp, 'String(document.querySelector("[data-part=\\"channel-name-field\\"]")?.error || "").includes("main")', 'main rejected inline');
       assert.equal(await cdp.eval<number>('window.__crudCalls.length'), 0, 'invalid submits send zero requests');
-      await setField('[data-field="channel-name"]', ' #Design ');
+      await setField('[data-field="channel-name"]', ' >Design ');
       await setField('[data-field="channel-description"]', 'UI critiques');
       await maybeShot(cdp, 'task24_desktop_create_dialog');
       await clickCenter(cdp, '[data-action="submit-channel-form"]');
@@ -3206,7 +3241,7 @@ describe(
       await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="delete"]');
       await waitFor(
         cdp,
-        'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]")) && (document.querySelector("[data-part=\\"delete-impact\\"]")?.textContent || "").includes("1 message will move to #main")',
+        'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]")) && (document.querySelector("[data-part=\\"delete-impact\\"]")?.textContent || "").includes("1 message will move to > main")',
         'delete dialog shows message impact',
       );
       const delBtnsOk = await cdp.eval<boolean>('[...document.querySelectorAll("imp-dialog[data-part=\\"channel-delete-dialog\\"] imp-button")].every((b) => { const r = b.getBoundingClientRect(); return r.width >= 44 && r.height >= 44; })');
@@ -3630,7 +3665,11 @@ describe(
       assert.ok(cdp);
       errors.length = 0;
       const curSel = '#pane-topbar [data-part="breadcrumb-current"]';
-      const searchSel = '#pane-topbar [data-action="toggle-chat-filter"]';
+      const activePillSel = '[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="chat"]';
+      const openChatSearch = async (): Promise<void> => {
+        await cdp!.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
+        await waitFor(cdp!, `Boolean(document.querySelector('#workbench-omnibox[data-page-search] [data-part="popup"][data-state="open"]'))`, 'omnibox ? search open');
+      };
       const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
         await cdp!.send('Input.dispatchKeyEvent', {
           type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? {text} : {}),
@@ -3660,7 +3699,7 @@ describe(
         const sp = new URLSearchParams(window.location.search);
         const bar = document.querySelector('.swarm-feed-bar');
         const box = document.querySelector('.swarm-feed-filter');
-        const pip = document.querySelector('${searchSel} [data-part="action-indicator"]');
+        const pip = document.querySelector('${activePillSel}');
         const top = document.querySelector('#pane-topbar .imp-wb-topbar');
         return {
           tag: el.tagName, type: el.getAttribute('type'), text: el.textContent || '',
@@ -3671,7 +3710,7 @@ describe(
           pillBg: before.backgroundColor, pillBorder: before.borderTopColor, color: cs.color,
           filter: p.filter || '', q: p.q || '', urlFilter: sp.get('filter'), urlQ: sp.get('q'),
           barHidden: Boolean(bar?.hidden), boxOpen: Boolean(box?.open),
-          searchOpen: Boolean(document.getElementById('imp-wb-page-search')),
+          searchOpen: Boolean(document.querySelector('#workbench-omnibox[data-page-search]')),
           indicator: Boolean(pip && !pip.hidden),
           topOv: top.scrollWidth - top.clientWidth,
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -3763,21 +3802,21 @@ describe(
       await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && window.__t6346.wb.params.peek().q === ''`, 'filters reset');
       await clickCenter(cdp, curSel);
       await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true'`, 'unread on before opening search');
-      await clickCenter(cdp, searchSel);
-      await waitFor(cdp, `document.querySelector('#imp-wb-page-search [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'true'`, 'search omnibox Unread chip reflects active state');
-      await clickCenter(cdp, '#imp-wb-page-search [data-shortcut-id="unread"]');
-      await waitFor(cdp, `!document.getElementById('imp-wb-page-search') && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false' && window.__t6346.wb.params.peek().filter === ''`, 'omnibox Unread toggles leaf off');
-      await clickCenter(cdp, searchSel);
-      await waitFor(cdp, `document.querySelector('#imp-wb-page-search [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'false'`, 'search omnibox reopened');
-      await clickCenter(cdp, '#imp-wb-page-search [data-shortcut-id="unread"]');
+      await openChatSearch();
+      await waitFor(cdp, `document.querySelector('#workbench-omnibox [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'true'`, 'search omnibox Unread chip reflects active state');
+      await clickCenter(cdp, '#workbench-omnibox [data-shortcut-id="unread"]');
+      await waitFor(cdp, `!document.querySelector('#workbench-omnibox[data-page-search]') && document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false' && window.__t6346.wb.params.peek().filter === ''`, 'omnibox Unread toggles leaf off');
+      await openChatSearch();
+      await waitFor(cdp, `document.querySelector('#workbench-omnibox [data-shortcut-id="unread"]')?.getAttribute('aria-pressed') === 'false'`, 'search omnibox reopened');
+      await clickCenter(cdp, '#workbench-omnibox [data-shortcut-id="unread"]');
       await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'true' && window.__t6346.wb.params.peek().filter === 'unread'`, 'omnibox Unread toggles leaf on');
-      await clickCenter(cdp, searchSel);
-      await waitFor(cdp, `Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'omnibox Clear chip visible');
-      await clickCenter(cdp, '#imp-wb-page-search [data-action="clear-page-filters"]');
+      await openChatSearch();
+      await waitFor(cdp, `Boolean(document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]'))`, 'omnibox Clear chip visible');
+      await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-filters"]');
       await waitFor(cdp, `document.querySelector('${curSel}')?.getAttribute('aria-pressed') === 'false' && window.__t6346.wb.params.peek().filter === ''`, 'omnibox Clear syncs leaf off');
-      if (await cdp.eval<boolean>(`Boolean(document.getElementById('imp-wb-page-search'))`)) {
+      if (await cdp.eval<boolean>(`Boolean(document.querySelector('#workbench-omnibox[data-page-search]'))`)) {
         await pressKey('Escape', 'Escape', 27);
-        await waitFor(cdp, `!document.getElementById('imp-wb-page-search')`, 'search overlay closed');
+        await waitFor(cdp, `!document.querySelector('#workbench-omnibox[data-page-search]')`, 'search overlay closed');
       }
 
       // Filtered empty-state Clear syncs leaf off.
@@ -3817,6 +3856,435 @@ describe(
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('filters Chat by @mentions or unread via enlarged topbar badge toggles (task-305)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      const curSel = '#pane-topbar [data-part="breadcrumb-current"]';
+      const mentSel = '#pane-topbar [data-part="breadcrumb-mention-badge"]';
+      const unSel = '#pane-topbar [data-part="breadcrumb-badge"]';
+      const searchSel = '#pane-topbar [data-action="toggle-chat-filter"]';
+      const activePillSel = '[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="chat"]';
+      const openChatSearch = async (): Promise<void> => {
+        await cdp!.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
+        await waitFor(cdp!, `Boolean(document.querySelector('#workbench-omnibox[data-page-search] [data-part="popup"][data-state="open"]'))`, 'omnibox ? search open');
+      };
+      const feedIdsExpr = `(document.querySelector('.swarm-feed imp-feed')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id).sort()`;
+      const expectedMentions = ['msg-main-1', 'msg-u-root-m'];
+      const expectedUnread = ['msg-main-1', 'msg-read-ment', 'msg-u-root-m', 'msg-u-root-plain'];
+      const expectedAll = ['msg-legacy-gen', 'msg-main-1', 'msg-read-ment', 'msg-u-root-m', 'msg-u-root-plain', 'msg-unknown-ns'];
+      const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? {text} : {}),
+        });
+        if (text) {
+          await cdp!.send('Input.dispatchKeyEvent', {
+            type: 'char', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text,
+          });
+        }
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+        });
+      };
+      const measure = () => cdp!.eval<{
+        topH: number; topOv: number; docOv: number; titleRight: number; searchLeft: number;
+        drawerOpen: boolean; indicator: boolean; barHidden: boolean; searchOpen: boolean;
+        filter: string; urlFilter: string | null; ids: string[];
+        cur: { w: number; h: number; left: number; right: number; pressed: string | null; pillH: number } | null;
+        ment: { tag: string; type: string | null; hidden: boolean; text: string; pressed: string | null; aria: string | null; w: number; h: number; left: number; right: number; pillW: number; pillH: number; pillShadow: string; pillBg: string; outlineW: number; focusVis: boolean; focused: boolean } | null;
+        un: { tag: string; type: string | null; hidden: boolean; text: string; pressed: string | null; aria: string | null; w: number; h: number; left: number; right: number; pillW: number; pillH: number; pillShadow: string; pillBg: string; outlineW: number; focusVis: boolean; focused: boolean } | null;
+      }>(`(() => {
+        const top = document.querySelector('#pane-topbar .imp-wb-topbar');
+        const titleR = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+        const rightR = document.querySelector('#pane-topbar .imp-wb-topbar-right').getBoundingClientRect();
+        const searchBtn = document.querySelector('${searchSel}');
+        const activePill = document.querySelector('${activePillSel}');
+        const curEl = document.querySelector('${curSel}');
+        const cr = curEl?.getBoundingClientRect();
+        const badgeInfo = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const pill = el.querySelector('imp-badge') ?? el;
+          const pr = pill.getBoundingClientRect();
+          const pcs = getComputedStyle(pill);
+          return {
+            tag: el.tagName, type: el.getAttribute('type'), hidden: Boolean(el.hidden),
+            text: el.textContent || '', pressed: el.getAttribute('aria-pressed'), aria: el.getAttribute('aria-label'),
+            w: r.width, h: r.height, left: r.left, right: r.right,
+            pillW: pr.width, pillH: pr.height, pillShadow: pcs.boxShadow, pillBg: pcs.backgroundColor,
+            outlineW: parseFloat(cs.outlineWidth) || 0, focusVis: el.matches(':focus-visible'),
+            focused: document.activeElement === el,
+          };
+        };
+        return {
+          topH: top.getBoundingClientRect().height,
+          topOv: top.scrollWidth - top.clientWidth,
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          titleRight: titleR.right,
+          searchLeft: rightR.left,
+          drawerOpen: Boolean(document.querySelector('.swarm-channel-drawer[open]')),
+          indicator: !searchBtn && Boolean(activePill && activePill.getBoundingClientRect().height > 0),
+          barHidden: Boolean(document.querySelector('.swarm-feed-bar')?.hidden),
+          searchOpen: Boolean(document.querySelector('#workbench-omnibox[data-page-search]')),
+          filter: window.__t6346.wb.params.peek().filter || '',
+          urlFilter: new URLSearchParams(window.location.search).get('filter'),
+          ids: ${feedIdsExpr},
+          cur: curEl && cr ? {
+            w: cr.width, h: cr.height, left: cr.left, right: cr.right,
+            pressed: curEl.getAttribute('aria-pressed'),
+            pillH: parseFloat(getComputedStyle(curEl, '::before').height) || 0,
+          } : null,
+          ment: badgeInfo('${mentSel}'),
+          un: badgeInfo('${unSel}'),
+        };
+      })()`);
+
+      try {
+        await setViewport(cdp, 443, 862, true);
+        await loadPage('/?seed_unread=1');
+        await cdp.eval(`window.sessionStorage.setItem('t6346_seed_unread', '1');`);
+        await waitFor(
+          cdp,
+          `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@2' && document.querySelector('${unSel}:not([hidden])')?.textContent === '2'`,
+          'seeded @2 and 2 breadcrumb badges visible',
+        );
+        await waitFrames(cdp, 2);
+
+        const init = await measure();
+        assert.equal(init.ment?.tag, 'BUTTON', '@mention badge must be a semantic <button>');
+        assert.equal(init.ment?.type, 'button');
+        assert.equal(init.ment?.pressed, 'false');
+        assert.equal(init.un?.tag, 'BUTTON', 'unread badge must be a semantic <button>');
+        assert.equal(init.un?.type, 'button');
+        assert.equal(init.un?.pressed, 'false');
+        assert.ok(init.ment?.aria && init.un?.aria && init.ment.aria !== init.un.aria, 'distinct badge aria-labels');
+        assert.deepEqual(init.ids, expectedAll);
+        assert.equal(init.indicator, false);
+        await cdp.eval(`window.__t305M = document.querySelector('${mentSel}'); window.__t305U = document.querySelector('${unSel}');`);
+
+        // 1. Tap @2 -> ?filter=mentions (only unread direct viewer mentions, no drawer/search open, 0px height jump).
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'tap @2 enables mentions filter');
+        await waitFrames(cdp, 2);
+        const onMent = await measure();
+        assert.equal(onMent.urlFilter, 'mentions');
+        assert.deepEqual(onMent.ids, expectedMentions);
+        assert.equal(onMent.un?.pressed, 'false');
+        assert.equal(onMent.cur?.pressed, 'false');
+        assert.equal(onMent.drawerOpen, false);
+        assert.equal(onMent.barHidden, true);
+        assert.equal(onMent.searchOpen, false);
+        assert.equal(onMent.indicator, true);
+        assert.equal(onMent.topH, init.topH, 'zero topbar height jump on @mention toggle');
+        assert.notEqual(onMent.ment?.pillShadow, init.ment?.pillShadow, 'pressed @mention pill has distinct visual ring');
+        assert.equal(await cdp.eval<boolean>(`document.querySelector('${mentSel}') === window.__t305M && document.querySelector('${unSel}') === window.__t305U`), true, 'badge buttons preserve DOM identity');
+        await maybeShot(cdp, 'task305_mentions_443x862');
+
+        // 2. Switch directly from @2 to unread 2 -> ?filter=unread (all 4 unread roots, including unread thread replies).
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'tap 2 switches to unread filter');
+        await waitFrames(cdp, 2);
+        const onUn = await measure();
+        assert.equal(onUn.urlFilter, 'unread');
+        assert.deepEqual(onUn.ids, expectedUnread);
+        assert.equal(onUn.ment?.pressed, 'false');
+        assert.equal(onUn.cur?.pressed, 'true');
+        assert.equal(onUn.drawerOpen, false);
+        assert.equal(onUn.indicator, true);
+        assert.equal(onUn.topH, init.topH, 'zero topbar height jump on unread switch');
+        assert.notEqual(onUn.un?.pillBg, init.un?.pillBg, 'pressed unread pill flips to solid accent');
+        await maybeShot(cdp, 'task305_unread_443x862');
+
+        // 3. Measure hit-target geometry, non-overlap, and 0px overflow at 375x812, 443x862, 1440x900 (plus hover & keyboard).
+        const geom: Record<string, unknown> = {};
+        for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+          await setViewport(cdp, w, h, coarse);
+          await waitFrames(cdp, 2);
+          const g = await measure();
+          assert.ok(g.cur && g.ment && g.un);
+          assert.ok(g.topOv <= 0 && g.docOv <= 0 && g.topH <= 52.5, `${w}x${h} overflow/height: ${JSON.stringify(g)}`);
+          assert.ok(g.un.right <= g.titleRight + 0.5 && g.titleRight <= g.searchLeft + 0.5, `${w}x${h} clipped/overlap: un.right=${g.un.right} titleRight=${g.titleRight} searchLeft=${g.searchLeft}`);
+          const gapCurM = g.ment.left - g.cur.right;
+          const gapMU = g.un.left - g.ment.right;
+          assert.ok(gapCurM >= 2 && gapMU >= 2, `${w}x${h} non-overlapping inline gaps: cur->m=${gapCurM} m->u=${gapMU}`);
+          assert.ok(g.ment.pillH >= 24 && g.ment.pillH <= 32 && g.un.pillH >= 24 && g.un.pillH <= 32 && g.ment.pillW >= 24 && g.un.pillW >= 24 && g.cur.pillH >= 28 && g.cur.pillH <= 34, `${w}x${h} pill size: curH=${g.cur.pillH} m=${g.ment.pillW}x${g.ment.pillH} u=${g.un.pillW}x${g.un.pillH}`);
+          if (coarse) {
+            assert.ok(g.ment.h >= 44 && g.un.h >= 44 && g.cur.h >= 44, `${w}x${h} coarse height: cur=${g.cur.h} m=${g.ment.h} u=${g.un.h}`);
+            const minW = w <= 420 ? 28 : 34;
+            assert.ok(g.ment.w >= minW && g.un.w >= minW, `${w}x${h} coarse width: m=${g.ment.w} u=${g.un.w}`);
+          } else {
+            assert.ok(g.ment.h >= 32 && g.un.h >= 32 && g.ment.w >= 30 && g.un.w >= 30, `${w}x${h} desktop hit box: m=${g.ment.w}x${g.ment.h} u=${g.un.w}x${g.un.h}`);
+          }
+          // Toggle off & back via @ to confirm zero topbar height jump at this viewport.
+          await clickCenter(cdp, mentSel);
+          await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions'`, `${w}x${h} switch to mentions`);
+          const gM = await measure();
+          assert.equal(gM.topH, g.topH, `${w}x${h} height unchanged on switch`);
+          if (w === 375) await maybeShot(cdp, 'task305_mentions_375x812');
+          if (w === 1440) await maybeShot(cdp, 'task305_mentions_1440x900');
+          await clickCenter(cdp, unSel);
+          await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread'`, `${w}x${h} switch back to unread`);
+          geom[`${w}x${h}`] = {
+            topH: g.topH, cur: `${Math.round(g.cur.w)}x${Math.round(g.cur.h)}`,
+            curPillH: Math.round(g.cur.pillH),
+            ment: `${Math.round(g.ment.w)}x${Math.round(g.ment.h)}`,
+            mentPill: `${Math.round(g.ment.pillW)}x${Math.round(g.ment.pillH)}`,
+            un: `${Math.round(g.un.w)}x${Math.round(g.un.h)}`,
+            unPill: `${Math.round(g.un.pillW)}x${Math.round(g.un.pillH)}`,
+            gapCurM: Math.round(gapCurM), gapMU: Math.round(gapMU),
+          };
+        }
+        // Desktop hover state on unpressed @2 (headless Linux lacks a physical pointer so also verify the
+        // fine-pointer @media rule matches the live :hover pill), then re-tap active unread 2 & @2 to clear,
+        // then keyboard Tab/Enter/Space.
+        const preHoverShadow = (await measure()).ment!.pillShadow;
+        const mPt = await cdp.eval<{ x: number; y: number }>(`(() => { const r = document.querySelector('${mentSel}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mPt.x, y: mPt.y, button: 'none' });
+        await waitFrames(cdp, 2);
+        const hoverDiag = await cdp.eval<{ shadow: string; isHover: boolean; mq: boolean; hit: string; matchedHoverShadow: string; hasAccentHover: boolean }>(`(() => {
+          const el = document.querySelector('${mentSel}');
+          const pill = el?.querySelector('imp-badge');
+          const r = el.getBoundingClientRect();
+          const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          let matchedHoverShadow = '';
+          let hasAccentHover = false;
+          const walk = (rules, inFineHover) => {
+            for (const rule of rules) {
+              if (inFineHover && rule.selectorText?.includes('.imp-wb-breadcrumb-badge-btn')) {
+                if (pill && pill.matches(rule.selectorText) && rule.style.boxShadow) matchedHoverShadow = rule.style.boxShadow;
+                if (rule.selectorText.includes('accent') && rule.style.borderColor) hasAccentHover = true;
+              }
+              if (rule.media) {
+                const mt = rule.media.mediaText;
+                walk(rule.cssRules, inFineHover || (mt.includes('hover: hover') && mt.includes('pointer: fine')));
+              } else if (rule.cssRules?.length) {
+                walk(rule.cssRules, inFineHover);
+              }
+            }
+          };
+          for (const s of document.styleSheets) { try { walk(s.cssRules, false); } catch {} }
+          return {
+            shadow: pill ? getComputedStyle(pill).boxShadow : '',
+            isHover: Boolean(el?.matches(':hover')),
+            mq: matchMedia('(hover: hover) and (pointer: fine)').matches,
+            hit: h ? h.tagName + ':' + (h.getAttribute('data-part') || h.className) : 'null',
+            matchedHoverShadow,
+            hasAccentHover,
+          };
+        })()`);
+        assert.equal(hoverDiag.hit, 'BUTTON:breadcrumb-mention-badge', `hover hit target: ${JSON.stringify(hoverDiag)}`);
+        assert.equal(hoverDiag.isHover, true, `badge button matches :hover: ${JSON.stringify(hoverDiag)}`);
+        assert.ok(hoverDiag.matchedHoverShadow.length > 0 && hoverDiag.hasAccentHover, `fine-pointer hover rule matches live hovered pill: ${JSON.stringify(hoverDiag)}`);
+        if (hoverDiag.mq) assert.notEqual(hoverDiag.shadow, preHoverShadow, `desktop hover updates @mention pill ring: ${JSON.stringify(hoverDiag)}`);
+        // Verify pressed unread & mention pill WCAG AA contrast across dark, light, and high-contrast.
+        const pressedContrast = await cdp.eval<Array<{ mode: string; min: number }>>(`(() => {
+          const html = document.documentElement;
+          const prev = [html.dataset.theme, html.dataset.scheme, html.dataset.contrast];
+          const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+          const lum = (c) => {
+            ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const cr = (el) => { const s = getComputedStyle(el); const a = lum(s.color), b = lum(s.backgroundColor); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+          const pills = [document.querySelector('${mentSel} imp-badge'), document.querySelector('${unSel} imp-badge')];
+          const out = [];
+          for (const [th, sc, ct] of [['terminal-one-dark', 'dark', 'normal'], ['warm-paper', 'light', 'normal'], ['terminal-one-dark', 'dark', 'more'], ['warm-paper', 'light', 'more']]) {
+            html.dataset.theme = th; html.dataset.scheme = sc; html.dataset.contrast = ct;
+            out.push({ mode: th + '/' + sc + '/' + ct, min: Math.min(...pills.map(cr)) });
+          }
+          ['theme', 'scheme', 'contrast'].forEach((k, i) => { if (prev[i] === undefined) delete html.dataset[k]; else html.dataset[k] = prev[i]; });
+          return out;
+        })()`);
+        for (const c of pressedContrast) assert.ok(c.min >= 4.5, `pressed pill contrast: ${JSON.stringify(c)}`);
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === ''`, 're-tap unread clears filter');
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions'`, 'tap @2 enables mentions before re-tap clear');
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === ''`, 're-tap @2 clears mentions filter');
+        const cleared = await measure();
+        assert.equal(cleared.urlFilter, null);
+        assert.equal(cleared.indicator, false);
+        assert.deepEqual(cleared.ids, expectedAll);
+
+        await cdp.eval(`document.querySelector('${curSel}').focus()`);
+        await pressKey('Tab', 'Tab', 9);
+        await waitFrames(cdp, 1);
+        const mFocus = await measure();
+        assert.ok(mFocus.ment?.focused && mFocus.ment.focusVis && mFocus.ment.outlineW >= 2, `mention focus-visible: ${JSON.stringify(mFocus.ment)}`);
+        await pressKey('Enter', 'Enter', 13, '\r');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'Enter toggles mentions on');
+        assert.equal((await measure()).ment?.focused, true, 'Enter keeps focus on @mention badge');
+        await pressKey('Tab', 'Tab', 9);
+        await waitFrames(cdp, 1);
+        const uFocus = await measure();
+        assert.ok(uFocus.un?.focused && uFocus.un.focusVis && uFocus.un.outlineW >= 2, `unread focus-visible: ${JSON.stringify(uFocus.un)}`);
+        await pressKey(' ', 'Space', 32, ' ');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'Space switches to unread');
+        await pressKey(' ', 'Space', 32, ' ');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === ''`, 'Space clears unread');
+
+        // 4. Sync with <imp-filter-box> / page-search omnibox Mentions shortcut + dark-theme 443x862 capture + sync-chip/slot 0px overflow.
+        await setViewport(cdp, 443, 862, true);
+        await openChatSearch();
+        await waitFor(cdp, `document.querySelector('#workbench-omnibox [data-shortcut-id="mentions"] .imp-wb-page-search-chip-count')?.textContent === '2'`, 'omnibox Mentions chip shows live count 2');
+        await clickCenter(cdp, '#workbench-omnibox [data-shortcut-id="mentions"]');
+        await waitFor(cdp, `!document.querySelector('#workbench-omnibox[data-page-search]') && window.__t6346.wb.params.peek().filter === 'mentions' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'omnibox Mentions chip syncs topbar @ pill');
+        await cdp.eval(`document.documentElement.dataset.theme = 'terminal-one-dark'; document.documentElement.dataset.scheme = 'dark';`);
+        await waitFrames(cdp, 2);
+        await maybeShot(cdp, 'task305_mentions_dark_443x862');
+        // Verify 0px overflow alongside search + compact sync chip + top-status pet slot + reload + feedback at 375/443.
+        for (const [w, h] of [[375, 812], [443, 862]] as const) {
+          await setViewport(cdp, w, h, true);
+          const crowded = await cdp.eval<{ ov: number; overlap: boolean }>(`(async () => {
+            const { signal } = await import('@imp/core/reactive.js');
+            const { mountWorkbenchTopbar } = await import('@plugin/workbench/index.js');
+            const host = document.createElement('div');
+            host.style.inlineSize = '100%';
+            document.body.appendChild(host);
+            const ac = new AbortController();
+            mountWorkbenchTopbar(host, {
+              view: signal('chat'),
+              breadcrumbs: signal([
+                { label: 'Chat', action: { onActivate: () => {}, hasPopup: 'dialog', expanded: false, indicator: true, indicatorCount: 1, indicatorMentions: 1 } },
+                {
+                  label: 'main', badge: 12, mentionBadge: 3,
+                  action: {
+                    onActivate: () => {}, pressed: false, ariaLabel: 'main, filter unread',
+                    mentionBadgeAction: { onActivate: () => {}, pressed: true, ariaLabel: '3 unread mentions, filter mentions' },
+                    badgeAction: { onActivate: () => {}, pressed: false, ariaLabel: '9 other unread (12 total), filter unread' },
+                  },
+                },
+              ]),
+              slots: signal([{ id: 'swarm.agents_pet', plugin: 'swarm', region: 'top-status', order: 20, icon: 'cat', ariaLabel: 'Agents', action: { kind: 'view', viewId: 'agents' } }]),
+              viewActions: signal([{ id: 'filter', icon: 'search', ariaLabel: 'Filter messages', indicator: true, onActivate: () => {} }]),
+              navigateView: () => {},
+              dispatcher: window.__t6346.wb.dispatcher,
+              signal: ac.signal,
+              sync: {
+                state: {
+                  sync: signal({ phase: 'live', lastSeq: 1, pendingCount: 0, visiblePendingCount: 0, conflictCount: 2, unknownCount: 0, failedCount: 0, authRequired: false, uiUpdateAvailable: false, lastSyncedAt: null, storageDegraded: false }),
+                  outbox: signal([]),
+                  retryNow: () => {},
+                },
+              },
+              feedback: { enabled: signal(true), open: signal(false) },
+            });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const bar = host.querySelector('.imp-wb-topbar');
+            const tr = host.querySelector('[data-part="context-title"]').getBoundingClientRect();
+            const rr = host.querySelector('.imp-wb-topbar-right').getBoundingClientRect();
+            const res = { ov: bar.scrollWidth - bar.clientWidth, overlap: rr.left < tr.right - 0.5 };
+            ac.abort();
+            host.remove();
+            return res;
+          })()`);
+          assert.ok(crowded.ov <= 0 && !crowded.overlap, `${w}x${h} crowded topbar: ${JSON.stringify(crowded)}`);
+        }
+
+        // 5. Cold deep-links /?filter=mentions & /?filter=unread + reload + thread return + count-drops-to-0 clear.
+        await setViewport(cdp, 443, 862, true);
+        const mentTok = await loadPage('/?filter=mentions');
+        await waitFor(cdp, `document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true' && document.querySelector('${mentSel}')?.textContent === '@2'`, 'cold /?filter=mentions active');
+        assert.deepEqual((await measure()).ids, expectedMentions);
+        assert.equal((await measure()).indicator, true);
+        await cdp.send('Page.reload', {});
+        await waitFor(cdp, `window.__t6346?.pageToken && window.__t6346.pageToken !== ${JSON.stringify(mentTok)} && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true' && JSON.stringify(${feedIdsExpr}) === ${JSON.stringify(JSON.stringify(expectedMentions))}`, 'reload preserves /?filter=mentions');
+        await waitFrames(cdp, 4);
+
+        // Open mentioned thread msg-main-1 (reads msg-u-rep-m) -> return via ancestor -> @1 remains active with msg-u-root-m.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'msg-main-1' })`);
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && document.querySelector('#pane-thread .swarm-thread[data-open="true"]')`, 'mentioned thread open');
+        await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '@2'`, 'reading msg-main-1 decrements total mentions from @3 to @2');
+        await clickCenter(cdp, '#pane-topbar [data-part="breadcrumb-ancestor"]');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && document.querySelector('${mentSel}')?.textContent === '@1' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'return from thread restores active @1 pill');
+        assert.deepEqual((await measure()).ids, ['msg-u-root-m']);
+        assert.equal((await measure()).urlFilter, 'mentions');
+        assert.equal((await measure()).indicator, true);
+
+        // Mark all read while ?filter=mentions is active -> @0 stays visible & pressed alongside empty-state Clear.
+        const hBeforeZero = (await measure()).topH;
+        const mr1 = await cdp.eval<{ ok?: boolean }>(`window.__t6346.wb.dispatcher.dispatch('workbench.chat.mark_read')`);
+        assert.equal(mr1?.ok, true, `workbench.chat.mark_read failed: ${JSON.stringify(mr1)}`);
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0' && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, '@0 pill and empty-state Clear stay visible');
+        const zeroMent = await measure();
+        assert.equal(zeroMent.ment?.pressed, 'true');
+        assert.equal(zeroMent.un?.hidden, true);
+        assert.equal(zeroMent.urlFilter, 'mentions');
+        assert.equal(zeroMent.topH, hBeforeZero, 'zero topbar height jump at @0');
+        assert.equal(await cdp.eval<string>(`document.querySelector('.swarm-feed .swarm-feed-state')?.description || ''`), 'No unread mentions in this channel.');
+        await maybeShot(cdp, 'task305_mentions_zero_443x862');
+        // Keyboard-clear active @0 -> hides pill, clears URL, restores focus to channel leaf button.
+        await cdp.eval(`document.querySelector('${mentSel}').focus()`);
+        await pressKey('Enter', 'Enter', 13, '\r');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${mentSel}:not([hidden])')`, 'Enter on @0 clears mentions filter and hides pill');
+        assert.equal(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${curSel}')`), true, 'clearing focused @0 restores focus to channel leaf');
+        assert.deepEqual((await measure()).ids, expectedAll);
+        // Also verify empty-state Clear and search Clear reset ?filter=mentions at 0 count.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'mentions' })`);
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0' && Boolean(document.querySelector('.swarm-feed [data-action="reset-filter"]:not([hidden])'))`, 're-entered @0 empty state');
+        await clickCenter(cdp, '.swarm-feed [data-action="reset-filter"]');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${mentSel}:not([hidden])')`, 'empty-state Clear clears @0 filter');
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'mentions' })`);
+        await waitFor(cdp, `document.querySelector('${mentSel}:not([hidden])')?.textContent === '@0'`, 're-entered @0 for search Clear');
+        await openChatSearch();
+        await waitFor(cdp, `Boolean(document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]'))`, 'search Clear visible for @0');
+        await cdp.eval(`document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })`);
+        await waitFrames(cdp, 1);
+        await clickCenter(cdp, '#workbench-omnibox [data-action="clear-page-filters"]');
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${mentSel}:not([hidden])') && !document.querySelector('#workbench-omnibox[data-page-search]')`, 'search Clear clears @0 filter');
+
+        // Cold /?filter=unread + reload + browser Back from thread view.
+        const unTok = await loadPage('/?filter=unread');
+        await waitFor(cdp, `document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true' && document.querySelector('${unSel}')?.textContent === '2'`, 'cold /?filter=unread active');
+        assert.deepEqual((await measure()).ids, expectedUnread);
+        await cdp.send('Page.reload', {});
+        await waitFor(cdp, `window.__t6346?.pageToken && window.__t6346.pageToken !== ${JSON.stringify(unTok)} && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true' && JSON.stringify(${feedIdsExpr}) === ${JSON.stringify(JSON.stringify(expectedUnread))}`, 'reload preserves /?filter=unread');
+        await waitFrames(cdp, 4);
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'msg-read-ment' })`);
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && document.querySelector('#pane-thread .swarm-thread[data-open="true"]')`, 'unread thread open');
+        await cdp.eval(`window.history.back()`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === '' && window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'browser Back preserves active unread filter');
+
+        // 6. Single-channel root (depth 1): @2 and 2 are independent toggle buttons that never open the channel drawer.
+        await loadPage('/?seed_show=0');
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && document.querySelector('${mentSel}:not([hidden])')?.textContent === '@2' && document.querySelector('${unSel}:not([hidden])')?.textContent === '2'`, 'single-channel root badges visible');
+        const soloInit = await measure();
+        assert.ok(soloInit.cur && soloInit.ment && soloInit.un);
+        assert.ok(soloInit.ment.left - soloInit.cur.right >= 2 && soloInit.un.left - soloInit.ment.right >= 2, 'single-channel root badges do not overlap Chat drawer trigger');
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions' && document.querySelector('${mentSel}')?.getAttribute('aria-pressed') === 'true'`, 'single-channel @2 toggles mentions');
+        assert.equal((await measure()).drawerOpen, false, 'single-channel @2 must not open drawer');
+        assert.deepEqual((await measure()).ids, expectedMentions);
+        await maybeShot(cdp, 'task305_solo_mentions_443x862');
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'single-channel 2 switches to unread');
+        assert.equal((await measure()).drawerOpen, false, 'single-channel 2 must not open drawer');
+        assert.deepEqual((await measure()).ids, expectedUnread);
+        const mr2 = await cdp.eval<{ ok?: boolean }>(`window.__t6346.wb.dispatcher.dispatch('workbench.chat.mark_read')`);
+        assert.equal(mr2?.ok, true, `single-channel workbench.chat.mark_read failed: ${JSON.stringify(mr2)}`);
+        await waitFor(cdp, `document.querySelector('${unSel}:not([hidden])')?.textContent === '0' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'single-channel active unread stays visible as 0');
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === '' && !document.querySelector('${unSel}:not([hidden])')`, 'single-channel 0 tap clears unread filter');
+        assert.equal((await measure()).drawerOpen, false);
+        await clickCenter(cdp, trigSel);
+        await waitFor(cdp, `Boolean(document.querySelector('.swarm-channel-drawer[open]'))`, 'single-channel Chat root still opens drawer');
+        await pressKey('Escape', 'Escape', 27);
+        await waitFor(cdp, `!document.querySelector('.swarm-channel-drawer[open]')`, 'single-channel drawer closed');
+
+        assert.ok(Object.keys(geom).length === 3);
+        console.log('task-305 geometry:', JSON.stringify(geom));
+        assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+        assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+      } finally {
+        await cdp.eval(`window.sessionStorage.removeItem('t6346_seed_unread');`).catch(() => {});
+      }
     });
   },
 );

@@ -314,8 +314,16 @@ impl ProtectedWrites {
         self.schema_registry.mutate(|reg| reg.require_non_empty_edge_kinds = require);
     }
 
+    pub fn set_schema_warn_only(&self, warn_only: bool) {
+        self.schema_registry.mutate(|reg| reg.warn_only = warn_only);
+    }
+
     pub(crate) fn schema_handle(&self) -> GraphSchemaHandle {
         self.schema_registry.share()
+    }
+
+    pub(crate) fn set_schema_handle(&mut self, handle: GraphSchemaHandle) {
+        self.schema_registry = handle;
     }
 
     pub(crate) fn shared_clone(&self) -> Self {
@@ -569,12 +577,15 @@ impl ProtectedWrites {
                                     }),
                                 );
                             } else if schema_active {
-                                validate_node_with_builtin_state(
-                                    &schema_reg,
-                                    None,
-                                    None,
-                                    &norm_tags,
-                                    body,
+                                finish_schema_check(
+                                    schema_reg.warn_only,
+                                    validate_node_with_builtin_state(
+                                        &schema_reg,
+                                        None,
+                                        None,
+                                        &norm_tags,
+                                        body,
+                                    ),
                                 )?;
                             }
                         }
@@ -954,15 +965,22 @@ impl ProtectedWrites {
                         )));
                     }
                     if schema_active {
-                        if let Some(edge_schema) = schema_reg
-                            .validate_put_edge_schema(kind.as_deref(), &k)
-                            .map_err(CommitError::Validation)?
-                        {
-                            if edge_schema.constrains_source() || edge_schema.constrains_target() {
+                        match schema_reg.validate_put_edge_schema(kind.as_deref(), &k) {
+                            Ok(Some(edge_schema))
+                                if edge_schema.constrains_source()
+                                    || edge_schema.constrains_target() =>
+                            {
                                 pending_put_edges.insert(
                                     (src_trimmed.to_string(), dst.clone(), k),
                                     edge_schema,
                                 );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                finish_schema_check(
+                                    schema_reg.warn_only,
+                                    Err(CommitError::Validation(err)),
+                                )?;
                             }
                         }
                     }
@@ -1034,12 +1052,15 @@ impl ProtectedWrites {
             for (nid, final_state) in &staged_nodes {
                 if let Some(node) = final_state {
                     let prev = initial_node_tags.get(nid).and_then(Option::as_deref);
-                    validate_node_with_builtin_state(
-                        &schema_reg,
-                        Some(nid.as_str()),
-                        prev,
-                        &node.tags,
-                        &node.body,
+                    finish_schema_check(
+                        schema_reg.warn_only,
+                        validate_node_with_builtin_state(
+                            &schema_reg,
+                            Some(nid.as_str()),
+                            prev,
+                            &node.tags,
+                            &node.body,
+                        ),
                     )?;
                 }
             }
@@ -1067,14 +1088,17 @@ impl ProtectedWrites {
                 } else {
                     None
                 };
-                edge_schema
-                    .validate_endpoints(
-                        &src,
-                        src_node.as_ref().map(|n| n.tags.as_slice()),
-                        &dst,
-                        dst_node.as_ref().map(|n| n.tags.as_slice()),
-                    )
-                    .map_err(CommitError::Validation)?;
+                finish_schema_check(
+                    schema_reg.warn_only,
+                    edge_schema
+                        .validate_endpoints(
+                            &src,
+                            src_node.as_ref().map(|n| n.tags.as_slice()),
+                            &dst,
+                            dst_node.as_ref().map(|n| n.tags.as_slice()),
+                        )
+                        .map_err(CommitError::Validation),
+                )?;
             }
         }
         Ok(())
@@ -1220,20 +1244,33 @@ pub fn is_authorized_self_target_caller(caller: &str, target_suffix: &str) -> bo
     !agent_id.is_empty() && !agent_id.contains(':') && target_suffix.trim() == agent_id
 }
 
+fn finish_schema_check(warn_only: bool, res: Result<(), CommitError>) -> Result<(), CommitError> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if warn_only => {
+            eprintln!("[store] schema warning (schema_mode=warn): {err}");
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Validates a node against `schema_reg`, exempting Store's own built-in `state:<scope>:<key>` KV
 /// rows (`tags == ["state"]`) from `enforce_registered_schemas` unless a plugin explicitly
 /// registered a `"state"` [`NodeSchema`].
-fn validate_node_with_builtin_state(
+pub fn validate_node_with_builtin_state(
     schema_reg: &GraphSchemaRegistry,
     node_id: Option<&str>,
     prev_tags: Option<&[String]>,
     next_tags: &[String],
     body: &serde_json::Value,
 ) -> Result<(), CommitError> {
+    let is_untyped_state_tags = |ts: &[String]| {
+        ts.iter().any(|t| t == "state") && matches!(schema_reg.node_kind_of(ts), Ok(None))
+    };
     if schema_reg.node_schema("state").is_none()
-        && next_tags.len() == 1
-        && next_tags[0] == "state"
-        && prev_tags.is_none_or(|pt| pt.len() == 1 && pt[0] == "state")
+        && is_untyped_state_tags(next_tags)
+        && prev_tags.is_none_or(is_untyped_state_tags)
         && node_id.is_some_and(|nid| {
             parse_actor_state_node_id(nid).is_some()
                 || nid.strip_prefix("state:store:").is_some_and(|k| !k.is_empty())

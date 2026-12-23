@@ -86,6 +86,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         helpers for `imp/` tests (depends on `impromptu_core`,
         `impromptu_turn`).
 - **Layer 3 (`Store`-coupled plugins & shared runtime services)**
+    -   `plugins/diff/` (`impromptu_diff`): Provider-agnostic Diff Mode core
+        (`patch:`/`jj:` adapters, 100%-coverage `ChangeTour`, review/reanchor
+        Store projection, `DiffGraphSchemas`, and idempotent comment-to-task
+        RPCs).
     -   `plugins/feedback/` (`impromptu_feedback`): UI feedback persistence,
         `UiBlob` validation, and idempotent task promotion/back-sync.
     -   `plugins/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
@@ -95,6 +99,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `plugins/flywheel/skills/flywheel/` development skill.
     -   `plugins/github/` (`impromptu_github`): Opt-in incremental Store-backed
         GitHub Issues/comment sync, commit landing checks, and leak guards.
+    -   `plugins/postgres_store/` (`impromptu_postgres_store`): Opt-in
+        pure-Rust PostgreSQL `StoreBackend` plugin (`[contracts] store = 1`)
+        with multi-tenant `scope` isolation, atomic CAS, `JSONB`+GIN graph &
+        ORM storage, advisory-locked migrations, and `LISTEN`/`NOTIFY` push.
     -   `plugins/knowledge/` (`impromptu_knowledge`): Store-backed versioned
         artifacts, hybrid fuzzy search, and shared-decision memory helpers.
     -   `plugins/models/` (`impromptu_models`): Store catalog/quota tables

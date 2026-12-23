@@ -95,7 +95,7 @@ const {
   EDGE_CITES,
   EDGE_MENTIONS,
   EDGE_PRODUCES,
-  EDGE_REPLY_TO,
+  EDGE_REPLIES_TO,
   EDGE_WORKING_ON,
   MAX_INLINE_FRAME_PX,
   MIN_INLINE_FRAME_PX,
@@ -327,10 +327,16 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     assert.match(toml, /^\[ui\]$/m);
     assert.ok(toml.includes('\n[ui]\n'), 'plugin.toml must declare [ui] section');
     assert.ok(!toml.includes('\n[[widgets]]\n'), 'plugin.toml must not use legacy root-canonicalizing [[widgets]] (breaks embedded built-ins)');
+    assert.ok(!toml.includes('\n[[ui.widgets]]\n'), 'plugin.toml must migrate legacy [[ui.widgets]] to [[ui.blocks]]');
+    assert.doesNotMatch(toml, /^widgets\s*=/m, 'plugin.toml must not use legacy [ui].widgets');
     for (const kind of [SWARM_FEED_KIND, SWARM_THREAD_KIND, SWARM_AGENTS_PET_KIND, SWARM_AGENTS_KIND]) {
-      assert.ok(toml.includes(`id = "${kind}"`), `plugin.toml missing [[ui.widgets]] id = "${kind}"`);
-      assert.ok(toml.includes(`kind = "${kind}"`), `plugin.toml missing [[widgets]] kind = "${kind}"`);
+      assert.ok(toml.includes(`[[ui.blocks]]\nkind = "${kind}"`), `plugin.toml missing [[ui.blocks]] kind = "${kind}"`);
     }
+    assert.equal(
+      Array.from(toml.matchAll(/^paradigm\s*=\s*"imp\.module@1"$/gm)).length,
+      4,
+      'every swarm [[ui.blocks]] entry must declare an imp.module@1 representation',
+    );
     assert.ok(toml.includes(`id = "${SWARM_MENTIONS_PROVIDER_ID}"`), 'plugin.toml missing swarm.omnibox.mentions');
     assert.ok(!toml.includes('swarm.channels'), 'plugin.toml must not register swarm.channels in MVP');
     const assetsBlock = /assets\s*=\s*\[([\s\S]*?)\]/.exec(toml);
@@ -444,8 +450,8 @@ describe('W4 Store graph projection, 0 channels, author grouping, frozen unread 
       edge('msg-0001', EDGE_MENTIONS, 'agent:worker1'),
       edge('msg-0001', EDGE_CITES, 'node:kn-0001'),
       edge('msg-0001', EDGE_ABOUT, 'node:run-42'),
-      edge('msg-0003', EDGE_REPLY_TO, 'node:msg-0001'),
-      edge('msg-0004', EDGE_REPLY_TO, 'node:msg-0003'), // multi-hop reply collapses to root msg-0001
+      edge('msg-0003', 'reply_to', 'node:msg-0001'), // legacy stored reply_to edge stays readable
+      edge('msg-0004', EDGE_REPLIES_TO, 'node:msg-0003'), // multi-hop canonical reply collapses to root msg-0001
       edge('msg-0002', EDGE_PRODUCES, 'node:kn-0001'),
       edge('agent:worker1', EDGE_WORKING_ON, 'node:run-42'),
     ];
@@ -496,7 +502,7 @@ describe('W4 Store graph projection, 0 channels, author grouping, frozen unread 
   it('handles self/mutual reply_to cycles safely without throwing or infinite loops', () => {
     const t0 = 1_000_000;
     const nodes = [msgNode('msg-a', 1, 'agent:w1', 'A', t0), msgNode('msg-b', 2, 'agent:w2', 'B', t0 + 1000)];
-    const edges = [edge('msg-a', EDGE_REPLY_TO, 'msg-b'), edge('msg-b', EDGE_REPLY_TO, 'msg-a')];
+    const edges = [edge('msg-a', EDGE_REPLIES_TO, 'msg-b'), edge('msg-b', 'reply_to', 'msg-a')];
     const proj = projectStoreGraph(nodes, edges);
     assert.equal(proj.messagesById.size, 2);
   });
@@ -510,7 +516,14 @@ describe('W4 Store graph projection, 0 channels, author grouping, frozen unread 
 
     assert.ok(ops1.some((o) => 'PutEdge' in o && o.PutEdge.kind === EDGE_MENTIONS && o.PutEdge.dst === 'agent:worker1'));
     assert.ok(ops2.some((o) => 'PutEdge' in o && o.PutEdge.kind === EDGE_CITES && o.PutEdge.dst === 'node:kn-0007'));
-    assert.ok(opsReply.some((o) => 'PutEdge' in o && o.PutEdge.kind === EDGE_REPLY_TO && o.PutEdge.dst === 'node:msg-root'));
+    assert.equal(EDGE_REPLIES_TO, 'replies_to');
+    assert.equal('EDGE_REPLY_TO' in swarm, false, 'retired EDGE_REPLY_TO constant must not be exported');
+    assert.ok(opsReply.some((o) => 'PutEdge' in o && o.PutEdge.kind === EDGE_REPLIES_TO && o.PutEdge.dst === 'node:msg-root'));
+    assert.ok(!opsReply.some((o) => 'PutEdge' in o && o.PutEdge.kind === 'reply_to'));
+    const replyPutNode = opsReply.find((o) => 'PutNode' in o);
+    assert.ok(replyPutNode && 'PutNode' in replyPutNode);
+    assert.equal(replyPutNode.PutNode.body['reply_to'], 'msg-root');
+    assert.equal(replyPutNode.PutNode.body['thread_id'], 'msg-root');
 
     const mkOutbox = (id: string, ops: OutboxEntry['ops'], status: OutboxEntry['status'], at: number, err?: string): OutboxEntry => ({
       clientOpId: id,
@@ -894,12 +907,8 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
     assert.equal(inlineSeg.title, 'Scoreboard');
     assert.equal(widgetSeg.title, 'Explorer');
 
-    // Strict zero-`unsafe-inline` payload verification
-    const tok = 'a'.repeat(32);
-    const pInline = buildSandboxFramePayload('html-inline', inlineSeg.html, {
-      escapeToken: tok,
-      parentOrigin: 'http://127.0.0.1:7700',
-    });
+    // Strict zero-`unsafe-inline` payload verification (chords forwarded by nonced frame.rs bootstrap, zero escapeToken)
+    const pInline = buildSandboxFramePayload('html-inline', inlineSeg.html);
     assert.ok(!pInline.srcHtml.includes('<script'), '<html-inline> must strip <script>');
     assert.ok(!pInline.srcHtml.includes('<style'), '<html-inline> must hoist <style> into adoptedStyleSheets');
     assert.ok(!pInline.srcHtml.includes('onclick'), '<html-inline> must strip inline event handlers');
@@ -909,11 +918,10 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
     assert.ok(!pInline.srcModule.includes('alert(1)'), '<html-inline> scripts must never enter srcModule');
     assert.ok(pInline.srcModule.includes('--sd-card:var(--imp-surface-1)'));
     assert.ok(pInline.srcModule.includes(`MIN=${MIN_INLINE_FRAME_PX},MAX=${MAX_INLINE_FRAME_PX}`));
-    assert.ok(pInline.srcModule.includes('Mod+Shift+p') && pInline.srcModule.includes('Mod+Shift+f'));
+    assert.ok(!pInline.srcModule.includes('swarm.frame.chord') && !pInline.srcModule.includes('postMessage'), 'bespoke escapeToken postMessage wrapper must be retired');
     const pScroll = buildSandboxFramePayload(
       'html-inline',
       '<div style="overflow-x:auto"><table><tr><td>a</td></tr></table></div><div style="overflow-x:auto;touch-action:none">b</div>',
-      { escapeToken: tok, parentOrigin: 'http://127.0.0.1:7700' },
     );
     assert.ok(
       pScroll.srcModule.includes('overscroll-behavior-x:contain;touch-action:pan-x pan-y;overflow-x:auto}'),
@@ -924,10 +932,7 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
       'explicit guest touch-action must remain later in cascade order to override defaults',
     );
 
-    const pWidget = buildSandboxFramePayload('html-widget', widgetSeg.html, {
-      escapeToken: tok,
-      parentOrigin: 'http://127.0.0.1:7700',
-    });
+    const pWidget = buildSandboxFramePayload('html-widget', widgetSeg.html);
     assert.ok(!pWidget.srcModule.includes('untrusted.invalid'), 'external <script src> must be stripped');
     assert.ok(!pWidget.srcHtml.includes('onclick'), '<html-widget> must strip inline on*= attrs to avoid CSP violations');
     assert.ok(pWidget.srcModule.includes('dataset.ok="1"'), 'inline <html-widget> script runs inside sandboxed module');
@@ -1154,6 +1159,138 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     }
   });
 
+  it('retries a persisted legacy reply_to failed outbox entry as canonical replies_to and clears the stale slot', async () => {
+    const base = createMemoryTransport({ storeId: 'default' });
+    const seenEdgeKinds: string[] = [];
+    const transport: typeof base = {
+      ...base,
+      async commit(tx, sig) {
+        for (const op of tx.ops) {
+          if ('PutEdge' in op) {
+            const k = (op.PutEdge.kind ?? '').trim();
+            seenEdgeKinds.push(k);
+            if (k.toLowerCase() === 'reply_to') {
+              return {
+                ok: false,
+                kind: 'vetoed',
+                message: "legacy edge kind 'reply_to' is retired; use canonical 'replies_to'",
+                sent: false,
+              };
+            }
+          }
+        }
+        return base.commit(tx, sig);
+      },
+    };
+    const legacyEntry: OutboxEntry = {
+      clientOpId: 'legacy-reply-op-1',
+      storeId: 'default',
+      door: 'two-way',
+      dependsOn: [],
+      preconditions: [{ NodeVersion: { id: 'msg-legacy-1', expected: 0 } }],
+      ops: [
+        {
+          PutNode: {
+            id: 'msg-legacy-1',
+            tags: ['message'],
+            body: {
+              body: 'Ok land it @reviewer',
+              author: 'human:alice',
+              created_at: 40_000,
+              client_op_id: 'legacy-reply-op-1',
+              thread_id: 'msg-root-1',
+              reply_to: 'msg-root-1',
+              tags: ['ios'],
+            },
+          },
+        },
+        { PutEdge: { src: 'msg-legacy-1', dst: 'node:msg-root-1', kind: 'reply_to' } },
+        { PutEdge: { src: 'msg-legacy-1', dst: 'role:reviewer', kind: 'mentions' } },
+        {
+          EmitEvent: {
+            kind: 'message',
+            target: 'msg-root-1',
+            payload: { message_id: 'msg-legacy-1', client_op_id: 'legacy-reply-op-1', reply_to: 'msg-root-1' },
+          },
+        },
+      ],
+      baseSnapshot: {},
+      status: 'failed',
+      attempts: 1,
+      createdAt: 40_000,
+      mergePolicy: 'additive',
+      error: { kind: 'vetoed', message: "legacy edge kind 'reply_to' is retired; use canonical 'replies_to'" },
+    };
+    const savedOutboxes: Array<readonly OutboxEntry[]> = [];
+    const state = createState({
+      transport,
+      storeId: 'default',
+      storage: {
+        load: async () => ({
+          meta: null,
+          nodes: [],
+          rows: [],
+          edges: [],
+          outbox: [legacyEntry],
+          localPersisted: {},
+        }),
+        saveCheckpoint: async () => {},
+        saveOutbox: async (es) => { savedOutboxes.push(es); },
+        saveLocal: async () => {},
+        purge: async () => {},
+        close: () => {},
+      },
+      channelFactory: null,
+      url: null,
+      retryBaseMs: 5,
+    });
+    const ac = new AbortController();
+    const docStub = { defaultView: null } as unknown as Document;
+    const bus = msgBody.acquireSwarmBus(docStub, ac.signal);
+    swarm.bindSwarmOutboxState(bus, state, ac.signal);
+    const guarded = wrapCapabilityState(state, () => swarm.SWARM_THREAD_MANIFEST.capabilities, 'widget:swarm.thread');
+    const tainted = wrapCapabilityState(
+      state,
+      () => ({ ...swarm.SWARM_THREAD_MANIFEST.capabilities, tainted: true }),
+      'widget:swarm.thread.tainted',
+    );
+
+    try {
+      await state.ready;
+      const proj = projectStoreGraph(
+        [msgNode('msg-root-1', 1, 'agent:lead', 'Root', 39_000)],
+        [],
+        { outbox: state.outbox.peek(), selfId: 'alice' },
+      );
+      const failedMsg = proj.messagesById.get('msg-legacy-1');
+      assert.ok(failedMsg && failedMsg.status === 'failed');
+
+      // Tainted caller must never dismiss the legacy failed slot or retry it.
+      await assert.rejects(() => msgBody.retrySwarmSend(tainted, bus, 'legacy-reply-op-1', failedMsg));
+      assert.ok(state.outbox.peek().some((e) => e.clientOpId === 'legacy-reply-op-1'));
+
+      // Untainted retry canonicalizes PutEdge.kind -> replies_to, keeps body.reply_to/tags/role, and clears legacy slot.
+      const retried = await msgBody.retrySwarmSend(guarded, bus, 'legacy-reply-op-1', failedMsg);
+      assert.equal(retried?.status, 'acked');
+      assert.ok(seenEdgeKinds.includes('replies_to'));
+      assert.ok(!seenEdgeKinds.includes('reply_to'));
+      assert.ok(retried?.ops.some((o) => 'PutEdge' in o && o.PutEdge.kind === 'replies_to' && o.PutEdge.dst === 'node:msg-root-1'));
+      assert.ok(retried?.ops.some((o) => 'PutEdge' in o && o.PutEdge.kind === 'mentions' && o.PutEdge.dst === 'role:reviewer'));
+      const pn = retried?.ops.find((o) => 'PutNode' in o);
+      assert.ok(pn && 'PutNode' in pn);
+      assert.equal(pn.PutNode.body['reply_to'], 'msg-root-1');
+      assert.deepEqual(pn.PutNode.body['tags'], ['ios']);
+      assert.equal(state.outbox.peek().some((e) => e.clientOpId === 'legacy-reply-op-1'), false);
+      assert.equal(msgBody.collectOutboxEntries(state, bus).some((e) => e.clientOpId === 'legacy-reply-op-1'), false);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(savedOutboxes.length > 0);
+      assert.equal(savedOutboxes[savedOutboxes.length - 1]!.some((e) => e.clientOpId === 'legacy-reply-op-1'), false);
+    } finally {
+      ac.abort();
+      state.dispose();
+    }
+  });
+
   it('P1.2 + P1.5 + P1.6 + P2.1 + P3.1: minimal manifests, zero queryTable("edges"), namespace-safe draft restore & single-owner pushState', async () => {
     // [P1.2 + P3.1] Tightened minimal manifests
     assert.ok(!swarm.SWARM_AGENTS_MANIFEST.capabilities.capabilities.includes('state.write'));
@@ -1163,11 +1300,11 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     assert.equal(swarm.SWARM_AGENTS_PET_MANIFEST.capabilities.writes, undefined);
     assert.deepEqual(
       swarm.SWARM_FEED_MANIFEST.capabilities.writes,
-      ['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions'],
+      ['message', 'channel:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
     );
     assert.deepEqual(
       swarm.SWARM_THREAD_MANIFEST.capabilities.writes,
-      ['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions'],
+      ['message', 'channel:*', 'replies_to', 'mentions', 'cites', 'about', 'message_reactions'],
     );
 
     const transport = createMemoryTransport({ storeId: 'default' });
@@ -1324,7 +1461,6 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
   });
 
   it('P1.4 + P2.3: scrubs module <script> DOM before guest code, preserves non-JS data islands, and keeps ESM exports valid', () => {
-    const secretTok = '0123456789abcdef0123456789abcdef';
     const raw = [
       '<button id="act" onclick="evil()" style="padding:4px">Act</button>',
       '<script id="cfg" type="application/json">{"label":"Safe","snippet":"<div onclick=\\"keep()\\" style=\\"color:red\\">hi</div>"}</script>',
@@ -1333,10 +1469,7 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
       '<script type="application/javascript; charset=utf-8">window.__classicRan = true;</script>',
       '<script type="module">export const widgetVersion = 1;</script>',
     ].join('');
-    const p = buildSandboxFramePayload('html-widget', raw, {
-      escapeToken: secretTok,
-      parentOrigin: 'http://127.0.0.1:7700',
-    });
+    const p = buildSandboxFramePayload('html-widget', raw);
 
     // Data islands stay intact in srcHtml (never parsed as JS, inner JSON untouched by style/on* hoisting)
     assert.ok(p.srcHtml.includes('<script id="cfg" type="application/json">{"label":"Safe","snippet":"<div onclick=\\"keep()\\" style=\\"color:red\\">hi</div>"}</script>'));
@@ -1600,6 +1733,7 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     const ids = items.map((i) => i.id);
     assert.ok(ids.includes('swarm.store:agent:worker7'));
     assert.ok(ids.includes('swarm.store:channel:general'));
+    assert.equal(items.find((i) => i.id === 'swarm.store:channel:general')?.label, '> general');
     assert.ok(ids.includes('swarm.store:task-6240'), 'task with domain tag quota stays indexed');
     assert.equal(ids.includes('swarm.store:m-reply'), false);
     assert.equal(ids.includes('swarm.store:prefixed-node'), false);
@@ -1903,9 +2037,9 @@ describe('Agent Detail projection & principal normalization (task-6315)', () => 
       'orders in_progress -> blocked -> in_review -> approved -> todo and excludes done & human:worker1',
     );
     assert.equal(w1.workingOn[0]!.subtitle, 'Wiring CDP test · 1/3 steps');
-    assert.deepEqual(w1.workingOn[0]!.target, { threadId: 'msg-t1' });
+    assert.deepEqual(w1.workingOn[0]!.target, { taskId: 'task-1', threadId: 'msg-t1' });
     assert.equal(w1.workingOn[1]!.subtitle, 'Awaiting migration window');
-    assert.deepEqual(w1.workingOn[4]!.target, { threadId: 'task-3' });
+    assert.deepEqual(w1.workingOn[4]!.target, { taskId: 'task-3' });
 
     assert.deepEqual(
       w1.activity.map((a) => a.key),
@@ -3225,6 +3359,8 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
 
     // `::` normalization never splits on the second colon.
     assert.equal(ch.normalizeChannelParam('channel:imp::flywheel'), 'imp::flywheel');
+    assert.equal(ch.normalizeChannelParam('>IMP::Flywheel'), 'imp::flywheel');
+    assert.equal(ch.normalizeChannelParam(' > ops '), 'ops');
     assert.equal(ch.normalizeChannelParam('#IMP::Flywheel'), 'imp::flywheel');
     assert.equal(ch.isValidPluginChannelId('imp::flywheel'), true);
     assert.equal(ch.isValidPluginChannelId('imp::'), false);
@@ -3360,6 +3496,9 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
       });
       const visItems = await prov.query({ trigger: '?', query: '', signal: ac.signal });
       assert.ok(visItems.some((i) => i.id === 'swarm.store:fw-root-1'));
+      assert.equal(visItems.find((i) => i.id === 'swarm.store:channel:imp::flywheel')?.label, '> imp::flywheel');
+      assert.equal(visItems.find((i) => i.id === 'swarm.store:fw-root-1')?.description, '> imp::flywheel');
+      assert.equal(visItems.find((i) => i.id === 'swarm.store:m-human')?.description, '> main');
       await visItems.find((i) => i.id === 'swarm.store:fw-root-1')?.onSelect?.();
       await visItems.find((i) => i.id === 'swarm.store:task-det')?.onSelect?.();
       await visItems.find((i) => i.id === 'swarm.store:m-human')?.onSelect?.();
@@ -3394,9 +3533,9 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     // Breadcrumb segments: single-channel omits `main`; multi-channel emits `main` / `imp::flywheel` + thread.
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 1, null), []);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null), [{ label: 'main' }]);
-    assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, { label: 'task-9', meta: '2 replies' }), [
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, { label: 'task-9' }), [
       { label: 'imp::flywheel', patch: { channel: 'imp::flywheel', thread: '' } },
-      { label: 'task-9', meta: '2 replies' },
+      { label: 'task-9' },
     ]);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, null, '  Flywheel Ops '), [
       { label: 'Flywheel Ops' },
@@ -3415,7 +3554,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         expanded: false,
         controls: 'swarm-ch-drawer-1',
         ariaLabel: 'Chat, channel main, open channels',
-        title: 'Channels · #main — Direct chat.',
+        title: 'Channels · > main — Direct chat.',
         indicator: false,
         indicatorCount: 0,
         focusKey: 'swarm-channel-trigger',
@@ -3428,7 +3567,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         expanded: false,
         controls: 'swarm-ch-drawer-1',
         ariaLabel: 'Chat, channel main, 3 unread in other channels, open channels',
-        title: 'Channels · #main',
+        title: 'Channels · > main',
         indicator: true,
         indicatorCount: 3,
         focusKey: 'swarm-channel-trigger',
@@ -6594,6 +6733,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.equal(goalItem?.badge, 'waiting_on_human');
     assert.equal(items.some((i) => i.id === 'swarm.store:goal-gone' || i.id === 'swarm.store:task-gone'), false);
     await goalItem?.onSelect?.();
+    assert.equal(items.find((i) => i.id === 'swarm.store:channel:design')?.label, '> design');
     await items.find((i) => i.id === 'swarm.store:channel:design')?.onSelect?.();
     assert.deepEqual(navs, [
       { view: 'chat', channel: 'imp::ops', q: 'about:goal-7' },
@@ -6666,7 +6806,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       };
     };
 
-    // In-shell: collapses empty bar, publishes filter + add-agent actions with tabs: null, dedups identical state, clears on detail.
+    // In-shell: collapses empty bar, publishes only add-agent (no search button) with tabs: null, dedups, clears on detail.
     const ac = new AbortController();
     const wrap = mkEl(true);
     const bar = mkEl();
@@ -6674,7 +6814,6 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     const addBtn = mkEl();
     addBtn.dataset['action'] = 'add-agent';
     const filterBox = mkEl();
-    const triggerBtn = mkEl();
     let currentQ = '';
     const sync = createAgentsTopbarSync({
       wrap: wrap as never,
@@ -6687,7 +6826,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       onAdd: () => {},
     });
 
-    sync.syncRoster('');
+    sync.syncRoster();
     assert.equal(wrap.dataset['inShell'], 'true');
     assert.equal(tools.hidden, true, 'filter row collapses when query is empty');
     assert.equal(bar.hidden, true, 'entire in-body bar collapses when filter is closed');
@@ -6695,92 +6834,43 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.equal(addBtn.dataset['action'], undefined);
     assert.equal(wrap.events.length, 1);
     assert.equal(wrap.events[0]!['tabs'], null, 'no top status tabs published in shell');
-    const actions0 = wrap.events[0]!['actions'] as Array<{
-      id: string;
-      pressed?: boolean;
-      expanded?: boolean;
-      indicator?: boolean;
-      onActivate?: () => void;
-      onTriggerChange?: (el: unknown) => void;
-    }>;
-    assert.deepEqual(actions0.map((a) => a.id), ['filter', 'add-agent']);
-    assert.equal(actions0[0]!.pressed, false);
-    assert.equal(actions0[0]!.indicator, false);
-    actions0[0]!.onTriggerChange?.(triggerBtn);
+    const actions0 = wrap.events[0]!['actions'] as Array<{ id: string; icon?: string; disabled?: boolean }>;
+    assert.deepEqual(actions0.map((a) => a.id), ['add-agent']);
+    assert.equal(actions0[0]!.icon, 'plus');
+    assert.equal(actions0[0]!.disabled, false);
 
-    sync.syncRoster('');
+    sync.syncRoster();
     assert.equal(wrap.events.length, 1, 'identical roster state does not re-dispatch');
 
-    // Deep-linked / active query keeps the docked box collapsed in shell (page-search omnibox owns UI)
-    // while lighting the active indicator without tabs (task-220).
+    // Deep-linked / active query keeps the docked box collapsed in shell (omnibox `?` owns search/filter UI).
     currentQ = 'status:attention';
     filterBox.value = currentQ;
-    sync.syncRoster(currentQ);
+    sync.syncRoster();
     assert.equal(filterBox.open, false);
     assert.equal(filterBox.hidden, true);
-    assert.equal(filterBox.triggerElement, triggerBtn);
     assert.equal(tools.hidden, true);
     assert.equal(bar.hidden, true);
-    assert.equal(wrap.events.length, 2);
-    assert.equal(wrap.events[1]!['tabs'], null);
-    const actions1 = wrap.events[1]!['actions'] as Array<{ pressed?: boolean; expanded?: boolean; indicator?: boolean }>;
-    assert.equal(actions1[0]!.pressed, false);
-    assert.equal(actions1[0]!.expanded, false);
-    assert.equal(actions1[0]!.indicator, true);
+    assert.equal(wrap.events.length, 1, 'query change does not churn topbar actions without search button');
 
-    // Tab/detail round-trip and external clear while hidden never pop the docked box open.
-    sync.syncRoster('');
-    sync.syncRoster(currentQ);
-    assert.equal(filterBox.open, false);
-    assert.equal(bar.hidden, true);
+    // Offline state updates add-agent; detail clears actions; returning restores add-agent with box collapsed.
+    sync.syncRoster(true);
+    assert.equal(wrap.events.length, 2);
+    assert.equal((wrap.events.at(-1)!['actions'] as Array<{ disabled?: boolean }>)[0]!.disabled, true);
     sync.syncDetail();
-    sync.syncRoster(currentQ);
+    const detailEv = wrap.events.at(-1)!;
+    assert.equal(detailEv['tabs'], null);
+    assert.deepEqual(detailEv['actions'], []);
+    sync.syncRoster(false);
     assert.equal(filterBox.open, false);
     assert.equal(bar.hidden, true);
-    assert.equal((wrap.events.at(-1)!['actions'] as Array<{ indicator?: boolean }>)[0]!.indicator, true);
+    assert.deepEqual((wrap.events.at(-1)!['actions'] as Array<{ id: string }>).map((a) => a.id), ['add-agent']);
     currentQ = '';
     filterBox.value = '';
     filterBox.fire('imp-clear', { detail: { value: '', reason: 'button' } });
     filterBox.fire('imp-input', { detail: { value: '' } });
-    sync.syncRoster('');
+    sync.syncRoster();
     assert.equal(filterBox.open, false, 'external clear on hidden box must not latch it open');
     assert.equal(tools.hidden, true);
-    assert.equal(bar.hidden, true);
-    assert.equal((wrap.events.at(-1)!['actions'] as Array<{ indicator?: boolean }>)[0]!.indicator, false);
-
-    // Explicit fallback onActivate() opens the box; clearing/focusing while open stays latched until imp-close,
-    // and entering detail resets a manual open latch.
-    currentQ = 'status:working';
-    filterBox.value = currentQ;
-    actions0[0]!.onActivate?.();
-    sync.syncRoster(currentQ);
-    assert.equal(filterBox.open, true);
-    assert.equal(tools.hidden, false);
-    filterBox.fire('focusin');
-    currentQ = '';
-    filterBox.value = '';
-    filterBox.fire('imp-input', { detail: { value: '' } });
-    sync.syncRoster('');
-    assert.equal(tools.hidden, false, 'open search stays open after clearing query via imp-input');
-    let prevented = false;
-    filterBox.fire('imp-close', { detail: { reason: 'escape' }, preventDefault: () => { prevented = true; } });
-    assert.equal(prevented, false);
-    sync.syncRoster('');
-    assert.equal(filterBox.open, false);
-    assert.equal(tools.hidden, true);
-    assert.equal(bar.hidden, true);
-
-    actions0[0]!.onActivate?.();
-    sync.syncRoster('');
-    assert.equal(filterBox.open, true);
-    sync.syncDetail();
-    assert.equal(filterBox.open, false);
-    assert.equal(filterBox.hidden, true);
-    const last = wrap.events[wrap.events.length - 1]!;
-    assert.equal(last['tabs'], null);
-    assert.deepEqual(last['actions'], []);
-    sync.syncRoster('status:working');
-    assert.equal(filterBox.open, false, 'detail resets manual open latch before roster return');
     assert.equal(bar.hidden, true);
 
     // Standalone: keeps in-body search filter and add button visible with zero topbar events.
@@ -6799,7 +6889,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       getQuery: () => '',
       onAdd: () => {},
     });
-    sSync.syncRoster('');
+    sSync.syncRoster();
     assert.equal(sWrap.dataset['inShell'], 'false');
     assert.equal(sBox.open, true);
     assert.equal(sTools.hidden, false);
@@ -6828,15 +6918,18 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     const { projectStoreGraph } = pureGraph;
 
     // URL ?filter= parsing & canonical serialization.
-    assert.deepEqual(parseChatFilter(''), { unread: false, working: false, waiting: false });
-    assert.deepEqual(parseChatFilter('working, UNREAD, bogus'), { unread: true, working: true, waiting: false });
-    assert.deepEqual(parseChatFilter('waiting, working, unread'), { unread: true, working: true, waiting: true });
-    assert.equal(serializeChatFilter({ unread: true, working: false, waiting: false }), 'unread');
-    assert.equal(serializeChatFilter({ unread: false, working: true, waiting: false }), 'working');
-    assert.equal(serializeChatFilter({ unread: false, working: false, waiting: true }), 'waiting');
-    assert.equal(serializeChatFilter({ unread: true, working: true, waiting: false }), 'unread,working');
-    assert.equal(serializeChatFilter({ unread: true, working: true, waiting: true }), 'unread,working,waiting');
-    assert.equal(serializeChatFilter({ unread: false, working: false, waiting: false }), '');
+    assert.deepEqual(parseChatFilter(''), { unread: false, mentions: false, working: false, waiting: false });
+    assert.deepEqual(parseChatFilter('working, UNREAD, bogus'), { unread: true, mentions: false, working: true, waiting: false });
+    assert.deepEqual(parseChatFilter('waiting, working, unread'), { unread: true, mentions: false, working: true, waiting: true });
+    assert.deepEqual(parseChatFilter('MENTIONS, waiting'), { unread: false, mentions: true, working: false, waiting: true });
+    assert.equal(serializeChatFilter({ unread: true, mentions: false, working: false, waiting: false }), 'unread');
+    assert.equal(serializeChatFilter({ unread: false, mentions: true, working: false, waiting: false }), 'mentions');
+    assert.equal(serializeChatFilter({ unread: false, mentions: false, working: true, waiting: false }), 'working');
+    assert.equal(serializeChatFilter({ unread: false, mentions: false, working: false, waiting: true }), 'waiting');
+    assert.equal(serializeChatFilter({ unread: true, mentions: false, working: true, waiting: false }), 'unread,working');
+    assert.equal(serializeChatFilter({ unread: false, mentions: true, working: true, waiting: true }), 'mentions,working,waiting');
+    assert.equal(serializeChatFilter({ unread: true, mentions: false, working: true, waiting: true }), 'unread,working,waiting');
+    assert.equal(serializeChatFilter({ unread: false, mentions: false, working: false, waiting: false }), '');
 
     const mkNode = (id: string, tags: string[], body: Record<string, unknown>, seq = 1): NodeRecord => ({
       id, tags, body: body as never, version: 1, updatedAt: seq * 1000, seq,
@@ -6880,8 +6973,8 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     });
     assert.deepEqual([...workingIds].sort(), ['m-goal', 'm-live', 'm-task']);
 
-    const idsOf = (q: string, s: { unread: boolean; working: boolean; waiting?: boolean }) =>
-      filterChatMessages(graph.omniMessages, q, { ...s, waiting: Boolean(s.waiting) }, { repliesByRoot: graph.repliesByRoot, unreadIds, workingIds })
+    const idsOf = (q: string, s: { unread: boolean; mentions?: boolean; working: boolean; waiting?: boolean }) =>
+      filterChatMessages(graph.omniMessages, q, { ...s, mentions: Boolean(s.mentions), waiting: Boolean(s.waiting) }, { repliesByRoot: graph.repliesByRoot, unreadIds, workingIds })
         .map((m) => m.id).sort();
 
     assert.deepEqual(idsOf('', { unread: true, working: false }), ['m-reply-unread', 'm-unread']);
@@ -6920,12 +7013,15 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     });
     assert.deepEqual([...provWorking].sort(), ['m-read']);
 
-    assert.equal(describeEmptyChatFilter('', { unread: false, working: true, waiting: false }), 'No messages are currently being worked on.');
-    assert.equal(describeEmptyChatFilter('@worker', { unread: true, working: false, waiting: false }), 'No unread messages matched "@worker".');
+    assert.equal(describeEmptyChatFilter('', { unread: false, mentions: false, working: true, waiting: false }), 'No messages are currently being worked on.');
+    assert.equal(describeEmptyChatFilter('', { unread: false, mentions: true, working: false, waiting: false }), 'No unread mentions in this channel.');
+    assert.equal(describeEmptyChatFilter('deploy', { unread: false, mentions: true, working: false, waiting: false }), 'No unread mentions matched "deploy".');
+    assert.equal(describeEmptyChatFilter('@worker', { unread: true, mentions: false, working: false, waiting: false }), 'No unread messages matched "@worker".');
     assert.deepEqual(
-      buildChatFilterShortcuts({ unread: true, working: false, waiting: false }, { unread: 2, working: 0, waiting: 0 }),
+      buildChatFilterShortcuts({ unread: true, mentions: false, working: false, waiting: false }, { unread: 2, mentions: 1, working: 0, waiting: 0 }),
       [
         { id: 'unread', label: 'Unread', icon: 'inbox', active: true, count: 2 },
+        { id: 'mentions', label: 'Mentions', icon: 'message-circle', active: false, count: 1 },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
         { id: 'waiting', label: 'Waiting on me', icon: 'user', active: false },
       ],
@@ -6954,86 +7050,38 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     const sync = createFeedTopbarSync({
       wrap: wrap as never, bar: bar as never, filterBox: box as never, signal: ac.signal, isActive: () => active,
     });
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false }), false);
     assert.equal(bar.hidden, true);
-    const a0 = (events[0]!['actions'] as Array<Record<string, unknown>>)[0]!;
-    assert.equal(a0['id'], 'filter');
-    assert.equal(a0['action'], 'toggle-chat-filter');
-    assert.equal(a0['icon'], 'search');
-    assert.equal(a0['indicator'], false);
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0]!['actions'], [], 'Chat publishes zero topbar search buttons (omnibox ? owns search)');
 
-    // In shell, active/hydrated filter keeps the docked box collapsed and lights only the indicator (task-220).
+    // In shell, active/hydrated filter keeps the docked box collapsed without churning topbar actions.
     active = true;
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true }), false);
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
-    const a1 = (events[1]!['actions'] as Array<Record<string, unknown>>)[0]!;
-    assert.equal(a1['indicator'], true);
-    assert.equal(a1['expanded'], false);
-    assert.equal(a1['pressed'], false);
-    assert.equal(a1['active'], false);
+    assert.equal(events.length, 1);
 
-    // Mobile full-screen thread clears Chat topbar actions while keeping docked bar hidden.
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: true }), false);
-    assert.deepEqual(events[2]!['actions'], []);
-
-    // Shortcut toggle dismisses the Chat filter bar while keeping the topbar active-filter indicator lit.
+    // Shortcut toggle, leaving/returning to Chat, and external clear never re-open the docked box (task-220).
     const fire = (t: string, detail: Record<string, unknown>): void => {
       for (const fn of listeners.get(t) ?? []) fn({ detail, preventDefault: () => {} });
     };
-    active = false;
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
-    (a0['onActivate'] as () => void)();
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), true);
-    // Simulate async host route update: sync(false) before sync(true) must stay dismissed.
     fire('imp-toggle', { id: 'unread', active: true, activeShortcuts: ['unread'], hasActive: true, modality: 'touch' });
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
-    active = true;
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), false);
-    assert.equal(box.open, false);
-    assert.equal(bar.hidden, true);
-    const dismissedAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
-    assert.equal(dismissedAction['expanded'], false);
-    assert.equal(dismissedAction['pressed'], false);
-    assert.equal(dismissedAction['active'], false);
-    assert.equal(dismissedAction['indicator'], true);
-
-    // Reopening via topbar trigger shows the box again; toggling the shortcut off dismisses and clears indicator.
-    (dismissedAction['onActivate'] as () => void)();
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), true);
-    assert.equal(bar.hidden, false);
-    fire('imp-toggle', { id: 'unread', active: false, activeShortcuts: [], hasActive: false, modality: 'touch' });
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true }), false);
     active = false;
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: false, hideTrigger: false }), false);
-    assert.equal(bar.hidden, true);
-    const clearedAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
-    assert.equal(clearedAction['expanded'], false);
-    assert.equal(clearedAction['indicator'], false);
-
-    // Leaving Chat with an active dismissed filter and returning never re-opens the docked box (task-220).
-    active = true;
-    fire('imp-toggle', { id: 'unread', active: true, activeShortcuts: ['unread'], hasActive: true, modality: 'touch' });
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
-    active = false;
-    assert.equal(sync.sync({ inChat: false, hasFilter: false, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(sync.sync({ inChat: false, hasFilter: false, hasUnread: true }), false);
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
     active = true;
-    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(sync.sync({ inChat: true, hasFilter: true, hasUnread: true }), false);
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
-    const restoredAction = (events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!;
-    assert.equal(restoredAction['expanded'], false);
-    assert.equal(restoredAction['pressed'], false);
-    assert.equal(restoredAction['indicator'], true);
-
-    // External clear from page-search omnibox while hidden never latches the docked box open.
     active = false;
     fire('imp-clear', { value: '', reason: 'button' });
-    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: true, hideTrigger: false }), false);
+    assert.equal(sync.sync({ inChat: true, hasFilter: false, hasUnread: true }), false);
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
-    assert.equal((events.at(-1)!['actions'] as Array<Record<string, unknown>>)[0]!['indicator'], false);
+    assert.deepEqual(events.at(-1)!['actions'], []);
 
     // Standalone (outside workbench.shell) still auto-expands on active filter with zero topbar events.
     const soloEvents: unknown[] = [];
@@ -7046,7 +7094,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       signal: ac.signal,
       isActive: () => true,
     });
-    assert.equal(soloSync.sync({ inChat: true, hasFilter: true, hasUnread: false, hideTrigger: false }), true);
+    assert.equal(soloSync.sync({ inChat: true, hasFilter: true, hasUnread: false }), true);
     assert.equal(soloBox.open, true);
     assert.equal(soloBar.hidden, false);
     assert.equal(soloEvents.length, 0);
@@ -7946,14 +7994,16 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     const ch = await import('../dist/channels.js');
     const crud = await import('../dist/channel_crud.js');
 
+    assert.deepEqual(crud.validateUserChannelName('  >Design_2 '), { ok: true, value: 'design_2' });
+    assert.deepEqual(crud.validateUserChannelName('> ops'), { ok: true, value: 'ops' });
     assert.deepEqual(crud.validateUserChannelName('  #Design_2 '), { ok: true, value: 'design_2' });
     assert.deepEqual(crud.validateUserChannelName('channel:UX-Lab'), { ok: true, value: 'ux-lab' });
     assert.deepEqual(crud.validateUserChannelName('a'), { ok: true, value: 'a' });
-    for (const bad of ['', '   ', '#', 'main', '#MAIN', 'channel:main', 'imp::ops', 'IMP::x', '-lead', 'trail-', '_u', 'u_', 'has space', 'a/b', '##dup', 'a'.repeat(65)]) {
+    for (const bad of ['', '   ', '>', '#', 'main', '>MAIN', '#MAIN', 'channel:main', 'imp::ops', '>imp::ops', 'IMP::x', '-lead', 'trail-', '_u', 'u_', 'has space', 'a/b', '>>dup', '##dup', 'a'.repeat(65)]) {
       assert.equal(crud.validateUserChannelName(bad).ok, false, `expected reject for ${JSON.stringify(bad)}`);
     }
-    assert.equal(crud.validateUserChannelName('#DESIGN', { existingIds: ['main', 'design'] }).ok, false);
-    assert.deepEqual(crud.validateUserChannelName('#DESIGN', { existingIds: ['main', 'design'], currentId: 'design' }), { ok: true, value: 'design' });
+    assert.deepEqual(crud.validateUserChannelName('>DESIGN', { existingIds: ['main', 'design'] }), { ok: false, error: 'Channel > design already exists.' });
+    assert.deepEqual(crud.validateUserChannelName('>DESIGN', { existingIds: ['main', 'design'], currentId: 'design' }), { ok: true, value: 'design' });
 
     assert.deepEqual(crud.validateChannelDescription('  Short topic  '), { ok: true, value: 'Short topic' });
     assert.equal(crud.validateChannelDescription('line1\nline2').ok, false);
@@ -7963,7 +8013,7 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.match(crud.formatChannelDeleteImpact({ messageCount: 0, taskCount: 0, subscriptionCount: 0 }), /empty/i);
     assert.equal(
       crud.formatChannelDeleteImpact({ messageCount: 1, taskCount: 2, subscriptionCount: 1 }),
-      '1 message and 2 tasks will move to #main so no history is lost. 1 subscription will be removed.',
+      '1 message and 2 tasks will move to > main so no history is lost. 1 subscription will be removed.',
     );
 
     const nodes: NodeRecord[] = [
@@ -8132,7 +8182,7 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.equal(feedRead.parsePersistedChannelMutes({ v: 2, m: { default: ['main'] } }), null);
     assert.equal(feedRead.parsePersistedChannelMutes({ v: 1, m: ['main'] }), null);
     const parsed = feedRead.parsePersistedChannelMutes(JSON.parse(
-      '{"v":1,"m":{"__proto__":["main"],"constructor":["a"],"default":[" #Main ","channel:IMP::Flywheel","plugin::alerts","imp::flywheel","__proto__",42,""],"empty":[]}}',
+      '{"v":1,"m":{"__proto__":["main"],"constructor":["a"],"default":[" >Main "," #Main ","channel:IMP::Flywheel","plugin::alerts","imp::flywheel","__proto__",42,""],"empty":[]}}',
     ));
     assert.deepEqual(parsed, { default: ['imp::flywheel', 'main', 'plugin::alerts'] });
     assert.equal(Object.hasOwn(parsed!, '__proto__'), false);
@@ -8389,6 +8439,12 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     const moreOf = (id: string) => body.findAll((e) => e.className === 'swarm-channel-more' && e.dataset['channelMenu'] === id)[0]!;
     const fwRow = rowOf('imp::flywheel');
     const fwMore = moreOf('imp::flywheel');
+    for (const cid of ['main', 'design', 'imp::flywheel']) {
+      const lead = rowOf(cid).findAll((e) => e.dataset['slot'] === 'leading')[0]!;
+      assert.equal(lead.className, 'swarm-channel-sigil');
+      assert.equal(lead.textContent, '>');
+      assert.equal(moreOf(cid).getAttribute('aria-label'), `Channel options for > ${cid}`);
+    }
     const fwMuteIcon = fwRow.findAll((e) => e.className === 'swarm-channel-muted')[0]!;
     const fwBadge = fwRow.findAll((e) => e.className === 'swarm-channel-badge')[0]!;
     const fwTrail = fwRow.findAll((e) => e.dataset['slot'] === 'trailing')[0]!;
@@ -9167,6 +9223,7 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
       textContent = '';
       hidden = false;
       open = false;
+      scrollTop = 0;
       trigger = '';
       placement = '';
       anchor: unknown = null;
@@ -9225,6 +9282,14 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
       querySelector(sel: string): ProvEl | null {
         const m = /^article\.swarm-entry\[data-message-id="(.+)"\]$/.exec(sel.trim());
         if (m) return this.findAll('swarm-entry').find((e) => e.dataset['messageId'] === m[1]) ?? null;
+        const a = /^\[data-action="(.+)"\]$/.exec(sel.trim());
+        if (a) {
+          const hit = (n: ProvEl): ProvEl | null => {
+            for (const c of n.children) { if (c.dataset['action'] === a[1]) return c; const r = hit(c); if (r) return r; }
+            return null;
+          };
+          return hit(this);
+        }
         if (sel.startsWith(':scope > .')) return this.children.find((c) => c.hasClass(sel.slice(10))) ?? null;
         if (sel.startsWith('.')) return this.findAll(sel.slice(1))[0] ?? null;
         return null;
@@ -9325,7 +9390,8 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(pop.querySelector('.swarm-prov-pop-item'), singleRow, 'preserveDom single-item row across SSE');
     assert.match(singleRow.allText(), /Running tests/);
 
-    // Re-tapping toggles closed; Enter/Space reopen without bubbling; activating row closes & navigates.
+    // Re-tapping toggles closed; Enter/Space reopen without bubbling; activating row expands in-modal,
+    // and the explicit Open thread CTA closes & navigates.
     firstBtn!.click();
     assert.equal(pop.open, false, 're-tapping open pill toggles popover closed');
     assert.equal(firstBtn!.getAttribute('aria-expanded'), 'false');
@@ -9339,23 +9405,32 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(pop.open, true, 'Enter opens single-item working popover');
     assert.deepEqual(rowClicks, [], 'pill Enter/Space must not bubble to parent message row');
     singleRow.dispatch('keydown', 'Enter');
-    assert.equal(pop.open, false, 'activating work row closes popover');
+    assert.equal(pop.open, true, 'activating work row expands in-modal without losing place');
+    assert.equal(pop.dataset['view'], 'detail');
+    assert.deepEqual(navs, [], 'activating work row must not navigate directly');
+    const openThreadBtn = pop.querySelector('[data-action="open-thread"]')!;
+    assert.equal(openThreadBtn.hidden, false);
+    openThreadBtn.dispatch('imp-action');
+    assert.equal(pop.open, false, 'Open thread CTA closes popover');
     assert.equal(firstBtn!.getAttribute('aria-expanded'), 'false');
     assert.deepEqual(navs, [{ threadId: auditId, channel: 'imp::flywheel' }]);
 
-    // Single-item pill pointing at the current thread stays non-clickable (no redundant self-nav).
+    // Single-item pill pointing at the current thread expands in-modal without redundant Open thread nav.
     curThreadId = auditId;
     firstBtn!.click();
     assert.equal(pop.open, true);
     const selfRow = pop.querySelector('.swarm-prov-pop-item')!;
-    assert.equal(selfRow.getAttribute('role'), null);
+    assert.equal(selfRow.getAttribute('role'), 'button');
     selfRow.click();
     assert.equal(pop.open, true);
+    assert.equal(pop.dataset['view'], 'detail');
+    assert.equal(pop.querySelector('[data-action="open-thread"]')!.hidden, true);
     assert.equal(navs.length, 1);
     curThreadId = '';
     ctrl.close();
 
-    // Threadless goal stays non-clickable while its child step and origin message rows close & navigate.
+    // Threadless goal expands in-modal without Open thread; child step expands then opens thread;
+    // origin message row still closes & navigates directly.
     const goalRef = prov.summarizeWorkNode(mkWork('goal-9', 'goal', 'active', { title: 'Ship provenance' }))!;
     const stepRef = prov.summarizeWorkNode(mkWork('task-9', 'task', 'blocked', {
       title: 'Step one',
@@ -9369,10 +9444,19 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(pop.open, true);
     const goalItems = pop.findAll('swarm-prov-pop-item');
     assert.equal(goalItems.length, 3);
-    assert.equal(goalItems[0]!.getAttribute('role'), null, 'threadless goal row is non-clickable');
-    assert.equal(goalItems[1]!.getAttribute('role'), 'button', 'goal step row is clickable');
+    assert.equal(goalItems[0]!.getAttribute('role'), 'button', 'threadless goal row expands in-modal');
+    assert.equal(goalItems[1]!.getAttribute('role'), 'button', 'goal step row expands in-modal');
     assert.equal(goalItems[2]!.dataset['action'], 'open-origin');
+    goalItems[0]!.click();
+    assert.equal(pop.open, true);
+    assert.equal(pop.dataset['view'], 'detail');
+    assert.equal(pop.querySelector('[data-action="open-thread"]')!.hidden, true);
+    pop.querySelector('[data-action="back-popover"]')!.click();
+    assert.equal(pop.dataset['view'], 'list');
     goalItems[1]!.click();
+    assert.equal(pop.open, true);
+    assert.equal(pop.dataset['view'], 'detail');
+    pop.querySelector('[data-action="open-thread"]')!.dispatch('imp-action');
     assert.equal(pop.open, false);
     assert.deepEqual(navs.pop(), { threadId: 'node-step-9', channel: 'imp::flywheel' });
     firstBtn!.click();
@@ -9411,7 +9495,77 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     ctrl.sync(host as unknown as ParentNode, pMulti.byMessage);
     firstBtn!.click();
     assert.equal(pop.open, true);
+    assert.equal(pop.querySelector('.swarm-prov-pop-note')?.hidden, true, 'no blocked note when zero tasks are blocked');
     assert.doesNotMatch(pop.allText(), rawIdRe);
+
+    // Multi-task blocked chip: explicit `3 tasks blocked` label, top-of-modal explanation,
+    // category breakdown, and per-item 1-line reasons overriding stale active_form.
+    const b1 = mkWork('task-10', 'task', 'blocked', {
+      title: 'Publish pages',
+      active_form: 'Awaiting 1/1 review on change 10',
+      parked_reason: 'Sequenced after task-9 lands',
+      thread_id: 'node-10',
+      origin_message_id: rootId,
+    });
+    const b2 = mkWork('task-11', 'task', 'blocked', {
+      title: 'Bridge route',
+      active_form: 'Awaiting 1/1 review on change 11',
+      last_promote_error: 'stage_dev exited 1\nError: "failed (failed health probes (1s): GET /api/models returned HTTP 404; server log tail: ok)"',
+      thread_id: 'node-11',
+      origin_message_id: rootId,
+    });
+    const b3 = mkWork('task-12', 'task', 'blocked', {
+      title: 'Cut over shell',
+      active_form: 'Awaiting 1/1 review on change 12',
+      thread_id: 'node-12',
+      origin_message_id: rootId,
+    });
+    const r4 = mkWork('task-13', 'task', 'in_review', {
+      title: 'Spec pages',
+      thread_id: 'node-13',
+      origin_message_id: rootId,
+    });
+    const pBlocked = prov.projectDerivedWork({
+      workNodes: [b1, b2, b3, r4],
+      edges: [
+        mkEdge('task-10', rootId),
+        mkEdge('task-11', rootId),
+        mkEdge('task-12', rootId),
+        mkEdge('task-13', rootId),
+        mkEdge('task-12', 'task-13', 'depends_on'),
+      ],
+    });
+    const rBlocked = prov.formatProvenanceRollup(pBlocked.byMessage.get(rootId))!;
+    assert.equal(rBlocked.label, '3 tasks blocked \u00b7 1 in review');
+    const noteEl = pop.querySelector('.swarm-prov-pop-note')!;
+    ctrl.sync(host as unknown as ParentNode, pBlocked.byMessage);
+    assert.equal(pop.querySelector('.swarm-prov-pop-note'), noteEl, 'preserveDom keeps blocked note node');
+    assert.equal(noteEl.hidden, false);
+    assert.equal(
+      noteEl.textContent,
+      '3 tasks are in Blocked status: 1 blocked by prerequisites, 1 parked/sequenced, 1 promote failed. Counts blocked tasks, not tests or blockers on one task.',
+    );
+    const popText = pop.allText();
+    assert.ok(popText.includes('Parked: Sequenced after task-9 lands'));
+    assert.ok(popText.includes('Promote failed: GET /api/models returned HTTP 404'));
+    assert.ok(popText.includes('Blocked by 1 task: Spec pages'));
+    assert.ok(!popText.includes('Awaiting 1/1 review'), 'never displays stale active_form in blocked preview modal');
+    assert.equal(pop.findAll('swarm-prov-pop-item').find((e) => e.dataset['workId'] === 'task-11')?.dataset['blockerCategory'], 'failure');
+
+    // Single-task blocked preview popover shows `Why blocked: ...` at the top and pill detail shows reason.
+    const bSolo = prov.summarizeWorkNode(mkWork('task-14', 'task', 'blocked', {
+      title: 'Solo blocked',
+      active_form: 'Awaiting 1/1 review on change 14',
+      last_dispatch_error: "worker 'w-1' exited: [turn step cap reached: step 101 exceeds max_steps_per_turn 100]",
+    }))!;
+    const rSolo = prov.formatProvenanceRollup([bSolo])!;
+    assert.ok(rSolo.detail.startsWith('Dispatch failed: turn step cap reached'));
+    ctrl.sync(host as unknown as ParentNode, new Map([[rootId, [bSolo]]]));
+    assert.equal(noteEl.hidden, false);
+    assert.equal(
+      noteEl.textContent,
+      'Why blocked: Dispatch failed: turn step cap reached: step 101 exceeds max_steps_per_turn 100',
+    );
     assert.equal(ctrl.close(), true);
     assert.equal(pop.open, false);
 
@@ -9438,6 +9592,10 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.equal(pop.querySelector('.swarm-prov-pop-item'), barRow, 'resync refreshes thread-bar popover with empty row map');
     assert.match(barRow.allText(), /Running tests/);
     barRow.click();
+    assert.equal(pop.open, true, 'thread-bar work row expands in-modal first');
+    assert.equal(pop.dataset['view'], 'detail');
+    assert.equal(navs.length, 1);
+    pop.querySelector('[data-action="open-thread"]')!.dispatch('imp-action');
     assert.equal(pop.open, false);
     assert.deepEqual(navs.pop(), { threadId: auditId, channel: 'imp::flywheel' });
     barPill.click();
@@ -9828,6 +9986,259 @@ describe('Deep-linked thread hydration outside 100-node window (task-6453)', () 
     assert.deepEqual(chips, [{ className: 'swarm-att-offline', textContent: 'Unavailable offline' }]);
     ac.abort();
   });
+
+  it('task-fw-218303a447e2bf1a: resolveFeedHydration runs one-shot initial backfill while filtered without enabling load-more, and scheduleHistoryBackfill never advances past page 1', async () => {
+    const hist = await import('../history.ts');
+    const mkSnap = (over: Record<string, unknown> = {}) => ({
+      scopeKey: 'ch:\0main',
+      nodes: [],
+      edges: [],
+      replySummaries: new Map(),
+      cursor: null,
+      hasMore: null,
+      fetched: false,
+      loading: false,
+      error: false,
+      notFound: false,
+      ...over,
+    }) as Parameters<typeof hist.shouldAutoFetchHistory>[0];
+    const base = {
+      snap: mkSnap(),
+      syncPhase: 'live',
+      completeness: 'complete',
+      channelResolving: false,
+      hasFilter: true,
+      freshChannel: true,
+      totalCount: 31,
+      channelCount: 1,
+      rowCount: 0,
+      hasRenderedRows: false,
+      queryHasMore: true,
+      queryNextCursor: null,
+      hasCache: true,
+    };
+
+    // 1. scheduleHistoryBackfill is strictly one-shot even if an earlier microtask already settled page 1.
+    const ac = new AbortController();
+    const scope = { kind: 'channel' as const, channel: 'main' };
+    const wantKey = hist.historyScopeKey(scope);
+    let calls = 0;
+    let fakeSnap = {
+      scopeKey: wantKey,
+      fetched: false,
+      loading: false,
+      error: false,
+      offlineUncached: false,
+      hasMore: null as boolean | null,
+    };
+    const fakePager = {
+      state: { peek: () => fakeSnap },
+      loadMore: () => {
+        calls += 1;
+        fakeSnap = { ...fakeSnap, fetched: true, hasMore: true };
+        return Promise.resolve(true);
+      },
+    };
+    hist.scheduleHistoryBackfill(fakePager, scope, false, ac.signal);
+    hist.scheduleHistoryBackfill(fakePager, scope, false, ac.signal);
+    hist.scheduleHistoryBackfill(fakePager, null, false, ac.signal);
+    await new Promise<void>((r) => queueMicrotask(() => queueMicrotask(r)));
+    assert.equal(calls, 1, 'duplicate queued backfills must not advance to page 2 after fast/cached page 1');
+
+    // Also skips loading, error, exhausted, and offline-uncached (while allowing online retry after offlineUncached).
+    for (const [patch, offline, expectDelta] of [
+      [{ fetched: false, loading: true, error: false, offlineUncached: false, hasMore: null }, false, 0],
+      [{ fetched: false, loading: false, error: true, offlineUncached: false, hasMore: null }, false, 0],
+      [{ fetched: false, loading: false, error: false, offlineUncached: false, hasMore: false }, false, 0],
+      [{ fetched: false, loading: false, error: false, offlineUncached: true, hasMore: null }, true, 0],
+      [{ fetched: false, loading: false, error: false, offlineUncached: true, hasMore: null }, false, 1],
+    ] as const) {
+      const before = calls;
+      fakeSnap = { scopeKey: wantKey, ...patch };
+      hist.scheduleHistoryBackfill(fakePager, scope, offline, ac.signal);
+      await new Promise<void>((r) => queueMicrotask(r));
+      assert.equal(calls - before, expectDelta, `unexpected delta for ${JSON.stringify({ patch, offline })}`);
+    }
+    ac.abort();
+
+    // 2. Filtered cold boot / reload: partial-cache holds empty state hidden (even with totalCount > 0).
+    assert.equal(typeof hist.resolveFeedHydration, 'function');
+    const pending = hist.resolveFeedHydration({ ...base, completeness: 'partial-cache', queryHasMore: false });
+    assert.deepEqual(
+      { wantBackfill: pending.wantBackfill, isHydrating: pending.isHydrating, isEmpty: pending.isEmpty, showLoader: pending.showLoader, hasMore: pending.hasMore },
+      { wantBackfill: false, isHydrating: true, isEmpty: false, showLoader: true, hasMore: false },
+    );
+
+    // 3. Truncated query completes while filtered -> triggers one-shot backfill and holds empty state hidden.
+    const kickoff = hist.resolveFeedHydration(base);
+    assert.deepEqual(
+      { wantBackfill: kickoff.wantBackfill, isHydrating: kickoff.isHydrating, isEmpty: kickoff.isEmpty, showLoader: kickoff.showLoader, hasMore: kickoff.hasMore },
+      { wantBackfill: true, isHydrating: true, isEmpty: false, showLoader: true, hasMore: false },
+    );
+    const loading = hist.resolveFeedHydration({ ...base, snap: mkSnap({ loading: true }) });
+    assert.equal(loading.wantBackfill, false);
+    assert.equal(loading.isHydrating, true);
+    assert.equal(loading.isEmpty, false);
+
+    // 4. Page 1 resolves with hasMore=true: never re-fetches, keeps hasMore/offlineOlder off while filtered.
+    const fetchedMatch = hist.resolveFeedHydration({
+      ...base,
+      snap: mkSnap({ fetched: true, hasMore: true }),
+      channelCount: 75,
+      rowCount: 3,
+    });
+    assert.deepEqual(
+      { wantBackfill: fetchedMatch.wantBackfill, isHydrating: fetchedMatch.isHydrating, isEmpty: fetchedMatch.isEmpty, showLoader: fetchedMatch.showLoader, hasMore: fetchedMatch.hasMore, offlineOlder: fetchedMatch.offlineOlder },
+      { wantBackfill: false, isHydrating: false, isEmpty: false, showLoader: false, hasMore: false, offlineOlder: false },
+    );
+    const fetchedZero = hist.resolveFeedHydration({
+      ...base,
+      snap: mkSnap({ fetched: true, hasMore: true }),
+      channelCount: 20,
+      rowCount: 0,
+    });
+    assert.equal(fetchedZero.wantBackfill, false, '0-match filtered page 1 must not loop backward');
+    assert.equal(fetchedZero.isEmpty, true);
+    assert.equal(fetchedZero.hasMore, false);
+    const unfilteredMatch = hist.resolveFeedHydration({
+      ...base,
+      hasFilter: false,
+      snap: mkSnap({ fetched: true, hasMore: true }),
+      channelCount: 75,
+      rowCount: 75,
+    });
+    assert.equal(unfilteredMatch.hasMore, true);
+
+    // 5. Offline cached probe -> uncached miss -> known-empty -> offline->online transition.
+    const offProbe = hist.resolveFeedHydration({
+      ...base,
+      syncPhase: 'offline',
+      completeness: 'stale-offline',
+      channelCount: 0,
+      rowCount: 0,
+    });
+    assert.equal(offProbe.isOffline, true);
+    assert.equal(offProbe.wantBackfill, true);
+    assert.equal(offProbe.isHydrating, true, 'holds empty/offline card during IDB cache probe');
+    assert.equal(offProbe.isOfflineEmpty, false);
+    assert.equal(offProbe.isEmpty, false);
+
+    const offMiss = hist.resolveFeedHydration({
+      ...base,
+      syncPhase: 'offline',
+      completeness: 'stale-offline',
+      snap: mkSnap({ offlineUncached: true }),
+      channelCount: 0,
+      rowCount: 0,
+    });
+    assert.equal(offMiss.wantBackfill, false);
+    assert.equal(offMiss.isHydrating, false);
+    assert.equal(offMiss.isOfflineEmpty, true, 'uncached offline filtered channel shows Channel not cached yet');
+    assert.equal(offMiss.isEmpty, false);
+
+    const offNoCache = hist.resolveFeedHydration({
+      ...base,
+      syncPhase: 'offline',
+      completeness: 'stale-offline',
+      hasCache: false,
+      snap: mkSnap({ loading: true }),
+      channelCount: 0,
+      rowCount: 0,
+    });
+    assert.equal(offNoCache.wantBackfill, false);
+    assert.equal(offNoCache.isHydrating, false);
+    assert.equal(offNoCache.isOfflineEmpty, true);
+
+    const offKnownEmpty = hist.resolveFeedHydration({
+      ...base,
+      syncPhase: 'offline',
+      completeness: 'stale-offline',
+      snap: mkSnap({ fetched: true, hasMore: false }),
+      channelCount: 0,
+      rowCount: 0,
+    });
+    assert.equal(offKnownEmpty.isOfflineEmpty, false);
+    assert.equal(offKnownEmpty.isEmpty, true);
+
+    const offOlderFiltered = hist.resolveFeedHydration({
+      ...base,
+      syncPhase: 'offline',
+      completeness: 'stale-offline',
+      snap: mkSnap({ fetched: true, hasMore: true, offlineUncached: true }),
+      channelCount: 10,
+      rowCount: 2,
+    });
+    assert.equal(offOlderFiltered.offlineOlder, false);
+    assert.equal(offOlderFiltered.hasMore, false);
+
+    const backOnlineZero = hist.resolveFeedHydration({
+      ...base,
+      freshChannel: false,
+      snap: mkSnap({ offlineUncached: true }),
+      channelCount: 1,
+      rowCount: 0,
+    });
+    assert.equal(backOnlineZero.wantBackfill, true);
+    assert.equal(backOnlineZero.isHydrating, true);
+    assert.equal(backOnlineZero.showLoader, true);
+    assert.equal(backOnlineZero.isEmpty, false);
+
+    const backOnlineWithRow = hist.resolveFeedHydration({
+      ...base,
+      freshChannel: false,
+      snap: mkSnap({ offlineUncached: true }),
+      channelCount: 1,
+      rowCount: 1,
+      hasRenderedRows: true,
+    });
+    assert.equal(backOnlineWithRow.wantBackfill, true);
+    assert.equal(backOnlineWithRow.isHydrating, false, 'keeps already-visible row while page 1 loads');
+    assert.equal(backOnlineWithRow.showLoader, false);
+
+    // 6. Error, stalled sync, resolving channel, and small/cursor/full-window stores never loop or hang.
+    const errored = hist.resolveFeedHydration({ ...base, snap: mkSnap({ error: true }) });
+    assert.equal(errored.wantBackfill, false);
+    assert.equal(errored.isHydrating, false);
+    assert.equal(errored.isEmpty, true);
+
+    for (const syncPhase of ['error', 'paused_auth'] as const) {
+      const stalled = hist.resolveFeedHydration({ ...base, syncPhase, channelResolving: true });
+      assert.equal(stalled.wantBackfill, false);
+      assert.equal(stalled.isHydrating, false);
+      assert.equal(stalled.isEmpty, true);
+      const stalledLoading = hist.resolveFeedHydration({ ...base, syncPhase, completeness: 'partial-cache', snap: mkSnap({ loading: true }) });
+      assert.equal(stalledLoading.isHydrating, false);
+    }
+
+    const resolving = hist.resolveFeedHydration({ ...base, channelResolving: true });
+    assert.equal(resolving.wantBackfill, false);
+    assert.equal(resolving.isHydrating, true);
+
+    for (const over of [
+      { queryHasMore: false },
+      { queryNextCursor: 'cur-100' },
+      { channelCount: hist.DEFAULT_HISTORY_PAGE_SIZE },
+    ]) {
+      const noFetch = hist.resolveFeedHydration({ ...base, ...over });
+      assert.equal(noFetch.wantBackfill, false, `must not backfill for ${JSON.stringify(over)}`);
+      assert.equal(noFetch.isHydrating, false);
+      assert.equal(noFetch.isEmpty, true);
+    }
+
+    // 7. Unfiltered transient resync gap still retains already-rendered rows.
+    const retained = hist.resolveFeedHydration({
+      ...base,
+      hasFilter: false,
+      freshChannel: false,
+      completeness: 'partial-cache',
+      totalCount: 0,
+      channelCount: 0,
+      rowCount: 0,
+      hasRenderedRows: true,
+    });
+    assert.equal(retained.isHydrating, true);
+    assert.equal(retained.showLoader, false);
+  });
 });
 
 describe('Author/avatar & @mention profile routing + human/ephemeral profiles (task-138)', () => {
@@ -9944,7 +10355,7 @@ describe('Author/avatar & @mention profile routing + human/ephemeral profiles (t
     assert.deepEqual(selfByOwner.activity[0]!.target, { threadId: 'm-root', focusId: 'm-root', channel: '' });
     assert.deepEqual(selfByOwner.activity[1]!.target, { focusId: 'm-legacy', channel: 'ops' });
     assert.deepEqual(selfByOwner.workingOn.map((w) => w.taskId), ['goal-1', 'task-1', 'goal-edge']);
-    assert.deepEqual(selfByOwner.workingOn[2]!.target, { threadId: 't-1', channel: 'ops' });
+    assert.deepEqual(selfByOwner.workingOn[2]!.target, { taskId: 'goal-edge', threadId: 't-1', channel: 'ops' });
 
     // Non-self human does not absorb generic human:owner alias or self's messages.
     const alice = projectHumanDetail({
@@ -10094,9 +10505,11 @@ describe('Author/avatar & @mention profile routing + human/ephemeral profiles (t
     const ac = new AbortController();
     const profiles: string[] = [];
     const threads: string[] = [];
+    const retries: string[] = [];
     const hooks = {
       getKnowledge: () => new Map(),
       onOpenThread: (id: string) => { threads.push(id); },
+      onRetry: (m: { id: string }) => { retries.push(m.id); },
       onOpenProfile: (raw: string, kind?: string) => { profiles.push(`${kind ?? ''}:${raw}`); },
       signal: ac.signal,
     } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
@@ -10112,6 +10525,24 @@ describe('Author/avatar & @mention profile routing + human/ephemeral profiles (t
     }
     assert.deepEqual(profiles, ['agent:lead', 'human:alice']);
     assert.deepEqual(threads, []);
+
+    // Drivable `<imp-message>` `imp-action` retry/reply events route cleanly, while
+    // `feed.css` hides `<imp-message>`'s duplicate `.imp-message-footer` retry pill.
+    const failedArt = msgBody.renderStreamRow(
+      doc,
+      { kind: 'message', key: 'm-h', message: { ...g.messagesById.get('m-h')!, status: 'failed' }, compact: false },
+      hooks,
+      { inThread: true, nowMs: now },
+    ) as unknown as El;
+    const failedIm = failedArt.querySelector(':scope > imp-message')!;
+    assert.equal(failedIm.emit('imp-action', { id: 'retry' }), true);
+    assert.equal(failedIm.emit('imp-action', { id: 'reply' }), true);
+    assert.deepEqual(retries, ['m-h']);
+    assert.deepEqual(threads, ['m-h']);
+    assert.match(
+      readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8'),
+      /\.imp-message-footer\s*\{\s*display:\s*none;\s*\}/,
+    );
 
     const sysArt = msgBody.renderStreamRow(doc, { kind: 'message', key: 'm-s', message: g.messagesById.get('m-s')!, compact: false }, hooks, { inThread: false, nowMs: now }) as unknown as El;
     const sysIm = sysArt.querySelector(':scope > imp-message')!;
@@ -12727,9 +13158,13 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(meta.mentionBadgeCount, 2);
     assert.equal(meta.ariaLabel, 'Chat, channel main, 1 unread mention, 1 other unread in other channels, open channels');
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 4, 2), [{ label: 'main', badge: 4, mentionBadge: 2 }]);
-    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1', meta: '2 replies', mentionBadge: 1 }, 'main'), [
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1', mentionBadge: 1 }, 'main'), [
       { label: 'main', patch: { channel: '', thread: '' } },
-      { label: 't1', meta: '2 replies', mentionBadge: 1 },
+      { label: 't1', mentionBadge: 1 },
+    ]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 't1', mentionBadge: 0 }, 'main'), [
+      { label: 'main', patch: { channel: '', thread: '' } },
+      { label: 't1' },
     ]);
 
     // task-180 open-thread clears r0's reply mention (and opening r1 clears its root mention); task-161 markChannelRead clears ops.
@@ -12841,21 +13276,28 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(act2.title, 'main · Unread filter on');
     assert.equal(act2.onActivate, act1.onActivate, 'keeps stable onActivate identity');
 
-    // Thread open omits action; thread close restores channel leaf with live bus toggle and unread badge.
+    // Thread open omits action & reply-count meta, keeps @mention badge; close restores channel leaf toggle & unread badge.
     hist.setBusChannelUnread(bus, new Map([['imp::flywheel', 4]]));
     const emitThread = ch.createThreadCrumbEmitter(host, bus, () => vis);
-    emitThread([], 'imp::flywheel', 2, '', '');
+    emitThread([], 'imp::flywheel', 2, '');
     assert.equal(details.length, 2, 'initial empty close is a no-op');
-    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', '2 replies');
-    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', '2 replies');
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1');
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1');
     assert.equal(details.length, 3);
     assert.equal(details[2]!.segments[0]!['action'], undefined);
     assert.equal(details[2]!.segments[1]!['action'], undefined);
-    emitThread([], 'imp::flywheel', 2, '', '');
-    assert.equal(details.length, 4);
-    assert.deepEqual(details[3]!.keys, ['channel:imp::flywheel']);
-    assert.equal(details[3]!.segments[0]!['badge'], 4);
-    const restored = details[3]!.segments[0]!['action'] as { pressed: boolean; onActivate: () => void; ariaLabel: string };
+    assert.equal(details[2]!.segments[1]!['meta'], undefined);
+    assert.equal(details[2]!.segments[1]!['mentionBadge'], undefined);
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', 2);
+    emitThread(['t-1'], 'imp::flywheel', 2, 'Thread 1', 2);
+    assert.equal(details.length, 4, 're-emits and deduplicates on mention count change');
+    assert.equal(details[3]!.segments[1]!['meta'], undefined);
+    assert.equal(details[3]!.segments[1]!['mentionBadge'], 2);
+    emitThread([], 'imp::flywheel', 2, '');
+    assert.equal(details.length, 5);
+    assert.deepEqual(details[4]!.keys, ['channel:imp::flywheel']);
+    assert.equal(details[4]!.segments[0]!['badge'], 4);
+    const restored = details[4]!.segments[0]!['action'] as { pressed: boolean; onActivate: () => void; ariaLabel: string };
     assert.equal(restored.pressed, true);
     assert.equal(restored.ariaLabel, 'imp::flywheel, filter unread');
     assert.equal(restored.onActivate, act1.onActivate);
@@ -12878,6 +13320,178 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(ment.getBusChannelUnreadAction(bus, 'main')?.pressed, false, 'older abort preserves newer toggle');
     acB.abort();
     assert.equal(ment.getBusChannelUnreadAction(bus, 'main'), undefined);
+  });
+
+  it('filters direct unread mentions distinctly from unread and publishes leaf/root badge toggle actions (task-305)', async () => {
+    const [agentSync, ch, hist, ment, { hasIcon }, { signal }] = await Promise.all([
+      import('../dist/agent_sync.js'),
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/mentions.js'),
+      import('@imp/components/icon.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    for (const sc of agentSync.buildChatFilterShortcuts(agentSync.EMPTY_CHAT_SHORTCUTS)) {
+      if (sc.icon) assert.equal(hasIcon(sc.icon), true, `shortcut icon '${sc.icon}' must exist in ICON_GLYPHS`);
+    }
+
+    const mk = (id: string, author: string, text: string, seq: number): NodeRecord => ({
+      id, tags: ['message', 'channel:main'], body: { author, text, seq, created_at: seq * 1000, channel: 'main' } as never,
+      version: 1, updatedAt: seq * 1000, seq,
+    } as unknown as NodeRecord);
+    const graph = pureGraph.projectStoreGraph([
+      mk('r-read-m', 'agent:lead', 'Old read ping @alice', 2),
+      mk('r-rep-m', 'agent:lead', 'Read root with mention reply', 3),
+      mk('r-rep-u', 'agent:lead', 'Read root with plain reply', 4),
+      mk('r-un-m', 'agent:lead', 'Fresh @alice ping', 6),
+      mk('r-un-code', 'agent:w1', 'Note with `@alice` and a@alice', 7),
+      mk('r-self', 'human:alice', 'Self @alice note', 8),
+    ], [], { selfId: 'alice' });
+    const unreadReplies = new Map<string, number>([
+      ['r-read-m', 1], // non-mention unread reply on a READ root that mentioned @alice
+      ['r-rep-m', 2],
+      ['r-rep-u', 1],
+    ]);
+    ment.addUnreadMention(unreadReplies, 'r-rep-m', 1);
+
+    const unreadIds = new Set(
+      graph.omniMessages.filter((m) => agentSync.isRootMessageUnread(m, 5, 'alice', unreadReplies)).map((m) => m.id),
+    );
+    const mentionIds = new Set(
+      graph.omniMessages.filter((m) => agentSync.isRootMessageMentionUnread(m, 5, 'alice', unreadReplies)).map((m) => m.id),
+    );
+    assert.deepEqual([...unreadIds].sort(), ['r-read-m', 'r-rep-m', 'r-rep-u', 'r-un-code', 'r-un-m']);
+    assert.deepEqual([...mentionIds].sort(), ['r-rep-m', 'r-un-m'], 'excludes read-root mention with plain unread reply, code/email, and self');
+    assert.deepEqual(
+      agentSync.filterChatMessages(graph.omniMessages, '', agentSync.parseChatFilter('mentions'), { unreadIds, mentionIds, selfId: 'alice' }).map((m) => m.id).sort(),
+      ['r-rep-m', 'r-un-m'],
+    );
+    assert.deepEqual(
+      agentSync.filterChatMessages(graph.omniMessages, '', agentSync.parseChatFilter('unread'), { unreadIds, mentionIds, selfId: 'alice' }).map((m) => m.id).sort(),
+      ['r-read-m', 'r-rep-m', 'r-rep-u', 'r-un-code', 'r-un-m'],
+    );
+    assert.deepEqual(
+      agentSync.filterChatMessages(graph.omniMessages, 'Fresh', agentSync.parseChatFilter('mentions'), { unreadIds, mentionIds, selfId: 'alice' }).map((m) => m.id),
+      ['r-un-m'],
+    );
+
+    // Multi-channel leaf, thread-close restore, and single-channel root publish distinct badge actions & abort cleanly.
+    let mode: '' | 'unread' | 'mentions' = '';
+    let calls = 0;
+    const toggle = {
+      isActive: () => mode === 'unread',
+      onToggle: () => { calls++; mode = mode === 'unread' ? '' : 'unread'; },
+      isMentionsActive: () => mode === 'mentions',
+      onToggleMentions: () => { calls++; mode = mode === 'mentions' ? '' : 'mentions'; },
+    };
+    const bus = {};
+    const ac = new AbortController();
+    const events: Array<{ type: string; detail: Record<string, unknown> }> = [];
+    const host = {
+      dispatchEvent: (ev: CustomEvent<Record<string, unknown>>) => { events.push({ type: ev.type, detail: ev.detail }); return true; },
+    } as unknown as HTMLElement;
+    const ctrl = ch.createChannelListController(new MiniDoc() as unknown as Document, host, {
+      signal: ac.signal, bus, onSelect: () => {}, onCreate: () => {}, unreadToggle: toggle,
+    });
+    const soloVis = ch.buildVisibleChannels([], []);
+    ctrl.update(soloVis, 'main', true, true, false);
+    const lastViewAct = () => [...events].reverse().find((e) => e.type === ch.CHAT_VIEW_ACTION_EVENT)?.detail['action'] as Record<string, unknown>;
+    const lastDetailSeg = () => {
+      const d = [...events].reverse().find((e) => e.type === 'imp-workbench-detail')?.detail;
+      return (d?.['segments'] as ReadonlyArray<Record<string, unknown>>)?.[0];
+    };
+    const soloM1 = lastViewAct()['mentionBadgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
+    const soloU1 = lastViewAct()['badgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
+    assert.equal(soloM1.pressed, false);
+    assert.equal(soloU1.pressed, false);
+    assert.notEqual(soloM1.ariaLabel, soloU1.ariaLabel);
+    soloM1.onActivate();
+    ctrl.syncCrumb('main', soloVis);
+    const soloM2 = lastViewAct()['mentionBadgeAction'] as { pressed: boolean; onActivate: () => void };
+    assert.equal(soloM2.pressed, true, 'single-channel syncCrumb refreshes root mentionBadgeAction pressed state');
+    assert.equal(soloM2.onActivate, soloM1.onActivate);
+
+    const reg = ch.projectPluginChannels([{
+      id: 'channel:imp::flywheel', version: 1, updated_at: 1, owner: 'system', deleted: false,
+      tags: ['channel', 'plugin_channel', 'plugin:flywheel', 'channel:imp::flywheel'],
+      body: { name: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+    }]);
+    const multiVis = ch.buildVisibleChannels(reg, []);
+    ctrl.syncCrumb('main', multiVis);
+    const leafAct = lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string; onActivate: () => void }>;
+    assert.equal(leafAct['mentionBadgeAction']!.pressed, true);
+    assert.equal(leafAct['badgeAction']!.pressed, false);
+    const busCounts = new Map<string, number>([['main', 5]]);
+    ment.addUnreadMention(busCounts, 'main', 2);
+    hist.setBusChannelUnread(bus, busCounts);
+    const emitThread = ch.createThreadCrumbEmitter(host, bus, () => multiVis);
+    emitThread(['t-1'], 'main', 2, 'Thread 1', 1);
+    emitThread([], 'main', 2, '');
+    const restoredAct = lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string }>;
+    assert.equal(restoredAct['mentionBadgeAction']!.pressed, true);
+    assert.equal(restoredAct['mentionBadgeAction']!.ariaLabel, '2 unread mentions, filter mentions');
+    assert.equal(restoredAct['badgeAction']!.ariaLabel, '3 other unread (5 total), filter unread');
+    ac.abort();
+    const beforeAbort = calls;
+    soloM1.onActivate();
+    soloU1.onActivate();
+    assert.equal(calls, beforeAbort, 'aborted badge callbacks are no-ops');
+
+    // Controller imp-toggle switches cleanly between unread and mentions (even same-tick) while preserving working/waiting.
+    const fcAc = new AbortController();
+    const navs: string[] = [];
+    const boxListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const fakeBox = {
+      id: '', className: '', size: 'sm', placeholder: '', value: '', open: false, hidden: true, observed: false,
+      shortcuts: [] as Array<{ id: string; label: string; active: boolean; count?: number }>,
+      get activeShortcuts() { return this.shortcuts.filter((s) => s.active).map((s) => s.id); },
+      inputElement: {},
+      setAttribute: () => {},
+      addEventListener: (t: string, fn: (ev: unknown) => void) => { boxListeners.set(t, [...(boxListeners.get(t) ?? []), fn]); },
+      toggleShortcut(id: string) {
+        const cur = this.shortcuts.find((s) => s.id === id);
+        if (!cur) return false;
+        const next = !cur.active;
+        this.shortcuts = this.shortcuts.map((s) => (s.id === id ? { ...s, active: next } : s));
+        const activeShortcuts = this.activeShortcuts;
+        for (const fn of boxListeners.get('imp-toggle') ?? []) {
+          fn({ detail: { id, active: next, activeShortcuts, hasActive: activeShortcuts.length > 0 } });
+        }
+        return next;
+      },
+      focus: () => {},
+    };
+    const paramsSig = signal<Record<string, unknown>>({ view: 'chat', q: 'ping', filter: '' });
+    const fcBus = {
+      route: signal({ view: 'chat', channel: '', thread: '', q: 'ping', filter: '', status: 'all', focus: '', agent: '', human: '', tab: 'models' }),
+    };
+    const fc = agentSync.createFeedFilterController({
+      doc: { defaultView: null, activeElement: null, createElement: () => fakeBox, addEventListener: () => {} } as unknown as Document,
+      wrap: { dataset: {}, closest: () => ({}), dispatchEvent: () => true } as unknown as HTMLElement,
+      bar: { hidden: true } as unknown as HTMLElement,
+      ctx: {
+        signal: fcAc.signal,
+        owner: null,
+        params: { subscribe: () => () => {} },
+        state: { local: (_s: string, _k: string, fb: unknown) => signal(fb) },
+        dispatch: async (_cmd: string, args: Record<string, unknown>) => {
+          navs.push(String(args['filter'] ?? ''));
+          return { ok: true };
+        },
+      } as never,
+      bus: fcBus as never,
+      paramsSig: paramsSig as never,
+      inChatSig: signal(true),
+      activeThreadSig: signal(''),
+      taskQuery: signal({ items: [] }) as never,
+    });
+    fakeBox.toggleShortcut('working');
+    fc.unreadToggle.onToggle();
+    fc.unreadToggle.onToggleMentions();
+    fc.unreadToggle.onToggle();
+    fc.unreadToggle.onToggle();
+    assert.deepEqual(navs, ['working', 'unread,working', 'mentions,working', 'unread,working', 'working']);
+    fcAc.abort();
   });
 });
 
@@ -12952,7 +13566,7 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     assert.equal(fi2.tags?.includes('token:xyz'), false);
 
     // Chat AND composition: #unread #working is empty (unlike OR shortcuts), #unread #ui layout -> m1.
-    const sc0 = { unread: false, working: false, waiting: false };
+    const sc0 = { unread: false, mentions: false, working: false, waiting: false };
     const runChat = (q: string) => agentSync.filterChatMessages(graph.omniMessages, q, sc0, {
       repliesByRoot: graph.repliesByRoot, unreadIds, workingIds, waitingByThread: waits.byThread, selfId: 'alice',
     }).map((m) => m.id);
@@ -13036,5 +13650,544 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#attention #rust').map((a) => a.id), ['beta']);
     assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#idle #role:lead').map((a) => a.id), ['alpha']);
     assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#secret:x'), []);
+  });
+
+  it('locks PutEdge.kind to closed CanonicalWriteEdgeKind and retries non-main channel legacy/fresh replies under guarded manifests (task-6622)', async () => {
+    const idbMod = await import('../../../../ui/core/idb.ts');
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('replies_to'), true);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('mentions'), true);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('cites'), true);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('about'), true);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('reply_to'), false);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind(''), false);
+    assert.equal(idbMod.isCanonicalWriteEdgeKind('bogus_kind'), false);
+    assert.deepEqual(idbMod.putRepliesToEdge('msg-2', 'node:msg-1'), {
+      PutEdge: { src: 'msg-2', dst: 'node:msg-1', kind: 'replies_to' },
+    });
+    assert.deepEqual(idbMod.putEdge('msg-2', 'agent:lead', 'mentions'), {
+      PutEdge: { src: 'msg-2', dst: 'agent:lead', kind: 'mentions' },
+    });
+    assert.equal((swarm as Record<string, unknown>)['EDGE_REPLY_TO'], undefined);
+
+    // Real guarded `SWARM_THREAD_MANIFEST` + `SWARM_FEED_MANIFEST` allow sending and retrying
+    // non-main `#ops` channel replies (including dismissing pre-fix persisted `reply_to` entries).
+    const transport = createMemoryTransport({
+      initialNodes: [
+        { id: 'msg-ops-root', tags: ['message', 'channel:ops'], owner: 'human:jdoe', body: { body: 'Ops root', author: 'human:jdoe', channel: 'ops', created_at: 1000 }, version: 1, updated_at: 1000 },
+      ],
+    });
+    const persistedLegacyOps: OutboxEntry = {
+      clientOpId: 'op-legacy-ops-1',
+      storeId: 'default',
+      door: 'two-way',
+      dependsOn: [],
+      preconditions: [{ NodeVersion: { id: 'msg-ops-fail', expected: 0 } }],
+      ops: [
+        { PutNode: { id: 'msg-ops-fail', tags: ['message', 'channel:ops'], body: { body: 'Ops reply @lead', author: 'human:jdoe', channel: 'ops', thread_id: 'msg-ops-root', reply_to: 'msg-ops-root', created_at: 1100, client_op_id: 'op-legacy-ops-1' } } },
+        // Simulate pre-schema persisted IDB entry carrying retired `reply_to`.
+        { PutEdge: { src: 'msg-ops-fail', dst: 'node:msg-ops-root', kind: 'reply_to' as unknown as import('../../../../ui/core/idb.ts').CanonicalWriteEdgeKind } },
+        { PutEdge: { src: 'msg-ops-fail', dst: 'role:lead', kind: 'mentions' } },
+        { EmitEvent: { kind: 'message', target: 'msg-ops-root', payload: { message_id: 'msg-ops-fail', client_op_id: 'op-legacy-ops-1', reply_to: 'msg-ops-root' } } },
+      ],
+      baseSnapshot: {},
+      status: 'failed',
+      attempts: 1,
+      createdAt: 1100,
+      error: { kind: 'permission', message: "commit vetoed by 'oop.swarm': legacy edge kind 'reply_to' is retired; use canonical 'replies_to'" },
+    };
+    let savedOutbox: readonly OutboxEntry[] = [persistedLegacyOps];
+    const state = createState({
+      transport,
+      storeId: 'default',
+      storage: {
+        degraded: false,
+        load: async () => ({ meta: null, nodes: [], rows: [], edges: [], outbox: savedOutbox, localPersisted: {} }),
+        loadOutbox: async () => savedOutbox,
+        getBlob: async () => null,
+        saveCheckpoint: async () => {},
+        saveOutbox: async (es) => { savedOutbox = es; },
+        saveLocal: async () => {},
+        clearRemoteCache: async () => {},
+        purge: async () => { savedOutbox = []; },
+        close: () => {},
+      },
+    });
+    const busAc = new AbortController();
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      const bus = msgBody.acquireSwarmBus({ defaultView: null } as unknown as Document, busAc.signal);
+      const outboxMod = await import('../outbox.ts');
+      outboxMod.bindSwarmOutboxState(bus, state, busAc.signal);
+      const guardedThread = wrapCapabilityState(state, () => swarm.SWARM_THREAD_MANIFEST.capabilities, 'widget:swarm.thread');
+      const guardedFeed = wrapCapabilityState(state, () => swarm.SWARM_FEED_MANIFEST.capabilities, 'widget:swarm.feed');
+      const qOpts = { signal: busAc.signal };
+      const proj = swarm.projectStoreGraph(
+        state.query({ kind: 'nodes' }, qOpts).peek().items,
+        state.edges('msg-ops-root', 'in').peek(),
+        { outbox: state.outbox.peek() },
+      );
+      const failedOps = proj.messagesById.get('msg-ops-fail')!;
+      assert.equal(failedOps.status, 'failed');
+      assert.equal(failedOps.channel, 'ops');
+      assert.equal(failedOps.replyTo, 'msg-ops-root');
+
+      const retried = await msgBody.retrySwarmSend(guardedThread, bus, 'op-legacy-ops-1', failedOps);
+      assert.ok(retried);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(state.outbox.peek().filter((e) => e.status === 'failed').length, 0);
+      const opsEdges = state.edges('msg-ops-fail', 'out').peek();
+      assert.equal(opsEdges.some((e) => e.kind === 'replies_to' && e.dst === 'node:msg-ops-root'), true);
+      assert.equal(opsEdges.some((e) => e.kind === 'mentions' && e.dst === 'role:lead'), true);
+      assert.equal(opsEdges.some((e) => e.kind === 'reply_to'), false);
+
+      // Direct non-main `#ops` channel reply via guarded `SWARM_FEED_MANIFEST` also succeeds cleanly.
+      const sent = await msgBody.enqueueSwarmMessage(guardedFeed, bus, {
+        id: 'msg-ops-direct',
+        clientOpId: 'op-ops-direct-1',
+        text: 'Follow-up in #ops',
+        author: 'human:jdoe',
+        channel: 'ops',
+        replyTo: 'msg-ops-root',
+        createdAt: 1200,
+      });
+      assert.ok(sent);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        state.edges('msg-ops-direct', 'out', 'replies_to').peek().length,
+        1,
+      );
+    } finally {
+      busAc.abort();
+      state.dispose();
+    }
+  });
+
+  it('surfaces typed blocker summaries instead of stale active_form in agent detail, human detail, and roster index', async () => {
+    const [tb, detailMod, rpMod] = await Promise.all([
+      import('../task_blocker.ts'),
+      import('../agent_detail.ts'),
+      import('../role_pool.ts'),
+    ]);
+    assert.equal(tb.formatTasksBlocked(1), '1 task blocked');
+    assert.equal(tb.formatTasksBlocked(3), '3 tasks blocked');
+    assert.equal(tb.formatBlockedByTasks(1), 'Blocked by 1 task');
+    assert.equal(tb.formatBlockedByTasks(2), 'Blocked by 2 tasks');
+    assert.equal(tb.formatUnblocksTasks(1), 'Unblocks 1 task');
+    assert.equal(tb.formatUnblocksTasks(2), 'Unblocks 2 tasks');
+
+    const now = 1_797_900_000_000;
+    const submitErr = 'submit failed: Error: "auto-rebase aborted: 3-way merge conflict in file(s): a/one.ts, b/two.ts; run `git rebase`"';
+    const taskFail = {
+      id: 'task-50',
+      tags: ['task', 'status:blocked', 'circuit-open'],
+      owner: 'human:alice',
+      version: 1,
+      updated_at: now,
+      deleted: false,
+      body: {
+        title: 'Land parser',
+        status: 'blocked',
+        owner: 'agent:w1',
+        active_form: 'Awaiting 1/1 review on change 50',
+        parked_stage: 'submit',
+        parked_reason: submitErr,
+        last_submit_error: submitErr,
+      },
+    };
+    const taskPre = {
+      id: 'task-51',
+      tags: ['task', 'status:in_progress'],
+      owner: 'human:alice',
+      version: 1,
+      updated_at: now - 100,
+      deleted: false,
+      body: { title: 'Base schema', status: 'in_progress', owner: 'agent:w2', active_form: 'Editing' },
+    };
+    const taskGated = {
+      id: 'task-52',
+      tags: ['task', 'status:todo'],
+      owner: 'human:alice',
+      version: 1,
+      updated_at: now - 200,
+      deleted: false,
+      body: { title: 'Follow-up', status: 'todo', owner: 'agent:w1', summary: 'Later' },
+    };
+    const edges = [{ src: 'task-52', dst: 'node:task-51', kind: 'depends_on', created_at: now }];
+
+    const ad = detailMod.projectAgentDetail({
+      requested: 'w1',
+      agents: [],
+      actorNodes: [],
+      taskAndReviewNodes: [taskFail, taskPre, taskGated],
+      messagesById: new Map(),
+      edges,
+      loading: false,
+      offline: false,
+    });
+    const failRow = ad.workingOn.find((w) => w.taskId === 'task-50')!;
+    assert.equal(failRow.badgeLabel, 'Submit failed');
+    assert.equal(failRow.badgeTone, 'danger');
+    assert.equal(failRow.subtitle, 'Submit failed: merge conflict in one.ts, two.ts');
+    const gatedRow = ad.workingOn.find((w) => w.taskId === 'task-52')!;
+    assert.equal(gatedRow.subtitle, 'Blocked by 1 task: Base schema');
+
+    const hd = rpMod.projectHumanDetail({
+      requested: 'alice',
+      actorNodes: [],
+      messagesById: new Map(),
+      workNodes: [taskFail, taskPre, taskGated],
+      edges,
+      loading: false,
+      offline: false,
+      cleanPreview: detailMod.cleanPreviewText,
+    });
+    assert.equal(
+      hd.workingOn.find((w) => w.taskId === 'task-50')?.subtitle,
+      'task-50 · Submit failed: merge conflict in one.ts, two.ts',
+    );
+    const idx = rpMod.indexAgentTasks([], [taskFail]);
+    assert.equal(idx.byId.get('task-50')?.activeForm, 'Submit failed: merge conflict in one.ts, two.ts');
+  });
+
+  it('narrows state.sync reads in agents_pet/agents/feed/thread to primitive computed signals (no per-lastSeq churn)', () => {
+    for (const [file, maxRawReads] of [
+      ['agents_pet.ts', 1],
+      ['agents.ts', 3],
+      ['feed.ts', 1],
+      ['thread.ts', 1],
+    ] as const) {
+      const src = readFileSync(join(SWARM_UI_ROOT, file), 'utf8');
+      const matches = src.match(/state\.sync\??\.value/g) ?? [];
+      assert.ok(matches.length <= maxRawReads, `${file}: unexpected state.sync.value count ${matches.length}`);
+      // Every raw state.sync.value read must sit inside a dedicated narrow computed (never directly inside viewModel/effect).
+      assert.equal(/const\s+syncPhase\s*=\s*ctx\.state\.sync\??\.value/.test(src), false, `${file}: read syncPhase via computed`);
+      assert.equal(/const\s+syncVal\s*=\s*ctx\.state\.sync\??\.value/.test(src), false, `${file}: read offlineSyncedAt via computed`);
+    }
+  });
+
+  it('task-fw-464fb35084369bc1: counts exact unread & @mention chips from enriched reply_summaries across eviction, live edits, skew, truncation & SWR', async () => {
+    const [ch, hist, histCache, feedRead, ment, msgBody, msgStatus, swarm, reactive] = await Promise.all([
+      import('../dist/channels.js'),
+      import('../dist/history.js'),
+      import('../dist/history_cache.js'),
+      import('../dist/feed_read.js'),
+      import('../dist/mentions.js'),
+      import('../dist/message_body.js'),
+      import('../dist/message_status.js'),
+      import('../dist/index.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const base = 1_798_000_000_000;
+    const reg = [{ id: 'imp::flywheel', label: 'imp::flywheel', description: '', plugin: 'flywheel', enabled: true, showInChat: true, visible: true, order: 10, routeAboutTags: [] }];
+    const vis = ch.buildVisibleChannels(reg, []);
+    const mkNode = (id: string, ts: number, owner: string, body: Record<string, unknown>, tags = ['message', 'channel:main'], updatedAt = ts, version = 1) => ({
+      id, tags, owner, body: { created_at: ts, ...body }, version, updated_at: updatedAt, deleted: false,
+    });
+
+    // Parse enriched /api/feed reply_summaries (all roots predate cursor `base + 1000`).
+    const parsed = histCache.parseReplySummaries({
+      // t-evicted: 0 live replies; 1 read + 2 direct mentions (prose + human:owner) + 1 other-mention + 2 self -> 3 unread, @2 (1 new).
+      't-evicted': {
+        count: 6,
+        last_reply_at: base + 2505,
+        last_reply_id: 'te-6',
+        authors: ['agent:lead', 'human:alex', 'agent:worker'],
+        replies: [
+          { id: 'te-1', seq: base + 500, author: 'agent:lead', mentions: ['alex'] },
+          { id: 'te-2', seq: base + 2000, author: 'agent:lead', mentions: ['alex'] },
+          { id: 'te-3', seq: base + 2100, author: 'human:alex', mentions: ['alex'] },
+          { id: 'te-4', seq: base + 2200, author: 'agent:worker', mentions: ['sam'] },
+          { id: 'te-5', seq: base + 2300, author: 'agent:lead', mentions: ['human:owner'] },
+          { id: 'te-6', seq: base + 2500, author: 'human:owner' },
+        ],
+      },
+      // t-last-live: 1 evicted @alex + 1 live latest @alex (hasLastLive) -> 2 unread, @2 (not @1).
+      't-last-live': {
+        count: 3,
+        last_reply_at: base + 3205,
+        last_reply_id: 'tl-3',
+        authors: ['agent:lead', 'human:alex'],
+        replies: [
+          { id: 'tl-1', seq: base + 800, author: 'human:alex' },
+          { id: 'tl-2', seq: base + 3000, author: 'agent:lead', mentions: ['alex'] },
+          { id: 'tl-3', seq: base + 3200, author: 'agent:lead', mentions: ['alex'] },
+        ],
+      },
+      // t-self-tail: 1 read agent reply + 1 evicted post-cursor self reply -> 0 unread (no phantom 1 new).
+      't-self-tail': {
+        count: 2,
+        last_reply_at: base + 2405,
+        last_reply_id: 'ts-2',
+        authors: ['agent:lead', 'human:alex'],
+        replies: [
+          { id: 'ts-1', seq: base + 900, author: 'agent:lead', mentions: ['alex'] },
+          { id: 'ts-2', seq: base + 2400, author: 'human:alex' },
+        ],
+      },
+      // t-tie: same-ms tie where cursor read tt-1 (seq=1000) and tt-2 (seq=1000, @alex) is unread -> 1 unread, @1.
+      't-tie': {
+        count: 2,
+        last_reply_at: base + 1000,
+        last_reply_id: 'tt-2',
+        authors: ['agent:lead'],
+        replies: [
+          { id: 'tt-1', seq: base + 1000, author: 'agent:lead', mentions: ['alex'] },
+          { id: 'tt-2', seq: base + 1000, author: 'agent:lead', mentions: ['alex'] },
+        ],
+      },
+      // t-empty-ledger: explicit empty replies array means 0 renderable unread (distinct from omitted legacy field).
+      't-empty-ledger': {
+        count: 1,
+        last_reply_at: base + 2600,
+        last_reply_id: 'tz-1',
+        authors: ['agent:lead'],
+        replies: [],
+      },
+    });
+    assert.equal(parsed.get('t-evicted')?.replies?.length, 6);
+    assert.deepEqual(parsed.get('t-empty-ledger')?.replies, []);
+
+    const bus = {};
+    const ac = new AbortController();
+    const store = msgStatus.acquireThreadReadStore(bus);
+    const persisted = reactive.signal<unknown>({ v: 1, sid: 'default', b: base + 1000, bh: ['tt-1'], t: {} });
+    store.bind(persisted, ac.signal);
+
+    const baseNodes = [
+      mkNode('t-evicted', base + 100, 'human:alex', { body: 'r1', channel: 'main' }),
+      mkNode('t-last-live', base + 200, 'human:alex', { body: 'r2', channel: 'main' }),
+      mkNode('tl-3', base + 3200, 'agent:lead', { body: '@alex latest', thread_id: 't-last-live', channel: 'main' }, ['message', 'channel:main'], base + 3205),
+      mkNode('t-self-tail', base + 300, 'human:alex', { body: 'r3', channel: 'main' }),
+      mkNode('t-tie', base + 400, 'human:alex', { body: 'r4', channel: 'main' }),
+      mkNode('t-empty-ledger', base + 450, 'human:alex', { body: 'r5', channel: 'main' }),
+    ];
+    const g = swarm.projectStoreGraph(baseNodes, [], { selfId: 'alex', replySummaries: parsed });
+    assert.equal(g.messagesById.get('t-last-live')?.replyCount, 3, 'v=1 commit_ts matches last_reply_at without double-count');
+
+    const filterMain = (r: readonly import('../graph.ts').GraphMessage[]) => ch.filterRepliesForRoot('main', r, reg);
+    const feedMap = feedRead.computeFeedThreadUnread(g, store, null, '', 'alex', filterMain, 'main');
+    const feedMentions = ment.getUnreadMentions(feedMap);
+    assert.equal(feedMap.get('t-evicted'), 3);
+    assert.equal(feedMentions.get('t-evicted'), 2);
+    assert.equal(feedMap.get('t-last-live'), 2);
+    assert.equal(feedMentions.get('t-last-live'), 2);
+    assert.equal(feedMap.get('t-self-tail') ?? 0, 0);
+    assert.equal(feedMap.get('t-tie'), 1);
+    assert.equal(feedMentions.get('t-tie'), 1);
+    assert.equal(feedMap.get('t-empty-ledger') ?? 0, 0);
+
+    const pillEvicted = msgBody.formatReplyBarMeta(g.messagesById.get('t-evicted')!, 3, base + 9000, 2);
+    assert.equal(pillEvicted.mentionBadgeText, '@2');
+    assert.equal(pillEvicted.badgeText, '1 new');
+    const pillLastLive = msgBody.formatReplyBarMeta(g.messagesById.get('t-last-live')!, 2, base + 9000, 2);
+    assert.equal(pillLastLive.mentionBadgeText, '@2');
+    assert.equal(pillLastLive.badgeText, '');
+
+    // Channel rollup matches feed pills (3+2+1=6 unread, 2+2+1=5 mentions) and survives switching to imp::flywheel.
+    const tracker = ch.createChannelUnreadTracker({ bus });
+    const snap = { messagesById: g.messagesById, headSeq: g.headSeq, complete: true, watermark: null, selfId: 'alex', registered: reg, replySummaries: g.replySummaries };
+    const uMain = tracker.update(snap, vis, 'main', true);
+    assert.equal(uMain.get('main'), 6);
+    assert.equal(ment.getUnreadMentions(uMain).get('main'), 5);
+
+    const gFw = swarm.projectStoreGraph([mkNode('fw-1', base + 500, 'agent:lead', { body: 'fw', channel: 'imp::flywheel' }, ['message', 'channel:imp::flywheel'])], [], { selfId: 'alex' });
+    const uFw = tracker.update({ ...snap, messagesById: gFw.messagesById, headSeq: gFw.headSeq, replySummaries: undefined }, vis, 'imp::flywheel', true);
+    assert.equal(uFw.get('main'), 6, 'summary-only threads keep exact unread across channel switch');
+    assert.equal(ment.getUnreadMentions(uFw).get('main'), 5, 'summary-only threads keep exact @mentions across channel switch');
+
+    // Live edit removing @alex overrides summary entry; newer live SSE reply adds +1 without double-counting.
+    const editedNodes = [
+      ...baseNodes.filter((n) => n.id !== 'tl-3'),
+      mkNode('tl-3', base + 3200, 'agent:lead', { body: 'edited no mention', thread_id: 't-last-live', channel: 'main' }, ['message', 'channel:main'], base + 4000, 2),
+      mkNode('tl-4', base + 3500, 'agent:worker', { body: 'plain follow-up', thread_id: 't-last-live', channel: 'main' }, ['message', 'channel:main'], base + 3505),
+    ];
+    const gEdit = swarm.projectStoreGraph(editedNodes, [], { selfId: 'alex', replySummaries: parsed });
+    assert.equal(gEdit.messagesById.get('t-last-live')?.replyCount, 4);
+    const editMap = feedRead.computeFeedThreadUnread(gEdit, store, null, '', 'alex', filterMain, 'main');
+    assert.equal(editMap.get('t-last-live'), 3);
+    assert.equal(ment.getUnreadMentions(editMap).get('t-last-live'), 1);
+
+    // Unloaded markThreadOpenRead & markChannelRead clear summary-only unread/mentions (incl. +5ms commit skew & same-ms ties).
+    feedRead.markThreadOpenRead(bus, store, { rootId: 't-evicted', rootChannel: 'main', replies: [], selfId: 'alex', messagesById: g.messagesById });
+    assert.equal(hist.countThreadUnread([], store.cursorFor('t-evicted', null, 'main'), 'alex', parsed.get('t-evicted'), base + 100), 0);
+    const uCleared = tracker.markChannelRead!(snap, vis, 'main');
+    assert.equal(uCleared.get('main') ?? 0, 0);
+    assert.equal(ment.getUnreadMentions(uCleared).get('main') ?? 0, 0);
+
+    // Monotonic body.seq stays isolated from epoch-ms last_reply_at.
+    const monoSum = histCache.parseReplySummaries({
+      't-mono': {
+        count: 2,
+        last_reply_at: base + 5000,
+        last_reply_id: 'tm-2',
+        authors: ['agent:lead'],
+        replies: [
+          { id: 'tm-1', seq: 2, author: 'agent:lead' },
+          { id: 'tm-2', seq: 3, author: 'agent:lead', mentions: ['alex'] },
+        ],
+      },
+    }).get('t-mono')!;
+    const monoCounts = new Map<string, number>();
+    const monoN = hist.countThreadUnread([], { s: 1, f: true }, 'alex', monoSum, 1);
+    ment.addUnreadReplies(monoCounts, 't-mono', monoN, [], { s: 1, f: true }, 'alex', monoSum);
+    assert.equal(monoN, 2);
+    assert.equal(ment.getUnreadMentions(monoCounts).get('t-mono'), 1);
+    assert.equal(hist.countThreadUnread([], { s: base + 100, f: true }, 'alex', monoSum, base + 50), 0);
+
+    // Truncated (>200) summary: exact inside tail, preserves allAfterCursor lower bound, and no phantom +1 for self-only tail.
+    const truncTail = Array.from({ length: 205 }, (_, i) => ({
+      id: `tr-${i + 1}`,
+      seq: base + 2000 + i,
+      author: 'agent:lead',
+      ...(i >= 203 ? { mentions: ['alex'] } : {}),
+    }));
+    const truncParsed = histCache.parseReplySummaries({
+      't-trunc': { count: 250, last_reply_at: base + 2204, last_reply_id: 'tr-205', authors: ['agent:lead'], replies: truncTail, replies_truncated: true },
+      't-trunc-self': {
+        count: 250, last_reply_at: base + 2204, last_reply_id: 'trs-2', authors: ['agent:lead', 'human:alex'],
+        replies: [{ id: 'trs-1', seq: base + 2200, author: 'human:alex' }, { id: 'trs-2', seq: base + 2204, author: 'human:alex' }],
+        replies_truncated: true,
+      },
+    });
+    const tTrunc = truncParsed.get('t-trunc')!;
+    assert.equal(tTrunc.replies?.length, 200);
+    assert.equal(tTrunc.replies?.[0]?.id, 'tr-6', 'keeps newest 200 entries');
+    assert.equal(tTrunc.repliesTruncated, true);
+    assert.equal(hist.countThreadUnread([], { s: base + 2200, f: true }, 'alex', tTrunc, base + 100), 4);
+    assert.equal(hist.countThreadUnread([], { s: base + 1000, f: true }, 'alex', tTrunc, base + 1500), 250);
+    assert.equal(hist.countThreadUnread([], { s: base + 1000, f: true }, 'alex', truncParsed.get('t-trunc-self'), base + 100), 0);
+
+    // Offline SWR revalidation upgrades a cached summary with identical count/last_reply_at/last_reply_id/authors when replies arrive/change.
+    const pages = new Map<string, { payload: unknown; stale?: boolean }>();
+    const cachedPayload = {
+      ok: true, channel: 'main',
+      posts: [mkNode('t-swr', base + 100, 'human:alex', { body: 'swr', channel: 'main' })],
+      edges: [], has_more: false, next_cursor: null,
+      reply_summaries: { 't-swr': { count: 2, last_reply_at: base + 2200, last_reply_id: 'sw-2', authors: ['agent:lead'] } },
+    };
+    pages.set('feed:ch:main:l75:chead', { payload: cachedPayload });
+    let resolveFresh!: () => void;
+    const freshDone = new Promise<void>((r) => { resolveFresh = r; });
+    const freshPayload = {
+      ...cachedPayload,
+      reply_summaries: {
+        't-swr': {
+          count: 2, last_reply_at: base + 2200, last_reply_id: 'sw-2', authors: ['agent:lead'],
+          replies: [
+            { id: 'sw-1', seq: base + 2100, author: 'agent:lead', mentions: ['alex'] },
+            { id: 'sw-2', seq: base + 2200, author: 'agent:lead', mentions: ['alex'] },
+          ],
+        },
+      },
+    };
+    const api = hist.createHttpHistoryApi({
+      cache: {
+        getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; stale?: boolean } | undefined) ?? null,
+        putPage: async (inp: { key: string; payload: unknown }) => { pages.set(inp.key, { payload: inp.payload }); return true; },
+        acquireBlobUrl: async () => { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); },
+      },
+      isOnline: () => true,
+      fetchFn: (async () => {
+        await Promise.resolve();
+        queueMicrotask(() => queueMicrotask(resolveFresh));
+        return new Response(JSON.stringify(freshPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const pager = hist.createHistoryPager({ api, isOnline: () => true, signal: ac.signal });
+    pager.setScope({ kind: 'channel', channel: 'main' });
+    await pager.loadMore();
+    await freshDone;
+    for (let i = 0; i < 10 && !pager.state.peek().replySummaries.get('t-swr')?.replies; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const upgraded = pager.state.peek().replySummaries.get('t-swr');
+    assert.equal(upgraded?.replies?.length, 2, 'SWR revalidation must replace pre-fix summary when replies arrive');
+    assert.equal(hist.countThreadUnread([], { s: base + 1000, f: true }, 'alex', upgraded, base + 100), 2);
+    ac.abort();
+  });
+
+  it('createSwarmGoProvider exposes > channels (main, user, visible plugin) and Agents targets with active-view priority and zero # prefixes (task-311)', async () => {
+    const { signal: makeSig } = await import('@imp/core/reactive.js');
+    const distIdx = await import('../dist/index.js');
+    const chSig = makeSig({
+      items: [
+        { id: 'channel:ops', tags: ['channel', 'user_channel', 'channel:ops'], body: { name: 'ops', label: 'ops', description: 'Deployments', source: 'user' }, version: 1, updated_at: 10 },
+        { id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'], body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Pipeline', source: 'plugin', enabled: true, show_in_chat: true }, version: 1, updated_at: 20 },
+        { id: 'channel:imp::hidden', tags: ['channel', 'plugin_channel', 'channel:imp::hidden'], body: { name: 'imp::hidden', label: 'imp::hidden', plugin: 'hidden', source: 'plugin', enabled: true, show_in_chat: false }, version: 1, updated_at: 30 },
+      ],
+      total: 3,
+      loading: false,
+      completeness: 'complete',
+    });
+    const actorSig = makeSig({
+      items: [
+        { id: 'agent:lead', tags: ['agent', 'role:lead'], body: { role: 'lead', status: 'working' }, version: 1, updated_at: 50 },
+        { id: 'agent:helper', tags: ['agent', 'stopped'], body: { role: 'worker' }, version: 1, updated_at: 40 },
+        { id: 'human:alice', tags: ['actor', 'human'], body: { name: 'alice' }, version: 1, updated_at: 60 },
+      ],
+      total: 3,
+      loading: false,
+      completeness: 'complete',
+    });
+    const state = {
+      query: (spec: { anyTags?: readonly string[] }) => (spec.anyTags?.includes('agent') ? actorSig : chSig),
+    };
+    const ac = new AbortController();
+    const view = makeSig('chat');
+    const navs: Array<Readonly<Record<string, unknown>>> = [];
+
+    const off = distIdx.createSwarmGoProvider(state as never, { signal: ac.signal, omniboxConfig: { enabled: false } });
+    assert.deepEqual(off.triggers, ['>']);
+    assert.deepEqual(await off.query({ trigger: '>', query: '', target: null, signal: ac.signal }), []);
+
+    const prov = distIdx.createSwarmGoProvider(state as never, {
+      signal: ac.signal,
+      omniboxConfig: { enabled: true },
+      view,
+      navigate: (next: Readonly<Record<string, unknown>>) => navs.push(next),
+    });
+    assert.equal(prov.id, 'swarm.omnibox.go');
+    assert.deepEqual(prov.triggers, ['>']);
+
+    // On Chat, empty '>' shows channels first (main, user, visible plugin; hidden omitted), no agent clutter.
+    const onChat = await prov.query({ trigger: '>', query: '', target: null, signal: ac.signal });
+    assert.deepEqual(onChat.map((i: { label: string }) => i.label), ['> main', '> ops', '> imp::flywheel']);
+    assert.ok(onChat.every((i: { scoreBoost?: number; label: string }) => (i.scoreBoost ?? 0) >= 500 && !i.label.includes('#')));
+    assert.ok((onChat[0]!.scoreBoost ?? 0) > (onChat[1]!.scoreBoost ?? 0));
+
+    // From Tasks, channels stay visible on empty '>' below global Views (200..299); typed query includes Agents targets.
+    view.value = 'tasks';
+    const onTasksEmpty = await prov.query({ trigger: '>', query: '', target: null, signal: ac.signal });
+    assert.deepEqual(onTasksEmpty.map((i: { label: string }) => i.label), ['> main', '> ops', '> imp::flywheel']);
+    assert.ok(onTasksEmpty.every((i: { scoreBoost?: number }) => (i.scoreBoost ?? 0) >= 200 && (i.scoreBoost ?? 0) < 300));
+    const onTasksQuery = await prov.query({ trigger: '>', query: 'lead', target: null, signal: ac.signal });
+    assert.ok(onTasksQuery.some((i: { id: string }) => i.id === 'swarm.go:agent:lead'));
+
+    // On Agents, empty '>' prioritizes Agent status filters + live agents above channels and excludes humans.
+    view.value = 'agents';
+    const onAgents = await prov.query({ trigger: '>', query: '', target: null, signal: ac.signal });
+    const aIds = onAgents.map((i: { id: string }) => i.id);
+    for (const want of ['swarm.go:agents:all', 'swarm.go:agents:attention', 'swarm.go:agents:working', 'swarm.go:agents:idle', 'swarm.go:agents:offline', 'swarm.go:agent:lead', 'swarm.go:agent:helper', 'swarm.go:channel:ops']) {
+      assert.ok(aIds.includes(want), `missing ${want}`);
+    }
+    assert.equal(aIds.includes('swarm.go:agent:alice'), false);
+    assert.ok((onAgents.find((i: { id: string }) => i.id === 'swarm.go:agents:attention')!.scoreBoost ?? 0) >= 500);
+    assert.ok((onAgents.find((i: { id: string }) => i.id === 'swarm.go:agent:lead')!.scoreBoost ?? 0) > (onAgents.find((i: { id: string }) => i.id === 'swarm.go:channel:main')!.scoreBoost ?? 0));
+
+    await onChat[0]!.onSelect?.();
+    await onChat[1]!.onSelect?.();
+    await onChat[2]!.onSelect?.();
+    await onAgents.find((i: { id: string }) => i.id === 'swarm.go:agents:working')!.onSelect?.();
+    await onAgents.find((i: { id: string }) => i.id === 'swarm.go:agent:lead')!.onSelect?.();
+    assert.deepEqual(navs, [
+      { view: 'chat', channel: '', thread: '' },
+      { view: 'chat', channel: 'ops', thread: '' },
+      { view: 'chat', channel: 'imp::flywheel', thread: '' },
+      { view: 'agents', status: 'working', q: '', agent: '', human: '', focus: '' },
+      { view: 'agents', agent: 'lead', human: '', focus: '' },
+    ]);
+
+    ac.abort();
+    assert.deepEqual(await prov.query({ trigger: '>', query: '', target: null, signal: new AbortController().signal }), []);
   });
 });

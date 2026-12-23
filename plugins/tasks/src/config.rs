@@ -9,6 +9,12 @@ use serde_json::Value;
 pub const DEFAULT_CLUSTER_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 pub const DEFAULT_STALE_AFTER_MS: i64 = 60 * 60 * 1_000;
 pub const DEFAULT_COOLDOWN_MS: i64 = 60 * 60 * 1_000;
+pub const DEFAULT_SLA_IN_PROGRESS_MS: i64 = 30 * 60 * 1_000;
+pub const DEFAULT_SLA_IN_REVIEW_MS: i64 = 30 * 60 * 1_000;
+pub const DEFAULT_SLA_APPROVED_MS: i64 = 15 * 60 * 1_000;
+pub const DEFAULT_SLA_EXTERNAL_MS: i64 = 0;
+pub const DEFAULT_SLA_PEEL_THRESHOLD: u32 = 2;
+pub const DEFAULT_SLA_DEFER_MS: i64 = 4 * 60 * 60 * 1_000;
 
 fn default_true() -> bool {
     true
@@ -47,10 +53,21 @@ fn default_badge_tags() -> TagPredicate {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskDefaultTab {
-    #[default]
     Auto,
     Attention,
+    #[default]
     Global,
+    Explore,
+}
+
+impl TaskDefaultTab {
+    /// Normalizes legacy cutover values (`auto`, `attention`) to `global` (`specs/tasks.md` §5).
+    pub const fn normalized(self) -> Self {
+        match self {
+            Self::Auto | Self::Attention | Self::Global => Self::Global,
+            Self::Explore => Self::Explore,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +75,8 @@ pub enum TaskDefaultTab {
 pub enum BadgePreset {
     #[default]
     InProgress,
+    NeedsYou,
+    WaitingOnMe,
     NeedsDecision,
     Attention,
     Active,
@@ -149,7 +168,10 @@ impl TaskBadgeConfig {
                 BadgePreset::InProgress | BadgePreset::Active | BadgePreset::Custom => {
                     BadgeTone::Accent
                 }
-                BadgePreset::NeedsDecision | BadgePreset::Attention => BadgeTone::Warn,
+                BadgePreset::NeedsYou
+                | BadgePreset::WaitingOnMe
+                | BadgePreset::NeedsDecision
+                | BadgePreset::Attention => BadgeTone::Warn,
                 BadgePreset::Open | BadgePreset::None => BadgeTone::Neutral,
             },
             explicit => explicit,
@@ -193,6 +215,76 @@ fn default_override_roles() -> Vec<String> {
         .collect()
 }
 
+fn default_sla_in_progress_ms() -> i64 {
+    DEFAULT_SLA_IN_PROGRESS_MS
+}
+fn default_sla_in_review_ms() -> i64 {
+    DEFAULT_SLA_IN_REVIEW_MS
+}
+fn default_sla_approved_ms() -> i64 {
+    DEFAULT_SLA_APPROVED_MS
+}
+fn default_sla_external_ms() -> i64 {
+    DEFAULT_SLA_EXTERNAL_MS
+}
+fn default_sla_peel_threshold() -> u32 {
+    DEFAULT_SLA_PEEL_THRESHOLD
+}
+fn default_sla_defer_ms() -> i64 {
+    DEFAULT_SLA_DEFER_MS
+}
+
+/// Stall/failure SLA thresholds under `[plugins.tasks.sla]` (`specs/tasks.md` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskSlaConfig {
+    #[serde(default = "default_sla_in_progress_ms")]
+    pub in_progress_ms: i64,
+    #[serde(default = "default_sla_in_review_ms")]
+    pub in_review_ms: i64,
+    #[serde(default = "default_sla_approved_ms")]
+    pub approved_ms: i64,
+    #[serde(default = "default_sla_external_ms")]
+    pub external_ms: i64,
+    #[serde(default = "default_sla_peel_threshold")]
+    pub peel_threshold: u32,
+    #[serde(default = "default_sla_defer_ms")]
+    pub default_defer_ms: i64,
+}
+
+impl Default for TaskSlaConfig {
+    fn default() -> Self {
+        Self {
+            in_progress_ms: DEFAULT_SLA_IN_PROGRESS_MS,
+            in_review_ms: DEFAULT_SLA_IN_REVIEW_MS,
+            approved_ms: DEFAULT_SLA_APPROVED_MS,
+            external_ms: DEFAULT_SLA_EXTERNAL_MS,
+            peel_threshold: DEFAULT_SLA_PEEL_THRESHOLD,
+            default_defer_ms: DEFAULT_SLA_DEFER_MS,
+        }
+    }
+}
+
+impl TaskSlaConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.in_progress_ms < 0
+            || self.in_review_ms < 0
+            || self.approved_ms < 0
+            || self.external_ms < 0
+        {
+            return Err("sla stage durations must be >= 0".into());
+        }
+        if self.default_defer_ms < 60_000 {
+            return Err("sla.default_defer_ms must be >= 60000".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TasksConfig {
@@ -210,6 +302,10 @@ pub struct TasksConfig {
     pub expose_task_crud: bool,
     #[serde(default)]
     pub badge: TaskBadgeConfig,
+    /// Omitted on serialize when equal to defaults so `[plugins.tasks]` stays compact while
+    /// `[plugins.tasks.sla]` is exposed as its own `x-section` in `plugin.toml`.
+    #[serde(default, skip_serializing_if = "TaskSlaConfig::is_default")]
+    pub sla: TaskSlaConfig,
     #[serde(default)]
     pub organize: TaskOrganizeConfig,
 }
@@ -221,14 +317,12 @@ impl Default for TasksConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            default_tab: TaskDefaultTab::Auto,
-            override_roles: DEFAULT_FORCE_OVERRIDE_ROLES
-                .iter()
-                .map(|r| (*r).to_string())
-                .collect(),
+            default_tab: TaskDefaultTab::Global,
+            override_roles: default_override_roles(),
             store_id: None,
             expose_task_crud: true,
             badge: TaskBadgeConfig::default(),
+            sla: TaskSlaConfig::default(),
             organize: TaskOrganizeConfig::default(),
         }
     }
@@ -278,6 +372,7 @@ impl TasksConfig {
                 self.organize.max_open_proposals
             ));
         }
+        self.sla.validate()?;
         Ok(())
     }
 

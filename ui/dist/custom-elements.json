@@ -5780,6 +5780,42 @@
             },
             {
               "kind": "method",
+              "name": "sendAvailability",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "availability",
+                  "type": {
+                    "text": "FrameAvailability"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "sendParams",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "params",
+                  "type": {
+                    "text": "JsonObject"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
               "name": "sendSync",
               "privacy": "public",
               "parameters": [
@@ -5788,6 +5824,13 @@
                   "type": {
                     "text": "InboundSyncEvent"
                   }
+                },
+                {
+                  "name": "subId",
+                  "type": {
+                    "text": "string"
+                  },
+                  "optional": true
                 }
               ],
               "return": {
@@ -5805,6 +5848,12 @@
               }
             },
             {
+              "name": "imp-frame-chord",
+              "type": {
+                "text": "CustomEvent<FrameChordEventDetail>"
+              }
+            },
+            {
               "name": "imp-ready",
               "type": {
                 "text": "CustomEvent"
@@ -5812,6 +5861,12 @@
             },
             {
               "name": "imp-resize",
+              "type": {
+                "text": "CustomEvent"
+              }
+            },
+            {
+              "name": "imp-selection",
               "type": {
                 "text": "CustomEvent"
               }
@@ -5899,14 +5954,6 @@
         },
         {
           "kind": "js",
-          "name": "MIN_FRAME_HEIGHT",
-          "declaration": {
-            "name": "MIN_FRAME_HEIGHT",
-            "module": "ui/components/frame.js"
-          }
-        },
-        {
-          "kind": "js",
           "name": "buildMcpHostContext",
           "declaration": {
             "name": "buildMcpHostContext",
@@ -5934,6 +5981,14 @@
           "name": "createHttpFrameMinter",
           "declaration": {
             "name": "createHttpFrameMinter",
+            "module": "ui/components/frame.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "filterFrameSyncEvent",
+          "declaration": {
+            "name": "filterFrameSyncEvent",
             "module": "ui/components/frame.js"
           }
         },
@@ -8844,6 +8899,13 @@
                   },
                   "default": "'?'",
                   "optional": true
+                },
+                {
+                  "name": "query",
+                  "type": {
+                    "text": "string"
+                  },
+                  "optional": true
                 }
               ],
               "return": {
@@ -10616,6 +10678,57 @@
           "cssParts": [
             {
               "name": "body"
+            },
+            {
+              "name": "disclosure-actions"
+            },
+            {
+              "name": "disclosure-banner"
+            },
+            {
+              "name": "disclosure-body"
+            },
+            {
+              "name": "disclosure-chevron"
+            },
+            {
+              "name": "disclosure-cue"
+            },
+            {
+              "name": "disclosure-group"
+            },
+            {
+              "name": "disclosure-item-link"
+            },
+            {
+              "name": "disclosure-item-meta"
+            },
+            {
+              "name": "disclosure-kv"
+            },
+            {
+              "name": "disclosure-label"
+            },
+            {
+              "name": "disclosure-link"
+            },
+            {
+              "name": "disclosure-list"
+            },
+            {
+              "name": "disclosure-marker"
+            },
+            {
+              "name": "disclosure-open"
+            },
+            {
+              "name": "disclosure-panel"
+            },
+            {
+              "name": "disclosure-prose"
+            },
+            {
+              "name": "disclosure-toggle"
             },
             {
               "name": "subtitle"

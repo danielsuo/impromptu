@@ -28,10 +28,11 @@ additionalProperties = false
 
 [groups.config_schema.properties.default_view]
 type = "string"
-enum = ["chat", "tasks", "flywheel", "quota", "agents", "settings"]
-default = "chat"
+default = ""
+maxLength = 32
+pattern = "^(|[a-z][a-z0-9_-]{0,31})$"
 title = "Default view"
-description = "Initial Workbench view opened when no explicit ?view= URL parameter is set."
+description = "Initial Workbench page ID opened when no explicit ?view= URL parameter is set (empty selects automatically by priority)."
 "x-reload" = "hot"
 
 [groups.config_schema.properties.feedback_include_screenshot]
@@ -68,84 +69,152 @@ styles = [
   "ui/feedback.css",
   "ui/settings.css",
 ]
-widgets = [
-  "workbench.topbar",
-  "workbench.rail",
-  "workbench.bottombar",
-  "workbench.omnibox",
-  "workbench.feedback",
-  "workbench.settings",
-]
+
+[[ui.blocks]]
+kind = "workbench.topbar"
+title = "Top Bar"
+description = "Passive top status and contextual action strip."
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate"]
+reads = []
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "interactive"
+entry = "ui/dist/topbar.js"
+
+[[ui.blocks]]
+kind = "workbench.rail"
+title = "Navigation Rail"
+description = "Vertical start navigation rail for wide viewports."
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.layout"]
+reads = []
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "interactive"
+entry = "ui/dist/bottombar.js"
+
+[[ui.blocks]]
+kind = "workbench.bottombar"
+title = "Bottom Bar"
+description = "Active bottom navigation and Omnibox host bar."
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.layout"]
+reads = []
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "interactive"
+entry = "ui/dist/bottombar.js"
+
+[[ui.blocks]]
+kind = "workbench.omnibox"
+title = "Omnibox"
+description = "Deterministic Omni and Thread composer, search, and command palette."
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.select", "ui.clipboard", "state.read", "state.write"]
+reads = ["*"]
+writes = ["message", "replies_to", "mentions", "cites", "about"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "interactive"
+entry = "ui/dist/omnibox.js"
+
+[[ui.blocks]]
+kind = "workbench.feedback"
+title = "Feedback"
+description = "Silent secret-masked viewport capture, annotation, and feedback submission dialog."
+icon = "message-square-warning"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.clipboard", "state.read:config", "state.write:feedback", "plugin.action:feedback"]
+reads = ["config"]
+writes = ["feedback"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["float", "drawer"]
+offline = "interactive"
+entry = "ui/dist/feedback.js"
+
+[[ui.blocks]]
+kind = "workbench.settings"
+title = "Settings"
+description = "Rolled-up sparse core and plugin settings view."
+icon = "settings"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "state.read:config", "state.write:config"]
+reads = ["config"]
+writes = ["config"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/settings.js"
 
 [ui.omnibox]
 enabled = true
 
-[[ui.layouts]]
-id = "chat"
-title = "Chat"
-description = "Open chronological Omni-Chat stream."
-command = "workbench.view.chat"
-icon = "message-circle"
-requires_plugin = "swarm"
+[[ui.pages]]
+id = "settings"
+title = "Settings"
+description = "Open rolled-up core & plugin Settings."
+icon = "settings"
+aria_label = "Settings"
+nav = "actions"
+nav_order = 100
+default_priority = 1000
+mode = "module"
+layout = "pane"
+widget = "workbench.settings"
+params = ["section", "q", "modified"]
+filter_params = ["q", "modified"]
+keep_inactive_filters = false
+unwind_params = ["section"]
+slash = "settings"
+slash_arg_param = "section"
+omnibox = true
+focus = true
 
-[[ui.layouts]]
-id = "tasks"
-title = "Tasks"
-description = "Open Tasks board & decision queue."
-command = "workbench.view.tasks"
-icon = "check-square"
-requires_plugin = "tasks"
-
-[[ui.layouts]]
-id = "flywheel"
-title = "Flywheel"
-description = "Open Flywheel queueing pressure & landing throughput view."
-command = "workbench.view.flywheel"
-icon = "pinwheel"
-requires_plugin = "flywheel"
-
-[[ui.layouts]]
-id = "quota"
-title = "Quota"
-description = "Open model & provider Quota view."
-command = "workbench.view.quota"
-icon = "gauge"
-requires_plugin = "models"
-
-[[ui.layouts]]
-id = "slots"
-title = "Quota: Slots"
-description = "Open shared-slot capacity & utilization view."
-command = "workbench.view.quota"
-args = { tab = "slots" }
-icon = "gauge"
-requires_plugin = "models"
-
-[[ui.layouts]]
-id = "models"
-title = "Quota: Models"
-description = "Open per-model catalog & endpoints view."
-command = "workbench.view.quota"
-args = { tab = "models" }
-icon = "gauge"
-requires_plugin = "models"
-
-[[ui.layouts]]
-id = "guardrails"
-title = "Guardrails"
-description = "Open shared-slot Guardrails, policy bounds & telemetry."
-command = "workbench.view.quota"
-args = { tab = "guardrails" }
-icon = "shield-alert"
-requires_plugin = "models"
-
-[[ui.layouts]]
-id = "agents"
-title = "Agents"
-description = "Open live Agents roster & mood status."
-command = "workbench.view.agents"
-icon = "cat"
-requires_plugin = "swarm"
+[ui.pages.search]
+enabled = true
+label = "Settings"
+placeholder = "Search settings, keys, values…"
+icon = "settings"
 
 [[ui.layouts]]
 id = "settings"
@@ -163,25 +232,9 @@ aria_label = "Back"
 command = "workbench.nav.back"
 
 [[ui.chrome]]
-id = "chat"
-region = "bottom-nav"
-order = 20
-icon = "message-circle"
-aria_label = "Chat"
-view = "chat"
-
-[[ui.chrome]]
 id = "feedback"
 region = "bottom-actions"
 order = 90
 icon = "message-square-warning"
 aria_label = "Send feedback"
 command = "workbench.feedback.open"
-
-[[ui.chrome]]
-id = "settings"
-region = "bottom-actions"
-order = 100
-icon = "settings"
-aria_label = "Settings"
-view = "settings"

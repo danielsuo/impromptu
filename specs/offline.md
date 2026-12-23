@@ -859,7 +859,12 @@ suppressed during the `2_000 ms` `reconnectMaskMs` window:
     markers) on wide viewports, or badge count `N` on mobile.
 -   Reconnecting / draining: `Reconnecting…` or `Syncing N…`.
 -   Attention needed (persists when `live`): `N need review` (`warn` tone) when
-    `conflictCount + unknownCount + failedCount > 0`.
+    `conflictCount + unknownCount + failedCount > 0`. Below `768 px`, renders as
+    a compact `44×44` `alert-triangle` icon button with a `99+`-capped corner
+    count badge (full text in `aria-label` and tooltip), and hides in mobile
+    full-screen thread view when `review`-only (falling through to `Syncing N…`
+    when `visiblePendingCount > 0`, keeping `offline`/`reconnecting` visible,
+    and staying anchored while the Sync & Queue popover is open).
 -   Activating the chip opens the **Sync & Queue** popover/sheet (§5.4).
 
 **Per-view offline contract:**

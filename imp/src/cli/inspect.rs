@@ -123,6 +123,16 @@ pub enum InspectCommand {
         #[arg(long = "now-ms")]
         now_ms: Option<i64>,
     },
+    /// Validate (and optionally idempotently backfill) Store nodes and edges against strict
+    /// first-party `GraphSchemaRegistry` schemas.
+    GraphSchema {
+        /// Run the idempotent typed node/edge backfill before strict schema validation.
+        #[arg(long)]
+        backfill: bool,
+        /// Exit non-zero if any live node or edge fails strict `GraphSchemaRegistry` validation.
+        #[arg(long)]
+        check: bool,
+    },
     /// Inspect Store table ownership, schemas, readers, and writers across plugins.
     Tables {
         /// Optional table name filter.
@@ -255,6 +265,9 @@ pub async fn run_inspect_command(
         return Ok(());
     }
 
+    if let Some(InspectCommand::GraphSchema { backfill, check }) = args.command {
+        return run_inspect_graph_schema(cli, cfg, as_json, backfill, check);
+    }
     if let Some(InspectCommand::Efficiency {
         window_hours,
         min_samples,
@@ -286,7 +299,12 @@ pub async fn run_inspect_command(
 
     match &args.command {
         None => render_overview(&inspection, as_json),
-        Some(InspectCommand::Stack | InspectCommand::Arch { .. } | InspectCommand::Efficiency { .. }) => {
+        Some(
+            InspectCommand::Stack
+            | InspectCommand::Arch { .. }
+            | InspectCommand::Efficiency { .. }
+            | InspectCommand::GraphSchema { .. },
+        ) => {
             unreachable!("handled above")
         }
         Some(InspectCommand::Plugins { name }) => {
@@ -419,6 +437,108 @@ fn run_inspect_efficiency(
     };
 
     crate::builtins::run_inspect_efficiency_report(&store, args)
+}
+
+fn run_inspect_graph_schema(
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+    as_json: bool,
+    backfill: bool,
+    check: bool,
+) -> Result<(), String> {
+    let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+    let cfg_existing = resolved_cfg.as_deref().filter(|p| p.is_file());
+    let store_cfg = impromptu_store::StoreConfig::load_from_path(cfg_existing)?;
+    let path = match cli.opts.store.as_deref() {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(format!("store path '{}' does not exist", p.display()));
+            }
+            Some(p.to_path_buf())
+        }
+        None => {
+            let p = store_cfg
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| impromptu_core::config::state_dir().join("store.db"));
+            p.is_file().then_some(p)
+        }
+    };
+    let store = match path {
+        Some(p) => {
+            let sock = std::env::var(impromptu_store::STORE_SOCKET_ENV)
+                .ok()
+                .and_then(|s| impromptu_core::config::opt_trimmed(Some(&s)))
+                .map(PathBuf::from);
+            let opener =
+                impromptu_store::RpcStoreOpener::from_core_config(store_cfg.to_core_config())
+                    .with_config_path(cfg_existing)
+                    .with_optional_store_socket(sock.as_deref());
+            use impromptu_store::StoreOpener;
+            opener.open(&impromptu_store::StoreTarget::Sqlite(p))?
+        }
+        None => impromptu_store::in_memory_store(),
+    };
+    let mode = impromptu_store::resolve_store_schema_mode(cfg_existing)?;
+    let registry = crate::builtins::builtin_strict_graph_schema_registry()?;
+    let (backfill_report, validation) =
+        crate::builtins::backfill_and_validate_builtin_store(&store, !backfill)?;
+    if as_json {
+        let out = serde_json::json!({
+            "schema_mode": mode.as_str(),
+            "registered_node_schemas": registry.node_schemas().len(),
+            "registered_edge_schemas": registry.edge_schemas().len(),
+            "backfill": backfill_report,
+            "validation": validation,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    } else {
+        println!(
+            "Graph schema mode: {} ({} node schemas, {} edge schemas)",
+            mode.as_str(),
+            registry.node_schemas().len(),
+            registry.edge_schemas().len()
+        );
+        if let Some(ref b) = backfill_report {
+            println!(
+                "Backfill: scanned {} nodes / {} edges; {} total mutations (dual_kind={}, feedback={}, float_ts={}, edges_migrated={}, edges_deduped={}, edges_skipped={})",
+                b.nodes_scanned,
+                b.edges.scanned,
+                b.total_mutations(),
+                b.dual_kind_nodes_repaired,
+                b.standalone_feedback_tagged,
+                b.float_timestamps_coerced,
+                b.edges.migrated,
+                b.edges.deduplicated,
+                b.edges.unmatched,
+            );
+        }
+        println!(
+            "Validation: {} nodes scanned ({} errors), {} edges scanned ({} errors), clean={}",
+            validation.nodes_scanned,
+            validation.node_errors.len(),
+            validation.edges_scanned,
+            validation.edge_errors.len(),
+            validation.is_clean(),
+        );
+        for v in validation.node_errors.iter().take(20) {
+            println!("  node {}: {}", v.subject, v.message);
+        }
+        for v in validation.edge_errors.iter().take(20) {
+            println!("  edge {}: {}", v.subject, v.message);
+        }
+    }
+    if check && !validation.is_clean() {
+        return Err(format!(
+            "strict graph schema validation failed: {} node error(s), {} edge error(s)",
+            validation.node_errors.len(),
+            validation.edge_errors.len()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_arch_workspace_root() -> PathBuf {

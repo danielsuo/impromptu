@@ -59,14 +59,17 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "codemode",
     "compaction",
     "cron",
+    "diff",
     "feedback",
     "flywheel",
     "fs",
+    "git",
     "github",
     "knowledge",
     "mcp",
     "models",
     "net",
+    "postgres_store",
     "services",
     "shell",
     "skills",
@@ -374,6 +377,39 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
 
     // ── 3. `cron` ──
     check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
+
+    // ── 3b. `plugins.diff` (`distribution = "external-only"`) ──
+    check_default(&mut errs, &catalog, "plugins.diff.enabled", json!(true));
+    check_default(&mut errs, &catalog, "plugins.diff.default_tab", json!("auto"));
+    check_default(&mut errs, &catalog, "plugins.diff.provider_priority", json!([]));
+    check_default(&mut errs, &catalog, "plugins.diff.store_id", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.diff.repo_root", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.diff.jj_bin", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.diff.command_timeout_ms", json!(15_000));
+    check_default(&mut errs, &catalog, "plugins.diff.allow_agent_self_task_spawn", json!(false));
+    let diff_sec = catalog.section("plugins.diff").expect("plugins.diff section");
+    let diff_keys: BTreeSet<&str> = diff_sec.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(
+        diff_keys,
+        BTreeSet::from([
+            "allow_agent_self_task_spawn",
+            "command_timeout_ms",
+            "default_tab",
+            "jj_bin",
+            "provider_priority",
+            "repo_root",
+            "store_id",
+        ]),
+        "plugins.diff field set must stay in exact parity with DiffConfig"
+    );
+    for field in &diff_sec.fields {
+        assert_eq!(
+            field.reload,
+            ReloadMode::Hot,
+            "plugins.diff.{} must stay hot-reloadable (matches on_config_reload)",
+            field.key
+        );
+    }
 
     // ── 4. `feedback` ──
     check_struct_defaults(&mut errs, &catalog, "plugins.feedback", &FeedbackConfig::default(), &[]);
@@ -863,13 +899,16 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
     let sc: StoreConfig = try_load_config_section(&cfg, "store").expect("load [store]");
     assert_eq!(serde_json::to_value(&sc.backend).unwrap(), json!("spanner_custom"));
 
-    // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.tool_policy`, `plugins.rbac`)
-    //    must reject unknown sub-keys in `patch_user_config_toml`.
+    // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.diff`, `plugins.tool_policy`,
+    //    `plugins.rbac`) must reject unknown sub-keys in `patch_user_config_toml`.
     let raw = fs::read_to_string(&cfg).unwrap();
     let base = sha256_hex(raw.as_bytes());
-    for bogus in
-        ["gemini.bogus_field", "plugins.tool_policy.bogus_field", "plugins.rbac.bogus_field"]
-    {
+    for bogus in [
+        "gemini.bogus_field",
+        "plugins.diff.bogus_field",
+        "plugins.tool_policy.bogus_field",
+        "plugins.rbac.bogus_field",
+    ] {
         let err = patch_user_config_toml(
             &cfg,
             &catalog,

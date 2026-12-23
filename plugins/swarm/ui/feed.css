@@ -130,7 +130,7 @@
       color: var(--imp-fg-muted);
     }
 
-    [data-selected] .swarm-channel-hash {
+    [data-selected] .swarm-channel-sigil {
       color: var(--imp-accent-text);
     }
   }
@@ -156,6 +156,11 @@
 
     :scope[data-pending='true'] {
       opacity: 0.82;
+    }
+
+    /* `.swarm-fail-bar` owns failed-row Retry/Restore; `.swarm-entry-actions` owns replies. */
+    .imp-message-footer {
+      display: none;
     }
 
     /* Match full <imp-message> edges (space-3 inner pad + 1.5rem sm avatar + space-3 gap). */
@@ -395,16 +400,19 @@
       border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
-    .swarm-fail-bar {
+    .swarm-fail-bar,
+    .swarm-outbox-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: var(--imp-space-2);
       margin-block-start: var(--imp-space-1);
       margin-inline-start: var(--imp-space-10);
+      color: var(--imp-fg-muted);
       font-size: var(--imp-fs-xs);
-      color: var(--imp-danger);
     }
+
+    .swarm-fail-bar { color: var(--imp-danger); }
   }
 
   @scope (.swarm-audit-row) {
@@ -533,14 +541,14 @@
     }
   }
 
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .swarm-entry-actions {
+    transition: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     :root:not([data-motion='full']) .swarm-entry-actions {
       transition: none;
     }
-  }
-
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .swarm-entry-actions {
-    transition: none;
   }
 
   @media (forced-colors: active) {

@@ -168,10 +168,12 @@ export class ImpModelsQuotaDrawer extends ImpElement {
   static override readonly props: Readonly<Record<string, PropSpec>> = Object.freeze({
     refreshing: { kind: 'boolean' },
     readOnly: { kind: 'boolean', attr: 'read-only' },
+    offline: { kind: 'boolean' },
   });
 
   declare refreshing: boolean;
   declare readOnly: boolean;
+  declare offline: boolean;
 
   #drawer: ImpDrawer | null = null;
   #headerEl: HTMLDivElement | null = null;
@@ -299,16 +301,18 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     this.#refreshBtn!.addEventListener(
       'imp-action',
       () => {
-        if (!this.refreshing) this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'drawer' });
+        if (!this.refreshing && !this.offline) this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'drawer' });
       },
       { signal },
     );
     this.#closeBtn!.addEventListener('click', () => this.close(), { signal });
     this.effect(() => {
       const busy = this.refreshing;
+      const off = this.offline;
       if (this.#refreshBtn) {
         this.#refreshBtn.loading = busy;
-        const label = busy ? 'Refreshing quota…' : 'Refresh quota';
+        this.#refreshBtn.disabled = off;
+        const label = off ? 'Unavailable offline' : busy ? 'Refreshing quota…' : 'Refresh quota';
         this.#refreshBtn.setAttribute('aria-label', label);
         this.#refreshBtn.title = label;
       }
@@ -316,6 +320,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     });
     this.effect(() => {
       const ro = this.readOnly;
+      void this.offline;
       this.toggleAttribute('data-read-only', ro);
       if (this.open && this.#snapshot && this.#bucketKey) this.#render();
     });
@@ -362,6 +367,9 @@ export class ImpModelsQuotaDrawer extends ImpElement {
               throw Object.assign(new Error('Default model changes are disabled in read-only mode'), {
                 code: 'E_TAINT_BLOCKED',
               });
+            }
+            if (this.offline) {
+              throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
             }
             const modelId = typeof args['model'] === 'string' ? args['model'].trim() : '';
             const bucket = this.currentBucket;
@@ -1116,11 +1124,20 @@ export class ImpModelsQuotaDrawer extends ImpElement {
       btn.variant = m.isDefault ? 'ghost' : 'outline';
       btn.size = 'sm';
       btn.setAttribute('data-part', 'set-default');
-      btn.disabled = m.isDefault || !m.available;
+      const off = this.offline;
+      btn.disabled = m.isDefault || !m.available || off;
+      if (off && !m.isDefault) btn.title = 'Unavailable offline';
       btn.textContent = m.isDefault ? 'Active' : 'Use default';
-      btn.setAttribute('aria-label', m.isDefault ? `${m.displayName} is the default model` : `Set ${m.displayName} as default model`);
+      btn.setAttribute(
+        'aria-label',
+        m.isDefault
+          ? `${m.displayName} is the default model`
+          : off
+            ? `Set ${m.displayName} as default model (Unavailable offline)`
+            : `Set ${m.displayName} as default model`,
+      );
       btn.addEventListener('click', () => {
-        if (m.isDefault || !m.available || this.readOnly) return;
+        if (m.isDefault || !m.available || this.readOnly || this.offline) return;
         this.emit<ModelSetDefaultDetail>('imp-model-set-default', {
           modelId: m.id,
           previousModelId: currentDefault,

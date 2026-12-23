@@ -132,8 +132,10 @@ path = "tests/flywheel_triage_api_test.rs"
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 flate2.workspace = true
+globset.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
 impromptu_feedback.workspace = true

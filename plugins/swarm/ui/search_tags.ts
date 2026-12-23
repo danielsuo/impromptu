@@ -93,7 +93,7 @@ export const AGENT_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
   { tag: 'attention', description: 'Needs attention', icon: 'alert-triangle', alwaysShow: true },
   { tag: 'working', description: 'Working', icon: 'bot', alwaysShow: true },
   { tag: 'idle', description: 'Idle', icon: 'check-circle', alwaysShow: true },
-  { tag: 'blocked', description: 'Blocked', icon: 'alert-triangle' },
+  { tag: 'blocked', description: 'Blocked agents', icon: 'alert-triangle' },
   { tag: 'offline', description: 'Offline', icon: 'wifi-off', alwaysShow: true },
   { tag: 'error', description: 'Error state', icon: 'x-circle' },
   { tag: 'throttled', description: 'Rate-limited or throttled', icon: 'gauge' },

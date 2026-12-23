@@ -1,5 +1,4 @@
-//! `AttentionCap` (Store scope): open `idea`-Node fingerprint deduplication & per-scope ceiling
-//! in `store.commit.before`, immediate delivery of urgent/escalation/decision wakes, and windowed
+//! `AttentionCap` (Store scope): immediate delivery of urgent/decision/human wakes and windowed
 //! burst coalescing of routine `wake.dispatch` signals flushed on `cron.tick` into `wake.deliver`.
 
 use crate::activity::{
@@ -7,14 +6,10 @@ use crate::activity::{
 };
 use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
-use crate::store_util::{
-    has_tag, parse_before_commit, project_batch_nodes, read_state_typed, sanitize_state_segment,
-};
+use crate::store_util::{read_state_typed, sanitize_state_segment};
 use crate::wake_router::EVENT_WAKE_DISPATCH;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
-use impromptu_store::{
-    is_human_principal, CommitOp, StoreAfterCommit, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
-};
+use impromptu_store::{is_human_principal, CommitOp, StoreAfterCommit, STORE_PRINCIPAL};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,23 +22,11 @@ pub const EVENT_TRACE_WAKE_COALESCED: &str = "trace.wake_coalesced";
 /// filters do not immediately wake the coalesced actor when `watch_kinds` is empty.
 pub const TRACE_TARGET_PREFIX: &str = "trace:";
 
-const TERMINAL_IDEA_STATUSES: &[&str] = &["promoted", "dismissed", "closed", "done", "rejected"];
-
 fn default_true() -> bool {
     true
 }
 fn default_window_ms() -> i64 {
     30_000
-}
-fn default_max_open_ideas() -> usize {
-    20
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdeaScopeState {
-    /// Maps open idea `node_id -> normalized_fingerprint`.
-    #[serde(default)]
-    pub open: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +47,7 @@ pub struct PendingWakeIndex {
 
 const STATE_PENDING_INDEX: &str = "swarm.attention.pending_index";
 
-/// Store-scoped attention hygiene rule (`name() == "attention_cap"`).
+/// Store-scoped wake coalescing rule (`name() == "attention_cap"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttentionCap {
@@ -72,8 +55,6 @@ pub struct AttentionCap {
     pub enabled: bool,
     #[serde(default = "default_window_ms")]
     pub window_ms: i64,
-    #[serde(default = "default_max_open_ideas")]
-    pub max_open_ideas_per_scope: usize,
     #[serde(default = "default_true")]
     pub deliver_leading_edge: bool,
 }
@@ -83,17 +64,12 @@ impl Default for AttentionCap {
         Self {
             enabled: true,
             window_ms: default_window_ms(),
-            max_open_ideas_per_scope: default_max_open_ideas(),
             deliver_leading_edge: true,
         }
     }
 }
 
 impl AttentionCap {
-    pub fn ideas_key(scope: &str) -> String {
-        format!("swarm.attention.ideas.{}", sanitize_state_segment(scope))
-    }
-
     pub fn pending_key(target: &str) -> String {
         format!("swarm.attention.pending.{}", sanitize_state_segment(target))
     }
@@ -112,7 +88,7 @@ impl Plugin for AttentionCap {
         ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 ATTENTION_CAP_NAME,
-                [EVENT_STORE_COMMIT_BEFORE, EVENT_WAKE_DISPATCH, EVENT_CRON_TICK],
+                [EVENT_WAKE_DISPATCH, EVENT_CRON_TICK],
                 move |inp: Input, state: Option<StateFn>| {
                     let cfg = cfg.clone();
                     async move {
@@ -120,7 +96,6 @@ impl Plugin for AttentionCap {
                             return Ok(Output::default());
                         };
                         match inp.event.kind.as_str() {
-                            EVENT_STORE_COMMIT_BEFORE => cfg.on_before(&inp.event.payload, &sf).await,
                             EVENT_WAKE_DISPATCH => cfg.on_wake(&inp.event.payload, &sf).await,
                             EVENT_CRON_TICK => cfg.on_tick(&inp.event.payload, &sf).await,
                             _ => Ok(Output::default()),
@@ -128,7 +103,7 @@ impl Plugin for AttentionCap {
                     }
                 },
             ),
-            "Deduplicate and cap open idea nodes per scope; coalesce non-urgent wake bursts while passing urgent wakes immediately.",
+            "Coalesce non-urgent wake bursts while delivering urgent and human wakes immediately.",
             &[EVENT_WAKE_DELIVER, EVENT_TRACE_WAKE_COALESCED],
             &["swarm.attention.*"],
             &["swarm.attention.*"],
@@ -139,61 +114,6 @@ impl Plugin for AttentionCap {
 }
 
 impl AttentionCap {
-    async fn on_before(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
-        let (_caller, ops) = parse_before_commit(payload)?;
-        let projected = project_batch_nodes(&ops, sf).await?;
-        let mut scope_states: BTreeMap<String, IdeaScopeState> = BTreeMap::new();
-
-        for (id, proj) in &projected {
-            if !proj.deleted && has_tag(&proj.tags, "idea") {
-                proj.validate_single_status()?;
-            }
-            let was_open = proj.existed
-                && is_open_idea(&proj.prev_tags, proj.prev_status().as_deref());
-            let now_open = !proj.deleted && is_open_idea(&proj.tags, proj.status().as_deref());
-            if !was_open && !now_open {
-                continue;
-            }
-            if was_open {
-                let prev_scope = idea_scope(&proj.prev_tags, &proj.prev_body);
-                let st = load_scope(&mut scope_states, &prev_scope, sf).await?;
-                st.open.remove(id);
-            }
-            if now_open {
-                let scope = idea_scope(&proj.tags, &proj.body);
-                if proj.anonymous {
-                    return Err(format!(
-                        "open idea tracking in scope '{scope}' requires an explicit node id (anonymous PutNode with id: None is not permitted)"
-                    ));
-                }
-                let fp = idea_fingerprint(&proj.body);
-                let st = load_scope(&mut scope_states, &scope, sf).await?;
-                if !fp.is_empty() {
-                    if let Some((existing_id, _)) =
-                        st.open.iter().find(|(oid, ofp)| *oid != id && *ofp == &fp)
-                    {
-                        return Err(format!(
-                            "duplicate open idea in scope '{scope}': conflicts with '{existing_id}'"
-                        ));
-                    }
-                }
-                if !st.open.contains_key(id) && st.open.len() >= self.max_open_ideas_per_scope {
-                    return Err(format!(
-                        "open idea cap ({}) reached for scope '{scope}'",
-                        self.max_open_ideas_per_scope
-                    ));
-                }
-                st.open.insert(id.clone(), fp);
-            }
-        }
-
-        let mut out = Output::default();
-        for (scope, st) in scope_states {
-            out = out.with_state_put(Self::ideas_key(&scope), json!(st));
-        }
-        Ok(out)
-    }
-
     async fn on_wake(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
         let target = payload
             .get("target")
@@ -359,9 +279,16 @@ fn build_wake_delivery(
         "coalesced_count": coalesced_count,
         "items": items,
     });
-    if let Some(tid) = head.get("thread_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(obj) = payload.as_object_mut() {
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(tid) =
+            head.get("thread_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
             obj.insert("thread_id".into(), json!(tid));
+        }
+        if coalesced_count == 1 {
+            if let Some(detail) = head.get("tool_access") {
+                obj.insert("tool_access".into(), detail.clone());
+            }
         }
     }
     let op = CommitOp::EmitEvent {
@@ -408,78 +335,4 @@ fn emit_wake_delivery(
         }
         .into_event(),
     )
-}
-
-async fn load_scope<'a>(
-    cache: &'a mut BTreeMap<String, IdeaScopeState>,
-    scope: &str,
-    sf: &StateFn,
-) -> Result<&'a mut IdeaScopeState, String> {
-    if !cache.contains_key(scope) {
-        let loaded: IdeaScopeState =
-            read_state_typed(sf, &AttentionCap::ideas_key(scope)).await?.unwrap_or_default();
-        cache.insert(scope.to_string(), loaded);
-    }
-    Ok(cache.get_mut(scope).expect("inserted"))
-}
-
-fn is_open_idea(tags: &[String], status: Option<&str>) -> bool {
-    has_tag(tags, "idea") && !status.is_some_and(|s| TERMINAL_IDEA_STATUSES.contains(&s))
-}
-
-fn idea_scope(tags: &[String], body: &Value) -> String {
-    for prefix in ["scope:", "channel:"] {
-        if let Some(t) = tags.iter().find_map(|t| t.strip_prefix(prefix)) {
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    for key in ["scope", "channel"] {
-        if let Some(s) = body.get(key).and_then(Value::as_str).map(str::trim) {
-            let clean = s.trim_start_matches('#').to_ascii_lowercase();
-            if !clean.is_empty() {
-                return clean;
-            }
-        }
-    }
-    "default".into()
-}
-
-/// Computes a deterministic canonical fingerprint for an `idea` Node body.
-pub fn idea_fingerprint(body: &Value) -> String {
-    for key in ["fingerprint", "dedup_key"] {
-        if let Some(s) = body.get(key).and_then(Value::as_str) {
-            let t = normalize_fp_text(s);
-            if !t.is_empty() {
-                return t;
-            }
-        }
-    }
-    for key in ["title", "summary", "text"] {
-        if let Some(s) = body.get(key).and_then(Value::as_str) {
-            let t = normalize_fp_text(s);
-            if !t.is_empty() {
-                return t;
-            }
-        }
-    }
-    String::new()
-}
-
-fn normalize_fp_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    out.trim().to_string()
 }

@@ -3508,10 +3508,12 @@ async fn store_fork_creates_zero_duplication_branch_lineage_and_isolates_wakes()
         },
     )
     .unwrap();
-    let after_bodies: Vec<&str> = after_anchor_delete
+    let mut after_bodies: Vec<&str> = after_anchor_delete
         .iter()
         .map(|m| m.body.as_str())
         .collect();
+    // tc("2") and tc("3") run concurrently in the same tool batch (see above).
+    after_bodies.sort_unstable();
     assert_eq!(
         after_bodies,
         vec![

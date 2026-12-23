@@ -1741,6 +1741,27 @@ async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
     fs::write(legacy_dir.join("assets/dist/index.js"), "window.__legacyV1 = true;\n").unwrap();
     fs::write(legacy_dir.join("dist/index.js"), "window.__legacyV1Root = true;\n").unwrap();
 
+    // Register an ungranted Ring 2 plugin with `ui/dist/index.js` + `imp.module@1` + `imp.frame@1`
+    // (must be omitted fail-closed when `Capability::Widgets` is not granted) plus a granted Ring 2
+    // frame plugin (to verify G1 omission of `entryUrl` and live `[[ui.blocks]]` hot-reload stamp).
+    let r2_ungranted = dir.path().join("user_plugins/r2-ungranted");
+    fs::create_dir_all(r2_ungranted.join("ui/dist")).unwrap();
+    fs::write(
+        r2_ungranted.join("plugin.toml"),
+        "name = \"r2-ungranted\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"true\"]\n[capabilities]\nallow = [\"widgets\"]\n[ui]\n[[ui.blocks]]\nkind = \"r2_ungranted.panel\"\ntitle = \"Blocked\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+    )
+    .unwrap();
+    fs::write(r2_ungranted.join("ui/dist/index.js"), "export const bad = 1;\n").unwrap();
+
+    let r2_live = dir.path().join("user_plugins/r2-live");
+    fs::create_dir_all(r2_live.join("ui/dist")).unwrap();
+    fs::write(
+        r2_live.join("plugin.toml"),
+        "name = \"r2-live\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"true\"]\n[ui]\n[[ui.blocks]]\nkind = \"r2_live.panel\"\ntitle = \"Live V1\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+    )
+    .unwrap();
+    fs::write(r2_live.join("ui/dist/index.js"), "export const ok = 1;\n").unwrap();
+
     let empty_builtins = dir.path().join("empty_builtins");
     fs::create_dir_all(&empty_builtins).unwrap();
 
@@ -1762,7 +1783,7 @@ async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
             plugin: "workbench",
             assets: EMBEDDED_WB_ASSETS,
         }]);
-    cfg.plugin_roots = vec![dir.path().join("user_plugins")];
+    cfg.plugin_roots = vec![legacy_dir, r2_ungranted, r2_live.clone()];
     cfg.port = 0;
     cfg.hot_reload = false;
 
@@ -1777,9 +1798,15 @@ async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
         .iter()
         .find(|p| p["name"] == "workbench")
         .unwrap_or_else(|| panic!("embedded workbench missing from /api/mvp/plugins: {mvp}"));
+    assert_eq!(wb["trust"], json!("first-party"));
+    assert_eq!(wb["ring"], json!("ring1a"));
     assert!(
         !enabled.iter().any(|p| p["name"] == "legacy-v1"),
-        "legacy v1 plugin without [plugin.ui_bundle] must not enter /api/mvp/plugins: {mvp}"
+        "legacy v1 plugin without [ui] blocks/bundle must not enter /api/mvp/plugins: {mvp}"
+    );
+    assert!(
+        !enabled.iter().any(|p| p["name"] == "r2-ungranted" || p["name"] == "r2-live"),
+        "ungranted Ring 2 plugins with ui/dist/index.js must not enter /api/mvp/plugins: {mvp}"
     );
     let entry_url = wb["entryUrl"].as_str().expect("entryUrl");
     let boot_url = wb["bootUrl"].as_str().expect("bootUrl");
@@ -1843,6 +1870,52 @@ async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
     let changed = ev_data["changed_paths"].as_array().expect("changed_paths");
     assert!(changed.iter().any(|p| p == "ui.shortcuts.preset"));
     assert!(changed.iter().any(|p| p == "ui.shortcuts.bindings.\"workbench.view.chat\""));
+
+    // 4. Granting `allow = ["widgets"]` keeps `legacy-v1` excluded, keeps `r2-ungranted` excluded,
+    //    publishes `r2-live` as `sandboxed`/`ring2` with no `entryUrl`/`bootUrl` and `imp.module@1`
+    //    stripped, and flips `ui_version` + cached blocks immediately when `plugin.toml` changes.
+    let existing_cfg = fs::read_to_string(&cfg_path).unwrap_or_default();
+    fs::write(
+        &cfg_path,
+        format!(
+            "{existing_cfg}\n[plugins.legacy-v1]\nallow = [\"widgets\"]\n[plugins.r2-live]\nallow = [\"widgets\"]\n"
+        ),
+    )
+    .unwrap();
+    let (st_g, _, mvp_g) = http_json(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(st_g, 200);
+    let en_g = mvp_g["enabled"].as_array().expect("enabled");
+    assert!(!en_g.iter().any(|p| p["name"] == "legacy-v1" || p["name"] == "r2-ungranted"));
+    let live = en_g
+        .iter()
+        .find(|p| p["name"] == "r2-live")
+        .unwrap_or_else(|| panic!("granted Ring 2 r2-live missing: {mvp_g}"));
+    assert_eq!(live["trust"], json!("sandboxed"));
+    assert_eq!(live["ring"], json!("ring2"));
+    assert!(live.get("entryUrl").is_none() && live.get("bootUrl").is_none());
+    assert_eq!(live["blocks"][0]["title"], json!("Live V1"));
+    let live_reps = live["blocks"][0]["representations"].as_array().unwrap();
+    assert_eq!(live_reps.len(), 1);
+    assert_eq!(live_reps[0]["paradigm"], json!("imp.frame@1"));
+    let v_before = mvp_g["ui_version"].as_str().expect("ui_version").to_string();
+    fs::write(
+        r2_live.join("plugin.toml"),
+        "name = \"r2-live\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"true\"]\n[ui]\n[[ui.blocks]]\nkind = \"r2_live.panel\"\ntitle = \"Live V2\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+    )
+    .unwrap();
+    let (_, _, mvp_v2) = http_json(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    let live_v2 = mvp_v2["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "r2-live")
+        .unwrap();
+    assert_eq!(live_v2["blocks"][0]["title"], json!("Live V2"));
+    assert_ne!(
+        mvp_v2["ui_version"].as_str().unwrap(),
+        v_before,
+        "on-disk [[ui.blocks]] edit must flip ui_version"
+    );
 
     srv.shutdown().await;
 }

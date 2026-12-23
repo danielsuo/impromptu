@@ -1,6 +1,6 @@
-// Unit regression tests for page-scoped search (`<imp-omnibox mode="search">`,
-// `registerPageSearch`, `buildSettingsSearchItems`, `bindPageSearchViewActions`,
-// `expandAncestorDisclosures`, `revealPageSearchTarget`, and `createWorkbenchPageSearch` — task-200).
+// Unit regression tests for page-scoped search (`<imp-omnibox>` `?` trigger,
+// `registerPageSearch`, `buildSettingsSearchItems`, `stripSearchViewActions`,
+// `expandAncestorDisclosures`, `revealPageSearchTarget`, and `createWorkbenchPageSearch` — task-200, task-306).
 
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -48,11 +48,12 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const [{ signal }, helpers, wb] = await Promise.all([
+const [reactive, helpers, wb] = await Promise.all([
   import('@imp/core/reactive'),
   import('@imp/components/omnibox_helpers'),
   import('../index.ts'),
 ]);
+const { signal } = reactive;
 
 type Listener = (ev: Record<string, unknown>) => void;
 
@@ -97,12 +98,29 @@ class FakeEl extends FakeNode {
   replaceCount = 0;
   mode = 'dock';
   placeholder = '';
-  providers: unknown[] = [];
+  value = '';
+  private _providers: unknown[] = [];
+  get providers(): unknown[] { return this._providers; }
+  set providers(v: unknown[]) {
+    this._providers = v;
+    if (this.open && this.value.startsWith('?') && !this.value.includes('\n')) {
+      this.runPageQuery();
+    }
+  }
   inputElement: FakeEl | null = null;
   closeCalls: boolean[] = [];
   openCalls = 0;
   toggleFn?: (force?: boolean) => boolean;
   onClickFn?: () => void;
+  runPageQuery(caret?: number): Array<Record<string, unknown>> {
+    const prov = this._providers.find((p) => Boolean((p as { pageSearch?: boolean })?.pageSearch)) as
+      | { query: (ctx: { trigger: '?'; query: string; rawQuery: string; caret: number; rangeOffset: number; target: null; signal: AbortSignal }) => Array<Record<string, unknown>> }
+      | undefined;
+    if (!prov) return [];
+    const raw = this.value.startsWith('?') ? this.value.slice(1) : '';
+    const c = caret ?? raw.length;
+    return prov.query({ trigger: '?', query: raw.trimStart(), rawQuery: raw, caret: c, rangeOffset: 1, target: null, signal: new AbortController().signal });
+  }
 
   constructor(tag: string, doc: FakeDoc) {
     super(1);
@@ -196,6 +214,7 @@ class FakeEl extends FakeNode {
       if (s === '[data-imp-preserve-overlays]' && this.hasAttribute('data-imp-preserve-overlays')) return true;
       if (s === '[data-imp-secret]' && this.hasAttribute('data-imp-secret')) return true;
       if (s === '[hidden][id]' && this.hidden && Boolean(this.id)) return true;
+      if (s === '[hidden]' && this.hidden) return true;
       if (s === 'imp-icon' && this.tagName === 'IMP-ICON') return true;
       const part = /^\[data-part="([^"]+)"\]$/.exec(s);
       if (part && this.getAttribute('data-part') === part[1]) return true;
@@ -227,6 +246,7 @@ class FakeEl extends FakeNode {
     this.scrollCalls.push(opts);
   }
   focus(): void { this.ownerDocument.activeElement = this; }
+  blur(): void { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null; }
   click(): void { this.onClickFn?.(); this.dispatch('click', { detail: 1 }); }
   toggle(force?: boolean): boolean {
     if (this.toggleFn) return this.toggleFn(force);
@@ -250,11 +270,27 @@ class FakeEl extends FakeNode {
     this.open = true;
     this.inputElement?.focus();
   }
+  private _preCmd = '';
+  openBrowse(trig = '?', query?: string): void {
+    this.openAndFocus();
+    if (!this.value.startsWith('?') && !this.value.startsWith('/')) this._preCmd = this.value;
+    this.value = `${trig}${query ?? ''}`;
+    if (trig === '?') {
+      this.setAttribute('data-page-search', '');
+      this.runPageQuery();
+    }
+    this.dispatch('imp-input', { detail: { value: this.value } });
+  }
   closeModal(restoreFocus = true): void {
     this.closeCalls.push(restoreFocus);
-    if (!this.open) return;
+    if (this.value.startsWith('?')) {
+      this.value = this._preCmd;
+      this._preCmd = '';
+    }
+    if (!this.open && !this.hasAttribute('data-page-search')) return;
     this.open = false;
-    this.dispatch('imp-close');
+    this.removeAttribute('data-page-search');
+    this.dispatch('imp-close', { detail: { restoreFocus } });
   }
 }
 
@@ -340,9 +376,13 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(helpers.resolveOmniboxEmptyText(0, true, false), 'Nothing to search on this page');
     assert.equal(helpers.resolveOmniboxEmptyText(0, true, true, 'Custom empty'), 'Custom empty');
     assert.equal(helpers.resolveOmniboxEmptyText(1, true, true), 'Searching…');
-    assert.equal(helpers.resolveOmniboxEmptyText(0, false, true), 'No matches — try ?, /, or @');
+    assert.equal(helpers.resolveOmniboxEmptyText(0, false, true), 'No matches — try ?, >, #, /, or @');
+    assert.equal(helpers.resolveOmniboxEmptyText(0, false, true, undefined, '>'), 'No matching destinations — Esc to quote');
+    assert.equal(helpers.resolveOmniboxEmptyText(0, false, true, undefined, '#'), 'No matching tags — Esc to keep text');
+    assert.equal(helpers.resolveOmniboxEmptyText(0, false, false, undefined, '#'), 'No tags for this view — Esc to keep text');
     assert.equal(helpers.omniboxDedupKey({ label: '/api/v1' }, '?', true), '');
     assert.equal(helpers.omniboxDedupKey({ label: '/theme' }, '?', false), 'slash:/theme');
+    assert.equal(helpers.omniboxDedupKey({ label: '#unread', tagToken: 'unread' }, '#', false), 'tag:unread');
 
     // Strict mode avoids scattered subsequence hits in long descriptions while keeping exact/substring/acronym hits.
     const noisy = { id: 'setting:ui.misc', label: 'Misc', description: 'alpha line prints heavy artifacts later' };
@@ -518,61 +558,33 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.deepEqual(secOnly.map((i) => i.id), ['setting:ui.theme']);
   });
 
-  it('4. bindPageSearchViewActions routes icon="search" strictly to page search and preserves icon="filter"', () => {
+  it('4. stripSearchViewActions removes icon="search" topbar actions, preserves non-search actions, and drops legacy overlay exports', () => {
     const doc = new FakeDoc();
     const btn = doc.createElement('button') as unknown as HTMLButtonElement;
     const origCalls: string[] = [];
-    const toggles: WorkbenchPageSearchRequest[] = [];
-    const filterBox = Object.assign(doc.createElement('imp-filter-box'), {
-      id: 'fb-1', open: false, hidden: true, active: false,
-    });
+    const wbRec = wb as unknown as Record<string, unknown>;
+    assert.equal(wbRec['bindPageSearchViewActions'], undefined, 'legacy bindPageSearchViewActions removed');
+    assert.equal(wbRec['PAGE_SEARCH_OMNIBOX_ID'], undefined, 'legacy PAGE_SEARCH_OMNIBOX_ID removed');
+
     const filterOnly: TopbarViewAction[] = [
       { id: 'filter', icon: 'filter', ariaLabel: 'Filter messages', onActivate: () => origCalls.push('funnel') },
-    ];
-    const bind = (list: readonly TopbarViewAction[], open = false, activeId: string | null = null) =>
-      wb.bindPageSearchViewActions(list, {
-        open,
-        activeActionId: activeId,
-        resolveControlled: (id) => (id === 'fb-1' ? (filterBox as unknown as Element) : null),
-        onToggle: (req) => toggles.push(req),
-      });
-
-    assert.equal(bind(filterOnly), filterOnly, 'non-search actions returned untouched');
-    bind(filterOnly)[0]!.onActivate(btn);
-    assert.deepEqual(origCalls, ['funnel']);
-
-    const searchActions: TopbarViewAction[] = [
-      { id: 'filter', icon: 'search', ariaLabel: 'Filter tasks', controls: 'fb-1', indicator: true, active: true, pressed: true, expanded: true, onActivate: () => origCalls.push('legacy') },
       { id: 'add', icon: 'plus', ariaLabel: 'Add', onActivate: () => origCalls.push('add') },
     ];
-    const bound = bind(searchActions);
-    assert.equal(bound[0]!.hasPopup, 'dialog');
-    assert.equal(bound[0]!.indicator, true, 'active-filter indicator stays lit');
-    assert.equal(bound[0]!.active, false, 'active reflects overlay open state only');
-    assert.equal(bound[0]!.pressed, false, 'pressed reflects overlay open state only');
-    assert.equal(bound[0]!.expanded, false, 'expanded reflects overlay open state only');
-    assert.equal(bound[0]!.controls, undefined, 'closed trigger omits hidden filter-box aria-controls');
-    assert.equal(bound[1], searchActions[1]);
-
-    // Closed or open/empty/active filter box always routes to page-scoped omnibox (never legacy drawer).
-    bound[0]!.onActivate(btn);
-    assert.equal(toggles.length, 1);
-    assert.equal(toggles[0]!.actionId, 'filter');
-    assert.equal(toggles[0]!.filterBox, filterBox);
-
-    filterBox.open = true; filterBox.hidden = false; filterBox.active = false;
-    bound[0]!.onActivate(btn);
+    assert.equal(wb.stripSearchViewActions(filterOnly), filterOnly, 'non-search actions returned untouched');
+    assert.deepEqual(wb.stripSearchViewActions([]), []);
+    wb.stripSearchViewActions(filterOnly)[0]!.onActivate(btn);
     assert.deepEqual(origCalls, ['funnel']);
-    assert.equal(toggles.length, 2);
 
-    // Open overlay reflects active/aria-expanded/pressed/controls and routes toggle.
-    const boundOpen = bind(searchActions, true, 'filter');
-    assert.equal(boundOpen[0]!.active, true);
-    assert.equal(boundOpen[0]!.expanded, true);
-    assert.equal(boundOpen[0]!.pressed, true);
-    assert.equal(boundOpen[0]!.controls, wb.PAGE_SEARCH_OMNIBOX_ID);
-    boundOpen[0]!.onActivate(btn);
-    assert.equal(toggles.length, 3);
+    const mixed: TopbarViewAction[] = [
+      { id: 'search', icon: 'search', ariaLabel: 'Search tasks', onActivate: () => origCalls.push('search') },
+      { id: 'add', icon: 'plus', ariaLabel: 'Add', onActivate: () => origCalls.push('add') },
+      { id: 'toml', icon: 'file', ariaLabel: 'View TOML', onActivate: () => origCalls.push('toml') },
+    ];
+    const stripped = wb.stripSearchViewActions(mixed);
+    assert.deepEqual(stripped.map((a) => a.id), ['add', 'toml']);
+    assert.equal(stripped[0], mixed[1]);
+    assert.equal(stripped[1], mixed[2]);
+    assert.equal(Object.isFrozen(stripped), true);
   });
 
   it('5. revealPageSearchTarget expands nested disclosures, clears sticky headers, highlights, and avoids mobile input focus', () => {
@@ -726,18 +738,31 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     ac.abort();
   });
 
-  it('6. createWorkbenchPageSearch mounts lazily, refreshes reactively, honors [data-imp-preserve-overlays], and closes on outside/re-tap/route', async () => {
+  const makeDockOmnibox = (doc: FakeDoc, parent: FakeEl) => {
+    const wrap = doc.createElement('div');
+    wrap.className = 'imp-wb-omnibox';
+    const box = doc.createElement('imp-omnibox');
+    box.id = 'workbench-omnibox';
+    box.mode = 'dock';
+    box.placeholder = 'Message · ? > # / @';
+    box.setAttribute('aria-label', 'Omnibox');
+    wrap.append(box);
+    parent.append(wrap);
+    return { wrap, box };
+  };
+
+  it('6. createWorkbenchPageSearch reuses docked omnibox, refreshes reactively, honors [data-imp-preserve-overlays], and closes on outside/re-tap/route', async () => {
     const doc = new FakeDoc();
     const host = doc.createElement('div');
     const shell = doc.createElement('div');
     const topbar = doc.createElement('div');
-    topbar.rect = { left: 0, top: 0, right: 1440, bottom: 48, width: 1440, height: 48 };
     const trigger = doc.createElement('button');
     const feedback = doc.createElement('button');
     feedback.setAttribute('data-imp-preserve-overlays', '');
     const viewRoot = doc.createElement('div');
     topbar.append(trigger, feedback);
     shell.append(topbar, viewRoot);
+    const { wrap, box } = makeDockOmnibox(doc, shell);
     host.append(shell);
     doc.body.append(host);
 
@@ -754,26 +779,33 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     const routeKey = signal('settings');
     const ac = new AbortController();
     const ctrl = wb.createWorkbenchPageSearch({
-      host: host as unknown as HTMLElement,
+      omnibox: box as never,
       shell: shell as unknown as HTMLElement,
-      topbar: topbar as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
       getViewRoot: () => viewRoot as unknown as HTMLElement,
       getViewMeta: () => ({ view: 'settings', label: 'Settings', placeholder: 'Search…', icon: 'settings' }),
       routeKey,
       signal: ac.signal,
     });
 
-    assert.equal(host.querySelector('imp-omnibox'), null, 'not mounted while closed');
+    assert.equal(ctrl.open.peek(), false);
+    assert.equal(ctrl.provider.pageSearch, true);
+    assert.equal(host.querySelectorAll('imp-omnibox').length, 1, 'single docked omnibox');
+    assert.equal(wrap.querySelector('[data-part="active-filters"]'), null, 'no active-filter strip while inactive');
+
+    // Preserves pre-command draft, mounts zero second omnibox or scrim, and applies page chrome.
+    box.value = 'draft message';
     ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'search' });
     assert.equal(ctrl.open.peek(), true);
-    const box = host.querySelector('imp-omnibox')!;
-    assert.equal(box.mode, 'search');
-    assert.equal(box.id, wb.PAGE_SEARCH_OMNIBOX_ID);
-    const scrim = host.children.find((c) => c.hasAttribute('data-imp-scrim'))!;
-    assert.equal(scrim.style['insetBlockStart'], '48px', 'scrim starts below topbar');
-    assert.equal(scrim.getAttribute('data-focus-live'), 'scrim');
+    assert.equal(host.querySelectorAll('imp-omnibox').length, 1, 'no duplicate overlay omnibox');
+    assert.equal(host.children.some((c) => c.hasAttribute('data-imp-scrim')), false, 'no legacy scrim');
+    assert.equal(box.mode, 'dock');
+    assert.equal(box.value, '?');
+    assert.equal(box.dataset['searchView'], 'settings');
+    assert.equal(box.getAttribute('aria-label'), 'Search Settings');
+    assert.equal(box.placeholder, 'Search settings…');
 
-    // [data-imp-preserve-overlays] keeps overlay open.
+    // [data-imp-preserve-overlays] keeps page search open.
     doc.dispatch('pointerdown', feedback);
     assert.equal(ctrl.open.peek(), true);
 
@@ -781,40 +813,48 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     items = [{ id: 'a', label: 'Alpha' }, { id: 'b', label: 'Beta' }];
     ver.value = 1;
     await Promise.resolve();
-    const prov = box.providers[0] as { query: () => Array<{ id: string }> };
-    assert.deepEqual(prov.query().map((i) => i.id), ['a', 'b']);
+    assert.deepEqual(box.runPageQuery().map((i) => i['id']), ['a', 'b']);
 
-    // Re-tapping trigger: pointerdown closes, trailing click toggle does not reopen.
+    // Re-tapping trigger: pointerdown closes, restores draft/chrome/focus, trailing click toggle does not reopen.
     doc.dispatch('pointerdown', trigger);
     assert.equal(ctrl.open.peek(), false);
-    assert.equal(host.querySelector('imp-omnibox'), null);
+    assert.equal(box.value, 'draft message');
+    assert.equal(box.dataset['searchView'], undefined);
+    assert.equal(box.getAttribute('aria-label'), 'Omnibox');
+    assert.equal(box.placeholder, 'Message · ? > # / @');
+    assert.equal(doc.activeElement, trigger);
     ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'search' });
     assert.equal(ctrl.open.peek(), false, 'trailing click suppressed');
 
-    // Next click opens; outside pointerdown closes.
-    ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'search' });
+    // Typing '?' starts a session lazily via provider.query; outside pointerdown closes and blurs.
+    box.openBrowse('?', '');
     assert.equal(ctrl.open.peek(), true);
     doc.dispatch('pointerdown', doc.body);
     assert.equal(ctrl.open.peek(), false);
+    assert.equal(doc.activeElement, null);
 
     // Route change closes without restoring focus.
+    box.closeCalls.length = 0;
     ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'search' });
-    const box2 = host.querySelector('imp-omnibox')!;
     routeKey.value = 'agents';
     assert.equal(ctrl.open.peek(), false);
-    assert.deepEqual(box2.closeCalls, [false]);
+    assert.deepEqual(box.closeCalls, [false]);
     ac.abort();
   });
 
-  it('7. scopes thread search via registerPageSearchHost, anchors to pane header, syncs ARIA, resolves targets & expands matching disclosures', async () => {
-    // resolveChatPageSearchScope isolates mobile full-screen thread (<768px) from desktop/drawer channel feed.
+  it('7. scopes thread search via resolveChatPageSearchScope, split scope chips & registerPageSearchHost, syncs ARIA, and expands matching disclosures', async () => {
+    // resolveChatPageSearchScope targets open non-hidden thread when mobile (<768px), focused, or omnibox-targeted.
     assert.equal(wb.resolveChatPageSearchScope({ thread: '', viewportWidth: 443 }), 'feed');
+    assert.equal(wb.resolveChatPageSearchScope({ thread: '', viewportWidth: 1440, threadTargeted: true }), 'feed');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 375 }), 'thread');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 443 }), 'thread');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 767 }), 'thread');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 443, threadHidden: true }), 'feed');
+    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadHidden: true, threadTargeted: true }), 'feed');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 768 }), 'feed');
     assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440 }), 'feed');
+    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadTargeted: true }), 'thread');
+    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadFocused: true }), 'thread');
 
     const doc = new FakeDoc();
     doc.documentElement.setAttribute('data-motion', 'reduce');
@@ -876,14 +916,24 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       getItems: () => threadItems,
     });
 
+    const { wrap, box } = makeDockOmnibox(doc, shell);
+    const threadMeta = { view: 'thread', label: 'Thread', placeholder: 'Search this thread\u2026', icon: 'message-circle' };
+    const chatMeta = { view: 'chat', label: 'Chat', placeholder: 'Search messages\u2026', icon: 'message-circle' };
+    let showSplit = false;
     const routeKey = signal('chat\0main\0t1\0d');
     const ac = new AbortController();
     const ctrl = wb.createWorkbenchPageSearch({
-      host: host as unknown as HTMLElement,
+      omnibox: box as never,
       shell: shell as unknown as HTMLElement,
-      topbar: topbar as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
       getViewRoot: () => feedPane as unknown as HTMLElement,
-      getViewMeta: () => ({ view: 'chat', label: 'Chat', placeholder: 'Search messages\u2026', icon: 'message-circle' }),
+      getViewMeta: () => chatMeta,
+      getScopes: () => (showSplit
+        ? [
+            { id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID, filterBox: null },
+            { id: 'chat', label: 'Chat', root: feedPane as unknown as HTMLElement, meta: chatMeta, actionId: 'filter' },
+          ]
+        : [{ id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID, filterBox: null }]),
       routeKey,
       signal: ac.signal,
     });
@@ -891,10 +941,10 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       ctrl.toggle({
         trigger: req.trigger ?? null,
         actionId: req.actionId ?? wb.THREAD_PAGE_SEARCH_ACTION_ID,
+        scopeId: 'thread',
         filterBox: null,
         scopeRoot: req.scopeRoot,
-        anchor: req.anchor ?? null,
-        meta: { view: 'thread', label: 'Thread', placeholder: 'Search this thread\u2026', icon: 'message-circle' },
+        meta: threadMeta,
         syncTriggerAria: true,
       });
     }, ac.signal);
@@ -903,40 +953,29 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(helpers.requestPageSearch({
       scopeRoot: threadPane as unknown as HTMLElement,
       trigger: threadTrigger as unknown as HTMLElement,
-      anchor: threadHeader as unknown as HTMLElement,
       actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID,
     }), true);
 
-    const box = host.querySelector('imp-omnibox')!;
     assert.equal(box.dataset['searchView'], 'thread');
     assert.equal(box.placeholder, 'Search this thread\u2026');
     assert.equal(box.dataset['emptyText'], 'No matches in this thread');
-    assert.equal(box.querySelector('[data-part="page-filters"]'), null);
+    assert.equal(box.querySelector('[data-part="page-filters"]'), null, 'single mobile thread scope omits scope/filter chips');
     assert.equal(threadTrigger.getAttribute('aria-expanded'), 'true');
-    assert.equal(threadTrigger.getAttribute('aria-controls'), wb.PAGE_SEARCH_OMNIBOX_ID);
-
-    // Anchored below threadHeader and scoped horizontally to threadPane (520px - 2*16px = 488px).
-    const scrim = host.children.find((c) => c.hasAttribute('data-imp-scrim'))!;
-    const frame = box.querySelector('[data-part="frame"]')!;
-    assert.equal(scrim.style['insetBlockStart'], '84px');
-    assert.equal(scrim.style['left'], '920px');
-    assert.equal(scrim.style['inlineSize'], '520px');
-    assert.equal(frame.style['insetBlockStart'], '92px');
-    assert.equal(frame.style['left'], '936px');
-    assert.equal(frame.style['inlineSize'], '488px');
+    assert.equal(threadTrigger.getAttribute('aria-controls'), 'workbench-omnibox');
 
     // Live thread reply updates provider without leaking feed items.
     threadItems = [{ id: 'thread:r2', label: 'Live reply' }, ...threadItems];
     threadVer.value = 1;
     await Promise.resolve();
-    const prov = box.providers[0] as { query: (ctx: { query: string }) => Array<{ id: string; onSelect?: () => Promise<void> | void }> };
-    const rows = prov.query({ query: 'indigo-needle' });
+    box.value = '?indigo-needle';
+    const rows = box.runPageQuery() as Array<{ id: string; onSelect?: () => Promise<void> | void }>;
     assert.deepEqual(rows.map((r) => r.id), ['thread:r2', 'thread:r1']);
 
-    // Selecting after overlay close invokes async resolveTarget, expands only matching non-secret <details>, focuses & highlights.
+    // Selecting after close invokes async resolveTarget, expands only matching non-secret <details>, focuses & highlights.
     ctrl.close(false);
     assert.equal(threadTrigger.getAttribute('aria-expanded'), 'false');
     assert.equal(threadTrigger.getAttribute('aria-controls'), null);
+    assert.equal(box.dataset['emptyText'], undefined);
     await rows[1]!.onSelect!();
     assert.equal(matchDetails.open, true);
     assert.equal(otherDetails.open, false);
@@ -944,21 +983,28 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(replyEl.hasAttribute(wb.PAGE_SEARCH_HIGHLIGHT_ATTR), true);
     assert.equal(doc.activeElement, replyEl);
 
-    // Switching from thread search to channel feed search keeps scopes strictly separate.
+    // Visible split exposes [Thread] / [Chat] scope chips and keeps scopes strictly separate.
+    showSplit = true;
     helpers.requestPageSearch({
       scopeRoot: threadPane as unknown as HTMLElement,
       trigger: threadTrigger as unknown as HTMLElement,
-      anchor: threadHeader as unknown as HTMLElement,
       actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID,
     });
-    ctrl.toggle({ trigger: feedTrigger as unknown as HTMLButtonElement, actionId: 'filter' });
-    const feedBox = host.querySelector('imp-omnibox')!;
-    assert.equal(feedBox.dataset['searchView'], 'chat');
-    assert.equal(threadTrigger.getAttribute('aria-expanded'), 'false');
-    const feedProv = feedBox.providers[0] as { query: (ctx: { query: string }) => Array<{ label: string }> };
-    assert.deepEqual(feedProv.query({ query: '' }).map((r) => r.label), ['MainOnlyMessage', 'report.pdf']);
+    const scopeChips = box.querySelectorAll('[data-part="page-search-scope"]');
+    assert.deepEqual(scopeChips.map((c) => `${c.dataset['scopeId']}:${c.getAttribute('aria-pressed')}`), ['thread:true', 'chat:false']);
+    scopeChips[1]!.click();
+    assert.equal(box.dataset['searchView'], 'chat');
+    assert.deepEqual(scopeChips.map((c) => `${c.dataset['scopeId']}:${c.getAttribute('aria-pressed')}`), ['thread:false', 'chat:true']);
+    assert.deepEqual(box.runPageQuery().map((r) => r['label']), ['MainOnlyMessage', 'report.pdf']);
 
-    // Switching or closing thread dismisses overlay; abort unregisters host.
+    // Toggling back to feed via external trigger also closes and clears threadTrigger ARIA.
+    ctrl.toggle({ trigger: feedTrigger as unknown as HTMLButtonElement, actionId: 'filter' });
+    assert.equal(ctrl.open.peek(), false);
+    assert.equal(threadTrigger.getAttribute('aria-expanded'), 'false');
+    ctrl.toggle({ trigger: feedTrigger as unknown as HTMLButtonElement, actionId: 'filter' });
+    assert.equal(box.dataset['searchView'], 'chat');
+
+    // Switching or closing thread dismisses page search; abort unregisters host.
     routeKey.value = 'chat\0main\0t2\0d';
     assert.equal(ctrl.open.peek(), false);
     ac.abort();
@@ -993,11 +1039,12 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
         return true;
       },
     };
+    const { wrap, box } = makeDockOmnibox(doc, shell);
     const ac = new AbortController();
     const ctrl = wb.createWorkbenchPageSearch({
-      host: host as unknown as HTMLElement,
+      omnibox: box as never,
       shell: shell as unknown as HTMLElement,
-      topbar: topbar as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
       getViewRoot: () => viewRoot as unknown as HTMLElement,
       getViewMeta: () => ({ view: 'tasks', label: 'Tasks', placeholder: 'Search tasks…' }),
       routeKey,
@@ -1010,10 +1057,8 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       actionId: 'filter',
       filterBox: filterBox as unknown as NonNullable<WorkbenchPageSearchRequest['filterBox']>,
     });
-    const box1 = host.querySelector('imp-omnibox')!;
-    const clear1 = box1.querySelector('[data-part="page-filters"]')?.children.find((c) => c.dataset['action'] === 'clear-page-filters');
+    const clear1 = box.querySelector('[data-part="page-filters"]')?.children.find((c) => c.dataset['action'] === 'clear-page-filters');
     assert.ok(clear1, 'Clear chip rendered when filterBox is active');
-    doc.activeElement = null;
     let prevented = false;
     let stopped = false;
     clear1.dispatch('click', {
@@ -1026,26 +1071,27 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.deepEqual(clearReasons, ['button']);
     assert.equal(active, false);
     assert.equal(ctrl.open.peek(), false);
-    assert.equal(host.querySelector('imp-omnibox'), null);
-    assert.deepEqual(box1.closeCalls, [false]);
-    assert.equal(doc.activeElement, null, 'must not refocus search input after Clear');
+    assert.equal(box.querySelector('[data-part="page-filters"]'), null);
+    assert.deepEqual(box.closeCalls, [false]);
+    assert.equal(doc.activeElement, null, 'must blur and not refocus search input after pointer Clear');
 
     // Keyboard/virtual click (detail: 0) preserves restoreFocus=true even if clear mutates routeKey.
     active = true;
     mutateRoute = true;
+    box.closeCalls.length = 0;
     ctrl.openFor({
       trigger: trigger as unknown as HTMLButtonElement,
       actionId: 'filter',
       filterBox: filterBox as unknown as NonNullable<WorkbenchPageSearchRequest['filterBox']>,
     });
-    const box2 = host.querySelector('imp-omnibox')!;
-    const clear2 = box2.querySelector('[data-part="page-filters"]')?.children.find((c) => c.dataset['action'] === 'clear-page-filters');
+    const clear2 = box.querySelector('[data-part="page-filters"]')?.children.find((c) => c.dataset['action'] === 'clear-page-filters');
     assert.ok(clear2);
     clear2.dispatch('click', { detail: 0 });
     assert.deepEqual(clearReasons, ['button', 'button']);
     assert.equal(ctrl.open.peek(), false);
-    assert.equal(host.querySelector('imp-omnibox'), null);
-    assert.deepEqual(box2.closeCalls, [true]);
+    assert.equal(box.querySelector('[data-part="page-filters"]'), null);
+    assert.deepEqual(box.closeCalls, [true]);
+    assert.equal(doc.activeElement, trigger);
     ac.abort();
   });
 
@@ -1096,65 +1142,91 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       },
     } as unknown as NonNullable<WorkbenchPageSearchRequest['filterBox']>;
 
+    const { wrap, box } = makeDockOmnibox(doc, shell);
     const routeKey = signal('chat');
     const ac = new AbortController();
     const ctrl = wb.createWorkbenchPageSearch({
-      host: host as unknown as HTMLElement,
+      omnibox: box as never,
       shell: shell as unknown as HTMLElement,
-      topbar: topbar as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
       getViewRoot: () => viewRoot as unknown as HTMLElement,
       getViewMeta: () => ({ view: 'chat', label: 'Chat', placeholder: 'Search…', icon: 'message-circle' }),
+      getScopes: () => [{
+        id: 'chat',
+        label: 'Chat',
+        root: viewRoot as unknown as HTMLElement,
+        meta: { view: 'chat', label: 'Chat', placeholder: 'Search…', icon: 'message-circle' },
+        filterBox,
+      }],
       routeKey,
       signal: ac.signal,
     });
 
+    // Active-filter strip mounts before omnibox with one-tap edit + clear pill reflecting active query.
+    const activeStrip = wrap.querySelector('[data-part="active-filters"]')!;
+    assert.ok(activeStrip && !activeStrip.hidden);
+    assert.equal(wrap.children[0], activeStrip);
+    const pill = activeStrip.querySelector('[data-part="active-filter"]')!;
+    assert.equal(pill.children[0]!.children[1]!.textContent, 'status:attention');
+
     // Open -> observes filterBox synchronously (live count 3), renders active query chip + shortcuts + Clear.
     ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'filter', filterBox });
     assert.equal(observed, 1);
-    const box1 = host.querySelector('imp-omnibox')!;
-    const strip1 = box1.querySelector('[data-part="page-filters"]')!;
-    const qChip1 = box1.querySelector('[data-part="page-filter-query"]')!;
+    const strip1 = box.querySelector('[data-part="page-filters"]')!;
+    const qChip1 = box.querySelector('[data-part="page-filter-query"]')!;
     assert.equal(qChip1.children[0]!.textContent, 'status:attention');
     assert.equal(qChip1.hasAttribute('data-active'), true);
     const unread1 = strip1.children.find((c) => c.dataset['shortcutId'] === 'unread')!;
     assert.equal(unread1.children[1]!.textContent, '3');
     assert.ok(strip1.children.some((c) => c.dataset['action'] === 'clear-page-filters'));
 
-    // Tapping Unread toggles shortcut, dismisses overlay, and releases observer; tab round-trip stays closed.
+    // Tapping Unread toggles shortcut, dismisses popup, updates active-filter pill, and releases observer.
     unread1.click();
     assert.equal(ctrl.open.peek(), false);
     assert.equal(observed, 0);
     assert.deepEqual(calls, ['toggle:unread']);
+    assert.equal(pill.children[0]!.children[1]!.textContent, 'status:attention \u00b7 Unread');
     routeKey.value = 'tasks';
     routeKey.value = 'chat';
     assert.equal(ctrl.open.peek(), false);
-    assert.equal(host.querySelector('imp-omnibox'), null);
+    assert.equal(box.hasAttribute('data-page-search'), false);
     assert.equal(filterBox.open, false);
 
-    // Re-open -> shows active query + active Unread + Clear; query chip clears only query, Clear clears all.
-    ctrl.toggle({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'filter', filterBox });
-    const box2 = host.querySelector('imp-omnibox')!;
-    const strip2 = box2.querySelector('[data-part="page-filters"]')!;
+    // Re-open via active-filter edit pill -> shows active query + active Unread + Clear; query chip clears only query, Clear clears all.
+    box.closeCalls.length = 0;
+    pill.children[0]!.click();
+    assert.equal(ctrl.open.peek(), true);
+    const strip2 = box.querySelector('[data-part="page-filters"]')!;
     const unread2 = strip2.children.find((c) => c.dataset['shortcutId'] === 'unread')!;
     assert.equal(unread2.getAttribute('aria-pressed'), 'true');
     assert.equal(unread2.hasAttribute('data-active'), true);
-    box2.querySelector('[data-part="page-filter-query"]')!.click();
+    box.querySelector('[data-part="page-filter-query"]')!.click();
     await Promise.resolve();
-    assert.equal(box2.querySelector('[data-part="page-filter-query"]'), null);
+    assert.equal(box.querySelector('[data-part="page-filter-query"]'), null);
     assert.equal(unread2.getAttribute('aria-pressed'), 'true', 'query chip preserves active shortcut');
-    assert.equal(doc.activeElement, box2.inputElement);
+    assert.equal(pill.children[0]!.children[1]!.textContent, 'Unread');
+    assert.equal(doc.activeElement, box.inputElement);
     const clear2 = strip2.children.find((c) => c.dataset['action'] === 'clear-page-filters')!;
-    doc.activeElement = null;
     clear2.click();
     await Promise.resolve();
     assert.equal(filterBox.active, false);
+    assert.equal(activeStrip.hidden, true, 'active-filter strip hides at 0px once cleared');
     assert.equal(scSig.peek().find((s) => s.id === 'unread')?.active, false);
     assert.equal(ctrl.open.peek(), false);
-    assert.equal(host.querySelector('imp-omnibox'), null);
-    assert.deepEqual(box2.closeCalls, [false]);
+    assert.equal(box.querySelector('[data-part="page-filters"]'), null);
+    assert.deepEqual(box.closeCalls, [false]);
     assert.equal(doc.activeElement, null, 'Clear dismisses without refocusing search input');
     assert.equal(observed, 0);
     assert.deepEqual(calls, ['toggle:unread', 'setQuery:', 'clear:button']);
+
+    // One-tap clear directly on the active-filter pill clears without opening omnibox ?.
+    valSig.value = 'Zephyr';
+    assert.equal(activeStrip.hidden, false);
+    const pill2 = activeStrip.querySelector('[data-part="active-filter"]')!;
+    pill2.children[1]!.click();
+    assert.equal(filterBox.active, false);
+    assert.equal(activeStrip.hidden, true);
+    assert.equal(ctrl.open.peek(), false);
     ac.abort();
     assert.equal(observed, 0);
   });
@@ -1202,12 +1274,13 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       getItems: () => [{ id: 't1', label: 'Reply one', tags: ['root', 'thread-only'] }],
     });
 
+    const { wrap, box } = makeDockOmnibox(doc, shell);
     const routeKey = signal('chat');
     const ac = new AbortController();
     const ctrl = wb.createWorkbenchPageSearch({
-      host: host as unknown as HTMLElement,
+      omnibox: box as never,
       shell: shell as unknown as HTMLElement,
-      topbar: topbar as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
       getViewRoot: () => viewRoot as unknown as HTMLElement,
       getViewMeta: () => ({ view: 'chat', label: 'Chat', placeholder: 'Search…', icon: 'message-circle' }),
       routeKey,
@@ -1215,28 +1288,27 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     });
 
     ctrl.openFor({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'filter' });
-    const box = host.querySelector('imp-omnibox')! as FakeEl & { value?: string };
-    const prov = box.providers[0] as {
-      query: (ctx?: { rawQuery?: string; caret?: number; query?: string }) => Array<{
-        id: string; badge?: string; tagToken?: string; onSelect?: () => Promise<void>;
-      }>;
-    };
 
-    // `#` surfaces only active-page tags (zero thread-only leak) with live counts.
-    const hashRows = prov.query({ rawQuery: '#', caret: 1, query: '#' });
+    // `?#` surfaces only active-page tags (zero thread-only leak) with live counts and offset replaceRange.
+    box.value = '?#';
+    const hashRows = box.runPageQuery(1) as Array<{
+      id: string; badge?: string; tagToken?: string; replaceRange?: readonly [number, number]; onSelect?: () => Promise<void>;
+    }>;
     const tagIds = hashRows.filter((r) => r.tagToken).map((r) => `${r.id}=${r.badge}`);
     assert.deepEqual(tagIds, ['tag:unread=1', 'tag:bug=1', 'tag:ui=1', 'tag:working=0']);
+    assert.deepEqual(hashRows.find((r) => r.id === 'tag:unread')?.replaceRange, [1, 2], 'replaceRange preserves leading ?');
     assert.equal(tagIds.some((s) => s.includes('thread-only')), false);
     assert.equal(box.querySelector('[data-part="apply-filter"]')?.hidden ?? true, true, 'bare # hides apply button');
 
-    // renderOmniboxOptionRow tags completion rows with data-tag-option and data-tag.
+    // renderOmniboxOptionRow tags completion rows with data-tag-option, data-tag, and data-page-item.
     const optRow = doc.createElement('div');
     helpers.renderOmniboxOptionRow(doc as unknown as Document, optRow as unknown as HTMLDivElement, {
-      uid: 2, index: 0, active: false,
+      uid: 2, index: 0, active: false, page: true,
       item: { id: 'tag:unread', label: '#unread', description: 'Unread', badge: '1', tagToken: 'unread' },
       spans: [], isOneWay: false,
     });
     assert.equal(optRow.hasAttribute('data-tag-option'), true);
+    assert.equal(optRow.hasAttribute('data-page-item'), true);
     assert.equal(optRow.dataset['tag'], 'unread');
 
     // resolveTarget binds to revealPageSearchTarget (focus + highlight).
@@ -1244,8 +1316,8 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(targetRow.hasAttribute(wb.PAGE_SEARCH_HIGHLIGHT_ATTR), true);
     assert.equal(doc.activeElement, targetRow);
 
-    // Typing `#unread #ui` exposes apply-filter footer with live count and applies on click.
-    box.value = '#unread #ui ';
+    // Typing `?#unread #ui ` exposes apply-filter footer with live count and applies on click (clearing ?query).
+    box.value = '?#unread #ui ';
     box.dispatch('imp-input', { detail: { value: box.value } });
     const applyBtn = box.querySelector('[data-part="apply-filter"]')!;
     assert.equal(applyBtn.hidden, false);
@@ -1254,11 +1326,11 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     applyBtn.click();
     assert.deepEqual(applied, ['#unread #ui']);
     assert.equal(ctrl.open.peek(), false);
+    assert.equal(box.value, '');
 
     // Reopening shows active query chip + Clear chip; tapping Clear clears filter and dismisses.
     ctrl.openFor({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'filter' });
-    const box2 = host.querySelector('imp-omnibox')! as FakeEl & { value?: string };
-    const filters = box2.querySelector('[data-part="page-filters"]')!;
+    const filters = box.querySelector('[data-part="page-filters"]')!;
     const qChip = filters.children.find((c) => c.dataset['action'] === 'clear-page-query')!;
     const clrChip = filters.children.find((c) => c.dataset['action'] === 'clear-page-filters')!;
     assert.equal(qChip.children[0]!.textContent, '#unread #ui');
@@ -1268,18 +1340,17 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(ctrl.open.peek(), false);
 
     // Mod+Enter (`imp-action` id=`apply-filter`) applies and restores focus.
+    box.closeCalls.length = 0;
     ctrl.openFor({ trigger: trigger as unknown as HTMLButtonElement, actionId: 'filter' });
-    const box3 = host.querySelector('imp-omnibox')! as FakeEl & { value?: string };
-    box3.value = '#unread layout';
-    box3.dispatch('imp-action', { detail: { id: 'apply-filter', value: box3.value } });
+    box.value = '?#unread layout';
+    box.dispatch('imp-action', { detail: { id: 'apply-filter', value: '#unread layout' } });
     assert.deepEqual(applied, ['#unread #ui', '#unread layout']);
-    assert.deepEqual(box3.closeCalls, [true]);
+    assert.deepEqual(box.closeCalls, [true]);
 
     // scopeRoot isolates thread page-search tags from chat.
     ctrl.openFor({ scopeRoot: threadRoot as unknown as HTMLElement, actionId: 'search-thread' });
-    const tBox = host.querySelector('imp-omnibox')!;
-    const tProv = tBox.providers[0] as typeof prov;
-    const tTags = tProv.query({ rawQuery: '#', caret: 1 }).filter((r) => r.tagToken).map((r) => r.tagToken);
+    box.value = '?#';
+    const tTags = box.runPageQuery(1).filter((r) => r['tagToken']).map((r) => r['tagToken']);
     assert.deepEqual(tTags, ['root', 'thread-only']);
 
     // Settings exposes #modified and #section:<id> tags and filters by them.
@@ -1299,6 +1370,188 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     const sFiltered = wb.filterSettingsSections(secs, '#modified theme', false);
     assert.deepEqual(sFiltered.flatMap((s) => s.fields.map((f) => f.path)), ['ui.theme']);
     assert.deepEqual(wb.filterSettingsSections(secs, '#modified density', false), []);
+    ac.abort();
+  });
+
+  it('11. workbench.omnibox.tags scopes # tags, excludes channels, ranks active/declared first, toggles/stacks filters & switches split scopes (task-317)', async () => {
+    assert.equal(helpers.isLeadingTagQuery('#'), true);
+    assert.equal(helpers.isLeadingTagQuery('#waiting:me'), true);
+    assert.equal(helpers.isLeadingTagQuery('#area:ui'), true);
+    for (const bad of ['', '# ', '# Heading', '##', '## Sub', '#foo bar', 'a#b', 'https://x#y', 'line1\n#foo', '#foo\nbar']) {
+      assert.equal(helpers.isLeadingTagQuery(bad), false, `not a leading tag query: ${JSON.stringify(bad)}`);
+    }
+    assert.equal(helpers.toggleSearchTagQuery('', 'unread'), '#unread');
+    assert.equal(helpers.toggleSearchTagQuery('#unread', 'area:ui'), '#unread #area:ui');
+    assert.equal(helpers.toggleSearchTagQuery('#unread #area:ui layout', 'unread'), '#area:ui layout');
+    assert.equal(helpers.toggleSearchTagQuery('#unread', '#UNREAD'), '');
+
+    const makeBtn = (trig: string) => ({
+      closest: () => ({ hidden: false, dataset: { trig } }),
+    }) as unknown as EventTarget;
+    assert.equal(helpers.resolveOmniboxFilterSwitch(makeBtn('#'), 'quot'), '#quot');
+    assert.equal(helpers.resolveOmniboxFilterSwitch(makeBtn('#'), '#unread layout'), '#unread');
+    assert.equal(helpers.resolveOmniboxFilterSwitch(makeBtn('#'), '  '), '#');
+    assert.equal(helpers.resolveOmniboxFilterSwitch(makeBtn('#'), '##'), '#');
+    assert.equal(helpers.resolveOmniboxFilterSwitch(makeBtn('#'), '!bad'), '#');
+
+    // Escape-dismissed '#' suppresses whole-token Backspace so literal '#foo' edits 1 char at a time.
+    const txtRange = { startContainer: { nodeType: 3, nodeValue: '#foo', previousSibling: null }, startOffset: 4 } as unknown as Range;
+    const allTrigs = () => new Set(['?', '>', '#', '/', '@'] as const);
+    assert.deepEqual(helpers.matchOmniboxTokenDelete(txtRange, '#foo', 4, false, allTrigs, false, null), { trigger: '#', start: 1, end: 4 });
+    assert.equal(helpers.matchOmniboxTokenDelete(txtRange, '#foo', 4, false, allTrigs, false, '#'), null);
+
+    // buildWorkbenchTagItems: excludes channel/channel:*, keeps declared 0-count facets above 45 live tags, keeps 0-count active tags toggleable.
+    const manyLive = Array.from({ length: 45 }, (_, i) => ({
+      id: `s-${i}`,
+      label: `Setting ${i}`,
+      tags: [`section:sec-${String(i).padStart(2, '0')}`, 'channel:main', 'channel', 'plugin_channel'],
+    }));
+    let appliedQ = '#custom-zero';
+    const settingsTags = wb.buildWorkbenchTagItems({
+      scopeId: 'settings',
+      scopeLabel: 'Settings',
+      query: '',
+      source: {
+        id: 'workbench.settings',
+        getTags: () => [
+          { tag: 'modified', description: 'Modified', icon: 'edit', alwaysShow: true },
+          { tag: 'locked', description: 'Locked', icon: 'lock', alwaysShow: true },
+          { tag: 'restart', description: 'Restart', icon: 'refresh-cw', alwaysShow: true },
+          { tag: 'advanced', description: 'Advanced', icon: 'settings', alwaysShow: true },
+        ],
+        getFilter: () => appliedQ,
+        applyFilter: (q) => { appliedQ = q; },
+        getItems: () => manyLive,
+      },
+    });
+    assert.deepEqual(settingsTags.slice(0, 5).map((i) => i.tagToken), ['custom-zero', 'modified', 'locked', 'restart', 'advanced']);
+    assert.equal(settingsTags[0]!.tagActive, true);
+    assert.equal(settingsTags[0]!.badge, 'Active \u00b7 0');
+    assert.equal(settingsTags[0]!.icon, 'check');
+    assert.equal(settingsTags[0]!.insertText, undefined);
+    assert.equal(settingsTags.some((i) => i.tagToken === 'channel' || i.tagToken === 'plugin_channel' || i.tagToken?.startsWith('channel:')), false);
+    await settingsTags[0]!.onSelect!();
+    assert.equal(appliedQ, '');
+
+    // Does not match every item on '#tag' or '#settings' (only actual tag tokens), and matches namespaced segments like '#ui' -> '#area:ui'.
+    const taskSrc = {
+      id: 'tasks.board',
+      getTags: () => [{ tag: 'blocked', description: 'Blocked', alwaysShow: true }],
+      getFilter: () => appliedQ,
+      applyFilter: (q: string) => { appliedQ = q; },
+      getItems: () => [{ id: 't1', label: 'T1', tags: ['blocked', 'area:ui', 'channel:imp::flywheel'] }],
+    };
+    assert.deepEqual(wb.buildWorkbenchTagItems({ scopeId: 'tasks', scopeLabel: 'Tasks', query: 'tag', source: taskSrc }), []);
+    assert.deepEqual(wb.buildWorkbenchTagItems({ scopeId: 'tasks', scopeLabel: 'Tasks', query: 'channel', source: taskSrc }), []);
+    assert.deepEqual(wb.buildWorkbenchTagItems({ scopeId: 'tasks', scopeLabel: 'Tasks', query: 'ui', source: taskSrc }).map((i) => i.tagToken), ['area:ui']);
+
+    // Toggles off active filterBox shortcut (?status=blocked / ?filter=unread) and bare status:<tag> (?view=agents&status=working).
+    const toggledShortcuts: string[] = [];
+    const fakeFb = {
+      value: '',
+      shortcuts: [{ id: 'status:blocked', label: 'Blocked', active: true }],
+      toggleShortcut: (id: string) => { toggledShortcuts.push(id); },
+    };
+    const scItems = wb.buildWorkbenchTagItems({
+      scopeId: 'tasks',
+      scopeLabel: 'Tasks',
+      query: 'blocked',
+      source: taskSrc,
+      filterBox: fakeFb as never,
+    });
+    assert.equal(scItems[0]!.tagActive, true);
+    await scItems[0]!.onSelect!();
+    assert.deepEqual(toggledShortcuts, ['status:blocked']);
+
+    appliedQ = 'status:working';
+    const agentItems = wb.buildWorkbenchTagItems({
+      scopeId: 'agents',
+      scopeLabel: 'Agents',
+      query: 'working',
+      source: {
+        id: 'swarm.agents',
+        getTags: () => [{ tag: 'working', description: 'Working', alwaysShow: true }],
+        getFilter: () => appliedQ,
+        applyFilter: (q) => { appliedQ = q; },
+        getItems: () => [{ id: 'a1', label: 'A1', tags: ['working'] }],
+      },
+    });
+    assert.equal(agentItems[0]!.tagActive, true);
+    await agentItems[0]!.onSelect!();
+    assert.equal(appliedQ, '');
+
+    // Split-view tagProvider: defaults to active thread scope, exposes [Thread]/[Chat] tag-scopes chips,
+    // updates [data-part="active-filters"] on toggle, and hides tag-scopes when query signal aborts.
+    const doc = new FakeDoc();
+    const host = doc.createElement('div');
+    const shell = doc.createElement('div');
+    const feedRoot = doc.createElement('div');
+    const threadRoot = doc.createElement('div');
+    const { wrap, box } = makeDockOmnibox(doc, host);
+    (box as unknown as { popupOpen: boolean }).popupOpen = true;
+    const ac = new AbortController();
+    const feedQ = reactive.signal('');
+    const threadQ = reactive.signal('');
+    helpers.registerPageSearch(feedRoot as unknown as Element, {
+      id: 'swarm.feed',
+      filterActive: reactive.computed(() => Boolean(feedQ.value)),
+      getTags: () => [{ tag: 'unread', description: 'Unread', alwaysShow: true }],
+      getFilter: () => feedQ.peek(),
+      applyFilter: (q) => { feedQ.value = q; },
+      clearFilter: () => { feedQ.value = ''; },
+      getItems: () => [{ id: 'm1', label: 'M1', tags: ['unread', 'feed-only', 'channel:ops'] }],
+    }, ac.signal);
+    helpers.registerPageSearch(threadRoot as unknown as Element, {
+      id: 'swarm.thread',
+      filterActive: reactive.computed(() => Boolean(threadQ.value)),
+      getTags: () => [{ tag: 'unread', description: 'Unread replies', alwaysShow: true }],
+      getFilter: () => threadQ.peek(),
+      applyFilter: (q) => { threadQ.value = q; },
+      clearFilter: () => { threadQ.value = ''; },
+      getItems: () => [{ id: 'r1', label: 'R1', tags: ['unread', 'root'] }],
+    }, ac.signal);
+    const routeKey = reactive.signal('chat\0t1');
+    const threadMeta = { view: 'thread', label: 'Thread', placeholder: 'Search thread' };
+    const chatMeta = { view: 'chat', label: 'Chat', placeholder: 'Search chat' };
+    const ctrl = wb.createWorkbenchPageSearch({
+      omnibox: box as never,
+      shell: shell as unknown as HTMLElement,
+      filterBarHost: wrap as unknown as HTMLElement,
+      getViewRoot: () => threadRoot as unknown as HTMLElement,
+      getViewMeta: () => threadMeta,
+      getScopes: () => [
+        { id: 'thread', label: 'Thread', root: threadRoot as unknown as HTMLElement, meta: threadMeta, filterBox: null },
+        { id: 'chat', label: 'Chat', root: feedRoot as unknown as HTMLElement, meta: chatMeta, filterBox: null },
+      ],
+      routeKey,
+      signal: ac.signal,
+    });
+    assert.equal(ctrl.tagProvider.id, 'workbench.omnibox.tags');
+    assert.deepEqual(ctrl.tagProvider.triggers, ['#']);
+    box.value = '#';
+    const qAc1 = new AbortController();
+    const tRows = await ctrl.tagProvider.query({ trigger: '#', query: '', target: null, signal: qAc1.signal });
+    assert.deepEqual(tRows.map((r) => r.tagToken), ['unread', 'root']);
+    assert.equal(box.dataset['tagView'], 'thread');
+    const scopeBar = box.querySelector('[data-part="tag-scopes"]')!;
+    assert.equal(scopeBar.hidden, false);
+    assert.deepEqual(scopeBar.children.map((c) => c.dataset['scopeId']), ['thread', 'chat']);
+    scopeBar.children[1]!.click();
+    qAc1.abort();
+    const qAc2 = new AbortController();
+    const cRows = await ctrl.tagProvider.query({ trigger: '#', query: '', target: null, signal: qAc2.signal });
+    assert.deepEqual(cRows.map((r) => r.tagToken), ['unread', 'feed-only']);
+    assert.equal(box.dataset['tagView'], 'chat');
+    await cRows[0]!.onSelect!();
+    assert.equal(feedQ.peek(), '#unread');
+    assert.equal(threadQ.peek(), '');
+    const strip = wrap.querySelector('[data-part="active-filters"]')!;
+    assert.equal(strip.hidden, false);
+    // Switching away to '>' aborts query signal, hides tag-scopes, and clears tagView + override.
+    box.value = '>';
+    qAc2.abort();
+    assert.equal(scopeBar.hidden, true);
+    assert.equal(box.dataset['tagView'], undefined);
     ac.abort();
   });
 });

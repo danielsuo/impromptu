@@ -305,7 +305,7 @@ export function createDispatcher(opts: DispatcherOptions = {}): Dispatcher {
         }
         return done({ ok: true, value: res.value, clientOpId, outcome });
       } catch (e) {
-        return done(fail(ac.signal.aborted ? 'E_ABORTED' : 'E_HANDLER_FAILED', e instanceof Error ? e.message : String(e)));
+        return done(fail(ac.signal.aborted ? 'E_ABORTED' : isRec(e) && e['code'] === 'E_OFFLINE_ONE_WAY' ? 'E_OFFLINE_ONE_WAY' : 'E_HANDLER_FAILED', e instanceof Error ? e.message : String(e)));
       } finally {
         agents.delete(ac);
         o.signal?.removeEventListener('abort', relay);

@@ -3,7 +3,7 @@
  * `<imp-omnibox>`, `<imp-feed>`, `<imp-message>`, and `<imp-composer>` + their 4 gallery fixtures.
  *
  * Covers every AC and all 5 Must-Handle Edge Cases:
- *  1. <imp-omnibox> 0ms Mod+Shift+p & Mod+k Mod+k focus, modal & dock modes, /th word-boundary +
+ *  1. <imp-omnibox> 0ms Mod+p, Mod+Shift+p & Mod+k Mod+k focus, modal & dock modes, /th word-boundary +
  *     frecency ranking above substring, live chordsFor <imp-kbd>, one-way <imp-badge>, expose.omnibox
  *     filtering, async-provider no-jump + AbortSignal cancel, single-layer Escape inside <imp-dialog>
  *     and with non-empty draft, per-target draft persistence across A->B->A & reload, @/# insertion,
@@ -319,8 +319,9 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
 
       // Remapped live chordsFor + standard Mod+k Mod+k chord.
       let remappedChord = 'Alt+Shift+t';
+      let omniChords = ['Mod+Shift+p', 'Mod+p', 'Mod+k Mod+k'];
       const fakeKeys = {
-        chordsFor: (id) => id === 'view.toggle_theme' ? [remappedChord] : id === 'omnibox.focus' ? ['Mod+Shift+p', 'Mod+k Mod+k'] : [],
+        chordsFor: (id) => id === 'view.toggle_theme' ? [remappedChord] : id === 'omnibox.focus' ? omniChords : [],
       };
       bindOmniboxHost({ dispatcher: disp, keyEngine: fakeKeys, signal: ac.signal });
       recordOmniboxFrecency('cmd:view.toggle_theme');
@@ -332,12 +333,36 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       const rootPlaceholder = inp.placeholder;
       const rootPillHidden = omni.querySelector('[data-part="target"]').hidden;
 
-      // 0ms synchronous focus on Mod+Shift+p (same tick, zero rAF).
+      // 0ms synchronous plain focus on Mod+p (no '?', no popup, preventDefault) and unbind respect.
       document.body.focus();
       const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
       const modInit = isMac ? { metaKey: true } : { ctrlKey: true };
+      const wrongModInit = isMac ? { ctrlKey: true } : { metaKey: true };
+      const wrongModEv = new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true, ...wrongModInit });
+      document.dispatchEvent(wrongModEv);
+      const wrongModFocused = document.activeElement === inp || wrongModEv.defaultPrevented;
+      const modPEv = new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true, ...modInit });
+      document.dispatchEvent(modPEv);
+      const modPSameTickFocus = document.activeElement === inp;
+      const modPPrevented = modPEv.defaultPrevented;
+      const modPValue = omni.value;
+      const modPPopupOpen = omni.popupOpen;
+
+      // 0ms synchronous focus on Mod+Shift+p (same tick, zero rAF), then Mod+p clears open bare '?'.
+      inp.blur();
+      document.body.focus();
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, bubbles: true, cancelable: true, ...modInit }));
       const sameTickFocus = document.activeElement === inp;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true, ...modInit }));
+      const modPClearedBrowse = document.activeElement === inp && omni.value === '' && !omni.popupOpen;
+
+      // Unbinding Mod+p from live chordsFor lets native Mod+p pass through.
+      inp.blur();
+      omniChords = ['Mod+Shift+p', 'Mod+k Mod+k'];
+      const unboundModPEv = new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true, ...modInit });
+      document.dispatchEvent(unboundModPEv);
+      const modPUnboundIgnored = document.activeElement !== inp && !unboundModPEv.defaultPrevented;
+      omniChords = ['Mod+Shift+p', 'Mod+p', 'Mod+k Mod+k'];
 
       // 0ms synchronous focus on Mod+k Mod+k in standard chord mode.
       inp.blur();
@@ -491,7 +516,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       clearOmniboxPersistence();
       ac.abort();
       return {
-        rootPlaceholder, rootPillHidden, sameTickFocus, afterFirstK, afterSecondK,
+        rootPlaceholder, rootPillHidden, wrongModFocused, modPSameTickFocus, modPPrevented, modPValue, modPPopupOpen,
+        sameTickFocus, modPClearedBrowse, modPUnboundIgnored, afterFirstK, afterSecondK,
         firstAborted, secondLive, popupTopLayer, optionsBefore, optionsAfter,
         activeBeforeId, activeAfterId, activeAfterIdx, activeDescBefore, activeDescAfter,
         updatedChord, ranTheme, ranHidden, ranReset, mentionOpen, afterMention,
@@ -501,11 +527,18 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       };
     })()`);
 
-    assert.equal(res['rootPlaceholder'], 'Message · ? · / · @');
+    assert.equal(res['rootPlaceholder'], 'Message · ? > # / @');
     assert.equal(res['blurredAfterSend'], true, 'successful Enter submit must blur omnibox input');
-    assert.equal((res['rootPlaceholder'] as string).includes('>'), false, 'zero > terminal prompt in placeholder');
+    assert.equal((res['rootPlaceholder'] as string).startsWith('>'), false, 'zero leading > terminal prompt in placeholder');
     assert.equal(res['rootPillHidden'], true);
+    assert.equal(res['wrongModFocused'], false, 'wrong-platform modifier + p must not focus omnibox');
+    assert.equal(res['modPSameTickFocus'], true, 'Mod+p must focus in 0ms same tick');
+    assert.equal(res['modPPrevented'], true, 'Mod+p must preventDefault to suppress browser print');
+    assert.equal(res['modPValue'], '', 'Mod+p must not prefill ? on empty draft');
+    assert.equal(res['modPPopupOpen'], false, 'Mod+p must not open browse popup');
     assert.equal(res['sameTickFocus'], true, 'Mod+Shift+p must focus in 0ms same tick');
+    assert.equal(res['modPClearedBrowse'], true, 'Mod+p must clear open bare ? browse popup');
+    assert.equal(res['modPUnboundIgnored'], true, 'unbound Mod+p must pass through unhandled');
     assert.equal(res['afterFirstK'], false);
     assert.equal(res['afterSecondK'], true, 'Mod+k Mod+k must focus in 0ms same tick');
     assert.equal(res['firstAborted'], true, 'superseded query must abort prior AbortSignal');
@@ -853,8 +886,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       assert.equal(m['textOverflow'], 'ellipsis', `${w}px: placeholder ::before must ellipsis-truncate`);
       assert.equal(m['inputWhiteSpace'], 'pre-wrap', `${w}px: typed editor content must keep pre-wrap`);
       assert.equal(m['emptyAttr'], true, `${w}px: empty resting input must carry data-empty`);
-      for (const sym of ['?', '/', '@']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
-      for (const removed of ['>', '#', ':']) assert.equal(ph.includes(removed), false, `${w}px: zero ${removed} in placeholder`);
+      for (const sym of ['?', '>', '#', '/', '@']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
+      for (const removed of [':']) assert.equal(ph.includes(removed), false, `${w}px: zero ${removed} in placeholder`);
       assert.ok((m['textW'] as number) <= (m['inpW'] as number), `${w}px must fit full placeholder (textW=${m['textW']} > inpW=${m['inpW']})`);
     }
     assert.equal(res['emptyBefore'], true);
@@ -1890,7 +1923,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
 
     assert.equal(setup['hasFmtToggle'], false, 'zero Aa button');
     assert.equal(setup['hasFmtBar'], false, 'zero formatting palette');
-    assert.equal(setup['placeholderHasGt'], false, 'placeholder must not contain >');
+    assert.equal(setup['placeholderHasGt'], true, 'placeholder must advertise > Go trigger');
     assert.ok((setup['restingBarH'] as number) <= 52, `resting omnibox bar must be <= 52px, got ${setup['restingBarH']}`);
     assert.equal(setup['sendVisibleWithoutMic'], true, 'fallback to disabled Send when no mic mounted');
     assert.equal(setup['emptyMicVisible'], true, 'empty shows Mic in fixed left slot');
@@ -2027,6 +2060,59 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(bqCheck.text, 'quoted');
     assert.equal(bqCheck.val, '> quoted');
     assert.equal(bqCheck.pop, false);
+
+    // With a registered '>' Go provider: '> ops' stays literal in Go mode, Escape keeps '> quoted text' editable & sendable,
+    // and '>' -> Escape -> ' ' still lets users author a blockquote.
+    await cdp.eval(`(() => {
+      const { omni, inp } = window.__t6264;
+      window.__t6264.prevProvs = omni.providers;
+      window.__t6264.goHits = [];
+      omni.providers = [
+        ...omni.providers,
+        { id: 'go', triggers: ['>'], query: () => [{ id: 'go:ops', label: '>ops', description: 'Ops channel', category: 'Channels', onSelect: () => { window.__t6264.goHits.push('ops'); } }] },
+      ];
+      omni.value = '';
+      inp.focus();
+    })()`);
+    await typeChars('> ops');
+    const goSpace = await cdp.eval<{ bq: boolean; val: string; pop: boolean; opts: string[] }>(`({
+      bq: Boolean(window.__t6264.inp.querySelector('blockquote')),
+      val: window.__t6264.inp.value,
+      pop: window.__t6264.omni.popupOpen,
+      opts: [...window.__t6264.omni.querySelectorAll('.imp-omnibox-option-label')].map((e) => e.textContent || ''),
+    })`);
+    assert.equal(goSpace.bq, false, '> ops must stay literal while Go picker is active');
+    assert.equal(goSpace.val, '> ops');
+    assert.equal(goSpace.pop, true);
+    assert.deepEqual(goSpace.opts, ['>ops']);
+    await pressKey('Escape', 'Escape');
+    await typeChars(' quoted');
+    const goEsc = await cdp.eval<{ val: string; pop: boolean; sendDisabled: boolean }>(`({
+      val: window.__t6264.inp.value,
+      pop: window.__t6264.omni.popupOpen,
+      sendDisabled: Boolean(window.__t6264.sendBtn.disabled),
+    })`);
+    assert.equal(goEsc.val, '> ops quoted');
+    assert.equal(goEsc.pop, false, 'Escape-dismissed > stays closed while editing quote');
+    assert.equal(goEsc.sendDisabled, false, 'Escape-dismissed > quote is sendable');
+    await pressKey('Enter', 'Enter');
+    const goAfterSend = await cdp.eval<{ last: string; hits: string[] }>(`({
+      last: window.__t6264.submits[window.__t6264.submits.length - 1] ?? '',
+      hits: window.__t6264.goHits,
+    })`);
+    assert.equal(goAfterSend.last, '> ops quoted');
+    assert.deepEqual(goAfterSend.hits, []);
+    await cdp.eval(`(() => { window.__t6264.inp.focus(); })()`);
+    await typeChars('>');
+    await pressKey('Escape', 'Escape');
+    await typeChars(' cited');
+    const goEscBq = await cdp.eval<{ text: string | null; pop: boolean }>(`({
+      text: window.__t6264.inp.querySelector('blockquote')?.textContent ?? null,
+      pop: window.__t6264.omni.popupOpen,
+    })`);
+    assert.equal(goEscBq.text, 'cited');
+    assert.equal(goEscBq.pop, false);
+    await cdp.eval(`(() => { window.__t6264.omni.providers = window.__t6264.prevProvs; window.__t6264.omni.value = ''; })()`);
 
     await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
     const submitsBeforeFence = await cdp.eval<number>(`window.__t6264.submits.length`);

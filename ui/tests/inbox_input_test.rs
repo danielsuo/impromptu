@@ -755,18 +755,21 @@ async fn typed_waiting_on_projections_and_ui_commit_validation() {
         .iter()
         .find(|t| t["id"] == "task-wait-1")
         .unwrap();
-    assert_eq!(
-        serde_json::from_value::<Vec<WaitTargetView>>(task_row["waiting_on"].clone()).unwrap(),
-        vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]
-    );
+    let task_row_waits: Vec<WaitTargetView> =
+        serde_json::from_value(task_row["waiting_on"].clone()).unwrap();
+    assert_eq!(task_row_waits.len(), 2);
+    assert_eq!(task_row_waits[0].wait_target, t_alice);
+    assert!(task_row_waits[0].since_ms.is_some());
+    assert_eq!(task_row_waits[1].wait_target, t_ci);
     let task_r = raw_http(u.addr, "GET", "/api/tasks/task-wait-1", &[], None).await;
     assert_eq!(task_r.status, 200);
     let task_j: Value = serde_json::from_str(task_r.body()).unwrap();
-    assert_eq!(
-        serde_json::from_value::<Vec<WaitTargetView>>(task_j["task"]["waiting_on"].clone())
-            .unwrap(),
-        vec![WaitTargetView::from(&t_alice), WaitTargetView::from(&t_ci)]
-    );
+    let task_detail_waits: Vec<WaitTargetView> =
+        serde_json::from_value(task_j["task"]["waiting_on"].clone()).unwrap();
+    assert_eq!(task_detail_waits.len(), 2);
+    assert_eq!(task_detail_waits[0].wait_target, t_alice);
+    assert!(task_detail_waits[0].since_ms.is_some());
+    assert_eq!(task_detail_waits[1].wait_target, t_ci);
 
     // 5. UI write endpoints reject malformed wait tags with HTTP 400 (even without OOP swarm hook).
     let ct = [("content-type", "application/json")];
@@ -955,6 +958,367 @@ async fn typed_waiting_on_projections_and_ui_commit_validation() {
     assert_eq!(resolved_evs[0].payload["wait_target"], "human:alice");
     assert_eq!(resolved_evs[0].payload["reason"], "cleared");
     assert_eq!(resolved_evs[0].payload["requester"], "agent:worker1");
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn goal_and_task_human_waits_surface_in_tasks_api_and_clear_on_commit_reply() {
+    use impromptu_store::{human_caller, Caller, Handle};
+    use impromptu_swarm::{
+        configure_swarm_store, reply_in_store, set_waiting_on, ReplyReq, SetWaitingOnReq,
+        WaitTarget, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED, WAIT_REASON_REPLIED,
+    };
+
+    let (u, _db, store) = Box::pin(Ui::start_seeded(
+        "goal_waiting_tasks_api.db",
+        |_, _| {},
+        |mut c| {
+            c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+            c
+        },
+    ))
+    .await;
+    configure_swarm_store(&store);
+    let human = human_caller();
+    let lead = Caller::new("agent:lead");
+    let pm = Caller::new("agent:pm-goal-3");
+    let t_owner = WaitTarget::parse("human:owner").unwrap();
+    let t_alice = WaitTarget::parse("human:alice").unwrap();
+    let t_bob = WaitTarget::parse("human:bob").unwrap();
+
+    // Seed human-originated thread root (owner=human:owner, author=human:alice), `goal-3`
+    // (tagged `goal` without `task`), a `bob`-only goal, and an `in_progress` task waiting on alice.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("msg-root-3".into()),
+                tags: vec!["message".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "body": "Ship the standalone server and app today.",
+                    "author": "human:alice",
+                    "created_at": 1_000,
+                }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("goal-3".into()),
+                    tags: vec!["goal".into(), "status:active".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Ship standalone server and app",
+                        "status": "active",
+                        "owner": "agent:pm-goal-3",
+                        "origin_message_id": "msg-root-3",
+                        "origin_thread_id": "msg-root-3",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "goal-3".into(),
+                    dst: Handle::Node("msg-root-3".into()),
+                    kind: Some("derived_from".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("goal-bob".into()),
+                    tags: vec!["goal".into(), "status:active".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "Awaiting Bob only", "status": "active" }),
+                },
+            ],
+        )
+        .unwrap();
+    set_waiting_on(
+        &store,
+        &lead,
+        SetWaitingOnReq {
+            node_id: "goal-bob".into(),
+            set: Some(vec!["human:bob".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-alice-wait".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), t_alice.to_tag()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "Confirm API shape", "status": "in_progress" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-dec-nodup".into()),
+                    tags: vec!["task".into(), "status:needs_decision".into(), t_owner.to_tag()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "Already needs_decision", "status": "needs_decision" }),
+                },
+            ],
+        )
+        .unwrap();
+
+    // PM asks a decision on `origin_thread_id` with `waiting_on: ["human:owner", "human:alice"]`.
+    let before_ask = store.head_seq().unwrap();
+    let ask = reply_in_store(
+        &store,
+        &pm,
+        ReplyReq {
+            thread_id: Some("msg-root-3".into()),
+            node_id: Some("msg-root-3".into()),
+            body: "Want me to switch defaults to org.example.app now?".into(),
+            waiting_on: vec!["human:owner".into(), "human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(store
+        .events_since(before_ask, None)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == EVENT_WAIT_OPENED && e.target == "goal-3"));
+
+    // Viewer `alice` sees `goal-3`, `task-alice-wait`, and `task-dec-nodup` (3 total, no double-count),
+    // and does NOT see `goal-bob`.
+    let as_alice = [("x-forwarded-user", "alice")];
+    let as_bob = [("x-forwarded-user", "bob")];
+    for view in ["global", "all", "attention", "needs_you"] {
+        let r = raw_http(u.addr, "GET", &format!("/api/tasks?view={view}"), &as_alice, None).await;
+        assert_eq!(r.status, 200, "view={view}: {}", r.body());
+        let j: Value = serde_json::from_str(r.body()).unwrap();
+        let rows = j["tasks"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().filter_map(|t| t["id"].as_str()).collect();
+        assert!(ids.contains(&"goal-3"), "view={view} missing goal-3: {ids:?}");
+        assert!(ids.contains(&"task-alice-wait"), "view={view} missing task-alice-wait: {ids:?}");
+        assert!(ids.contains(&"task-dec-nodup"), "view={view} missing task-dec-nodup: {ids:?}");
+        assert!(!ids.contains(&"goal-bob"), "view={view} leaked goal-bob to alice: {ids:?}");
+        assert_eq!(j["total"], 3, "view={view} total: {j}");
+        let g3 = rows.iter().find(|t| t["id"] == "goal-3").unwrap();
+        assert_eq!(g3["attention_reason"], "decision", "view={view}: {g3}");
+        assert_eq!(
+            g3["attention"]["ask"],
+            "Want me to switch defaults to org.example.app now?",
+            "view={view}: {g3}"
+        );
+    }
+
+    let sum_alice_r = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/summary?preset=needs_decision",
+        &as_alice,
+        None,
+    )
+    .await;
+    assert_eq!(sum_alice_r.status, 200);
+    let sum_alice: Value = serde_json::from_str(sum_alice_r.body()).unwrap();
+    assert_eq!(sum_alice["needs_decision_count"], 3, "{sum_alice}");
+    assert_eq!(sum_alice["attention_count"], 3, "{sum_alice}");
+    assert_eq!(sum_alice["needs_you_counts"]["decision"], 3, "{sum_alice}");
+    assert_eq!(sum_alice["count"], 3, "{sum_alice}");
+    assert_eq!(sum_alice["hidden"], false);
+
+    // Viewer `bob` sees `goal-3` (generic owner), `goal-bob`, and `task-dec-nodup`, not `task-alice-wait`.
+    let bob_attn_r = raw_http(u.addr, "GET", "/api/tasks?view=attention", &as_bob, None).await;
+    assert_eq!(bob_attn_r.status, 200);
+    let bob_attn: Value = serde_json::from_str(bob_attn_r.body()).unwrap();
+    let bob_ids: Vec<&str> = bob_attn["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(bob_ids.contains(&"goal-bob") && bob_ids.contains(&"goal-3"), "{bob_ids:?}");
+    assert!(!bob_ids.contains(&"task-alice-wait"), "{bob_ids:?}");
+    assert!(store.node_get("goal-bob").unwrap().unwrap().has_tag(&t_bob.to_tag()));
+
+    // `GET /api/tasks/goal-3` returns projected detail with `body`-backed origin snippet.
+    let det_r = raw_http(u.addr, "GET", "/api/tasks/goal-3", &as_alice, None).await;
+    assert_eq!(det_r.status, 200, "{}", det_r.body());
+    let det: Value = serde_json::from_str(det_r.body()).unwrap();
+    assert_eq!(det["task"]["status"], "needs_decision");
+    assert_eq!(det["task"]["attention_reason"], "decision");
+    assert_eq!(det["origins"][0]["text"], "Ship the standalone server and app today.");
+    assert_eq!(det["task"]["waiting_on"].as_array().unwrap().len(), 2);
+    assert_eq!(det["thread_id"], "msg-root-3");
+
+    // Standalone `/api/commit` human reply targeting `msg-root-3` (no `Swarm` hook installed on
+    // `Ui::start_seeded`) clears both the child reply and `goal-3` with paired `wait.resolved`.
+    let before_commit = store.head_seq().unwrap();
+    let commit_body = json!({
+        "client_op_id": "op-alice-reply-1",
+        "ops": [
+            {
+                "PutNode": {
+                    "id": "msg-reply-3",
+                    "tags": ["message"],
+                    "body": {
+                        "body": "Yeah let's do it.",
+                        "author": "human:alice",
+                        "thread_id": "msg-root-3",
+                        "reply_to": "msg-root-3",
+                        "created_at": 2_000
+                    }
+                }
+            },
+            {
+                "PutEdge": {
+                    "src": "msg-reply-3",
+                    "dst": "node:msg-root-3",
+                    "kind": "replies_to"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let cr = raw_http(
+        u.addr,
+        "POST",
+        "/api/commit",
+        &[("content-type", "application/json")],
+        Some(&commit_body),
+    )
+    .await;
+    assert_eq!(cr.status, 200, "{}", cr.body());
+
+    let wait_r = raw_http(u.addr, "GET", "/api/waiting", &[], None).await;
+    let wait_j: Value = serde_json::from_str(wait_r.body()).unwrap();
+    let wait_items = wait_j["items"].as_array().unwrap();
+    assert!(wait_items.iter().all(|i| i["node_id"] != "goal-3" && i["node_id"] != ask.message.id));
+    let resolved: Vec<_> = store
+        .events_since(before_commit, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_WAIT_RESOLVED)
+        .collect();
+    assert_eq!(resolved.len(), 4);
+    assert!(resolved.iter().all(|e| e.payload["reason"] == json!(WAIT_REASON_REPLIED)));
+
+    let sum_after_r = raw_http(
+        u.addr,
+        "GET",
+        "/api/tasks/summary?preset=needs_decision",
+        &as_alice,
+        None,
+    )
+    .await;
+    let sum_after: Value = serde_json::from_str(sum_after_r.body()).unwrap();
+    assert_eq!(sum_after["needs_decision_count"], 2, "{sum_after}");
+    assert_eq!(sum_after["needs_you_counts"]["decision"], 2, "{sum_after}");
+    let attn_after_r = raw_http(u.addr, "GET", "/api/tasks?view=attention", &as_alice, None).await;
+    let attn_after: Value = serde_json::from_str(attn_after_r.body()).unwrap();
+    assert!(attn_after["tasks"].as_array().unwrap().iter().all(|t| t["id"] != "goal-3"));
+
+    // Re-open via `set_waiting_on` (flips legacy goal to `status:waiting_on_human`), verify
+    // metadata PATCH rejects cleanly without posting a reply, and resume via `PATCH /api/tasks/goal-3`
+    // (the Tasks UI "Reply to unblock" path) -> posts reply on `msg-root-3` and clears the wait.
+    let reopened = set_waiting_on(
+        &store,
+        &pm,
+        SetWaitingOnReq {
+            node_id: "goal-3".into(),
+            set: Some(vec!["human:owner".into(), "human:alice".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(store.node_get("goal-3").unwrap().unwrap().has_tag("status:waiting_on_human"));
+    let seq_before_bad = store.head_seq().unwrap();
+    let bad_patch = json!({
+        "expected_version": reopened.version,
+        "title": "Rename legacy goal",
+        "comment": "Should not be posted."
+    })
+    .to_string();
+    let bad_r = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/goal-3",
+        &[("content-type", "application/json"), ("x-forwarded-user", "alice")],
+        Some(&bad_patch),
+    )
+    .await;
+    assert_eq!(bad_r.status, 400, "{}", bad_r.body());
+    assert_eq!(store.head_seq().unwrap(), seq_before_bad);
+    let patch_body = json!({
+        "expected_version": reopened.version,
+        "status": "in_progress",
+        "comment": "Approved, go ahead."
+    })
+    .to_string();
+    let pr = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/goal-3",
+        &[("content-type", "application/json"), ("x-forwarded-user", "alice")],
+        Some(&patch_body),
+    )
+    .await;
+    assert_eq!(pr.status, 200, "{}", pr.body());
+    let pj: Value = serde_json::from_str(pr.body()).unwrap();
+    assert_eq!(pj["task"]["status"], "in_progress");
+    assert_eq!(pj["task"]["waiting_on"], json!([]));
+    assert!(pj["reply_id"].as_str().is_some(), "{pj}");
+
+    // Also cover the Global/drawer `PATCH` `{ status: "in_progress", reply }` payload (keeping
+    // another human's wait intact until they reply, then clearing cleanly).
+    let reopened_two = set_waiting_on(
+        &store,
+        &pm,
+        SetWaitingOnReq {
+            node_id: "goal-3".into(),
+            set: Some(vec!["human:alice".into(), "human:bob".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reply_alice = json!({
+        "expected_version": reopened_two.version,
+        "status": "in_progress",
+        "reply": "Alice approves."
+    })
+    .to_string();
+    let ra = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/goal-3",
+        &[("content-type", "application/json"), ("x-forwarded-user", "alice")],
+        Some(&reply_alice),
+    )
+    .await;
+    assert_eq!(ra.status, 200, "{}", ra.body());
+    let raj: Value = serde_json::from_str(ra.body()).unwrap();
+    assert_eq!(raj["task"]["status"], "needs_decision", "{raj}");
+    assert_eq!(raj["task"]["waiting_on"].as_array().unwrap().len(), 1, "{raj}");
+    assert_eq!(raj["task"]["waiting_on"][0]["wait_target"], "human:bob");
+    let reply_bob = json!({
+        "expected_version": raj["node_version"],
+        "status": "in_progress",
+        "reply": "Bob approves."
+    })
+    .to_string();
+    let rb = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/goal-3",
+        &[("content-type", "application/json"), ("x-forwarded-user", "bob")],
+        Some(&reply_bob),
+    )
+    .await;
+    assert_eq!(rb.status, 200, "{}", rb.body());
+    let rbj: Value = serde_json::from_str(rb.body()).unwrap();
+    assert_eq!(rbj["task"]["status"], "in_progress", "{rbj}");
+    assert_eq!(rbj["task"]["waiting_on"], json!([]));
 
     u.end().await;
 }
@@ -1938,6 +2302,459 @@ owners = ["human:alice"]
     )
     .await;
     assert_eq!(dig_task_ok.status, 200, "dig_task: {}", dig_task_ok.body());
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn inbox_tool_access_net_e2e_unblocks_all_decisions_and_projects_tasks() {
+    use impromptu_core::{Event, Func};
+    use impromptu_services::tool_access::{
+        ensure_tool_grant_table, new_session_grant_cache, register_request_tool_access,
+        DEFAULT_AOD_TTL_SECS, MAX_NET_GRANT_TTL_SECS,
+    };
+    use impromptu_swarm::EDGE_KIND_WORKING_ON;
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let (u, _db, store) =
+        Box::pin(Ui::start_seeded("inbox_tool_access_net_e2e.db", |_, _| {}, |c| c)).await;
+    ensure_tool_grant_table(&store).unwrap();
+
+    // Seed an active task and a terminal task for `agent:worker-net` (terminal edge committed
+    // second so correlation must skip terminal tasks), plus an explicit `body.task_id` target.
+    let human = impromptu_store::Caller::human("owner").unwrap();
+    let worker = impromptu_store::Caller::agent("worker-net").unwrap();
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-net-active".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), "priority:1".into()],
+                    owner: "human:owner".into(),
+                    body: json!({
+                        "title": "Sync release metadata",
+                        "status": "in_progress",
+                        "priority": 1,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-net-done".into()),
+                    tags: vec!["task".into(), "status:done".into(), "priority:2".into()],
+                    owner: "human:owner".into(),
+                    body: json!({
+                        "title": "Already finished task",
+                        "status": "done",
+                        "priority": 2,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-net-explicit".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), "priority:1".into()],
+                    owner: "human:owner".into(),
+                    body: json!({
+                        "title": "Fetch checksum bundle",
+                        "status": "in_progress",
+                        "priority": 1,
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:worker-net".into(),
+                src: "agent:worker-net".into(),
+                dst: impromptu_store::Handle::Node("task-net-active".into()),
+                kind: Some(EDGE_KIND_WORKING_ON.into()),
+            }],
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:worker-net".into(),
+                src: "agent:worker-net".into(),
+                dst: impromptu_store::Handle::Node("task-net-done".into()),
+                kind: Some(EDGE_KIND_WORKING_ON.into()),
+            }],
+        )
+        .unwrap();
+
+    let mut ctx = Context::default();
+    ctx.tool(
+        Func::tool(
+            json!({"name": "run_shell_command", "description": "shell", "parameters": {"type": "object"}}),
+            |_| async { Ok(impromptu_core::Output::text("ok")) },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+    let gi = store_get_input_handler(store.clone(), "agent:worker-net", Some(ctx.cancel.clone()));
+    assert!(gi.is_store_backed());
+    register_request_tool_access(
+        &mut ctx,
+        store.clone(),
+        new_session_grant_cache(),
+        "agent:worker-net",
+        gi,
+        BTreeSet::new(),
+    );
+    let req_tool = ctx.funcs.iter().find(|f| f.name == "request_tool_access").unwrap().clone();
+    let ctx_arc = Arc::new(ctx);
+    let addr = u.addr;
+    let ct = [("content-type", "application/json")];
+
+    let spawn_aod = |args: Value| {
+        let tool = req_tool.clone();
+        let c = Arc::clone(&ctx_arc);
+        tokio::spawn(async move {
+            tool.invoke(
+                Input::new("request_tool_access", Event::new("tool", args), 1).with_ctx(c),
+                None,
+            )
+            .await
+        })
+    };
+    let wait_pending_http = || async move {
+        for _ in 0..200 {
+            let res = raw_http(
+                addr,
+                "GET",
+                "/api/inbox?status=pending&kind=tool_access_request",
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, 200, "GET /api/inbox: {}", res.body());
+            let body: Value = serde_json::from_str(res.body()).unwrap();
+            if let Some(item) = body["items"].as_array().and_then(|a| a.first()).cloned() {
+                return (body, item);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for pending tool_access_request in /api/inbox");
+    };
+
+    // 1. allow_once: rich typed fields, userinfo-scrubbed command, working_on correlation,
+    //    /api/tasks* projection (no double count), 403 non-human, 400 bad ttl, 200 unblock, 409 dup.
+    let fut1 = spawn_aod(json!({
+        "tool": "run_shell_command",
+        "action": "net",
+        "target": "https://API.Example.COM/v1/releases",
+        "command": "curl -fsSL https://alice:s3cr3t@api.example.com/v1/releases",
+        "reason": "Fetch release metadata",
+    }));
+    let (list1, item1) = wait_pending_http().await;
+    assert_eq!(list1["by_kind"]["tool_access_request"], 1);
+    let id1 = item1["id"].as_str().unwrap().to_string();
+    assert!(id1.starts_with("inbox_aod"), "got {id1}");
+    assert_eq!(item1["action"], "net");
+    assert_eq!(item1["scope"], "net:api.example.com");
+    assert_eq!(item1["target"], "api.example.com");
+    assert_eq!(item1["domain"], "api.example.com");
+    let cmd1 = item1["command"].as_str().unwrap();
+    assert!(cmd1.contains("api.example.com/v1/releases") && !cmd1.contains("s3cr3t"), "{cmd1}");
+    assert_eq!(item1["ttl_secs"], DEFAULT_AOD_TTL_SECS);
+    assert!(item1["decision"].is_null());
+    assert!(item1["grant_kind"].is_null());
+    assert!(item1["one_shot"].is_null());
+    assert!(item1["grant_id"].is_null());
+    assert!(item1["expires_at"].is_null());
+    assert_eq!(item1["task_id"], "task-net-active");
+    assert_eq!(item1["task_title"], "Sync release metadata");
+
+    let tasks_res = raw_http(addr, "GET", "/api/tasks?view=all&include_proposals=true", &[], None).await;
+    assert_eq!(tasks_res.status, 200, "{}", tasks_res.body());
+    let tasks_json: Value = serde_json::from_str(tasks_res.body()).unwrap();
+    assert_eq!(tasks_json["pending_tool_access_count"], 1);
+    assert_eq!(tasks_json["pending_approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks_json["pending_approvals"][0]["id"], id1);
+    assert_eq!(tasks_json["pending_approvals"][0]["domain"], "api.example.com");
+    assert_eq!(tasks_json["pending_approvals"][0]["task_id"], "task-net-active");
+    assert!(tasks_json["inbox_items"].as_array().unwrap().is_empty());
+    let active_row = tasks_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "task-net-active")
+        .unwrap();
+    assert_eq!(active_row["attention"]["reason"], "decision");
+    assert_eq!(
+        active_row["attention"]["inline_actions"],
+        json!(["allow_once", "allow_session", "deny"])
+    );
+
+    for (preset, expected_count) in [
+        ("needs_decision", 1),
+        ("attention", 1),
+        ("needs_you", 1),
+        ("waiting_on_me", 1),
+        ("in_progress", 2),
+    ] {
+        let sr = raw_http(addr, "GET", &format!("/api/tasks/summary?preset={preset}"), &[], None).await;
+        assert_eq!(sr.status, 200, "{preset}: {}", sr.body());
+        let sj: Value = serde_json::from_str(sr.body()).unwrap();
+        assert_eq!(sj["pending_tool_access_count"], 1, "{preset}: {sj}");
+        assert_eq!(sj["needs_decision_count"], 1, "{preset}: {sj}");
+        assert_eq!(sj["attention_count"], 1, "{preset}: {sj}");
+        assert_eq!(sj["needs_you_counts"]["decision"], 1, "{preset}: {sj}");
+        assert_eq!(sj["count"], expected_count, "{preset}: {sj}");
+        assert_eq!(sj["hidden"], false, "{preset}: {sj}");
+    }
+
+    let path1 = format!("/api/inbox/{id1}/respond");
+    let non_human = raw_http(
+        addr,
+        "POST",
+        &path1,
+        &[("content-type", "application/json"), ("x-impromptu-principal", "agent:worker-net")],
+        Some(r#"{"decision":"allow_once"}"#),
+    )
+    .await;
+    assert_eq!(non_human.status, 403, "{}", non_human.body());
+    let bad_ttl = raw_http(addr, "POST", &path1, &ct, Some(r#"{"decision":"allow_session","ttl_secs":-5}"#)).await;
+    assert_eq!(bad_ttl.status, 400, "{}", bad_ttl.body());
+
+    // `amended_target` is ignored when `decision != "amend"`.
+    let r1 = raw_http(
+        addr,
+        "POST",
+        &path1,
+        &ct,
+        Some(r#"{"decision":"allow_once","amended_target":"evil.example.com"}"#),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{}", r1.body());
+    let r1j: Value = serde_json::from_str(r1.body()).unwrap();
+    let ri1 = &r1j["item"];
+    assert_eq!(ri1["status"], "approved");
+    assert_eq!(ri1["action"], "net");
+    assert_eq!(ri1["target"], "api.example.com");
+    assert_eq!(ri1["domain"], "api.example.com");
+    assert_eq!(ri1["command"], cmd1);
+    assert_eq!(ri1["ttl_secs"], DEFAULT_AOD_TTL_SECS);
+    assert_eq!(ri1["decision"], "allow_once");
+    assert_eq!(ri1["grant_kind"], "once");
+    assert_eq!(ri1["one_shot"], true);
+    let gid1 = ri1["grant_id"].as_str().unwrap().to_string();
+    assert!(!gid1.is_empty());
+    assert!(ri1["expires_at"].as_i64().unwrap() > 0);
+    assert_eq!(ri1["task_id"], "task-net-active");
+    assert_eq!(ri1["task_title"], "Sync release metadata");
+
+    let out1 = tokio::time::timeout(Duration::from_secs(5), fut1).await.unwrap().unwrap().unwrap();
+    let v1: Value = serde_json::from_str(out1.as_text().unwrap()).unwrap();
+    assert_eq!(v1["status"], "granted");
+    assert_eq!(v1["decision"], "allow_once");
+    assert_eq!(v1["grant_id"], gid1);
+    assert_eq!(v1["one_shot"], true);
+    assert_eq!(v1["scope"], "net:api.example.com");
+
+    assert_eq!(raw_http(addr, "POST", &path1, &ct, Some(r#"{"decision":"deny"}"#)).await.status, 409);
+    let after1: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/tasks/summary?preset=needs_decision", &[], None).await.body(),
+    )
+    .unwrap();
+    assert_eq!(after1["pending_tool_access_count"], 0);
+    assert_eq!(after1["count"], 0);
+    assert_eq!(after1["needs_you_counts"]["decision"], 0);
+
+    // 2. allow_session: clamps TTL to MAX_NET_GRANT_TTL_SECS (14400s), unblocks, duplicate -> 409.
+    let fut2 = spawn_aod(json!({
+        "tool": "run_shell_command",
+        "action": "net",
+        "target": "crates.example.org",
+        "command": "curl -s https://crates.example.org/index",
+        "ttl_secs": 900,
+        "reason": "Query package index",
+    }));
+    let (_, item2) = wait_pending_http().await;
+    assert_eq!(item2["ttl_secs"], 900);
+    assert_eq!(item2["domain"], "crates.example.org");
+    let path2 = format!("/api/inbox/{}/respond", item2["id"].as_str().unwrap());
+    let r2 = raw_http(addr, "POST", &path2, &ct, Some(r#"{"decision":"allow_session","ttl_secs":99999}"#)).await;
+    assert_eq!(r2.status, 200, "{}", r2.body());
+    let r2j: Value = serde_json::from_str(r2.body()).unwrap();
+    assert_eq!(r2j["item"]["decision"], "allow_session");
+    assert_eq!(r2j["item"]["grant_kind"], "session");
+    assert_eq!(r2j["item"]["one_shot"], false);
+    assert_eq!(r2j["item"]["ttl_secs"], MAX_NET_GRANT_TTL_SECS);
+    assert!(r2j["item"]["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(r2j["item"]["expires_at"].as_i64().is_some());
+    let out2 = tokio::time::timeout(Duration::from_secs(5), fut2).await.unwrap().unwrap().unwrap();
+    let v2: Value = serde_json::from_str(out2.as_text().unwrap()).unwrap();
+    assert_eq!(v2["status"], "granted");
+    assert_eq!(v2["decision"], "allow_session");
+    assert_eq!(v2["grant_id"], r2j["item"]["grant_id"]);
+    assert_eq!(raw_http(addr, "POST", &path2, &ct, Some(r#"{"decision":"allow_once"}"#)).await.status, 409);
+
+    // 3. amend: rejects invalid wildcard with 400 (stays pending), then rewrites scope/target/domain.
+    let fut3 = spawn_aod(json!({
+        "tool": "run_shell_command",
+        "action": "net",
+        "target": "*.pkg.example.net",
+        "command": "curl -I https://sub.pkg.example.net/x",
+        "ttl_secs": 600,
+        "reason": "Inspect package headers",
+    }));
+    let (_, item3) = wait_pending_http().await;
+    let path3 = format!("/api/inbox/{}/respond", item3["id"].as_str().unwrap());
+    let bad_amend = raw_http(
+        addr,
+        "POST",
+        &path3,
+        &ct,
+        Some(r#"{"decision":"amend","amended_target":"*.com"}"#),
+    )
+    .await;
+    assert_eq!(bad_amend.status, 400, "{}", bad_amend.body());
+    let r3 = raw_http(
+        addr,
+        "POST",
+        &path3,
+        &ct,
+        Some(r#"{"decision":"amend","amended_target":"https://Sub.Pkg.Example.NET/x","ttl_secs":1200}"#),
+    )
+    .await;
+    assert_eq!(r3.status, 200, "{}", r3.body());
+    let r3j: Value = serde_json::from_str(r3.body()).unwrap();
+    assert_eq!(r3j["item"]["decision"], "amend");
+    assert_eq!(r3j["item"]["scope"], "net:sub.pkg.example.net");
+    assert_eq!(r3j["item"]["target"], "sub.pkg.example.net");
+    assert_eq!(r3j["item"]["domain"], "sub.pkg.example.net");
+    assert_eq!(r3j["item"]["ttl_secs"], 1200);
+    assert_eq!(r3j["item"]["one_shot"], false);
+    let out3 = tokio::time::timeout(Duration::from_secs(5), fut3).await.unwrap().unwrap().unwrap();
+    let v3: Value = serde_json::from_str(out3.as_text().unwrap()).unwrap();
+    assert_eq!(v3["status"], "granted");
+    assert_eq!(v3["decision"], "amend");
+    assert_eq!(v3["target"], "sub.pkg.example.net");
+    assert_eq!(raw_http(addr, "POST", &path3, &ct, Some(r#"{"decision":"deny"}"#)).await.status, 409);
+
+    // 4. deny: unblocks with anti-circumvention error, null grant fields, duplicate -> 409.
+    let fut4 = spawn_aod(json!({
+        "tool": "run_shell_command",
+        "action": "net",
+        "target": "denied.example.com",
+        "command": "curl https://denied.example.com",
+        "reason": "Check optional mirror",
+    }));
+    let (_, item4) = wait_pending_http().await;
+    let path4 = format!("/api/inbox/{}/respond", item4["id"].as_str().unwrap());
+    let r4 = raw_http(addr, "POST", &path4, &ct, Some(r#"{"decision":"deny"}"#)).await;
+    assert_eq!(r4.status, 200, "{}", r4.body());
+    let r4j: Value = serde_json::from_str(r4.body()).unwrap();
+    assert_eq!(r4j["item"]["status"], "denied");
+    assert_eq!(r4j["item"]["decision"], "deny");
+    assert!(r4j["item"]["grant_kind"].is_null());
+    assert!(r4j["item"]["one_shot"].is_null());
+    assert!(r4j["item"]["grant_id"].is_null());
+    assert!(r4j["item"]["expires_at"].is_null());
+    let err4 = tokio::time::timeout(Duration::from_secs(5), fut4).await.unwrap().unwrap().unwrap_err();
+    assert!(err4.starts_with("[tool_policy] action blocked"), "{err4}");
+    assert_eq!(raw_http(addr, "POST", &path4, &ct, Some(r#"{"decision":"allow_once"}"#)).await.status, 409);
+
+    // 5. Explicit `body.task_id` override + `net:<domain>` scope normalization + unlinked approval
+    //    carrying `waiting:human:owner` (deduped out of `inbox_items`) + concurrent 200/409 race.
+    let solo_bot = impromptu_store::Caller::agent("solo-bot").unwrap();
+    store
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox_aod_explicit".into()),
+                tags: vec!["inbox".into(), "status:pending".into(), "attention:decision".into()],
+                owner: "agent:worker-net".into(),
+                body: json!({
+                    "kind": "tool_access_request",
+                    "inbox_kind": "tool_access_request",
+                    "status": "pending",
+                    "principal": "agent:worker-net",
+                    "tool": "run_shell_command",
+                    "scope": "net:Files.Example.COM",
+                    "reason": "Download checksums",
+                    "task_id": "task-net-explicit",
+                }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &solo_bot,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox_aod_unlinked".into()),
+                tags: vec![
+                    "inbox".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                    "waiting:human:owner".into(),
+                ],
+                owner: "agent:solo-bot".into(),
+                body: json!({
+                    "kind": "tool_access_request",
+                    "inbox_kind": "tool_access_request",
+                    "status": "pending",
+                    "principal": "solo-bot",
+                    "tool": "run_shell_command",
+                    "scope": "net:solo.example.org",
+                    "action": "net",
+                    "target": "solo.example.org",
+                    "reason": "Check status page",
+                    "ttl_secs": 300,
+                }),
+            }],
+        )
+        .unwrap();
+
+    let (list5, _) = wait_pending_http().await;
+    let items5 = list5["items"].as_array().unwrap();
+    assert_eq!(items5.len(), 2);
+    let exp = items5.iter().find(|i| i["id"] == "inbox_aod_explicit").unwrap();
+    assert_eq!(exp["action"], "net");
+    assert_eq!(exp["domain"], "files.example.com");
+    assert_eq!(exp["task_id"], "task-net-explicit");
+    assert_eq!(exp["task_title"], "Fetch checksum bundle");
+    let unl = items5.iter().find(|i| i["id"] == "inbox_aod_unlinked").unwrap();
+    assert!(unl["task_id"].is_null());
+    assert!(unl["task_title"].is_null());
+
+    let t5: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/tasks?view=all&include_proposals=true", &[], None).await.body(),
+    )
+    .unwrap();
+    assert_eq!(t5["pending_tool_access_count"], 2);
+    assert!(t5["inbox_items"].as_array().unwrap().is_empty(), "deduped: {}", t5["inbox_items"]);
+    for preset in ["needs_you", "waiting_on_me", "needs_decision", "attention"] {
+        let s5: Value = serde_json::from_str(
+            raw_http(addr, "GET", &format!("/api/tasks/summary?preset={preset}"), &[], None)
+                .await
+                .body(),
+        )
+        .unwrap();
+        assert_eq!(s5["pending_tool_access_count"], 2, "{preset}: {s5}");
+        assert_eq!(s5["needs_decision_count"], 2, "{preset}: {s5}");
+        assert_eq!(s5["attention_count"], 2, "{preset}: {s5}");
+        assert_eq!(s5["needs_you_counts"]["decision"], 2, "{preset}: {s5}");
+        assert_eq!(s5["count"], 2, "{preset}: {s5}");
+    }
+
+    let (ra, rb) = tokio::join!(
+        raw_http(addr, "POST", "/api/inbox/inbox_aod_unlinked/respond", &ct, Some(r#"{"decision":"allow_once"}"#)),
+        raw_http(addr, "POST", "/api/inbox/inbox_aod_unlinked/respond", &ct, Some(r#"{"decision":"deny"}"#)),
+    );
+    let mut statuses = [ra.status, rb.status];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409], "ra={} rb={}", ra.body(), rb.body());
 
     u.end().await;
 }

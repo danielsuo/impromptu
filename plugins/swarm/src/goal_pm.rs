@@ -1,8 +1,10 @@
-//! Per-task ephemeral `pm-task-<id>` shepherd identity, ownership resolution, and compact index helpers.
+//! Multi-child parent task ephemeral `pm-task-<id>` shepherd identity, ownership resolution, and
+//! compact index helpers.
 //!
-//! Built directly over existing `goal` `Node`s (`body.owner`, `body.origin_thread_id`),
-//! `task --subtask_of/step_of--> node:<id>` edges, `derived_from` edges, and `Actor` `Node`s
-//! (`role:pm`) with zero new `Store` tables.
+//! Built directly over explicit parent `task` `Node`s (`subtask_of` edges in `plugins/tasks`),
+//! read-compatible legacy `goal` `Node`s (`step_of` edges), `derived_from` provenance edges, and
+//! read-only `Actor` `Node`s (`role:pm`) with zero new `Store` tables. Scoped `pm` shepherding is
+//! strictly limited to multi-child parent tasks (`>= MIN_PM_SHEPHERD_CHILDREN` live children).
 
 use crate::activity::{normalize_node_ref, EVENT_WORKER_ERROR};
 use crate::actor_bridge::watchdog::{
@@ -13,8 +15,9 @@ use crate::actors::{
     TAG_OFFLINE, TAG_RETIRED,
 };
 use crate::conversation::BRANCH_TAG;
-use crate::edges::{EDGE_KIND_DERIVED_FROM, EDGE_KIND_SUBTASK_OF, TAG_TASK};
-use crate::goal_sync::{EDGE_KIND_STEP_OF, TAG_GOAL};
+use crate::edges::{
+    EDGE_KIND_DERIVED_FROM, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF, TAG_GOAL, TAG_TASK,
+};
 use crate::role_fork::{fork_parent_of_actor, is_fork_actor, is_fork_node};
 use crate::store_util::{has_tag, read_edges, read_node, read_nodes, status_of};
 use crate::task_dispatch::short_id_hash;
@@ -32,10 +35,9 @@ pub const ROLE_PM: &str = "pm";
 pub const TAG_ROLE_PM: &str = "role:pm";
 /// Canonical role tag for standing/forked lead coordinators.
 pub const TAG_ROLE_LEAD: &str = "role:lead";
-/// `goal_upsert` `owner` directive allocating a deterministic `agent:pm-task-<id>` shepherd.
-pub const PM_OWNER_NEW: &str = "pm:new";
-/// Alias `goal_upsert` `owner` directive allocating a deterministic `agent:pm-task-<id>` shepherd.
-pub const PM_OWNER_ROLE: &str = "role:pm";
+/// Minimum live child subtasks (`subtask_of`, or legacy `step_of`) required for read-only `pm`
+/// shepherding on a parent task.
+pub const MIN_PM_SHEPHERD_CHILDREN: usize = 2;
 /// Required bare-principal prefix for distinct PM shepherd instances (never bare `pm`).
 /// Retained for routing/retiring already-persisted legacy `agent:pm-*` shepherds.
 pub const PM_PRINCIPAL_PREFIX: &str = "pm-";
@@ -58,7 +60,6 @@ const GOAL_QUERY_LIMIT: usize = 500;
 const MAX_WALK_HOPS: usize = 16;
 const MAX_INDEX_TITLE_CHARS: usize = 80;
 const PM_TASK_SLUG_MAX_LEN: usize = 25;
-const MAX_PM_COLLISION_PROBES: u32 = 16;
 const TERMINAL_GOAL_EXCLUDE_TAGS: &[&str] = &[
     "status:shipped",
     "status:archived",
@@ -114,13 +115,6 @@ pub struct ActivePmTaskIndexEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_id: Option<String>,
     pub step_count: usize,
-}
-
-/// Returns `true` when `raw` is a `goal_upsert` directive requesting a dedicated per-task PM
-/// (`"pm:new"` or `"role:pm"`, case-insensitive, optional leading `@`).
-pub fn is_pm_owner_directive(raw: &str) -> bool {
-    let clean = raw.trim().trim_start_matches('@').trim();
-    clean.eq_ignore_ascii_case(PM_OWNER_NEW) || clean.eq_ignore_ascii_case(PM_OWNER_ROLE)
 }
 
 fn task_pm_slug_parts(scope_id: &str) -> (String, bool) {
@@ -200,86 +194,6 @@ pub fn task_pm_actor_id(scope_id: &str) -> String {
     format!("agent:{}", task_pm_principal(scope_id))
 }
 
-fn is_pm_actor_id_taken_by_other(
-    store: &Store,
-    candidate: &str,
-    scope_id: &str,
-    stem: &str,
-) -> Result<bool, String> {
-    if let Some(node) = store.node_get(candidate)?.filter(|n| !n.deleted && has_tag(&n.tags, TAG_ACTOR))
-    {
-        if is_non_pm_existing_actor(&node) {
-            return Ok(true);
-        }
-        let actor = Actor::from_node(&node, None);
-        if !actor_bound_node_refs(&actor).iter().any(|b| b == scope_id) {
-            return Ok(true);
-        }
-    }
-    if !stem.is_empty() {
-        for peer_id in [
-            format!("task-{stem}"),
-            format!("goal-{stem}"),
-            format!("goal-auto-task-{stem}"),
-            format!("goal-task-{stem}"),
-            stem.to_string(),
-        ] {
-            if peer_id != scope_id {
-                if let Some(peer) = store.node_get(&peer_id)? {
-                    if !is_goal_terminal_node(&peer)
-                        && node_declared_pm_owner(&peer).as_deref() == Some(candidate)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-    let exclude_tags: Vec<String> =
-        TERMINAL_GOAL_EXCLUDE_TAGS.iter().map(|s| (*s).to_string()).collect();
-    for tag in [TAG_GOAL, TAG_TASK] {
-        let open = store.node_query(NodeQuery {
-            tags: vec![tag.into()],
-            exclude_tags: exclude_tags.clone(),
-            limit: Some(GOAL_QUERY_LIMIT),
-            ..Default::default()
-        })?;
-        if open.iter().any(|n| {
-            n.id != scope_id
-                && !is_goal_terminal_node(n)
-                && node_declared_pm_owner(n).as_deref() == Some(candidate)
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Allocates `agent:pm-task-<slug>` for `scope_id`, deterministically appending a 6-hex hash
-/// suffix when the canonical ID is already claimed by a different scope (e.g. `goal-42` vs
-/// `task-42`) or an existing non-PM actor.
-pub(crate) fn allocate_pm_actor_id(store: &Store, scope_id: &str) -> Result<String, String> {
-    let (stem, needs_hash) = task_pm_slug_parts(scope_id);
-    let primary = format!("agent:{}", format_task_pm_principal(&stem, needs_hash.then_some(scope_id)));
-    if !is_pm_actor_id_taken_by_other(store, &primary, scope_id, &stem)? {
-        return Ok(primary);
-    }
-    if !needs_hash {
-        let hashed = format!("agent:{}", format_task_pm_principal(&stem, Some(scope_id)));
-        if !is_pm_actor_id_taken_by_other(store, &hashed, scope_id, &stem)? {
-            return Ok(hashed);
-        }
-    }
-    for probe in 1..=MAX_PM_COLLISION_PROBES {
-        let seed = format!("{scope_id}#{probe}");
-        let cand = format!("agent:{}", format_task_pm_principal(&stem, Some(&seed)));
-        if !is_pm_actor_id_taken_by_other(store, &cand, scope_id, &stem)? {
-            return Ok(cand);
-        }
-    }
-    Err(format!("could not allocate unused PM shepherd principal for '{scope_id}'"))
-}
-
 /// Returns `true` when `raw` names a distinct `pm-<id>` agent instance (never bare `pm`, `human:*`,
 /// or `role:*`).
 pub fn is_pm_instance_principal(raw: &str) -> bool {
@@ -323,12 +237,13 @@ pub(crate) fn node_declared_pm_owner(node: &Node) -> Option<String> {
     is_pm_instance_principal(&cid).then_some(cid)
 }
 
-/// Extracts the canonical `agent:pm-<id>` owner declared in `goal.body.owner`, if any.
-pub fn goal_declared_pm_owner(goal: &Node) -> Option<String> {
-    if !has_tag(&goal.tags, TAG_GOAL) {
+/// Extracts the canonical `agent:pm-<id>` owner declared on a parent `task` (or legacy `goal`)
+/// node's `body.owner`, if any.
+pub fn goal_declared_pm_owner(node: &Node) -> Option<String> {
+    if !is_work_node(node) {
         return None;
     }
-    node_declared_pm_owner(goal)
+    node_declared_pm_owner(node)
 }
 
 /// Extracts the originating thread root ID recorded on a goal node, if any.
@@ -613,7 +528,247 @@ pub fn actor_bound_node_refs(actor: &Actor) -> Vec<String> {
     out
 }
 
-// --- Synchronous `&Store` resolution ---
+// --- Multi-child parent task membership & synchronous `&Store` resolution ---
+
+fn explicit_legacy_goal_id(node: &Node) -> Option<String> {
+    node.body
+        .get("goal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "none" | "new"))
+        .and_then(normalize_node_ref)
+}
+
+/// Lists sorted unique live child task IDs attached to `parent_id` via `subtask_of` (and
+/// read-compatible legacy `step_of`) edges targeting `node:<parent_id>`, plus live tasks carrying
+/// an explicit `body.goal_id == parent_id` for legacy `goal`-tagged nodes with no containment edge.
+pub fn parent_child_ids(store: &Store, parent_id: &str) -> Result<Vec<String>, String> {
+    let Some(pid) = normalize_node_ref(parent_id) else {
+        return Ok(Vec::new());
+    };
+    let dst = format!("node:{pid}");
+    let mut seen = BTreeSet::new();
+    let mut live = Vec::new();
+    for kind in [EDGE_KIND_SUBTASK_OF, EDGE_KIND_STEP_OF] {
+        for e in store.edge_list_by_kind(None, Some(&dst), Some(kind))? {
+            if e.src != pid
+                && seen.insert(e.src.clone())
+                && store.node_get(&e.src)?.is_some_and(|n| !n.deleted)
+            {
+                live.push(e.src);
+            }
+        }
+    }
+    if store
+        .node_get(&pid)?
+        .is_some_and(|n| !n.deleted && has_tag(&n.tags, TAG_GOAL) && !has_tag(&n.tags, TAG_TASK))
+    {
+        let tasks = store.node_query(NodeQuery {
+            tags: vec![TAG_TASK.into()],
+            limit: Some(GOAL_QUERY_LIMIT),
+            ..Default::default()
+        })?;
+        for task in tasks {
+            if task.deleted
+                || task.id == pid
+                || seen.contains(&task.id)
+                || explicit_legacy_goal_id(&task).as_deref() != Some(pid.as_str())
+            {
+                continue;
+            }
+            let has_explicit_parent = store
+                .edge_list_by_kind(Some(&task.id), None, Some(EDGE_KIND_SUBTASK_OF))?
+                .into_iter()
+                .chain(store.edge_list_by_kind(Some(&task.id), None, Some(EDGE_KIND_STEP_OF))?)
+                .any(|e| normalize_node_ref(&e.dst).is_some());
+            if !has_explicit_parent && seen.insert(task.id.clone()) {
+                live.push(task.id);
+            }
+        }
+    }
+    live.sort();
+    Ok(live)
+}
+
+fn count_live_children_at_least_sync(
+    store: &Store,
+    parent_id: &str,
+    min_children: usize,
+) -> Result<bool, String> {
+    if min_children == 0 {
+        return Ok(true);
+    }
+    let dst = format!("node:{parent_id}");
+    let mut seen = BTreeSet::new();
+    let mut count = 0usize;
+    for kind in [EDGE_KIND_SUBTASK_OF, EDGE_KIND_STEP_OF] {
+        for e in store.edge_list_by_kind(None, Some(&dst), Some(kind))? {
+            if e.src != parent_id
+                && seen.insert(e.src.clone())
+                && store.node_get(&e.src)?.is_some_and(|n| is_work_node(&n))
+            {
+                count += 1;
+                if count >= min_children {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if store
+        .node_get(parent_id)?
+        .is_some_and(|n| !n.deleted && has_tag(&n.tags, TAG_GOAL) && !has_tag(&n.tags, TAG_TASK))
+    {
+        for task in store.node_query(NodeQuery {
+            tags: vec![TAG_TASK.into()],
+            limit: Some(GOAL_QUERY_LIMIT),
+            ..Default::default()
+        })? {
+            if task.id == parent_id
+                || seen.contains(&task.id)
+                || !is_work_node(&task)
+                || explicit_legacy_goal_id(&task).as_deref() != Some(parent_id)
+            {
+                continue;
+            }
+            let has_explicit_parent = store
+                .edge_list_by_kind(Some(&task.id), None, Some(EDGE_KIND_SUBTASK_OF))?
+                .into_iter()
+                .chain(store.edge_list_by_kind(Some(&task.id), None, Some(EDGE_KIND_STEP_OF))?)
+                .any(|e| normalize_node_ref(&e.dst).is_some());
+            if !has_explicit_parent && seen.insert(task.id) {
+                count += 1;
+                if count >= min_children {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn count_live_children_at_least_state(
+    parent_id: &str,
+    min_children: usize,
+    sf: &StateFn,
+) -> Result<bool, String> {
+    if min_children == 0 {
+        return Ok(true);
+    }
+    if !is_safe_query_value(parent_id) {
+        return Ok(false);
+    }
+    let mut seen = BTreeSet::new();
+    let mut count = 0usize;
+    for kind in [EDGE_KIND_SUBTASK_OF, EDGE_KIND_STEP_OF] {
+        for e in read_edges(sf, &format!("edges?dst=node:{parent_id}&kind={kind}")).await? {
+            if e.src != parent_id
+                && seen.insert(e.src.clone())
+                && read_node(sf, &e.src).await?.is_some_and(|n| is_work_node(&n))
+            {
+                count += 1;
+                if count >= min_children {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if read_node(sf, parent_id)
+        .await?
+        .is_some_and(|n| !n.deleted && has_tag(&n.tags, TAG_GOAL) && !has_tag(&n.tags, TAG_TASK))
+    {
+        for task in read_nodes(sf, &format!("nodes?tags={TAG_TASK}&limit={GOAL_QUERY_LIMIT}")).await?
+        {
+            if task.id == parent_id
+                || seen.contains(&task.id)
+                || !is_work_node(&task)
+                || explicit_legacy_goal_id(&task).as_deref() != Some(parent_id)
+                || !is_safe_query_value(&task.id)
+            {
+                continue;
+            }
+            let has_sub = !read_edges(
+                sf,
+                &format!("edges?src={}&kind={EDGE_KIND_SUBTASK_OF}", task.id),
+            )
+            .await?
+            .is_empty();
+            let has_step = !has_sub
+                && !read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_STEP_OF}", task.id))
+                    .await?
+                    .is_empty();
+            if !has_sub && !has_step && seen.insert(task.id) {
+                count += 1;
+                if count >= min_children {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` when `node` is a live parent `task` (or legacy `goal`) with at least
+/// [`MIN_PM_SHEPHERD_CHILDREN`] live child tasks via `subtask_of`/`step_of`.
+pub fn is_multi_child_parent_sync(store: &Store, node: &Node) -> Result<bool, String> {
+    if !is_work_node(node) {
+        return Ok(false);
+    }
+    count_live_children_at_least_sync(store, &node.id, MIN_PM_SHEPHERD_CHILDREN)
+}
+
+/// Async [`StateFn`] counterpart of [`is_multi_child_parent_sync`].
+pub async fn is_multi_child_parent_state(node: &Node, sf: &StateFn) -> Result<bool, String> {
+    if !is_work_node(node) {
+        return Ok(false);
+    }
+    count_live_children_at_least_state(&node.id, MIN_PM_SHEPHERD_CHILDREN, sf).await
+}
+
+fn query_open_pm_parents_sync(store: &Store) -> Result<Vec<Node>, String> {
+    let exclude_tags: Vec<String> =
+        TERMINAL_GOAL_EXCLUDE_TAGS.iter().map(|s| (*s).to_string()).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for tag in [TAG_TASK, TAG_GOAL] {
+        let open = store.node_query(NodeQuery {
+            tags: vec![tag.into()],
+            exclude_tags: exclude_tags.clone(),
+            limit: Some(GOAL_QUERY_LIMIT),
+            ..Default::default()
+        })?;
+        for node in open {
+            if !is_goal_terminal_node(&node)
+                && goal_declared_pm_owner(&node).is_some()
+                && seen.insert(node.id.clone())
+            {
+                out.push(node);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn query_open_pm_parents_state(sf: &StateFn) -> Result<Vec<Node>, String> {
+    let exclude = TERMINAL_GOAL_EXCLUDE_TAGS.join(",");
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for tag in [TAG_TASK, TAG_GOAL] {
+        let open = read_nodes(
+            sf,
+            &format!("nodes?tags={tag}&exclude_tags={exclude}&limit={GOAL_QUERY_LIMIT}"),
+        )
+        .await?;
+        for node in open {
+            if !is_goal_terminal_node(&node)
+                && goal_declared_pm_owner(&node).is_some()
+                && seen.insert(node.id.clone())
+            {
+                out.push(node);
+            }
+        }
+    }
+    Ok(out)
+}
 
 fn active_shepherd_for_goal_sync(store: &Store, goal: &Node) -> Result<Option<GoalShepherd>, String> {
     if is_goal_terminal_node(goal) {
@@ -622,6 +777,9 @@ fn active_shepherd_for_goal_sync(store: &Store, goal: &Node) -> Result<Option<Go
     let Some(pm_id) = goal_declared_pm_owner(goal) else {
         return Ok(None);
     };
+    if !is_multi_child_parent_sync(store, goal)? {
+        return Ok(None);
+    }
     let wakeable = store
         .node_get(&pm_id)?
         .as_ref()
@@ -629,33 +787,63 @@ fn active_shepherd_for_goal_sync(store: &Store, goal: &Node) -> Result<Option<Go
     Ok(wakeable.then(|| build_shepherd(goal, pm_id)))
 }
 
-/// Resolves the active, wakeable `pm-<id>` shepherd for `task_id` via `subtask_of`/`step_of` edges.
+/// Resolves the active, wakeable `pm-<id>` shepherd for `task_id` via `subtask_of`/`step_of`
+/// ancestor parent edges (bound strictly to multi-child parent tasks).
 pub fn resolve_active_pm_for_task_sync(
     store: &Store,
     task_id: &str,
 ) -> Result<Option<GoalShepherd>, String> {
-    let Some(tid) = normalize_node_ref(task_id) else {
+    let Some(start) = normalize_node_ref(task_id) else {
         return Ok(None);
     };
-    let mut edges = store.edge_list_by_kind(Some(&tid), None, Some(EDGE_KIND_SUBTASK_OF))?;
-    edges.extend(store.edge_list_by_kind(Some(&tid), None, Some(EDGE_KIND_STEP_OF))?);
-    let mut goals = Vec::new();
-    let mut seen = BTreeSet::new();
-    for e in edges {
-        let Some(gid) = normalize_node_ref(&e.dst).filter(|id| seen.insert(id.clone())) else {
-            continue;
-        };
-        if let Some(g) = store.node_get(&gid)? {
-            if !is_goal_terminal_node(&g) && goal_declared_pm_owner(&g).is_some() {
-                goals.push(g);
+    let mut visited = BTreeSet::from([start.clone()]);
+    let mut frontier = vec![start];
+    for _ in 0..MAX_WALK_HOPS {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut parents = Vec::new();
+        let mut next_frontier = Vec::new();
+        for tid in frontier {
+            let mut edges = store.edge_list_by_kind(Some(&tid), None, Some(EDGE_KIND_SUBTASK_OF))?;
+            edges.extend(store.edge_list_by_kind(Some(&tid), None, Some(EDGE_KIND_STEP_OF))?);
+            let mut parent_refs: Vec<String> =
+                edges.into_iter().filter_map(|e| normalize_node_ref(&e.dst)).collect();
+            let mut from_legacy_goal_field = false;
+            if parent_refs.is_empty() {
+                if let Some(gid) = store
+                    .node_get(&tid)?
+                    .filter(|n| !n.deleted)
+                    .as_ref()
+                    .and_then(explicit_legacy_goal_id)
+                {
+                    parent_refs.push(gid);
+                    from_legacy_goal_field = true;
+                }
+            }
+            for raw_gid in parent_refs {
+                let Some(gid) = Some(raw_gid).filter(|id| visited.insert(id.clone())) else {
+                    continue;
+                };
+                if let Some(g) = store.node_get(&gid)?.filter(|n| {
+                    !n.deleted
+                        && (!from_legacy_goal_field
+                            || (has_tag(&n.tags, TAG_GOAL) && !has_tag(&n.tags, TAG_TASK)))
+                }) {
+                    next_frontier.push(g.id.clone());
+                    if !is_goal_terminal_node(&g) && goal_declared_pm_owner(&g).is_some() {
+                        parents.push(g);
+                    }
+                }
             }
         }
-    }
-    sort_goals_newest_first(&mut goals);
-    for g in &goals {
-        if let Some(s) = active_shepherd_for_goal_sync(store, g)? {
-            return Ok(Some(s));
+        sort_goals_newest_first(&mut parents);
+        for g in &parents {
+            if let Some(s) = active_shepherd_for_goal_sync(store, g)? {
+                return Ok(Some(s));
+            }
         }
+        frontier = next_frontier;
     }
     Ok(None)
 }
@@ -691,23 +879,17 @@ fn resolve_active_pm_for_threads_sync(
     for (src, linked_to_root) in derived_srcs {
         if let Some(g) = store.node_get(&src)? {
             if is_eligible_derived_thread_candidate(&g, thread_ids, linked_to_root)
+                && is_multi_child_parent_sync(store, &g)?
                 && seen.insert(g.id.clone())
             {
                 candidates.push(g);
             }
         }
     }
-    let open = store.node_query(NodeQuery {
-        tags: vec![TAG_GOAL.into()],
-        exclude_tags: TERMINAL_GOAL_EXCLUDE_TAGS.iter().map(|s| (*s).to_string()).collect(),
-        limit: Some(GOAL_QUERY_LIMIT),
-        ..Default::default()
-    })?;
-    for g in open {
+    for g in query_open_pm_parents_sync(store)? {
         if !seen.contains(&g.id)
-            && !is_goal_terminal_node(&g)
-            && goal_declared_pm_owner(&g).is_some()
             && goal_origin_thread_id(&g).is_some_and(|ot| thread_ids.contains(&ot))
+            && is_multi_child_parent_sync(store, &g)?
         {
             seen.insert(g.id.clone());
             candidates.push(g);
@@ -739,15 +921,15 @@ fn resolve_direct_work_refs_sync(
     let mut saw_work_ref = false;
     for wref in direct_work_refs(node) {
         if let Some(wn) = store.node_get(&wref)?.filter(|n| !n.deleted) {
-            if has_tag(&wn.tags, TAG_GOAL) {
+            if is_work_node(&wn) {
                 saw_work_ref = true;
                 if let Some(s) = active_shepherd_for_goal_sync(store, &wn)? {
                     return Ok(Some(Some(s)));
                 }
-            } else if has_tag(&wn.tags, TAG_TASK) {
-                saw_work_ref = true;
-                if let Some(s) = resolve_active_pm_for_task_sync(store, &wn.id)? {
-                    return Ok(Some(Some(s)));
+                if has_tag(&wn.tags, TAG_TASK) {
+                    if let Some(s) = resolve_active_pm_for_task_sync(store, &wn.id)? {
+                        return Ok(Some(Some(s)));
+                    }
                 }
             }
         }
@@ -789,11 +971,14 @@ pub fn resolve_active_pm_for_node_sync(
             }
             break;
         };
-        if has_tag(&node.tags, TAG_GOAL) {
-            return active_shepherd_for_goal_sync(store, &node);
-        }
-        if has_tag(&node.tags, TAG_TASK) {
-            return resolve_active_pm_for_task_sync(store, &node.id);
+        if is_work_node(&node) {
+            if let Some(s) = active_shepherd_for_goal_sync(store, &node)? {
+                return Ok(Some(s));
+            }
+            if has_tag(&node.tags, TAG_TASK) {
+                return resolve_active_pm_for_task_sync(store, &node.id);
+            }
+            return Ok(None);
         }
         if hop == 0 {
             if let Some(resolved) = resolve_direct_work_refs_sync(store, &node)? {
@@ -910,40 +1095,76 @@ async fn active_shepherd_for_goal_state(
     let Some(pm_id) = goal_declared_pm_owner(goal) else {
         return Ok(None);
     };
+    if !is_multi_child_parent_state(goal, sf).await? {
+        return Ok(None);
+    }
     let wakeable = read_node(sf, &pm_id).await?.as_ref().is_some_and(is_wakeable_pm_shepherd_node);
     Ok(wakeable.then(|| build_shepherd(goal, pm_id)))
 }
 
-/// Resolves the active, wakeable `pm-<id>` shepherd for `task_id` via `StateFn`.
+/// Resolves the active, wakeable `pm-<id>` shepherd for `task_id` via `StateFn` (walking
+/// `subtask_of`/`step_of` ancestor parent tasks, bound strictly to multi-child parent tasks).
 pub async fn resolve_active_pm_for_task_state(
     task_id: &str,
     sf: &StateFn,
 ) -> Result<Option<GoalShepherd>, String> {
-    let Some(tid) = normalize_node_ref(task_id) else {
+    let Some(start) = normalize_node_ref(task_id) else {
         return Ok(None);
     };
-    if !is_safe_query_value(&tid) {
-        return Ok(None);
-    }
-    let mut edges = read_edges(sf, &format!("edges?src={tid}&kind={EDGE_KIND_SUBTASK_OF}")).await?;
-    edges.extend(read_edges(sf, &format!("edges?src={tid}&kind={EDGE_KIND_STEP_OF}")).await?);
-    let mut goals = Vec::new();
-    let mut seen = BTreeSet::new();
-    for e in edges {
-        let Some(gid) = normalize_node_ref(&e.dst).filter(|id| seen.insert(id.clone())) else {
-            continue;
-        };
-        if let Some(g) = read_node(sf, &gid).await? {
-            if !is_goal_terminal_node(&g) && goal_declared_pm_owner(&g).is_some() {
-                goals.push(g);
+    let mut visited = BTreeSet::from([start.clone()]);
+    let mut frontier = vec![start];
+    for _ in 0..MAX_WALK_HOPS {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut parents = Vec::new();
+        let mut next_frontier = Vec::new();
+        for tid in frontier {
+            if !is_safe_query_value(&tid) {
+                continue;
+            }
+            let mut edges =
+                read_edges(sf, &format!("edges?src={tid}&kind={EDGE_KIND_SUBTASK_OF}")).await?;
+            edges.extend(
+                read_edges(sf, &format!("edges?src={tid}&kind={EDGE_KIND_STEP_OF}")).await?,
+            );
+            let mut parent_refs: Vec<String> =
+                edges.into_iter().filter_map(|e| normalize_node_ref(&e.dst)).collect();
+            let mut from_legacy_goal_field = false;
+            if parent_refs.is_empty() {
+                if let Some(gid) = read_node(sf, &tid)
+                    .await?
+                    .filter(|n| !n.deleted)
+                    .as_ref()
+                    .and_then(explicit_legacy_goal_id)
+                {
+                    parent_refs.push(gid);
+                    from_legacy_goal_field = true;
+                }
+            }
+            for raw_gid in parent_refs {
+                let Some(gid) = Some(raw_gid).filter(|id| visited.insert(id.clone())) else {
+                    continue;
+                };
+                if let Some(g) = read_node(sf, &gid).await?.filter(|n| {
+                    !n.deleted
+                        && (!from_legacy_goal_field
+                            || (has_tag(&n.tags, TAG_GOAL) && !has_tag(&n.tags, TAG_TASK)))
+                }) {
+                    next_frontier.push(g.id.clone());
+                    if !is_goal_terminal_node(&g) && goal_declared_pm_owner(&g).is_some() {
+                        parents.push(g);
+                    }
+                }
             }
         }
-    }
-    sort_goals_newest_first(&mut goals);
-    for g in &goals {
-        if let Some(s) = active_shepherd_for_goal_state(g, sf).await? {
-            return Ok(Some(s));
+        sort_goals_newest_first(&mut parents);
+        for g in &parents {
+            if let Some(s) = active_shepherd_for_goal_state(g, sf).await? {
+                return Ok(Some(s));
+            }
         }
+        frontier = next_frontier;
     }
     Ok(None)
 }
@@ -984,23 +1205,17 @@ async fn resolve_active_pm_for_threads_state(
     for (src, linked_to_root) in derived_srcs {
         if let Some(g) = read_node(sf, &src).await? {
             if is_eligible_derived_thread_candidate(&g, thread_ids, linked_to_root)
+                && is_multi_child_parent_state(&g, sf).await?
                 && seen.insert(g.id.clone())
             {
                 candidates.push(g);
             }
         }
     }
-    let exclude = TERMINAL_GOAL_EXCLUDE_TAGS.join(",");
-    let open = read_nodes(
-        sf,
-        &format!("nodes?tags={TAG_GOAL}&exclude_tags={exclude}&limit={GOAL_QUERY_LIMIT}"),
-    )
-    .await?;
-    for g in open {
+    for g in query_open_pm_parents_state(sf).await? {
         if !seen.contains(&g.id)
-            && !is_goal_terminal_node(&g)
-            && goal_declared_pm_owner(&g).is_some()
             && goal_origin_thread_id(&g).is_some_and(|ot| thread_ids.contains(&ot))
+            && is_multi_child_parent_state(&g, sf).await?
         {
             seen.insert(g.id.clone());
             candidates.push(g);
@@ -1032,15 +1247,15 @@ async fn resolve_direct_work_refs_state(
     let mut saw_work_ref = false;
     for wref in direct_work_refs(node) {
         if let Some(wn) = read_node(sf, &wref).await?.filter(|n| !n.deleted) {
-            if has_tag(&wn.tags, TAG_GOAL) {
+            if is_work_node(&wn) {
                 saw_work_ref = true;
                 if let Some(s) = active_shepherd_for_goal_state(&wn, sf).await? {
                     return Ok(Some(Some(s)));
                 }
-            } else if has_tag(&wn.tags, TAG_TASK) {
-                saw_work_ref = true;
-                if let Some(s) = resolve_active_pm_for_task_state(&wn.id, sf).await? {
-                    return Ok(Some(Some(s)));
+                if has_tag(&wn.tags, TAG_TASK) {
+                    if let Some(s) = resolve_active_pm_for_task_state(&wn.id, sf).await? {
+                        return Ok(Some(Some(s)));
+                    }
                 }
             }
         }
@@ -1080,11 +1295,14 @@ pub async fn resolve_active_pm_for_node_state(
             }
             break;
         };
-        if has_tag(&node.tags, TAG_GOAL) {
-            return active_shepherd_for_goal_state(&node, sf).await;
-        }
-        if has_tag(&node.tags, TAG_TASK) {
-            return resolve_active_pm_for_task_state(&node.id, sf).await;
+        if is_work_node(&node) {
+            if let Some(s) = active_shepherd_for_goal_state(&node, sf).await? {
+                return Ok(Some(s));
+            }
+            if has_tag(&node.tags, TAG_TASK) {
+                return resolve_active_pm_for_task_state(&node.id, sf).await;
+            }
+            return Ok(None);
         }
         if hop == 0 {
             if let Some(resolved) = resolve_direct_work_refs_state(&node, sf).await? {
@@ -1156,8 +1374,9 @@ pub async fn resolve_active_pm_for_actor_state(
 
 // --- Compact active PM tasks index for `lead` ---
 
-/// Lists open shepherded tasks owned by a distinct `pm-<id>` shepherd (newest updated first,
-/// bounded by `limit`), skipping entries whose owner is an existing non-PM standing actor.
+/// Lists open multi-child parent tasks (`>= MIN_PM_SHEPHERD_CHILDREN` live children) owned by a
+/// distinct `pm-<id>` shepherd (newest updated first, bounded by `limit`), skipping entries whose
+/// owner is an existing non-PM standing actor.
 pub fn list_active_pm_tasks(
     store: &Store,
     limit: usize,
@@ -1165,13 +1384,7 @@ pub fn list_active_pm_tasks(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let mut goals = store.node_query(NodeQuery {
-        tags: vec![TAG_GOAL.into()],
-        exclude_tags: TERMINAL_GOAL_EXCLUDE_TAGS.iter().map(|s| (*s).to_string()).collect(),
-        limit: Some(GOAL_QUERY_LIMIT),
-        ..Default::default()
-    })?;
-    goals.retain(|g| !is_goal_terminal_node(g) && goal_declared_pm_owner(g).is_some());
+    let mut goals = query_open_pm_parents_sync(store)?;
     sort_goals_newest_first(&mut goals);
 
     let mut out = Vec::new();
@@ -1182,20 +1395,16 @@ pub fn list_active_pm_tasks(
         let Some(pm_id) = goal_declared_pm_owner(&g) else {
             continue;
         };
+        let step_count = parent_child_ids(store, &g.id)?.len();
+        if step_count < MIN_PM_SHEPHERD_CHILDREN {
+            continue;
+        }
         let pm_node = store.node_get(&pm_id)?;
         if pm_node.as_ref().is_some_and(is_non_pm_existing_actor) {
             continue;
         }
         let pm_state = classify_pm_actor_state(pm_node.as_ref());
-        let status = status_of(&g.tags, &g.body).unwrap_or_else(|| "active".to_string());
-        let dst = format!("node:{}", g.id);
-        let mut step_srcs = BTreeSet::new();
-        for kind in [EDGE_KIND_SUBTASK_OF, EDGE_KIND_STEP_OF] {
-            if let Ok(es) = store.edge_list_by_kind(None, Some(&dst), Some(kind)) {
-                step_srcs.extend(es.into_iter().map(|e| e.src));
-            }
-        }
-        let step_count = step_srcs.len();
+        let status = status_of(&g.tags, &g.body).unwrap_or_else(|| "todo".to_string());
         out.push(ActivePmTaskIndexEntry {
             goal_id: g.id.clone(),
             title: compact_single_line(&goal_title(&g), MAX_INDEX_TITLE_CHARS),
@@ -1257,40 +1466,6 @@ pub(crate) fn is_same_actor(canonical_target: &str, raw_actor: &str) -> bool {
         return true;
     }
     !a.contains(':') && canonical_actor_id(a).ok().as_deref() == Some(canonical_target)
-}
-
-/// Returns `true` when `existing` is an open node already holding a real `pm-<id>` shepherd claim
-/// (excluding existing non-`role:pm` standing actors such as `role:program_manager`).
-pub(crate) fn had_active_pm_owner(store: &Store, existing: Option<&Node>) -> bool {
-    existing.is_some_and(|cur| {
-        !is_goal_terminal_node(cur)
-            && goal_declared_pm_owner(cur).is_some_and(|pm_id| {
-                !store
-                    .node_get(&pm_id)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    .is_some_and(is_non_pm_shepherd_actor_node)
-            })
-    })
-}
-
-/// Stamps [`FIELD_PM_ASSIGNED_MS`] when a node transitions from unowned/non-PM/terminal to a
-/// `pm-<id>` owner, preserving an existing active PM claim and clearing the field when unassigned.
-pub(crate) fn sync_pm_assigned_ms(
-    obj: &mut serde_json::Map<String, Value>,
-    prev_had_active_pm: bool,
-    now_ms: i64,
-) {
-    let has_pm_owner =
-        obj.get("owner").and_then(Value::as_str).is_some_and(is_pm_instance_principal);
-    if has_pm_owner {
-        if !prev_had_active_pm {
-            obj.insert(FIELD_PM_ASSIGNED_MS.into(), Value::from(now_ms));
-        }
-    } else {
-        obj.remove(FIELD_PM_ASSIGNED_MS);
-    }
 }
 
 /// Resolves the active, wakeable `pm-<id>` shepherd for a custom `StoreEvent`, treating explicit
@@ -1549,5 +1724,8 @@ pub fn format_pm_scope_gate_briefing(
             "\nThread ownership (single default PM): at most one active `pm-task-<id>` owns default unmentioned wakes on a thread until its parent task finishes or is cancelled; explicit `@pm-task-<other>` and `@lead` mentions route strictly to the named principal.",
         );
     }
+    out.push_str(&format!(
+        "\nHuman decision waits: whenever asking a human a question, confirmation, or decision on the originating thread (including \"want me to...?\" or \"say the word\" prompts), ALWAYS pass `waiting_on=[\"human:<id>\"]` (typically `\"human:owner\"` or the originating human's `human:<id>`) on `store_reply` — it tags the reply and syncs `{scope_id}` as waiting on the human (and auto-clears when that human replies). Omit `waiting_on` (or pass `waiting_on=[]` for rhetorical/non-blocking notes) on routine acknowledgements, milestone updates, and completion replies."
+    ));
     out
 }

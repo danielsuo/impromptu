@@ -15,7 +15,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use impromptu_core::plugin::{is_valid_plugin_ident, load_spec_from_path};
+use impromptu_core::plugin::is_valid_plugin_ident;
+use impromptu_services::blocks::BlockKindDecl;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -24,6 +25,9 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+
+#[path = "mvp_blocks.rs"]
+mod mvp_blocks;
 
 /// Minimum client Store schema version compatible with this server (`GET /api/version`).
 pub const MIN_CLIENT_SCHEMA_VERSION: u64 = 1;
@@ -59,7 +63,7 @@ const LAZY_UI_JS: &[&str] = &[LAZY_ANNOTATOR_JS, LAZY_DIFF_VIEW_JS];
 /// immutable `/plugin-assets/<plugin>/<sha16>/ui/bundle.css`.
 const PLUGIN_CSS_BUNDLE_REL: &str = "ui/bundle.css";
 const IMMUTABLE_PUBLIC_CC: &str = "public, max-age=31536000, immutable";
-const IMMUTABLE_PRIVATE_CC: &str = "private, max-age=31536000, immutable";
+pub(crate) const IMMUTABLE_PRIVATE_CC: &str = "private, max-age=31536000, immutable";
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 const PERMISSIONS_POLICY_MIC_SELF: &str =
     "camera=(), microphone=(self), geolocation=(), payment=(), usb=()";
@@ -629,7 +633,7 @@ impl fmt::Display for CspNonce {
 pub(crate) fn build_v2_shell_csp(nonce: &CspNonce) -> String {
     format!(
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; \
-img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; \
+img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; \
 frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
 }
@@ -649,7 +653,7 @@ pub(crate) fn build_v2_static_shell_csp(script_hashes: &[String]) -> String {
     let sep = if hashes.is_empty() { "" } else { " " };
     format!(
         "default-src 'self'; script-src 'self'{sep}{hashes}; style-src 'self'; \
-img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; \
+img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; \
 frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
 }
@@ -881,7 +885,7 @@ fn weaken_etag_in_place(headers: &mut HeaderMap) {
 }
 
 #[derive(Clone)]
-struct CachedAsset {
+pub(crate) struct CachedAsset {
     etag_sha16: String,
     raw: Bytes,
     gzip: Option<Bytes>,
@@ -1014,7 +1018,6 @@ pub(crate) struct StaticShellRenderArgs<'a> {
     pub(crate) manifest: &'a AssetManifest,
     pub(crate) ui_build_id: &'a str,
     pub(crate) instance_id: &'a str,
-    pub(crate) schema_version: u64,
     pub(crate) ui_css_bundled: bool,
     pub(crate) base_path: &'a str,
     pub(crate) logo_v: &'a str,
@@ -1080,7 +1083,7 @@ fn build_importmap_json(base_path: &str, hash: &str) -> Result<String, String> {
 
 /// Renders the non-personalized, cacheable `GET /shell.html` document and its nonce-free
 /// SHA-256-hashed `Content-Security-Policy` (`specs/offline.md` §4.1, `specs/mobile-native.md` §3.3).
-/// Contains zero user data, zero plugin inventory, and zero cookies.
+/// Contains zero user data, zero plugin inventory, zero live store schema state, and zero cookies.
 pub(crate) fn render_static_shell_html(
     args: StaticShellRenderArgs<'_>,
 ) -> Result<(String, String), String> {
@@ -1088,7 +1091,6 @@ pub(crate) fn render_static_shell_html(
         manifest,
         ui_build_id,
         instance_id,
-        schema_version,
         ui_css_bundled,
         base_path,
         logo_v,
@@ -1145,7 +1147,6 @@ pub(crate) fn render_static_shell_html(
   <meta name=\"imp-ui-build-id\" content=\"{esc_ver}\">\n\
   <meta name=\"imp-instance-id\" content=\"{esc_inst}\">\n\
   <meta name=\"imp-base-path\" content=\"{esc_base}\">\n\
-  <meta name=\"imp-schema-version\" content=\"{schema_version}\">\n\
   <meta name=\"imp-static-shell\" content=\"1\">\n\
   <title>Impromptu</title>\n\
   <script>{bootstrap}</script>\n\
@@ -1241,12 +1242,14 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
             }
         }
     };
-    if let Some(bundle) = shell_plugin {
+    if let Some(bundle) = shell_plugin.filter(|b| b.is_first_party()) {
         append_plugin_css(&mut head_links, bundle);
     }
-    let shell_name = shell_plugin.map(|b| b.name.as_str());
+    let shell_name = shell_plugin
+        .filter(|b| b.is_first_party())
+        .map(|b| b.name.as_str());
     for bundle in enabled_plugins {
-        if Some(bundle.name.as_str()) == shell_name {
+        if !bundle.is_first_party() || Some(bundle.name.as_str()) == shell_name {
             continue;
         }
         append_plugin_css(&mut head_links, bundle);
@@ -1279,7 +1282,10 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         "  <script type=\"application/json\" id=\"imp-mvp-plugins\" nonce=\"{nonce}\">{}</script>\n",
         escape_json_for_html_script(&plugins_payload),
     );
-    let entry_tag = match shell_plugin.and_then(|b| b.boot_url.as_deref()) {
+    let entry_tag = match shell_plugin
+        .filter(|b| b.is_first_party())
+        .and_then(|b| b.boot_url.as_deref())
+    {
         Some(boot_url) => format!("  <script type=\"module\" src=\"{}\"></script>\n", pfx(boot_url)),
         None => format!("  <script type=\"module\" src=\"{}\"></script>\n", pfx(&fallback_boot_js)),
     };
@@ -1364,6 +1370,27 @@ fn collect_plugin_precache_urls(bundle: &MvpPluginBundle, base_path: &str) -> Ve
     let pfx = |p: &str| crate::settings::prefix_base_path(base_path, p);
     let base = format!("/plugin-assets/{}/{}", bundle.name, bundle.tree_sha16);
     let mut urls = BTreeSet::new();
+    if !bundle.is_first_party() {
+        // Never advertise main-frame JS/CSS URLs for sandboxed plugins (`G1`). Only confined,
+        // non-executable declarative `spec_ref` resources surviving Stage-A are precache-safe.
+        if let Some(tree) = bundle.tree.as_deref() {
+            for block in &bundle.blocks {
+                for rep in &block.representations {
+                    let Some(spec_ref) = rep.spec_ref.as_deref() else {
+                        continue;
+                    };
+                    let segs: Vec<String> = spec_ref.split('/').map(str::to_string).collect();
+                    if tree.files.contains_key(spec_ref)
+                        && strict_asset_mime(spec_ref).is_some()
+                        && bundle.provenance.check_asset_access(&segs, false).is_ok()
+                    {
+                        urls.insert(pfx(&format!("{base}/{spec_ref}")));
+                    }
+                }
+            }
+        }
+        return urls.into_iter().collect();
+    }
     if let Some(u) = bundle.entry_url.as_deref() {
         urls.insert(pfx(u));
     }
@@ -1382,7 +1409,8 @@ fn collect_plugin_precache_urls(bundle: &MvpPluginBundle, base_path: &str) -> Ve
     }
     if let Some(tree) = bundle.tree.as_deref() {
         for k in &tree.keys {
-            let is_dist_js = k.starts_with("ui/dist/") && k.ends_with(".js");
+            let is_dist_js =
+                k.starts_with("ui/dist/") && (k.ends_with(".js") || k.ends_with(".mjs"));
             let is_static_asset = k.starts_with("assets/") && !k.starts_with("assets/dist/");
             if (is_dist_js || is_static_asset) && strict_asset_mime(k).is_some() {
                 urls.insert(pfx(&format!("{base}/{k}")));
@@ -1404,21 +1432,93 @@ fn serialize_mvp_plugins_json(
     let enabled_json: Vec<serde_json::Value> = enabled
         .iter()
         .filter_map(|b| {
-            let entry_url = b.entry_url.as_ref()?;
-            let style_urls: Vec<String> = b.style_urls.iter().map(|u| pfx(u)).collect();
+            let first_party = b.is_first_party();
+            let entry_url = if first_party {
+                b.entry_url.as_deref()
+            } else {
+                None
+            };
+            let boot_url = if first_party {
+                b.boot_url.as_deref()
+            } else {
+                None
+            };
+            let has_frame_page = b.pages.iter().any(|p| {
+                p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some()
+            });
+            if first_party {
+                if entry_url.is_none()
+                    && boot_url.is_none()
+                    && !has_frame_page
+                    && b.blocks.is_empty()
+                {
+                    return None;
+                }
+            } else if !b.provenance.allows_sandboxed_ui()
+                || (b.blocks.is_empty() && !has_frame_page)
+            {
+                return None;
+            }
+            let style_urls: Vec<String> = if first_party {
+                b.style_urls.iter().map(|u| pfx(u)).collect()
+            } else {
+                Vec::new()
+            };
             let asset_urls = collect_plugin_precache_urls(b, base_path);
-            Some(serde_json::json!({
-                "name": b.name,
-                "sha16": b.tree_sha16,
-                "entryUrl": pfx(entry_url),
-                "bootUrl": b.boot_url.as_deref().map(pfx),
-                "layoutUrl": b.layout_url.as_deref().map(pfx),
-                "styleUrls": style_urls,
-                "styleBundleUrl": b.style_bundle_url.as_deref().map(pfx),
-                "assetUrls": asset_urls,
-                "omnibox": b.omnibox,
-                "layouts": b.layouts,
-            }))
+            let mut obj = serde_json::Map::with_capacity(14);
+            obj.insert("name".into(), serde_json::json!(b.name));
+            obj.insert("sha16".into(), serde_json::json!(b.tree_sha16));
+            obj.insert("trust".into(), serde_json::json!(b.provenance.trust));
+            obj.insert("ring".into(), serde_json::json!(b.provenance.ring));
+            if b.provenance.tainted {
+                obj.insert("tainted".into(), serde_json::json!(true));
+            }
+            // Enforce G1 (`specs/blocks.md` §6.1, `OD-5(A)`): omit main-frame `entryUrl`,
+            // `bootUrl`, `layoutUrl`, and `styleBundleUrl` whenever `trust !== "first-party"`.
+            if first_party {
+                if let Some(eu) = entry_url {
+                    obj.insert("entryUrl".into(), serde_json::json!(pfx(eu)));
+                }
+                if let Some(bu) = boot_url {
+                    obj.insert("bootUrl".into(), serde_json::json!(pfx(bu)));
+                }
+                if let Some(layout_url) = b.layout_url.as_deref() {
+                    obj.insert("layoutUrl".into(), serde_json::json!(pfx(layout_url)));
+                }
+            }
+            obj.insert("styleUrls".into(), serde_json::json!(style_urls));
+            if first_party {
+                if let Some(style_bundle_url) = b.style_bundle_url.as_deref() {
+                    obj.insert(
+                        "styleBundleUrl".into(),
+                        serde_json::json!(pfx(style_bundle_url)),
+                    );
+                }
+            }
+            obj.insert("assetUrls".into(), serde_json::json!(asset_urls));
+            obj.insert("omnibox".into(), serde_json::json!(b.omnibox));
+            if first_party && !b.layouts.is_empty() {
+                obj.insert("layouts".into(), serde_json::json!(b.layouts));
+            }
+            if !b.pages.is_empty() {
+                let wire_pages: Vec<crate::mvp_pages::MvpPluginPageDecl> = b
+                    .pages
+                    .iter()
+                    .filter(|p| {
+                        first_party
+                            || (!b.provenance.tainted
+                                && b.provenance.ring != impromptu_services::blocks::TrustRing::Ring3b
+                                && p.mode == crate::mvp_pages::MvpPageMode::Frame
+                                && p.frame_url.is_some())
+                    })
+                    .map(|p| p.for_wire(base_path))
+                    .collect();
+                if !wire_pages.is_empty() {
+                    obj.insert("pages".into(), serde_json::json!(wire_pages));
+                }
+            }
+            obj.insert("blocks".into(), serde_json::json!(b.blocks));
+            Some(serde_json::Value::Object(obj))
         })
         .collect();
     let mut root = serde_json::json!({
@@ -1488,10 +1588,10 @@ pub(crate) async fn handle_shell(
                 (Vec::new(), Vec::new(), Vec::new())
             }
         };
+        // Strictly restrict main-frame shell `boot.js` execution to `first-party` Ring 1 plugins (`G1`).
         let shell_idx = enabled
             .iter()
-            .position(|b| b.is_builtin && b.boot_url.is_some())
-            .or_else(|| enabled.iter().position(|b| b.boot_url.is_some()));
+            .position(|b| b.is_first_party() && b.boot_url.is_some());
         let preloads = collect_mvp_modulepreloads(
             effective_ui.as_deref(),
             &m,
@@ -1516,8 +1616,7 @@ pub(crate) async fn handle_shell(
         crate::resolve_request_human_user_with_source(&s.cfg, &headers);
     let shell_plugin = bundles
         .iter()
-        .find(|b| b.is_builtin && b.boot_url.is_some())
-        .or_else(|| bundles.iter().find(|b| b.boot_url.is_some()));
+        .find(|b| b.is_first_party() && b.boot_url.is_some());
     let nonce = CspNonce::generate().map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp = build_v2_shell_csp(&nonce);
     let html = render_shell_html(ShellRenderArgs {
@@ -1573,7 +1672,9 @@ pub(crate) async fn handle_shell(
         HeaderValue::from_static("Sec-CH-Prefers-Color-Scheme"),
     );
     h.insert(header::CONTENT_SECURITY_POLICY, csp_hdr);
-    let pp = if bundles.iter().any(|b| b.name == "speech2text")
+    let pp = if bundles
+        .iter()
+        .any(|b| b.is_first_party() && b.name == "speech2text")
         && !disabled.iter().any(|d| d == "speech2text")
     {
         PERMISSIONS_POLICY_MIC_SELF
@@ -1602,13 +1703,11 @@ pub(crate) async fn handle_static_shell(
         ));
     }
     let overlay = s.cfg.ui_asset_overlay();
-    let active = s.active.borrow().clone();
     let fp_scope = crate::hot_reload::UiWatchScope::from_server_config(&s.cfg);
-    let (manifest, fp, schema_version, ui_bundled) = blocking(move || {
+    let (manifest, fp, ui_bundled) = blocking(move || {
         let m = load_asset_manifest_for_overlay(&overlay)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let fp = crate::hot_reload::compute_ui_build_fingerprint_scope(&fp_scope);
-        let schema_version = active.store.sync_meta().map(|sm| sm.schema_version).unwrap_or(1);
         let ui_bundled = resolve_ui_asset_for_overlay(
             &overlay,
             &m.asset_manifest_hash,
@@ -1618,7 +1717,7 @@ pub(crate) async fn handle_static_shell(
         .ok()
         .flatten()
         .is_some();
-        Ok::<_, ApiErr>((m, fp, schema_version, ui_bundled))
+        Ok::<_, ApiErr>((m, fp, ui_bundled))
     })
     .await?;
     let logo_overrides = crate::logo::resolve_server_logo_overrides(&s.cfg);
@@ -1631,7 +1730,6 @@ pub(crate) async fn handle_static_shell(
         manifest: &manifest,
         ui_build_id: &fp.ui_build_id,
         instance_id: &s.instance_id,
-        schema_version,
         ui_css_bundled: ui_bundled,
         base_path: &s.cfg.base_path,
         logo_v: &logo_v,
@@ -2250,34 +2348,7 @@ pub(crate) async fn handle_immutable_plugin_asset(
     let sha16 = segs[1].clone();
     let rel_segs = segs[2..].to_vec();
 
-    let active = s.active.borrow().clone();
-    let cfg_path = s.cfg.config_path.clone();
-    let plugin_roots = s.cfg.plugin_roots.clone();
-    let builtin_roots = s.cfg.builtin_plugin_roots.clone();
-    let embedded_packs = s.cfg.embedded_plugin_assets.clone();
-    let read_cache = Arc::clone(&s.read_cache);
-    let overlay = s.cfg.ui_asset_overlay();
-    let resolved = tokio::task::spawn_blocking(move || {
-        resolve_plugin_asset_cached(
-            &PluginAssetLookup {
-                store: &active.store,
-                store_path: &active.store_path,
-                read_cache: &read_cache,
-                cfg_path: cfg_path.as_deref(),
-                plugin_roots: &plugin_roots,
-                builtin_roots: &builtin_roots,
-                embedded_packs: &embedded_packs,
-                overlay: &overlay,
-            },
-            &plugin,
-            &sha16,
-            &rel_segs,
-        )
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(asset) = resolved else {
+    let Some(asset) = lookup_plugin_asset(&s, plugin, sha16, rel_segs).await else {
         return asset_not_found();
     };
 
@@ -2299,7 +2370,73 @@ pub(crate) async fn handle_immutable_plugin_asset(
     resp
 }
 
-fn build_cached_asset_response(
+#[derive(Debug)]
+pub(crate) enum PluginAssetLookupError {
+    NotFound,
+    Forbidden(&'static str),
+}
+
+/// Resolves a verified, enabled, symlink-free immutable plugin asset matching `sha16`,
+/// enforcing server-derived trust ring and `Capability::Widgets` gates (`specs/blocks.md` `G1`).
+pub(crate) async fn lookup_plugin_asset(
+    s: &AppState,
+    plugin: String,
+    sha16: String,
+    rel_segs: Vec<String>,
+) -> Option<CachedAsset> {
+    lookup_plugin_asset_checked(s, plugin, sha16, rel_segs, false)
+        .await
+        .ok()
+}
+
+/// Resolves a verified plugin asset for `<imp-frame>` minting/serving (`for_frame = true`),
+/// distinguishing capability/trust denial (`Forbidden`) from missing assets (`NotFound`).
+pub(crate) async fn lookup_plugin_asset_for_frame(
+    s: &AppState,
+    plugin: String,
+    sha16: String,
+    rel_segs: Vec<String>,
+) -> Result<CachedAsset, PluginAssetLookupError> {
+    lookup_plugin_asset_checked(s, plugin, sha16, rel_segs, true).await
+}
+
+async fn lookup_plugin_asset_checked(
+    s: &AppState,
+    plugin: String,
+    sha16: String,
+    rel_segs: Vec<String>,
+    for_frame: bool,
+) -> Result<CachedAsset, PluginAssetLookupError> {
+    let active = s.active.borrow().clone();
+    let cfg_path = s.cfg.config_path.clone();
+    let plugin_roots = s.cfg.plugin_roots.clone();
+    let builtin_roots = s.cfg.builtin_plugin_roots.clone();
+    let embedded_packs = s.cfg.embedded_plugin_assets.clone();
+    let read_cache = Arc::clone(&s.read_cache);
+    let overlay = s.cfg.ui_asset_overlay();
+    tokio::task::spawn_blocking(move || {
+        resolve_plugin_asset_cached(
+            &PluginAssetLookup {
+                store: &active.store,
+                store_path: &active.store_path,
+                read_cache: &read_cache,
+                cfg_path: cfg_path.as_deref(),
+                plugin_roots: &plugin_roots,
+                builtin_roots: &builtin_roots,
+                embedded_packs: &embedded_packs,
+                overlay: &overlay,
+            },
+            &plugin,
+            &sha16,
+            &rel_segs,
+            for_frame,
+        )
+    })
+    .await
+    .unwrap_or(Err(PluginAssetLookupError::NotFound))
+}
+
+pub(crate) fn build_cached_asset_response(
     method: &Method,
     req_headers: &HeaderMap,
     mime: &'static str,
@@ -2347,7 +2484,7 @@ fn build_cached_asset_response(
     resp
 }
 
-fn stamp_public_cors_headers(headers: &mut HeaderMap) {
+pub(crate) fn stamp_public_cors_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -2986,11 +3123,13 @@ pub(crate) struct MvpPluginLayoutDecl {
     pub icon: Option<String>,
 }
 
-/// Domain-free descriptor for an enabled plugin contributing a v2 UI bundle under canonical `/`.
+/// Domain-free descriptor for an enabled plugin contributing a v2 UI bundle or Stage-A blocks
+/// under canonical `/`.
 #[derive(Clone)]
 pub(crate) struct MvpPluginBundle {
     pub name: String,
     pub tree_sha16: String,
+    provenance: mvp_blocks::PluginProvenance,
     pub boot_url: Option<String>,
     pub entry_url: Option<String>,
     pub layout_url: Option<String>,
@@ -2998,8 +3137,15 @@ pub(crate) struct MvpPluginBundle {
     pub style_bundle_url: Option<String>,
     pub omnibox: MvpPluginOmniboxManifest,
     pub layouts: Vec<MvpPluginLayoutDecl>,
-    pub is_builtin: bool,
+    pub pages: Vec<crate::mvp_pages::MvpPluginPageDecl>,
+    pub blocks: Vec<BlockKindDecl>,
     tree: Option<Arc<CachedPluginTree>>,
+}
+
+impl MvpPluginBundle {
+    pub(crate) const fn is_first_party(&self) -> bool {
+        self.provenance.is_first_party()
+    }
 }
 
 struct PluginAssetLookup<'a> {
@@ -3026,6 +3172,9 @@ impl PluginAssetLookup<'_> {
     }
 }
 
+const PLUGIN_TREE_SUBDIRS: &[(&str, bool)] = &[("assets", false), ("ui", true)];
+const USER_TREE_SUBDIRS: &[(&str, bool)] = &[("widgets", true), ("components", true)];
+
 /// Computes the deterministic 16-hex SHA-256 content tree hash over all confined, servable files
 /// under `<plugin_dir>/assets/`, enabling multi-file plugin bundles (`/plugin-assets/<plugin>/<sha16>/*`)
 /// to resolve relative `./` ESM and CSS imports under a single immutable `<sha16>` prefix.
@@ -3033,10 +3182,30 @@ pub fn compute_plugin_assets_hash(plugin_dir: &Path) -> Option<String> {
     load_cached_plugin_tree_disk(plugin_dir).map(|tree| tree.tree_sha16.clone())
 }
 
-/// Computes a fast non-symlink metadata fingerprint over `<plugin_dir>/{assets,ui}` so repeated
-/// `/plugin-assets/*` requests hit the pre-hashed/pre-gzipped cache without re-reading every file,
+/// Computes the deterministic 16-hex SHA-256 content tree hash over all confined, servable files
+/// under `<ui_dir>/{widgets,components}` for `/user-assets/<sha16>/<cap>/*` bundles.
+pub fn compute_user_assets_hash(ui_dir: &Path) -> Option<String> {
+    load_cached_user_tree_disk(ui_dir).map(|tree| tree.tree_sha16.clone())
+}
+
+/// Resolves a symlink-free, confined user widget asset under `<ui_dir>/{widgets,components}`
+/// matching `requested_sha16`.
+pub(crate) fn resolve_user_asset_cached(
+    ui_dir: &Path,
+    requested_sha16: &str,
+    rel_segs: &[String],
+) -> Option<CachedAsset> {
+    let tree = load_cached_user_tree_disk(ui_dir)?;
+    if tree.tree_sha16 != requested_sha16 {
+        return None;
+    }
+    tree.get_asset(&rel_segs.join("/"))
+}
+
+/// Computes a fast non-symlink metadata fingerprint over `subdirs` of `plugin_dir` so repeated
+/// immutable asset requests hit the pre-hashed/pre-gzipped cache without re-reading every file,
 /// while any on-disk edit, rename, addition, deletion, or symlink swap invalidates immediately.
-fn stat_plugin_tree_fingerprint(plugin_dir: &Path) -> Option<String> {
+fn stat_asset_tree_fingerprint(plugin_dir: &Path, subdirs: &[(&str, bool)]) -> Option<String> {
     if !std::fs::symlink_metadata(plugin_dir)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
@@ -3044,7 +3213,7 @@ fn stat_plugin_tree_fingerprint(plugin_dir: &Path) -> Option<String> {
     }
     let mut entries_meta: BTreeMap<String, (u64, u128, u64)> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-    for (subdir, prefix_with_subdir) in [("assets", false), ("ui", true)] {
+    for &(subdir, prefix_with_subdir) in subdirs {
         let root = plugin_dir.join(subdir);
         if !std::fs::symlink_metadata(&root)
             .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
@@ -3128,8 +3297,21 @@ type EmbeddedPluginTreeCache = Mutex<HashMap<(usize, usize), Arc<CachedPluginTre
 
 fn load_cached_plugin_tree_disk(plugin_dir: &Path) -> Option<Arc<CachedPluginTree>> {
     static DISK_PLUGINS: OnceLock<DiskPluginTreeCache> = OnceLock::new();
-    let fp = stat_plugin_tree_fingerprint(plugin_dir)?;
-    let lock = DISK_PLUGINS.get_or_init(|| Mutex::new(HashMap::new()));
+    load_cached_asset_tree_disk(&DISK_PLUGINS, plugin_dir, PLUGIN_TREE_SUBDIRS)
+}
+
+fn load_cached_user_tree_disk(ui_dir: &Path) -> Option<Arc<CachedPluginTree>> {
+    static DISK_USER_ASSETS: OnceLock<DiskPluginTreeCache> = OnceLock::new();
+    load_cached_asset_tree_disk(&DISK_USER_ASSETS, ui_dir, USER_TREE_SUBDIRS)
+}
+
+fn load_cached_asset_tree_disk(
+    cache: &'static OnceLock<DiskPluginTreeCache>,
+    plugin_dir: &Path,
+    subdirs: &[(&str, bool)],
+) -> Option<Arc<CachedPluginTree>> {
+    let fp = stat_asset_tree_fingerprint(plugin_dir, subdirs)?;
+    let lock = cache.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = lock.lock() {
         if let Some((cached_fp, tree)) = guard.get(plugin_dir) {
             if *cached_fp == fp {
@@ -3137,7 +3319,7 @@ fn load_cached_plugin_tree_disk(plugin_dir: &Path) -> Option<Arc<CachedPluginTre
             }
         }
     }
-    let built = Arc::new(build_plugin_asset_tree_disk(plugin_dir)?);
+    let built = Arc::new(build_asset_tree_disk(plugin_dir, subdirs)?);
     if let Ok(mut guard) = lock.lock() {
         if guard.len() >= MAX_CACHED_PLUGIN_DIRS && !guard.contains_key(plugin_dir) {
             guard.clear();
@@ -3174,7 +3356,7 @@ fn load_cached_plugin_tree_embedded(
 /// entries once. Plugins without `<plugin_dir>/ui/` retain the exact `<plugin_dir>/assets/`-only
 /// digest. Fails closed (`None`) if the tree exceeds `MAX_PLUGIN_ASSET_FILES` or
 /// `MAX_PLUGIN_ASSET_TOTAL_BYTES`.
-fn build_plugin_asset_tree_disk(plugin_dir: &Path) -> Option<CachedPluginTree> {
+fn build_asset_tree_disk(plugin_dir: &Path, subdirs: &[(&str, bool)]) -> Option<CachedPluginTree> {
     if !std::fs::symlink_metadata(plugin_dir)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
@@ -3182,14 +3364,15 @@ fn build_plugin_asset_tree_disk(plugin_dir: &Path) -> Option<CachedPluginTree> {
     }
     let mut raw_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-    walk_plugin_subdir(
-        plugin_dir,
-        "assets",
-        false,
-        &mut raw_files,
-        &mut total_bytes,
-    )?;
-    walk_plugin_subdir(plugin_dir, "ui", true, &mut raw_files, &mut total_bytes)?;
+    for &(subdir, prefix_with_subdir) in subdirs {
+        walk_plugin_subdir(
+            plugin_dir,
+            subdir,
+            prefix_with_subdir,
+            &mut raw_files,
+            &mut total_bytes,
+        )?;
+    }
     finalize_cached_plugin_tree(raw_files)
 }
 
@@ -3530,7 +3713,7 @@ fn collect_mvp_modulepreloads(
         q.push_back(node);
     };
 
-    if let Some(sh) = shell_plugin {
+    if let Some(sh) = shell_plugin.filter(|b| b.is_first_party()) {
         if let Some(&idx) = plugin_index.get(sh.name.as_str()) {
             if sh.boot_url.is_some() {
                 enqueue(&mut queue, ModNode::Plugin(idx, "ui/dist/boot.js".into()));
@@ -3539,9 +3722,11 @@ fn collect_mvp_modulepreloads(
     } else {
         enqueue(&mut queue, ModNode::Ui("ui/boot.js".into()));
     }
-    let shell_name = shell_plugin.map(|b| b.name.as_str());
+    let shell_name = shell_plugin
+        .filter(|b| b.is_first_party())
+        .map(|b| b.name.as_str());
     for (idx, b) in enabled_plugins.iter().enumerate() {
-        if Some(b.name.as_str()) == shell_name || b.entry_url.is_none() {
+        if !b.is_first_party() || Some(b.name.as_str()) == shell_name || b.entry_url.is_none() {
             continue;
         }
         enqueue(&mut queue, ModNode::Plugin(idx, "ui/dist/index.js".into()));
@@ -3647,14 +3832,26 @@ struct TomlPluginUi {
     omnibox: TomlPluginUiOmnibox,
     #[serde(default)]
     layouts: Vec<TomlPluginLayout>,
+    #[serde(default)]
+    pages: Vec<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
 struct TomlPluginMeta {
+    #[cfg(test)]
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     layouts: Vec<TomlPluginLayout>,
     #[serde(default)]
     ui: TomlPluginUi,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ParsedMvpPluginTomlMeta {
+    omnibox: MvpPluginOmniboxManifest,
+    layouts: Vec<MvpPluginLayoutDecl>,
+    pages: Vec<crate::mvp_pages::MvpPluginPageDecl>,
 }
 
 fn clean_opt_str(raw: Option<String>) -> Option<String> {
@@ -3668,23 +3865,20 @@ fn clean_str_vec(raw: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn parse_mvp_plugin_toml_meta_checked(
-    raw_toml: &str,
-) -> Result<(MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>), String> {
-    let parsed: TomlPluginMeta = impromptu_core::config::parse_toml_str(raw_toml)?;
+fn build_omnibox_and_layouts(
+    omnibox_raw: TomlPluginUiOmnibox,
+    root_layouts: Vec<TomlPluginLayout>,
+    ui_layouts: Vec<TomlPluginLayout>,
+) -> (MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>) {
     let omnibox = MvpPluginOmniboxManifest {
-        enabled: parsed.ui.omnibox.enabled,
-        node_tags: clean_str_vec(parsed.ui.omnibox.node_tags),
-        exclude_tags: clean_str_vec(parsed.ui.omnibox.exclude_tags),
-        exclude_tag_prefixes: clean_str_vec(parsed.ui.omnibox.exclude_tag_prefixes),
+        enabled: omnibox_raw.enabled,
+        node_tags: clean_str_vec(omnibox_raw.node_tags),
+        exclude_tags: clean_str_vec(omnibox_raw.exclude_tags),
+        exclude_tag_prefixes: clean_str_vec(omnibox_raw.exclude_tag_prefixes),
     };
     let mut layouts = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    for item in parsed
-        .layouts
-        .into_iter()
-        .chain(parsed.ui.layouts.into_iter())
-    {
+    for item in root_layouts.into_iter().chain(ui_layouts.into_iter()) {
         let Some(id) = clean_opt_str(item.id).or_else(|| clean_opt_str(item.name)) else {
             continue;
         };
@@ -3702,196 +3896,185 @@ fn parse_mvp_plugin_toml_meta_checked(
             icon: clean_opt_str(item.icon),
         });
     }
-    Ok((omnibox, layouts))
+    (omnibox, layouts)
 }
 
-fn parse_mvp_plugin_toml_meta_logged(
-    source: &str,
+#[cfg(test)]
+fn parse_mvp_plugin_toml_meta_checked(
+    plugin: &str,
     raw_toml: &str,
-) -> (MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>) {
-    match parse_mvp_plugin_toml_meta_checked(raw_toml) {
-        Ok(meta) => meta,
-        Err(err) => {
-            eprintln!(
-                "[impromptu-ui] warning: ignoring malformed [ui.omnibox]/[[ui.layouts]] metadata in {source}: {err}"
-            );
-            (MvpPluginOmniboxManifest::default(), Vec::new())
+) -> Result<ParsedMvpPluginTomlMeta, String> {
+    let parsed: TomlPluginMeta = impromptu_core::config::parse_toml_str(raw_toml)?;
+    if let Some(ref declared) = clean_opt_str(parsed.name) {
+        if declared != plugin {
+            return Err(format!(
+                "manifest name '{declared}' does not match expected plugin '{plugin}'"
+            ));
         }
     }
-}
-
-#[derive(Clone)]
-struct CachedPluginTomlMeta {
-    stamp: u64,
-    meta: (MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>),
-}
-
-fn plugin_toml_meta_cache() -> &'static Mutex<HashMap<String, CachedPluginTomlMeta>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CachedPluginTomlMeta>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached_disk_plugin_toml_meta(
-    plugin_dir: &Path,
-) -> (MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>) {
-    let manifest_path = plugin_dir.join("plugin.toml");
-    let stamp = std::fs::symlink_metadata(&manifest_path)
-        .ok()
-        .map(|m| {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            mtime ^ m.len().rotate_left(17)
-        })
-        .unwrap_or(0);
-    let cache_key = format!("disk:{}", manifest_path.display());
-    if stamp != 0 {
-        if let Ok(guard) = plugin_toml_meta_cache().lock() {
-            if let Some(hit) = guard.get(&cache_key) {
-                if hit.stamp == stamp {
-                    return hit.meta.clone();
-                }
-            }
-        }
-    }
-    let meta = match read_confined_file(plugin_dir, &["plugin.toml"], MAX_PLUGIN_ASSET_BYTES) {
-        Some(bytes) => match String::from_utf8(bytes) {
-            Ok(raw) => {
-                parse_mvp_plugin_toml_meta_logged(&manifest_path.display().to_string(), &raw)
-            }
-            Err(err) => {
-                eprintln!(
-                    "[impromptu-ui] warning: non-UTF8 plugin.toml at {}: {err}",
-                    manifest_path.display()
-                );
-                Default::default()
-            }
-        },
-        None => Default::default(),
-    };
-    if stamp != 0 {
-        if let Ok(mut guard) = plugin_toml_meta_cache().lock() {
-            if guard.len() >= MAX_CACHED_PLUGIN_DIRS {
-                guard.clear();
-            }
-            guard.insert(
-                cache_key,
-                CachedPluginTomlMeta {
-                    stamp,
-                    meta: meta.clone(),
-                },
-            );
-        }
-    }
-    meta
-}
-
-fn cached_embedded_plugin_toml_meta(
-    pack: &EmbeddedPluginAssetPack,
-) -> (MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>) {
-    let cache_key = format!("embedded:{}", pack.plugin);
-    if let Ok(guard) = plugin_toml_meta_cache().lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.meta.clone();
-        }
-    }
-    let meta = match pack.assets.iter().find(|(k, _)| *k == "plugin.toml") {
-        Some((_, bytes)) => match std::str::from_utf8(bytes) {
-            Ok(raw) => parse_mvp_plugin_toml_meta_logged(
-                &format!("embedded:{}/plugin.toml", pack.plugin),
-                raw,
-            ),
-            Err(err) => {
-                eprintln!(
-                    "[impromptu-ui] warning: non-UTF8 embedded plugin.toml for {}: {err}",
-                    pack.plugin
-                );
-                Default::default()
-            }
-        },
-        None => Default::default(),
-    };
-    if let Ok(mut guard) = plugin_toml_meta_cache().lock() {
-        guard.insert(
-            cache_key,
-            CachedPluginTomlMeta {
-                stamp: 1,
-                meta: meta.clone(),
-            },
-        );
-    }
-    meta
-}
-
-fn bundle_from_tree(
-    name: &str,
-    tree: Arc<CachedPluginTree>,
-    is_builtin: bool,
-    omnibox: MvpPluginOmniboxManifest,
-    layouts: Vec<MvpPluginLayoutDecl>,
-) -> Option<MvpPluginBundle> {
-    let base = format!("/plugin-assets/{name}/{}", tree.tree_sha16);
-    let has = |k: &str| tree.keys.binary_search_by(|p| p.as_str().cmp(k)).is_ok();
-    // Strictly publish v2 `ui/dist/{boot,index}.js` bundles only; never expose legacy v1
-    // `assets/dist/index.js` entrypoints (which import v1-only `@imp/motion`/`@imp/doors`).
-    let boot_url = has("ui/dist/boot.js").then(|| format!("{base}/ui/dist/boot.js"));
-    let entry_url = has("ui/dist/index.js").then(|| format!("{base}/ui/dist/index.js"));
-    if boot_url.is_none() && entry_url.is_none() {
-        return None;
-    }
-    let layout_url = has("ui/layouts/default.layout.json")
-        .then(|| format!("{base}/ui/layouts/default.layout.json"));
-    // When a plugin copies `ui/<stem>.css` into `ui/dist/<stem>.css` (e.g. `swarm`), prefer the
-    // canonical `ui/dist/<stem>.css` copy so the same stylesheet is never linked twice.
-    let style_urls: Vec<String> = canonical_plugin_style_keys(&tree.keys)
-        .into_iter()
-        .map(|k| format!("{base}/{k}"))
-        .collect();
-    let style_bundle_url = tree
-        .style_bundle
-        .is_some()
-        .then(|| format!("{base}/{PLUGIN_CSS_BUNDLE_REL}"));
-    Some(MvpPluginBundle {
-        name: name.to_string(),
-        tree_sha16: tree.tree_sha16.clone(),
-        boot_url,
-        entry_url,
-        layout_url,
-        style_urls,
-        style_bundle_url,
+    let (omnibox, layouts) =
+        build_omnibox_and_layouts(parsed.ui.omnibox, parsed.layouts, parsed.ui.layouts);
+    let pages = crate::mvp_pages::parse_plugin_pages_checked(plugin, parsed.ui.pages)?;
+    Ok(ParsedMvpPluginTomlMeta {
         omnibox,
         layouts,
-        is_builtin,
-        tree: Some(tree),
+        pages,
     })
 }
 
-/// Verifies an overlay plugin directory's `plugin.toml` when present on disk (rejecting symlinks,
-/// malformed manifests, or mismatched `spec.name`), or falls back to the caller-supplied metadata
-/// for an already-registered plugin when `plugin.toml` is omitted from the staged overlay.
-fn resolve_overlay_plugin_meta(
-    overlay_dir: &Path,
+fn parse_mvp_plugin_toml_meta_logged(
     plugin: &str,
-    cfg_path: Option<&Path>,
-    disabled: &BTreeSet<String>,
-    fallback_meta: Option<(MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>)>,
-) -> Option<(MvpPluginOmniboxManifest, Vec<MvpPluginLayoutDecl>)> {
-    let manifest_path = overlay_dir.join("plugin.toml");
-    match std::fs::symlink_metadata(&manifest_path) {
-        Ok(_) => {
-            if !is_verified_plugin_dir(overlay_dir, plugin, cfg_path, disabled) {
-                return None;
-            }
-            Some(cached_disk_plugin_toml_meta(overlay_dir))
+    source: &str,
+    raw_toml: &str,
+) -> ParsedMvpPluginTomlMeta {
+    let parsed: TomlPluginMeta = match impromptu_core::config::parse_toml_str(raw_toml) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "[impromptu-ui] warning: ignoring malformed [ui.omnibox]/[[ui.layouts]]/[[ui.pages]] metadata in {source}: {err}"
+            );
+            return ParsedMvpPluginTomlMeta::default();
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => fallback_meta,
-        Err(_) => None,
+    };
+    let (omnibox, layouts) =
+        build_omnibox_and_layouts(parsed.ui.omnibox, parsed.layouts, parsed.ui.layouts);
+    let mut warnings = Vec::new();
+    let pages =
+        crate::mvp_pages::parse_plugin_pages_isolated(plugin, source, parsed.ui.pages, &mut warnings);
+    for w in warnings {
+        eprintln!("{w}");
+    }
+    ParsedMvpPluginTomlMeta {
+        omnibox,
+        layouts,
+        pages,
     }
 }
 
+fn bundle_from_resolved(
+    name: &str,
+    tree: Option<Arc<CachedPluginTree>>,
+    fallback_raw_toml: Option<&str>,
+    provenance: mvp_blocks::PluginProvenance,
+    meta: mvp_blocks::MvpPluginManifestMeta,
+) -> Option<MvpPluginBundle> {
+    let first_party = provenance.is_first_party();
+    if first_party {
+        let tree = tree?;
+        let base = format!("/plugin-assets/{name}/{}", tree.tree_sha16);
+        let has = |k: &str| tree.keys.binary_search_by(|p| p.as_str().cmp(k)).is_ok();
+        // Strictly publish v2 `ui/dist/{boot,index}.js` bundles, verified `ui/dist/<rel>.{js,mjs}`
+        // frame pages, or explicit Stage-A `[[ui.blocks]]` for Ring 1 `first-party` plugins; never
+        // expose legacy v1 `assets/dist/index.js` entrypoints.
+        let boot_url = has("ui/dist/boot.js").then(|| format!("{base}/ui/dist/boot.js"));
+        let entry_url = has("ui/dist/index.js").then(|| format!("{base}/ui/dist/index.js"));
+        let mut bind_warnings = Vec::new();
+        let pages = crate::mvp_pages::bind_pages_to_tree(
+            name,
+            &tree.tree_sha16,
+            entry_url.is_some(),
+            &tree.keys,
+            meta.pages,
+            &mut bind_warnings,
+        );
+        for w in bind_warnings {
+            eprintln!("{w}");
+        }
+        let has_frame_pages = pages
+            .iter()
+            .any(|p| p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some());
+        if boot_url.is_none() && entry_url.is_none() && !has_frame_pages && meta.blocks.is_empty() {
+            return None;
+        }
+        let layout_url = has("ui/layouts/default.layout.json")
+            .then(|| format!("{base}/ui/layouts/default.layout.json"));
+        // When a plugin copies `ui/<stem>.css` into `ui/dist/<stem>.css` (e.g. `swarm`), prefer the
+        // canonical `ui/dist/<stem>.css` copy so the same stylesheet is never linked twice.
+        let style_urls: Vec<String> = canonical_plugin_style_keys(&tree.keys)
+            .into_iter()
+            .map(|k| format!("{base}/{k}"))
+            .collect();
+        let style_bundle_url = tree
+            .style_bundle
+            .is_some()
+            .then(|| format!("{base}/{PLUGIN_CSS_BUNDLE_REL}"));
+        return Some(MvpPluginBundle {
+            name: name.to_string(),
+            tree_sha16: tree.tree_sha16.clone(),
+            provenance,
+            boot_url,
+            entry_url,
+            layout_url,
+            style_urls,
+            style_bundle_url,
+            omnibox: meta.omnibox,
+            layouts: meta.layouts,
+            pages,
+            blocks: meta.blocks,
+            tree: Some(tree),
+        });
+    }
+
+    // Fail-closed G1 (`specs/blocks.md` §6.1, `OD-5(A)`): non-1P plugins (`ring2`, `ring3a`,
+    // `ring3b`) NEVER receive `boot_url`, `entry_url`, `layout_url`, main-frame `style_urls` /
+    // `style_bundle_url`, `layouts`, or `mode = "module"` pages (`ring3b` also strips `mode = "frame"`
+    // pages), and are published strictly when effective `Capability::Widgets` is granted AND at
+    // least one Stage-A `BlockKindDecl` or verified `mode = "frame"` page survives.
+    if !provenance.allows_sandboxed_ui() {
+        return None;
+    }
+    let declarative_only =
+        provenance.tainted || provenance.ring == impromptu_services::blocks::TrustRing::Ring3b;
+    let mut page_warnings = Vec::new();
+    let allowed_pages = crate::mvp_pages::filter_pages_for_provenance(
+        name,
+        "plugin.toml",
+        meta.pages,
+        false,
+        provenance.widgets_granted,
+        declarative_only,
+        &mut page_warnings,
+    );
+    let pages = match (tree.as_deref(), allowed_pages.is_empty()) {
+        (Some(t), false) => crate::mvp_pages::bind_pages_to_tree(
+            name,
+            &t.tree_sha16,
+            false,
+            &t.keys,
+            allowed_pages,
+            &mut page_warnings,
+        ),
+        _ => Vec::new(),
+    };
+    for w in page_warnings {
+        eprintln!("{w}");
+    }
+    let has_frame_pages = pages
+        .iter()
+        .any(|p| p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some());
+    if meta.blocks.is_empty() && !has_frame_pages {
+        return None;
+    }
+    let tree_sha16 = match tree.as_deref() {
+        Some(t) => t.tree_sha16.clone(),
+        None => mvp_blocks::manifest_sha16(fallback_raw_toml.unwrap_or(name)),
+    };
+    Some(MvpPluginBundle {
+        name: name.to_string(),
+        tree_sha16,
+        provenance,
+        boot_url: None,
+        entry_url: None,
+        layout_url: None,
+        style_urls: Vec::new(),
+        style_bundle_url: None,
+        omnibox: meta.omnibox,
+        layouts: Vec::new(),
+        pages,
+        blocks: meta.blocks,
+        tree,
+    })
+}
 fn record_plugin_dir(path: &str) -> Option<PathBuf> {
     if path.is_empty() {
         return None;
@@ -3904,6 +4087,36 @@ fn record_plugin_dir(path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Resolves an optional fallback `plugin.toml` for an embedded pack that omits `"plugin.toml"`
+/// from its compiled asset slice (e.g. `speech2text`), checking verified `builtin_roots` records
+/// first and then the in-process builtin registry.
+fn fallback_manifest_for_embedded_pack(
+    pack: &EmbeddedPluginAssetPack,
+    records: &[impromptu_store::VersionedRow<impromptu_services::plugin_bridge::PluginRecord>],
+    verify_ctx: &mvp_blocks::DiskVerifyContext<'_>,
+) -> Option<String> {
+    if mvp_blocks::embedded_pack_raw_toml(pack).is_some() {
+        return None;
+    }
+    for rec in records {
+        if rec.record.name != pack.plugin || !rec.record.enabled || rec.record.removed {
+            continue;
+        }
+        let Some(dir) = record_plugin_dir(&rec.record.path) else {
+            continue;
+        };
+        if mvp_blocks::classify_builtin_root_ring(&dir, verify_ctx.builtin_roots).is_none() {
+            continue;
+        }
+        if let Some(verified) =
+            mvp_blocks::verify_disk_plugin_dir(&dir, pack.plugin, &rec.record.source, true, verify_ctx)
+        {
+            return Some(verified.raw_toml);
+        }
+    }
+    crate::plugins::builtin_manifest_toml(pack.plugin).map(str::to_string)
+}
+
 type DiscoveredMvpPluginBundles = (
     Vec<MvpPluginBundle>,
     Vec<String>,
@@ -3914,6 +4127,7 @@ fn discover_mvp_plugin_bundles(
     lookup: &PluginAssetLookup<'_>,
 ) -> Result<DiscoveredMvpPluginBundles, String> {
     let PluginAssetLookup {
+        store_path,
         cfg_path,
         builtin_roots,
         embedded_packs,
@@ -3923,8 +4137,16 @@ fn discover_mvp_plugin_bundles(
     // Fail closed on malformed `config.toml` and include explicit `[plugins.<name>] enabled = false`
     // / `[[groups]]` disabled names even for embedded-only plugins (via `collect_disabled_names`).
     let reg = lookup.registry()?;
+    let cfg_snap = mvp_blocks::ConfigPolicySnapshot::load(cfg_path)?;
     let records = &reg.records;
     let disabled = &reg.disabled;
+    let verify_ctx = mvp_blocks::DiskVerifyContext {
+        builtin_roots,
+        cfg_path,
+        store_path,
+        disabled,
+        cfg_snap: &cfg_snap,
+    };
 
     let mut bundles: BTreeMap<String, MvpPluginBundle> = BTreeMap::new();
     let mut overlay_handled: BTreeSet<String> = BTreeSet::new();
@@ -3950,42 +4172,78 @@ fn discover_mvp_plugin_bundles(
                 OverlayDir::Present(pdir) => {
                     overlay_handled.insert(name.to_string());
                     let emb_pack = embedded_packs.iter().find(|pack| pack.plugin == name);
-                    let rec_dir = if emb_pack.is_some() {
-                        None
-                    } else {
-                        records
-                            .iter()
-                            .filter(|r| {
-                                r.record.name == name && r.record.enabled && !r.record.removed
-                            })
-                            .filter_map(|r| record_plugin_dir(&r.record.path))
-                            .find(|d| is_verified_plugin_dir(d, name, cfg_path, disabled))
+                    let verified_rec = records
+                        .iter()
+                        .filter(|r| r.record.name == name && r.record.enabled && !r.record.removed)
+                        .filter_map(|r| {
+                            let d = record_plugin_dir(&r.record.path)?;
+                            mvp_blocks::verify_disk_plugin_dir(
+                                &d,
+                                name,
+                                &r.record.source,
+                                emb_pack.is_some(),
+                                &verify_ctx,
+                            )
+                            .map(|v| (d, v))
+                        })
+                        .next();
+                    // Derive provenance strictly from the underlying plugin (never promoting a
+                    // non-1P plugin or a replaced/cmd-overridden builtin via `UiAssetOverlay`).
+                    let use_disk_rec = match (&emb_pack, &verified_rec) {
+                        (None, Some(_)) => true,
+                        (Some(_), Some((_, v))) => !v.provenance.is_first_party(),
+                        _ => false,
                     };
-                    let fallback_meta = emb_pack
-                        .map(cached_embedded_plugin_toml_meta)
-                        .or_else(|| rec_dir.as_deref().map(cached_disk_plugin_toml_meta));
-                    let Some((omnibox, layouts)) = resolve_overlay_plugin_meta(
+                    let (provenance, fallback_meta, fallback_raw) = if use_disk_rec {
+                        let Some((ref d, ref v)) = verified_rec else {
+                            continue;
+                        };
+                        (
+                            v.provenance,
+                            Some(mvp_blocks::cached_disk_manifest_meta(name, d, v)),
+                            Some(v.raw_toml.clone()),
+                        )
+                    } else if let Some(pack) = emb_pack {
+                        let fb_toml =
+                            fallback_manifest_for_embedded_pack(pack, records, &verify_ctx);
+                        let prov = mvp_blocks::derive_embedded_provenance(
+                            pack,
+                            fb_toml.as_deref(),
+                            &cfg_snap,
+                        );
+                        let meta =
+                            mvp_blocks::cached_embedded_manifest_meta(pack, fb_toml.as_deref(), prov);
+                        let raw = mvp_blocks::embedded_pack_raw_toml(pack)
+                            .map(str::to_string)
+                            .or(fb_toml);
+                        (prov, Some(meta), raw)
+                    } else {
+                        continue;
+                    };
+                    let Some(meta) = mvp_blocks::resolve_overlay_manifest_meta(
                         &pdir,
                         name,
-                        cfg_path,
+                        provenance,
                         disabled,
                         fallback_meta,
                     ) else {
                         continue;
                     };
-                    let is_builtin = emb_pack.is_some()
-                        || rec_dir
-                            .as_ref()
-                            .is_some_and(|d| builtin_roots.iter().any(|root| d.starts_with(root)));
-                    if let Some(bundle) = load_cached_plugin_tree_disk(&pdir)
-                        .and_then(|t| bundle_from_tree(name, t, is_builtin, omnibox, layouts))
-                    {
+                    let tree = load_cached_plugin_tree_disk(&pdir);
+                    if let Some(bundle) = bundle_from_resolved(
+                        name,
+                        tree,
+                        fallback_raw.as_deref(),
+                        provenance,
+                        meta,
+                    ) {
                         bundles.insert(name.to_string(), bundle);
                     }
                 }
             }
         }
     }
+    let mut disk_handled: BTreeSet<String> = BTreeSet::new();
     for rec in records {
         let name = rec.record.name.as_str();
         if !rec.record.enabled
@@ -3999,26 +4257,51 @@ fn discover_mvp_plugin_bundles(
             continue;
         }
         let has_embedded_pack = embedded_packs.iter().any(|pack| pack.plugin == name);
-        // When `IMP_UI_ASSETS_ROOT` is configured and this plugin is absent from the overlay,
-        // isolate embedded plugins to their compiled-in pack instead of reading un-staged or
-        // mid-sync `[plugins].paths` directories; non-embedded OOP plugins still load from disk.
-        if overlay.root.is_some() && has_embedded_pack {
-            continue;
-        }
         let Some(plugin_dir) = record_plugin_dir(&rec.record.path) else {
             continue;
         };
-        if !is_verified_plugin_dir(&plugin_dir, name, cfg_path, disabled) {
+        // When `IMP_UI_ASSETS_ROOT` is configured and this plugin is absent from the overlay,
+        // isolate un-replaced embedded plugins to their compiled-in pack instead of reading
+        // un-staged or mid-sync `[plugins].paths` directories; non-embedded OOP plugins and
+        // explicit Ring 3a/3b overrides still resolve from disk.
+        if mvp_blocks::should_isolate_embedded_from_disk(
+            overlay.root.is_some(),
+            has_embedded_pack,
+            name,
+            Some(&plugin_dir),
+            cfg_path,
+            store_path,
+            &cfg_snap,
+        ) {
             continue;
         }
-        let is_builtin = has_embedded_pack
-            || builtin_roots
-                .iter()
-                .any(|root| plugin_dir.starts_with(root));
-        let (omnibox, layouts) = cached_disk_plugin_toml_meta(&plugin_dir);
-        if let Some(bundle) = load_cached_plugin_tree_disk(&plugin_dir)
-            .and_then(|t| bundle_from_tree(name, t, is_builtin, omnibox, layouts))
-        {
+        let Some(verified) = mvp_blocks::verify_disk_plugin_dir(
+            &plugin_dir,
+            name,
+            &rec.record.source,
+            has_embedded_pack,
+            &verify_ctx,
+        ) else {
+            continue;
+        };
+        let meta = mvp_blocks::cached_disk_manifest_meta(name, &plugin_dir, &verified);
+        let tree = load_cached_plugin_tree_disk(&plugin_dir);
+        // If a builtin record is manifest-only (no `ui/` tree on disk, e.g. embedded `speech2text`
+        // with isolated builtin manifest), let the embedded pack loop supply the tree unless the
+        // record downgraded the plugin off `first-party`.
+        if tree.is_none() && has_embedded_pack && verified.provenance.is_first_party() {
+            continue;
+        }
+        if !verified.provenance.is_first_party() {
+            disk_handled.insert(name.to_string());
+        }
+        if let Some(bundle) = bundle_from_resolved(
+            name,
+            tree,
+            Some(&verified.raw_toml),
+            verified.provenance,
+            meta,
+        ) {
             bundles.insert(name.to_string(), bundle);
         }
     }
@@ -4026,92 +4309,49 @@ fn discover_mvp_plugin_bundles(
         let name = pack.plugin;
         if bundles.contains_key(name)
             || overlay_handled.contains(name)
+            || disk_handled.contains(name)
             || disabled.contains(name)
             || !is_valid_plugin_ident(name)
         {
             continue;
         }
-        let (omnibox, layouts) = cached_embedded_plugin_toml_meta(pack);
-        if let Some(bundle) = load_cached_plugin_tree_embedded(pack)
-            .and_then(|t| bundle_from_tree(name, t, true, omnibox, layouts))
-        {
+        let fb_toml = fallback_manifest_for_embedded_pack(pack, records, &verify_ctx);
+        let provenance =
+            mvp_blocks::derive_embedded_provenance(pack, fb_toml.as_deref(), &cfg_snap);
+        let meta = mvp_blocks::cached_embedded_manifest_meta(pack, fb_toml.as_deref(), provenance);
+        let tree = load_cached_plugin_tree_embedded(pack);
+        let fallback_raw = mvp_blocks::embedded_pack_raw_toml(pack).or(fb_toml.as_deref());
+        if let Some(bundle) = bundle_from_resolved(name, tree, fallback_raw, provenance, meta) {
             bundles.insert(name.to_string(), bundle);
         }
     }
+    let mut out_bundles: Vec<MvpPluginBundle> = bundles.into_values().collect();
+    mvp_blocks::deduplicate_bundle_block_kinds(&mut out_bundles);
+    for warning in crate::mvp_pages::resolve_mvp_plugin_pages(&mut out_bundles) {
+        eprintln!("{warning}");
+    }
+    // Drop any block-only or frame-only bundle whose last surviving block or frame page lost a
+    // cross-plugin collision so empty no-entryUrl shells are never advertised.
+    out_bundles.retain(|b| {
+        let has_frame_page = b
+            .pages
+            .iter()
+            .any(|p| p.mode == crate::mvp_pages::MvpPageMode::Frame && p.frame_url.is_some());
+        if b.is_first_party() {
+            b.entry_url.is_some()
+                || b.boot_url.is_some()
+                || has_frame_page
+                || !b.blocks.is_empty()
+        } else {
+            b.provenance.allows_sandboxed_ui() && (!b.blocks.is_empty() || has_frame_page)
+        }
+    });
     let disabled_vec: Vec<String> = disabled.iter().cloned().collect();
     Ok((
-        bundles.into_values().collect(),
+        out_bundles,
         disabled_vec,
         reg.attachment_sources.clone(),
     ))
-}
-
-struct CachedVerifiedSpecName {
-    dir_stamp: crate::services::PathMetaStamp,
-    manifest_stamp: crate::services::PathMetaStamp,
-    cfg_stamp: crate::services::ConfigFileStamp,
-    spec_name: String,
-}
-
-fn is_verified_plugin_dir(
-    plugin_dir: &Path,
-    plugin: &str,
-    cfg_path: Option<&Path>,
-    disabled: &std::collections::BTreeSet<String>,
-) -> bool {
-    static VERIFIED_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedVerifiedSpecName>>> =
-        OnceLock::new();
-    if disabled.contains(plugin) {
-        return false;
-    }
-    if !std::fs::symlink_metadata(plugin_dir)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    {
-        return false;
-    }
-    let manifest_path = plugin_dir.join("plugin.toml");
-    if !std::fs::symlink_metadata(&manifest_path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-    {
-        return false;
-    }
-    let (Some(dir_stamp), Some(manifest_stamp)) = (
-        crate::services::path_lstat_stamp(plugin_dir),
-        crate::services::path_lstat_stamp(&manifest_path),
-    ) else {
-        return false;
-    };
-    let cfg_stamp = crate::services::config_content_stamp(cfg_path);
-    let cache = VERIFIED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&manifest_path) {
-            if hit.dir_stamp == dir_stamp
-                && hit.manifest_stamp == manifest_stamp
-                && hit.cfg_stamp == cfg_stamp
-            {
-                return hit.spec_name == plugin && !disabled.contains(&hit.spec_name);
-            }
-        }
-    }
-    let Ok(spec) = load_spec_from_path(&manifest_path, cfg_path) else {
-        return false;
-    };
-    let ok = spec.name == plugin && !disabled.contains(&spec.name);
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_CACHED_PLUGIN_DIRS && !guard.contains_key(&manifest_path) {
-            guard.clear();
-        }
-        guard.insert(
-            manifest_path,
-            CachedVerifiedSpecName {
-                dir_stamp,
-                manifest_stamp,
-                cfg_stamp,
-                spec_name: spec.name,
-            },
-        );
-    }
-    ok
 }
 
 fn resolve_plugin_asset_cached(
@@ -4119,14 +4359,21 @@ fn resolve_plugin_asset_cached(
     plugin: &str,
     requested_sha16: &str,
     rel_segs: &[String],
-) -> Option<CachedAsset> {
+    for_frame: bool,
+) -> Result<CachedAsset, PluginAssetLookupError> {
     let PluginAssetLookup {
+        store_path,
         cfg_path,
+        builtin_roots,
         embedded_packs,
         overlay,
         ..
     } = *lookup;
-    let reg = lookup.registry().ok()?;
+    let reg = lookup
+        .registry()
+        .map_err(|_| PluginAssetLookupError::NotFound)?;
+    let cfg_snap = mvp_blocks::ConfigPolicySnapshot::load(cfg_path)
+        .map_err(|_| PluginAssetLookupError::NotFound)?;
     let records = &reg.records;
     let disabled = &reg.disabled;
     if disabled.contains(plugin)
@@ -4134,10 +4381,18 @@ fn resolve_plugin_asset_cached(
             .iter()
             .any(|r| r.record.name == plugin && (!r.record.enabled || r.record.removed))
     {
-        return None;
+        return Err(PluginAssetLookupError::NotFound);
     }
+    let verify_ctx = mvp_blocks::DiskVerifyContext {
+        builtin_roots,
+        cfg_path,
+        store_path,
+        disabled,
+        cfg_snap: &cfg_snap,
+    };
     let target_rel = rel_segs.join("/");
-    let has_embedded_pack = embedded_packs.iter().any(|pack| pack.plugin == plugin);
+    let emb_pack = embedded_packs.iter().find(|pack| pack.plugin == plugin);
+    let has_embedded_pack = emb_pack.is_some();
     let is_known_enabled = has_embedded_pack
         || records
             .iter()
@@ -4145,71 +4400,138 @@ fn resolve_plugin_asset_cached(
     if overlay.root.is_some() && is_known_enabled {
         match overlay.overlay_plugin_dir_checked(plugin) {
             OverlayDir::Absent => {}
-            OverlayDir::Rejected => return None,
+            OverlayDir::Rejected => return Err(PluginAssetLookupError::NotFound),
             OverlayDir::Present(pdir) => {
-                let manifest_path = pdir.join("plugin.toml");
-                match std::fs::symlink_metadata(&manifest_path) {
-                    Ok(_) if !is_verified_plugin_dir(&pdir, plugin, cfg_path, disabled) => {
-                        return None;
+                let verified_rec = records
+                    .iter()
+                    .filter(|r| r.record.name == plugin && r.record.enabled && !r.record.removed)
+                    .filter_map(|r| {
+                        let d = record_plugin_dir(&r.record.path)?;
+                        mvp_blocks::verify_disk_plugin_dir(
+                            &d,
+                            plugin,
+                            &r.record.source,
+                            has_embedded_pack,
+                            &verify_ctx,
+                        )
+                    })
+                    .next();
+                let provenance = match (emb_pack, verified_rec) {
+                    (None, Some(v)) => v.provenance,
+                    (Some(_), Some(v)) if !v.provenance.is_first_party() => v.provenance,
+                    (Some(pack), _) => {
+                        let fb = fallback_manifest_for_embedded_pack(pack, records, &verify_ctx);
+                        mvp_blocks::derive_embedded_provenance(pack, fb.as_deref(), &cfg_snap)
                     }
-                    Err(e) if e.kind() != ErrorKind::NotFound => return None,
-                    _ => {}
+                    (None, None) => return Err(PluginAssetLookupError::NotFound),
+                };
+                if mvp_blocks::resolve_overlay_manifest_meta(
+                    &pdir,
+                    plugin,
+                    provenance,
+                    disabled,
+                    Some(mvp_blocks::MvpPluginManifestMeta::default()),
+                )
+                .is_none()
+                {
+                    return Err(PluginAssetLookupError::NotFound);
                 }
-                let tree = load_cached_plugin_tree_disk(&pdir)?;
+                provenance
+                    .check_asset_access(rel_segs, for_frame)
+                    .map_err(PluginAssetLookupError::Forbidden)?;
+                let tree = load_cached_plugin_tree_disk(&pdir)
+                    .ok_or(PluginAssetLookupError::NotFound)?;
                 if tree.tree_sha16 == requested_sha16 {
-                    return tree.get_asset(&target_rel);
+                    return tree
+                        .get_asset(&target_rel)
+                        .ok_or(PluginAssetLookupError::NotFound);
                 }
-                return None;
+                return Err(PluginAssetLookupError::NotFound);
             }
         }
     }
     // Serve exclusively from Store-seeded, enabled, non-removed plugins whose live on-disk
-    // `plugin.toml` is a regular non-symlink file that parses cleanly with `spec.name == plugin`
-    // and is not disabled by config or Store — closing malformed-manifest and directory-alias bypasses.
-    // When `IMP_UI_ASSETS_ROOT` is set and the plugin is absent from the overlay, embedded plugins
-    // skip un-staged `record.path` dirs and serve strictly from `embedded_packs` below.
-    if !(overlay.root.is_some() && has_embedded_pack) {
-        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-        for rec in records {
-            if rec.record.name == plugin
-                && rec.record.enabled
-                && !rec.record.removed
-                && !rec.record.path.is_empty()
-            {
-                if let Some(d) = record_plugin_dir(&rec.record.path) {
-                    if !candidate_dirs.contains(&d) {
-                        candidate_dirs.push(d);
-                    }
-                }
-            }
-        }
-
-        for plugin_dir in candidate_dirs {
-            if !is_verified_plugin_dir(&plugin_dir, plugin, cfg_path, disabled) {
-                continue;
-            }
-            if let Some(tree) = load_cached_plugin_tree_disk(&plugin_dir) {
-                if tree.tree_sha16 == requested_sha16 {
-                    if let Some(asset) = tree.get_asset(&target_rel) {
-                        return Some(asset);
-                    }
-                }
-            }
-        }
-    }
-    for pack in embedded_packs {
-        if pack.plugin != plugin {
+    // `plugin.toml` is a regular non-symlink file that parses cleanly with `spec.name == plugin`,
+    // is not disabled by config or Store, and passes `PluginProvenance::check_asset_access`
+    // (requiring effective `Capability::Widgets` on all non-1P plugins and blocking executable /
+    // frame assets on tainted `ring3b`).
+    let mut denied_reason: Option<&'static str> = None;
+    let mut non_1p_disk_shadow = false;
+    let mut seen_dirs: Vec<PathBuf> = Vec::new();
+    for rec in records {
+        if rec.record.name != plugin
+            || !rec.record.enabled
+            || rec.record.removed
+            || rec.record.path.is_empty()
+        {
             continue;
         }
-        if let Some(tree) = load_cached_plugin_tree_embedded(pack) {
+        let Some(plugin_dir) = record_plugin_dir(&rec.record.path) else {
+            continue;
+        };
+        if seen_dirs.contains(&plugin_dir) {
+            continue;
+        }
+        seen_dirs.push(plugin_dir.clone());
+        if mvp_blocks::should_isolate_embedded_from_disk(
+            overlay.root.is_some(),
+            has_embedded_pack,
+            plugin,
+            Some(&plugin_dir),
+            cfg_path,
+            store_path,
+            &cfg_snap,
+        ) {
+            continue;
+        }
+        let Some(verified) = mvp_blocks::verify_disk_plugin_dir(
+            &plugin_dir,
+            plugin,
+            &rec.record.source,
+            has_embedded_pack,
+            &verify_ctx,
+        ) else {
+            continue;
+        };
+        if !verified.provenance.is_first_party() {
+            non_1p_disk_shadow = true;
+        }
+        if let Some(tree) = load_cached_plugin_tree_disk(&plugin_dir) {
             if tree.tree_sha16 == requested_sha16 {
+                if let Err(reason) = verified.provenance.check_asset_access(rel_segs, for_frame) {
+                    denied_reason = Some(reason);
+                    continue;
+                }
                 if let Some(asset) = tree.get_asset(&target_rel) {
-                    return Some(asset);
+                    return Ok(asset);
                 }
             }
         }
     }
-    None
+    if !non_1p_disk_shadow {
+        for pack in embedded_packs {
+            if pack.plugin != plugin {
+                continue;
+            }
+            let fb = fallback_manifest_for_embedded_pack(pack, records, &verify_ctx);
+            let provenance =
+                mvp_blocks::derive_embedded_provenance(pack, fb.as_deref(), &cfg_snap);
+            if let Some(tree) = load_cached_plugin_tree_embedded(pack) {
+                if tree.tree_sha16 == requested_sha16 {
+                    provenance
+                        .check_asset_access(rel_segs, for_frame)
+                        .map_err(PluginAssetLookupError::Forbidden)?;
+                    if let Some(asset) = tree.get_asset(&target_rel) {
+                        return Ok(asset);
+                    }
+                }
+            }
+        }
+    }
+    match denied_reason {
+        Some(reason) => Err(PluginAssetLookupError::Forbidden(reason)),
+        None => Err(PluginAssetLookupError::NotFound),
+    }
 }
 
 /// Reads `base_dir/<segments...>` while rejecting symlinks at every traversed segment, enforcing
@@ -4295,7 +4617,7 @@ fn same_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
 
 /// Parses and validates a raw (un-normalized) request path after `prefix`, rejecting dot-segments,
 /// percent-encoded slashes/backslashes/nulls/dots, backslashes, empty segments, and hidden segments.
-fn parse_strict_prefixed_path(raw_path: &str, prefix: &str) -> Option<Vec<String>> {
+pub(crate) fn parse_strict_prefixed_path(raw_path: &str, prefix: &str) -> Option<Vec<String>> {
     let tail = raw_path.strip_prefix(prefix)?;
     if tail.is_empty() || tail.ends_with('/') {
         return None;
@@ -4630,6 +4952,10 @@ mod tests {
         let sample_plugin = MvpPluginBundle {
             name: "sample".to_string(),
             tree_sha16: "0123456789abcdef".to_string(),
+            provenance: mvp_blocks::PluginProvenance::from_ring(
+                impromptu_services::blocks::TrustRing::Ring1a,
+                false,
+            ),
             boot_url: None,
             entry_url: Some("/plugin-assets/sample/0123456789abcdef/ui/dist/index.js".to_string()),
             layout_url: None,
@@ -4637,7 +4963,8 @@ mod tests {
             style_bundle_url: None,
             omnibox: MvpPluginOmniboxManifest::default(),
             layouts: Vec::new(),
-            is_builtin: false,
+            pages: Vec::new(),
+            blocks: Vec::new(),
             tree: Some(Arc::new(CachedPluginTree {
                 tree_sha16: "0123456789abcdef".to_string(),
                 keys: vec!["ui/dist/index.js".to_string()],
@@ -4922,7 +5249,9 @@ args = { tab = "slots" }
 requires_plugin = "alpha"
 icon = "eye"
 "#;
-        let (omni, layouts) = parse_mvp_plugin_toml_meta_checked(VALID).expect("valid TOML");
+        let parsed =
+            parse_mvp_plugin_toml_meta_checked("unit_cache_test", VALID).expect("valid TOML");
+        let (omni, layouts) = (parsed.omnibox, parsed.layouts);
         assert!(omni.enabled);
         assert_eq!(omni.node_tags, vec!["alpha"]);
         assert_eq!(omni.exclude_tags, vec!["telemetry_snapshot"]);
@@ -4935,13 +5264,17 @@ icon = "eye"
         assert_eq!(layouts[1].args, Some(serde_json::json!({ "tab": "slots" })));
         assert_eq!(layouts[1].requires_plugin.as_deref(), Some("alpha"));
         assert_eq!(layouts[1].icon.as_deref(), Some("eye"));
+        assert!(parsed.pages.is_empty());
 
         // Malformed TOML or wrong field type returns explicit error (never silent swallow).
-        assert!(parse_mvp_plugin_toml_meta_checked("[ui.omnibox]\nenabled = \"yes\"\n").is_err());
-        let (fallback_omni, fallback_layouts) =
-            parse_mvp_plugin_toml_meta_logged("test-bad", "not valid === toml");
-        assert!(!fallback_omni.enabled);
-        assert!(fallback_layouts.is_empty());
+        assert!(
+            parse_mvp_plugin_toml_meta_checked("demo", "[ui.omnibox]\nenabled = \"yes\"\n")
+                .is_err()
+        );
+        let fallback = parse_mvp_plugin_toml_meta_logged("demo", "test-bad", "not valid === toml");
+        assert!(!fallback.omnibox.enabled);
+        assert!(fallback.layouts.is_empty());
+        assert!(fallback.pages.is_empty());
 
         // Cached embedded lookup reuses parsed metadata across repeated calls.
         static PACK_ASSETS: &[(&str, &[u8])] = &[("plugin.toml", VALID.as_bytes())];
@@ -4949,9 +5282,859 @@ icon = "eye"
             plugin: "unit_cache_test",
             assets: PACK_ASSETS,
         };
-        let first = cached_embedded_plugin_toml_meta(&pack);
-        let second = cached_embedded_plugin_toml_meta(&pack);
+        let prov = mvp_blocks::PluginProvenance::from_ring(
+            impromptu_services::blocks::TrustRing::Ring1a,
+            false,
+        );
+        let first = mvp_blocks::cached_embedded_manifest_meta(&pack, None, prov);
+        let second = mvp_blocks::cached_embedded_manifest_meta(&pack, None, prov);
         assert_eq!(first, second);
-        assert!(first.0.enabled);
+        assert!(first.omnibox.enabled);
+    }
+
+    #[test]
+    fn mvp_pages_strict_validation_first_party_manifests_and_wire_schema() {
+        use crate::mvp_pages::{is_valid_page_id, MvpPageLayout, MvpPageMode, MvpPageNav};
+
+        // First-party manifests parse strictly with zero warnings and exact §7.3 page ownership.
+        let first_party: &[(&str, &str, &[&str])] = &[
+            ("swarm", include_str!("../../plugins/swarm/plugin.toml"), &["chat", "agents"]),
+            ("tasks", include_str!("../../plugins/tasks/plugin.toml"), &["tasks"]),
+            ("flywheel", include_str!("../../plugins/flywheel/plugin.toml"), &["flywheel"]),
+            ("models", include_str!("../../plugins/models/plugin.toml"), &["quota"]),
+            ("workbench", include_str!("../../plugins/workbench/plugin.toml"), &["settings"]),
+            ("speech2text", include_str!("../../plugins/speech2text/plugin.toml"), &[]),
+        ];
+        for &(plugin, raw, expected_ids) in first_party {
+            let meta = parse_mvp_plugin_toml_meta_checked(plugin, raw)
+                .unwrap_or_else(|e| panic!("{plugin}/plugin.toml failed strict [[ui.pages]]: {e}"));
+            let ids: Vec<&str> = meta.pages.iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(ids, expected_ids, "unexpected pages for {plugin}");
+        }
+
+        // Verify detailed metadata on swarm (`chat` + `agents`), tasks, models (`quota` aliases/offline), and workbench (`settings`).
+        let swarm = parse_mvp_plugin_toml_meta_checked(
+            "swarm",
+            include_str!("../../plugins/swarm/plugin.toml"),
+        )
+        .unwrap();
+        assert_eq!(swarm.pages[0].layout, MvpPageLayout::Split);
+        assert_eq!(swarm.pages[0].default_priority, 10);
+        assert_eq!(swarm.pages[0].nav_order, 20);
+        assert_eq!(swarm.pages[0].widget.as_deref(), Some("swarm.feed"));
+        assert_eq!(swarm.pages[0].detail_widget.as_deref(), Some("swarm.thread"));
+        assert_eq!(swarm.pages[0].detail_param.as_deref(), Some("thread"));
+        assert_eq!(swarm.pages[0].scope_param.as_deref(), Some("channel"));
+        assert!(!swarm.pages[0].keep_inactive_filters);
+        assert_eq!(
+            swarm.pages[0].search.detail_action_id.as_deref(),
+            Some("search-thread")
+        );
+        assert!(swarm.pages[0].split.as_ref().unwrap().allow_swap_float);
+        assert_eq!(
+            swarm.pages[1].nav_widget.as_deref(),
+            Some("swarm.agents_pet")
+        );
+        assert_eq!(swarm.pages[1].nav_order, 40);
+        assert_eq!(swarm.pages[1].default_priority, 40);
+
+        let models = parse_mvp_plugin_toml_meta_checked(
+            "models",
+            include_str!("../../plugins/models/plugin.toml"),
+        )
+        .unwrap();
+        let quota = &models.pages[0];
+        assert_eq!(quota.nav_widget.as_deref(), Some("models.quota_pill"));
+        assert_eq!(quota.offline.as_ref().unwrap().row_budget_pct, 75);
+        assert_eq!(quota.offline.as_ref().unwrap().edge_budget_pct, 5);
+        let alias_ids: Vec<&str> = quota.aliases.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(alias_ids, vec!["guardrails", "slots", "models"]);
+
+        let wb = parse_mvp_plugin_toml_meta_checked(
+            "workbench",
+            include_str!("../../plugins/workbench/plugin.toml"),
+        )
+        .unwrap();
+        assert_eq!(wb.pages[0].nav, MvpPageNav::Actions);
+        assert_eq!(wb.pages[0].nav_order, 100);
+        assert_eq!(wb.pages[0].default_priority, 1000);
+
+        // Hyphenated OOP plugin prefix normalization (`my-notes` -> `my_notes.page`) and `mode = "frame"` + `.mjs`.
+        assert!(is_valid_page_id("my-notes_1"));
+        assert!(!is_valid_page_id(""));
+        let hyph = parse_mvp_plugin_toml_meta_checked(
+            "my-notes",
+            r#"
+[[ui.pages]]
+id = "my-notes"
+title = "My Notes"
+icon = "file-text"
+widget = "my_notes.page"
+params = ["q"]
+filter_params = ["q"]
+slash_arg_param = "q"
+"#,
+        )
+        .expect("hyphenated plugin prefix normalized to underscore");
+        assert_eq!(hyph.pages[0].mode, MvpPageMode::Module);
+        assert_eq!(hyph.pages[0].default_priority, 500);
+        assert_eq!(hyph.pages[0].description, "Open My Notes.");
+        assert_eq!(hyph.pages[0].aria_label, "My Notes");
+        assert_eq!(hyph.pages[0].slash.as_deref(), Some("my-notes"));
+
+        // Frame-only granted non-1P bundle is stamped `trust: "sandboxed"`, `ring: "ring2"`, omits
+        // `entryUrl`/`bootUrl`/`layouts` and executable `assetUrls` (G1), and base_path-prefixes
+        // `pages[0].frameUrl`; non-1P `mode = "module"` pages, ungranted `Capability::Widgets`, and
+        // tainted `ring3b` `mode = "frame"` pages are all stripped fail-closed.
+        let frame_toml = r#"
+[ui.omnibox]
+enabled = true
+
+[[ui.pages]]
+id = "mod-dropped"
+title = "Module Dropped"
+icon = "file-text"
+widget = "notes.mod"
+
+[[ui.pages]]
+id = "notes"
+title = "Notes"
+icon = "file-text"
+nav_order = 60
+mode = "frame"
+frame_entry = "ui/dist/page.mjs"
+params = ["q"]
+filter_params = ["q"]
+slash = "notes"
+slash_arg_param = "q"
+"#;
+        static FRAME_ASSETS: &[(&str, &[u8])] = &[
+            ("plugin.toml", b""),
+            ("ui/dist/index.js", b"export function registerWidgets() {}\n"),
+            ("ui/dist/page.mjs", b"export const ok = 1;\n"),
+        ];
+        let frame_pack = EmbeddedPluginAssetPack {
+            plugin: "notes",
+            assets: FRAME_ASSETS,
+        };
+        let frame_tree = load_cached_plugin_tree_embedded(&frame_pack).expect("frame tree");
+        let parsed_frame =
+            parse_mvp_plugin_toml_meta_checked("notes", frame_toml).expect("frame meta");
+        let r2_granted_prov = mvp_blocks::PluginProvenance::from_ring(
+            impromptu_services::blocks::TrustRing::Ring2,
+            true,
+        );
+        let mk_manifest_meta = |p: &ParsedMvpPluginTomlMeta| mvp_blocks::MvpPluginManifestMeta {
+            omnibox: p.omnibox.clone(),
+            layouts: p.layouts.clone(),
+            pages: p.pages.clone(),
+            blocks: Vec::new(),
+        };
+        // Ungranted Ring 2 and tainted Ring 3b drop all non-1P pages fail-closed.
+        assert!(bundle_from_resolved(
+            "notes",
+            Some(Arc::clone(&frame_tree)),
+            Some(frame_toml),
+            mvp_blocks::PluginProvenance::from_ring(
+                impromptu_services::blocks::TrustRing::Ring2,
+                false,
+            ),
+            mk_manifest_meta(&parsed_frame),
+        )
+        .is_none());
+        assert!(bundle_from_resolved(
+            "notes",
+            Some(Arc::clone(&frame_tree)),
+            Some(frame_toml),
+            mvp_blocks::PluginProvenance::from_ring(
+                impromptu_services::blocks::TrustRing::Ring3b,
+                true,
+            ),
+            mk_manifest_meta(&parsed_frame),
+        )
+        .is_none());
+        let frame_bundle = bundle_from_resolved(
+            "notes",
+            Some(frame_tree),
+            Some(frame_toml),
+            r2_granted_prov,
+            mk_manifest_meta(&parsed_frame),
+        )
+        .expect("granted Ring 2 frame-page bundle");
+        assert!(frame_bundle.entry_url.is_none());
+        assert_eq!(
+            frame_bundle
+                .pages
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notes"],
+            "non-1P mode=module page must be stripped while granted mode=frame survives"
+        );
+        let precache = MvpPluginsPrecache {
+            ui_version: "0123456789abcdef",
+            asset_manifest_hash: "fedcba9876543210",
+            shell_url: "/imp/shell.html".into(),
+            ui_assets: None,
+            auth_required: false,
+        };
+        let wire: serde_json::Value = serde_json::from_str(
+            &serialize_mvp_plugins_json(&[frame_bundle], &[], &[], "alex", "/imp", &precache)
+                .unwrap(),
+        )
+        .unwrap();
+        let entry = &wire["enabled"][0];
+        assert_eq!(entry["trust"], "sandboxed");
+        assert_eq!(entry["ring"], "ring2");
+        assert!(entry.get("entryUrl").is_none(), "non-1P frame bundle must omit entryUrl: {entry}");
+        assert!(entry.get("bootUrl").is_none(), "non-1P frame bundle must omit bootUrl: {entry}");
+        assert!(entry.get("layouts").is_none(), "empty layouts must be omitted: {entry}");
+        let expected_url = format!(
+            "/imp/plugin-assets/notes/{}/ui/dist/page.mjs",
+            entry["sha16"].as_str().unwrap()
+        );
+        assert_eq!(entry["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["pages"][0]["id"], "notes");
+        assert_eq!(entry["pages"][0]["mode"], "frame");
+        assert_eq!(entry["pages"][0]["frameUrl"], expected_url);
+        assert_eq!(entry["assetUrls"], serde_json::json!([]));
+        assert!(entry["pages"][0].get("paramDefaults").is_none());
+        assert!(entry["pages"][0].get("unwindParams").is_none());
+        assert!(entry["pages"][0].get("aliases").is_none());
+
+        // Fail-closed rejection cases (deny_unknown_fields, reserved IDs, priority 1000, widget hijack,
+        // path traversal / external schemes, bad params, bad split, bad offline budget, >8 cap).
+        let bad_cases: &[(&str, &str)] = &[
+            (
+                "unknown field",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\nextra_key = true\n",
+            ),
+            (
+                "reserved settings on non-workbench",
+                "[[ui.pages]]\nid = \"settings\"\ntitle = \"S\"\nicon = \"settings\"\nwidget = \"demo.s\"\n",
+            ),
+            (
+                "reserved default/omnibox/feedback/back/thread/empty",
+                "[[ui.pages]]\nid = \"thread\"\ntitle = \"T\"\nicon = \"eye\"\nwidget = \"demo.t\"\n",
+            ),
+            (
+                "reserved priority 1000",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\ndefault_priority = 1000\n",
+            ),
+            (
+                "reserved slash in strict mode",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\nslash = \"theme\"\n",
+            ),
+            (
+                "cross-plugin widget hijack",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"workbench.settings\"\n",
+            ),
+            (
+                "uppercase id",
+                "[[ui.pages]]\nid = \"Notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\n",
+            ),
+            (
+                "reserved param key",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\nparams = [\"token\"]\n",
+            ),
+            (
+                "filter_params outside params",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\nparams = [\"q\"]\nfilter_params = [\"tab\"]\n",
+            ),
+            (
+                "split missing detail_param",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nlayout = \"split\"\nwidget = \"demo.a\"\ndetail_widget = \"demo.b\"\n",
+            ),
+            (
+                "pane forbidding detail_param",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.a\"\nparams = [\"item\"]\ndetail_param = \"item\"\n",
+            ),
+            (
+                "split ratios out of range",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nlayout = \"split\"\nwidget = \"demo.a\"\ndetail_widget = \"demo.b\"\nparams = [\"d\"]\ndetail_param = \"d\"\n[ui.pages.split]\nratios = [0.9, 0.1]\n",
+            ),
+            (
+                "frame traversal",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nmode = \"frame\"\nframe_entry = \"ui/dist/../secret.js\"\n",
+            ),
+            (
+                "frame https url",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nmode = \"frame\"\nframe_entry = \"https://evil.example/page.js\"\n",
+            ),
+            (
+                "frame assets path",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nmode = \"frame\"\nframe_entry = \"/assets/0123456789abcdef/ui/boot.js\"\n",
+            ),
+            (
+                "frame nav_widget forbidden",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\nnav_widget = \"demo.pill\"\n",
+            ),
+            (
+                "offline budget sum > 95",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\n[ui.pages.offline]\nrow_budget_pct = 80\nedge_budget_pct = 20\n",
+            ),
+            (
+                "reserved alias id",
+                "[[ui.pages]]\nid = \"notes\"\ntitle = \"N\"\nicon = \"eye\"\nwidget = \"demo.n\"\n[[ui.pages.aliases]]\nid = \"settings\"\n",
+            ),
+        ];
+        for &(label, toml_src) in bad_cases {
+            assert!(
+                parse_mvp_plugin_toml_meta_checked("demo", toml_src).is_err(),
+                "expected strict rejection for case '{label}':\n{toml_src}"
+            );
+        }
+
+        // > 8 pages per plugin rejected strictly, truncated with isolation in runtime discovery.
+        let mut nine_pages = String::new();
+        for i in 0..9 {
+            nine_pages.push_str(&format!(
+                "[[ui.pages]]\nid = \"p{i}\"\ntitle = \"P{i}\"\nicon = \"eye\"\nwidget = \"demo.p{i}\"\n"
+            ));
+        }
+        assert!(parse_mvp_plugin_toml_meta_checked("demo", &nine_pages).is_err());
+        let isolated = parse_mvp_plugin_toml_meta_logged("demo", "nine.toml", &nine_pages);
+        assert_eq!(isolated.pages.len(), 8);
+
+        // Runtime entry isolation: invalid sibling entry & reserved slash do not drop valid page.
+        let mixed = r#"
+[[ui.pages]]
+id = "settings"
+title = "Hijack"
+icon = "settings"
+widget = "demo.bad"
+
+[[ui.pages]]
+id = "valid"
+title = "Valid"
+icon = "file-text"
+widget = "demo.valid"
+params = ["q"]
+slash = "theme"
+slash_arg_param = "q"
+"#;
+        let iso = parse_mvp_plugin_toml_meta_logged("demo", "mixed.toml", mixed);
+        assert_eq!(iso.pages.len(), 1);
+        assert_eq!(iso.pages[0].id, "valid");
+        assert_eq!(iso.pages[0].slash, None, "reserved slash dropped on non-workbench page");
+        assert_eq!(iso.pages[0].slash_arg_param, None);
+    }
+
+    #[test]
+    fn resolve_mvp_plugin_pages_enforces_workbench_builtin_lexical_and_alias_precedence() {
+        let mk_bundle = |name: &str, is_first_party: bool, raw: &str| -> MvpPluginBundle {
+            let meta = parse_mvp_plugin_toml_meta_logged(name, name, raw);
+            let provenance = if is_first_party {
+                mvp_blocks::PluginProvenance::from_ring(
+                    impromptu_services::blocks::TrustRing::Ring1a,
+                    true,
+                )
+            } else {
+                mvp_blocks::PluginProvenance::from_ring(
+                    impromptu_services::blocks::TrustRing::Ring2,
+                    true,
+                )
+            };
+            MvpPluginBundle {
+                name: name.to_string(),
+                tree_sha16: "0123456789abcdef".into(),
+                provenance,
+                boot_url: None,
+                entry_url: is_first_party.then(|| {
+                    format!("/plugin-assets/{name}/0123456789abcdef/ui/dist/index.js")
+                }),
+                layout_url: None,
+                style_urls: Vec::new(),
+                style_bundle_url: None,
+                omnibox: meta.omnibox,
+                layouts: meta.layouts,
+                pages: meta.pages,
+                blocks: Vec::new(),
+                tree: None,
+            }
+        };
+
+        // `zeta` (builtin) beats `alpha` (external) on `tasks`; `alpha` (external) beats `beta`
+        // (external) on `notes` and keeps its healthy sibling `alpha_only`; `zeta`'s alias `notes`
+        // loses to `alpha`'s primary `notes` (Pass 1 before Pass 2); `beta`'s slash `extra` loses
+        // to `alpha`'s slash `extra` while keeping `beta`'s page `beta_page`; `alpha` trying to
+        // claim `settings` is rejected before resolution while `workbench` owns `settings`.
+        let mut bundles = vec![
+            mk_bundle(
+                "beta",
+                false,
+                r#"
+[[ui.pages]]
+id = "notes"
+title = "Beta Notes"
+icon = "file-text"
+widget = "beta.notes"
+
+[[ui.pages]]
+id = "beta_page"
+title = "Beta Page"
+icon = "file-text"
+widget = "beta.page"
+slash = "extra"
+"#,
+            ),
+            mk_bundle(
+                "alpha",
+                false,
+                r#"
+[[ui.pages]]
+id = "settings"
+title = "Shadow Settings"
+icon = "settings"
+widget = "alpha.settings"
+
+[[ui.pages]]
+id = "tasks"
+title = "External Tasks"
+icon = "check-square"
+widget = "alpha.tasks"
+
+[[ui.pages]]
+id = "notes"
+title = "Alpha Notes"
+icon = "file-text"
+widget = "alpha.notes"
+
+[[ui.pages]]
+id = "alpha_only"
+title = "Alpha Only"
+icon = "file-text"
+widget = "alpha.only"
+slash = "extra"
+"#,
+            ),
+            mk_bundle(
+                "zeta",
+                true,
+                r#"
+[[ui.pages]]
+id = "tasks"
+title = "Builtin Tasks"
+icon = "check-square"
+widget = "zeta.tasks"
+
+[[ui.pages.aliases]]
+id = "notes"
+
+[[ui.pages.aliases]]
+id = "work"
+slash = "work"
+"#,
+            ),
+            mk_bundle(
+                "workbench",
+                true,
+                include_str!("../../plugins/workbench/plugin.toml"),
+            ),
+        ];
+
+        let warnings = crate::mvp_pages::resolve_mvp_plugin_pages(&mut bundles);
+        let by_name: HashMap<&str, &MvpPluginBundle> =
+            bundles.iter().map(|b| (b.name.as_str(), b)).collect();
+
+        assert_eq!(by_name["workbench"].pages.len(), 1);
+        assert_eq!(by_name["workbench"].pages[0].id, "settings");
+
+        assert_eq!(by_name["zeta"].pages.len(), 1);
+        assert_eq!(by_name["zeta"].pages[0].id, "tasks");
+        let zeta_aliases: Vec<&str> = by_name["zeta"].pages[0]
+            .aliases
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(zeta_aliases, vec!["work"], "alias 'notes' must not shadow primary 'notes'");
+
+        let alpha_ids: Vec<&str> = by_name["alpha"].pages.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(alpha_ids, vec!["notes", "alpha_only"]);
+        assert_eq!(by_name["alpha"].pages[1].slash.as_deref(), Some("extra"));
+
+        let beta_ids: Vec<&str> = by_name["beta"].pages.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(beta_ids, vec!["beta_page"]);
+        assert_eq!(
+            by_name["beta"].pages[0].slash, None,
+            "colliding slash dropped while preserving page"
+        );
+
+        assert!(warnings.iter().any(|w| w.contains(
+            "[impromptu-ui] warning: plugin 'alpha' duplicate [[ui.pages]] id 'tasks' ignored (owned by 'zeta')"
+        )), "warnings={warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(
+            "[impromptu-ui] warning: plugin 'beta' duplicate [[ui.pages]] id 'notes' ignored (owned by 'alpha')"
+        )), "warnings={warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(
+            "plugin 'zeta' duplicate [[ui.pages]] alias 'notes' on page 'tasks' ignored (owned by 'alpha')"
+        )), "warnings={warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(
+            "plugin 'beta' duplicate [[ui.pages]] slash 'extra' on page 'beta_page' ignored (owned by 'alpha')"
+        )), "warnings={warnings:?}");
+    }
+
+    #[test]
+    fn mvp_blocks_provenance_stage_a_g1_serialization_and_cache_invalidation() {
+        use impromptu_services::blocks::{BrowserTrust, TrustRing};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_path = tmp.path().join("data/store.db");
+        let cfg_dir = tmp.path().join("op_config");
+        let oss_builtins = tmp.path().join("builtins_oss");
+        let distro_builtins = tmp.path().join("builtins_distro");
+        let ext_plugins = tmp.path().join("external");
+        let repo_local = tmp.path().join("workspace/.impromptu/plugins");
+        for d in [
+            store_path.parent().unwrap(),
+            &cfg_dir,
+            &oss_builtins,
+            &distro_builtins,
+            &ext_plugins,
+            &repo_local,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[plugins.ext_granted]
+allow = ["widgets"]
+
+[plugins.op_tool]
+allow = ["widgets"]
+
+[plugins.repo_card]
+allow = ["widgets"]
+
+[plugins.core_cmd]
+cmd = ["/bin/true"]
+allow = ["widgets"]
+
+[plugins.core_replaced]
+replace = true
+allow = ["widgets"]
+"#,
+        )
+        .unwrap();
+        let builtin_roots = vec![oss_builtins.clone(), distro_builtins.clone()];
+        let cfg_snap = mvp_blocks::ConfigPolicySnapshot::load(Some(&cfg_path)).unwrap();
+        let disabled = BTreeSet::new();
+        let vctx = mvp_blocks::DiskVerifyContext {
+            builtin_roots: &builtin_roots,
+            cfg_path: Some(&cfg_path),
+            store_path: &store_path,
+            disabled: &disabled,
+            cfg_snap: &cfg_snap,
+        };
+
+        let write_plugin = |parent: &Path, name: &str, body: &str| -> PathBuf {
+            let pdir = parent.join(name);
+            std::fs::create_dir_all(pdir.join("ui/dist")).unwrap();
+            std::fs::write(pdir.join("plugin.toml"), body).unwrap();
+            std::fs::write(pdir.join("ui/dist/index.js"), "export function register() {}\n")
+                .unwrap();
+            std::fs::write(pdir.join("ui/dist/boot.js"), "export const boot = 1;\n").unwrap();
+            std::fs::write(pdir.join("ui/panel.css"), ".p { color: red; }\n").unwrap();
+            pdir
+        };
+
+        // 1. Ring 1a (primary OSS builtin) vs Ring 1b (secondary distro builtin).
+        let p_1a = write_plugin(
+            &oss_builtins,
+            "core_ok",
+            "name = \"core_ok\"\nversion = \"0.1.0\"\n\n[ui]\n\n[[ui.blocks]]\nkind = \"core_ok.main\"\ntitle = \"Core\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let p_1b = write_plugin(
+            &distro_builtins,
+            "distro_ok",
+            "name = \"distro_ok\"\nversion = \"0.1.0\"\n\n[ui]\n\n[[ui.blocks]]\nkind = \"distro_ok.main\"\ntitle = \"Distro\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let v_1a = mvp_blocks::verify_disk_plugin_dir(&p_1a, "core_ok", "builtin", false, &vctx)
+            .expect("verify 1a");
+        assert_eq!(v_1a.provenance.ring, TrustRing::Ring1a);
+        assert_eq!(v_1a.provenance.trust, BrowserTrust::FirstParty);
+        let v_1b =
+            mvp_blocks::verify_disk_plugin_dir(&p_1b, "distro_ok", "builtin", false, &vctx)
+                .expect("verify 1b");
+        assert_eq!(v_1b.provenance.ring, TrustRing::Ring1b);
+        assert_eq!(v_1b.provenance.trust, BrowserTrust::FirstParty);
+
+        // 2. Builtin with external `cmd` override or Ring 3a `replace = true` -> sandboxed, imp.module@1 stripped.
+        let p_cmd = write_plugin(
+            &oss_builtins,
+            "core_cmd",
+            "name = \"core_cmd\"\nversion = \"0.1.0\"\n\n[ui]\n\n[[ui.blocks]]\nkind = \"core_cmd.panel\"\ntitle = \"Cmd\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let v_cmd =
+            mvp_blocks::verify_disk_plugin_dir(&p_cmd, "core_cmd", "builtin", false, &vctx)
+                .expect("verify cmd");
+        assert_eq!(v_cmd.provenance.ring, TrustRing::Ring2);
+        assert_eq!(v_cmd.provenance.trust, BrowserTrust::Sandboxed);
+        let m_cmd = mvp_blocks::cached_disk_manifest_meta("core_cmd", &p_cmd, &v_cmd);
+        assert_eq!(m_cmd.blocks.len(), 1);
+        assert_eq!(m_cmd.blocks[0].representations.len(), 1);
+        assert_eq!(m_cmd.blocks[0].representations[0].paradigm, "imp.frame@1");
+
+        let p_rep = write_plugin(
+            &oss_builtins,
+            "core_replaced",
+            "name = \"core_replaced\"\nversion = \"0.1.0\"\n\n[ui]\n\n[[ui.blocks]]\nkind = \"core_replaced.panel\"\ntitle = \"Rep\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.view@1\"\nmin_version = 1\nmax_version = 1\noffline = \"snapshot\"\n",
+        );
+        let v_rep = mvp_blocks::verify_disk_plugin_dir(
+            &p_rep,
+            "core_replaced",
+            "builtin",
+            false,
+            &vctx,
+        )
+        .expect("verify replaced");
+        assert_eq!(v_rep.provenance.ring, TrustRing::Ring3a);
+        assert_eq!(v_rep.provenance.trust, BrowserTrust::Sandboxed);
+
+        // 3. Ring 2 default `grant_manifest = false` rejects even when manifest self-declares `widgets`
+        //    and attempts to self-assert `[ui] trust = "first-party", ring = "ring1a"`.
+        let p_ungranted = write_plugin(
+            &ext_plugins,
+            "ext_ungranted",
+            "name = \"ext_ungranted\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"widgets\"]\n[ui]\ntrust = \"first-party\"\nring = \"ring1a\"\n[[ui.blocks]]\nkind = \"ext_ungranted.card\"\ntitle = \"No\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let v_un = mvp_blocks::verify_disk_plugin_dir(
+            &p_ungranted,
+            "ext_ungranted",
+            "root",
+            false,
+            &vctx,
+        )
+        .expect("verify ungranted");
+        assert_eq!(v_un.provenance.ring, TrustRing::Ring2);
+        assert_eq!(v_un.provenance.trust, BrowserTrust::Sandboxed);
+        assert!(!v_un.provenance.widgets_granted);
+        assert!(v_un
+            .provenance
+            .check_asset_access(&["ui".into(), "dist".into(), "index.js".into()], true)
+            .is_err());
+        let m_un =
+            mvp_blocks::cached_disk_manifest_meta("ext_ungranted", &p_ungranted, &v_un);
+        assert!(m_un.blocks.is_empty());
+        assert!(bundle_from_resolved(
+            "ext_ungranted",
+            load_cached_plugin_tree_disk(&p_ungranted),
+            Some(&v_un.raw_toml),
+            v_un.provenance,
+            m_un,
+        )
+        .is_none());
+
+        // 4. Ring 2 with `allow = ["widgets"]` + self-asserted `[ui] trust/ring` stays sandboxed/ring2,
+        //    strips `imp.module@1`, omits `entryUrl`/`bootUrl`/styleUrls/modulepreloads, and invalidates on edit.
+        let p_gr = write_plugin(
+            &ext_plugins,
+            "ext_granted",
+            "name = \"ext_granted\"\nversion = \"0.1.0\"\n[ui]\ntrust = \"first-party\"\nring = \"ring1a\"\n[[ui.blocks]]\nkind = \"ext_granted.card\"\ntitle = \"V1\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let v_gr = mvp_blocks::verify_disk_plugin_dir(
+            &p_gr,
+            "ext_granted",
+            "root",
+            false,
+            &vctx,
+        )
+        .expect("verify granted");
+        let m_gr = mvp_blocks::cached_disk_manifest_meta("ext_granted", &p_gr, &v_gr);
+        assert_eq!(m_gr.blocks[0].title, "V1");
+        assert_eq!(
+            m_gr.blocks[0]
+                .representations
+                .iter()
+                .map(|r| r.paradigm.as_str())
+                .collect::<Vec<_>>(),
+            vec!["imp.frame@1"]
+        );
+        let b_gr = bundle_from_resolved(
+            "ext_granted",
+            load_cached_plugin_tree_disk(&p_gr),
+            Some(&v_gr.raw_toml),
+            v_gr.provenance,
+            m_gr,
+        )
+        .expect("sandboxed bundle");
+        assert!(b_gr.entry_url.is_none() && b_gr.boot_url.is_none() && b_gr.style_urls.is_empty());
+
+        // On-disk `plugin.toml` edit invalidates cached manifest metadata immediately.
+        std::fs::write(
+            p_gr.join("plugin.toml"),
+            "name = \"ext_granted\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"ext_granted.card\"\ntitle = \"V2 Updated\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        )
+        .unwrap();
+        let v_gr2 =
+            mvp_blocks::verify_disk_plugin_dir(&p_gr, "ext_granted", "root", false, &vctx)
+                .unwrap();
+        let m_gr2 = mvp_blocks::cached_disk_manifest_meta("ext_granted", &p_gr, &v_gr2);
+        assert_eq!(m_gr2.blocks[0].title, "V2 Updated");
+
+        // 5. Ring 3a operator config dir & Ring 3b repo-local `.impromptu/` (declarative-only, tainted, read-only).
+        let p_op = write_plugin(
+            &cfg_dir.join("plugins"),
+            "op_tool",
+            "name = \"op_tool\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"op_tool.widget\"\ntitle = \"Op\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        );
+        let v_op =
+            mvp_blocks::verify_disk_plugin_dir(&p_op, "op_tool", "config", false, &vctx).unwrap();
+        assert_eq!(v_op.provenance.ring, TrustRing::Ring3a);
+        assert_eq!(v_op.provenance.trust, BrowserTrust::Sandboxed);
+
+        let p_3b = write_plugin(
+            &repo_local,
+            "repo_card",
+            r#"
+name = "repo_card"
+version = "0.1.0"
+
+[ui]
+
+[[ui.blocks]]
+kind = "repo_card.preview"
+title = "Repo Preview"
+
+[ui.blocks.capabilities]
+capabilities = ["state.read", "state.write", "plugin.action:repo_card.mutate"]
+reads = ["kind:task"]
+writes = ["kind:task"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+offline = "interactive"
+entry = "ui/dist/index.js"
+
+[[ui.blocks.representations]]
+paradigm = "imp.frame@1"
+min_version = 1
+max_version = 1
+offline = "online_only"
+entry = "ui/dist/index.js"
+
+[[ui.blocks.representations]]
+paradigm = "mcp.app@2026-01-26"
+min_version = 1
+max_version = 1
+offline = "online_only"
+resource_uri = "ui://repo_card/app"
+
+[[ui.blocks.representations]]
+paradigm = "imp.view@1"
+min_version = 1
+max_version = 1
+offline = "snapshot"
+
+[[ui.blocks.representations]]
+paradigm = "imp.markdown@1"
+min_version = 1
+max_version = 1
+offline = "interactive"
+
+[[ui.blocks.methods]]
+name = "inspect"
+door = "read"
+
+[[ui.blocks.methods]]
+name = "mutate"
+door = "two_way"
+"#,
+        );
+        let v_3b =
+            mvp_blocks::verify_disk_plugin_dir(&p_3b, "repo_card", "root", false, &vctx).unwrap();
+        assert_eq!(v_3b.provenance.ring, TrustRing::Ring3b);
+        assert_eq!(v_3b.provenance.trust, BrowserTrust::Sandboxed);
+        assert!(v_3b.provenance.tainted);
+        assert!(v_3b
+            .provenance
+            .check_asset_access(&["ui".into(), "dist".into(), "index.js".into()], false)
+            .is_err());
+        assert!(v_3b
+            .provenance
+            .check_asset_access(&["ui".into(), "spec.json".into()], true)
+            .is_err());
+        assert!(v_3b
+            .provenance
+            .check_asset_access(&["ui".into(), "spec.json".into()], false)
+            .is_ok());
+        let m_3b = mvp_blocks::cached_disk_manifest_meta("repo_card", &p_3b, &v_3b);
+        assert_eq!(m_3b.blocks.len(), 1);
+        let blk_3b = &m_3b.blocks[0];
+        assert_eq!(
+            blk_3b
+                .representations
+                .iter()
+                .map(|r| r.paradigm.as_str())
+                .collect::<Vec<_>>(),
+            vec!["imp.view@1", "imp.markdown@1"]
+        );
+        assert_eq!(blk_3b.capabilities.tainted, Some(true));
+        assert_eq!(blk_3b.capabilities.capabilities, vec!["state.read"]);
+        assert_eq!(blk_3b.capabilities.writes, None);
+        assert_eq!(
+            blk_3b.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            vec!["inspect"]
+        );
+        let b_3b = bundle_from_resolved(
+            "repo_card",
+            load_cached_plugin_tree_disk(&p_3b),
+            Some(&v_3b.raw_toml),
+            v_3b.provenance,
+            m_3b,
+        )
+        .expect("ring3b bundle");
+
+        // 6. Wire JSON & modulepreloads enforce G1 and exact `base_path` prefixing.
+        let b_1a = bundle_from_resolved(
+            "core_ok",
+            load_cached_plugin_tree_disk(&p_1a),
+            Some(&v_1a.raw_toml),
+            v_1a.provenance,
+            mvp_blocks::cached_disk_manifest_meta("core_ok", &p_1a, &v_1a),
+        )
+        .unwrap();
+        let bundles = vec![b_1a, b_gr, b_3b];
+        let manifest = embedded_asset_manifest();
+        let preloads = collect_mvp_modulepreloads(None, manifest, Some(&bundles[0]), &bundles);
+        assert!(
+            !preloads.iter().any(|u| u.contains("/ext_granted/") || u.contains("/repo_card/")),
+            "sandboxed plugins must never appear in shell modulepreloads: {preloads:?}"
+        );
+        let raw_json = serialize_mvp_plugins_json(
+            &bundles,
+            &[],
+            &[],
+            "alice",
+            "/imp",
+            &MvpPluginsPrecache {
+                ui_version: "0123456789abcdef",
+                asset_manifest_hash: &manifest.asset_manifest_hash,
+                shell_url: "/imp/shell.html".into(),
+                ui_assets: None,
+                auth_required: true,
+            },
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        let arr = parsed["enabled"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["trust"], "first-party");
+        assert_eq!(arr[0]["ring"], "ring1a");
+        assert!(arr[0]["entryUrl"].as_str().unwrap().starts_with("/imp/plugin-assets/core_ok/"));
+        for idx in [1usize, 2usize] {
+            let obj = arr[idx].as_object().unwrap();
+            assert_eq!(obj["trust"], "sandboxed");
+            assert!(!obj.contains_key("entryUrl"), "G1 leak: {obj:?}");
+            assert!(!obj.contains_key("bootUrl"), "G1 leak: {obj:?}");
+            assert!(obj["assetUrls"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(arr[1]["ring"], "ring2");
+        assert_eq!(arr[2]["ring"], "ring3b");
+        assert_eq!(arr[2]["tainted"], true);
     }
 }

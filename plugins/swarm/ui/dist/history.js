@@ -2,9 +2,9 @@
 // @generated
 // Cursor-based older-message history client & scope-isolated pager over GET /api/feed.
 import { batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
-import { createHttpHistoryApi, getSharedOfflineCache, historyScopeKey, isAbortError, isFin, isOfflineUncachedErr, } from './history_cache.js';
+import { canRunInitialBackfill, createHttpHistoryApi, getSharedOfflineCache, historyScopeKey, isAbortError, isFin, isOfflineUncachedErr, shouldAutoReadCachedHistory, } from './history_cache.js';
 import { THREAD_READ_STORAGE_KEY, acquireThreadReadStore, countUnreadThreadReplies, createThreadReadStore, isSelfReplyAuthor, isThreadReplyUnread, } from './message_status.js';
-import { addUnreadMessage, addUnreadReplies, getUnreadMentions } from './mentions.js';
+import { addUnreadMessage, addUnreadReplies, countUnreadSummaryEntries, getUnreadMentions } from './mentions.js';
 import { normalizeUserHandle } from './tokens.js';
 export { bindClientImage, buildFeedPageUrl, createHttpHistoryApi, createOfflineOlderNote, getSharedOfflineCache, historyScopeKey, loadOlderHistory, markAttachmentOffline, parseFeedCursor, parseFeedNode, parseReplySummaries, scheduleHistoryBackfill, setThreadMissingCard, shouldAutoReadCachedHistory, } from './history_cache.js';
 export const DEFAULT_HISTORY_PAGE_SIZE = 75;
@@ -82,7 +82,39 @@ export function resolveHistoryHasMore(snap, queryHasMore, queryNextCursor) {
 export function shouldAutoFetchHistory(snap, queryHasMore, queryNextCursor, complete, offline) {
     if (!complete || offline || !queryHasMore || queryNextCursor != null)
         return false;
-    return !snap || (!snap.fetched && !snap.loading && !snap.error && snap.hasMore !== false);
+    return canRunInitialBackfill(snap, false);
+}
+/**
+ * Resolves one-shot initial channel hydration for `swarm.feed`. Active filters still load page 1
+ * (or probe the offline page cache) once so roots outside the bounded live query window and their
+ * `reply_summaries` remain filterable, while backward `load-more` stays suppressed while filtered.
+ */
+export function resolveFeedHydration(inp) {
+    const { snap, syncPhase, completeness, hasFilter, freshChannel, channelCount, rowCount } = inp;
+    const complete = completeness === 'complete';
+    const isOffline = syncPhase === 'offline' || completeness === 'stale-offline';
+    const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
+    const resolvingChannel = inp.channelResolving && !stalled;
+    const short = channelCount < DEFAULT_HISTORY_PAGE_SIZE;
+    const wantBackfill = !resolvingChannel && short && (shouldAutoFetchHistory(snap, inp.queryHasMore, inp.queryNextCursor, complete, stalled)
+        || shouldAutoReadCachedHistory(snap, isOffline, inp.hasCache));
+    const hasHist = Boolean(snap?.fetched || snap?.nodes.length);
+    const paging = wantBackfill || Boolean(snap?.loading);
+    const pagingInit = paging
+        && (!stalled || (isOffline && inp.hasCache && !hasHist))
+        && ((!hasHist && (freshChannel || rowCount === 0)) || channelCount === 0);
+    const knownEmptyScope = Boolean(snap?.fetched && snap.hasMore === false && channelCount === 0);
+    const pendingQuery = !stalled && !knownEmptyScope && !hasHist && !complete
+        && (inp.totalCount === 0 || (freshChannel && short));
+    const isHydrating = resolvingChannel || pendingQuery || pagingInit;
+    const retainRendered = isHydrating && !resolvingChannel && !hasFilter && !freshChannel && inp.hasRenderedRows;
+    const isOfflineEmpty = !isHydrating && channelCount === 0 && !knownEmptyScope && isOffline;
+    const isEmpty = !isHydrating && !isOfflineEmpty && rowCount === 0;
+    const showLoader = isHydrating && !retainRendered;
+    const showFeed = !hasFilter && !showLoader && !isOfflineEmpty && !isEmpty;
+    const offlineOlder = showFeed && isOffline && Boolean(snap?.offlineUncached);
+    const hasMore = showFeed && !offlineOlder && resolveHistoryHasMore(snap, inp.queryHasMore, inp.queryNextCursor);
+    return { isOffline, wantBackfill, isHydrating, isOfflineEmpty, isEmpty, showLoader, offlineOlder, hasMore };
 }
 function sameCursor(a, b) {
     if (a === b)
@@ -94,13 +126,35 @@ function sameCursor(a, b) {
 function sameReplySummary(a, b) {
     if (!a)
         return false;
-    if (a.count !== b.count || a.lastReplyAt !== b.lastReplyAt || a.lastReplyId !== b.lastReplyId)
+    if (a.count !== b.count
+        || a.lastReplyAt !== b.lastReplyAt
+        || a.lastReplyId !== b.lastReplyId
+        || Boolean(a.repliesTruncated) !== Boolean(b.repliesTruncated))
         return false;
     if (a.authors.length !== b.authors.length)
         return false;
     for (let i = 0; i < a.authors.length; i++)
         if (a.authors[i] !== b.authors[i])
             return false;
+    const ar = a.replies;
+    const br = b.replies;
+    if (ar === br)
+        return true;
+    if (!ar || !br || ar.length !== br.length)
+        return false;
+    for (let i = 0; i < ar.length; i++) {
+        const x = ar[i], y = br[i];
+        if (x.id !== y.id || x.seq !== y.seq || x.author !== y.author)
+            return false;
+        const xm = x.mentions, ym = y.mentions;
+        if (xm === ym)
+            continue;
+        if (!xm || !ym || xm.length !== ym.length)
+            return false;
+        for (let j = 0; j < xm.length; j++)
+            if (xm[j] !== ym[j])
+                return false;
+    }
     return true;
 }
 function emptySnapshot(scopeKey, knownEmpty = false) {
@@ -753,7 +807,7 @@ function tallyThreadUnread(counts, repliesByCh, cache, snapshot, store, wm, pinn
             const rootSeq = snapshot.messagesById.get(rootId)?.seq ?? entry?.rootSeq;
             const cur = store.cursorFor(rootId, wm, ch);
             const n = countThreadUnread(bucket, cur, snapshot.selfId, sum, rootSeq);
-            addUnreadReplies(counts, ch, n, bucket, cur, snapshot.selfId);
+            addUnreadReplies(counts, ch, n, bucket, cur, snapshot.selfId, sum);
         }
     }
     for (const [rootId, entry] of cache.summaries) {
@@ -761,9 +815,9 @@ function tallyThreadUnread(counts, repliesByCh, cache, snapshot, store, wm, pinn
             continue;
         if (repliesByCh.get(entry.channel)?.has(rootId))
             continue;
-        const n = countThreadUnread(EMPTY_REPLIES, store.cursorFor(rootId, wm, entry.channel), snapshot.selfId, entry.summary, entry.rootSeq);
-        if (n > 0)
-            counts.set(entry.channel, (counts.get(entry.channel) ?? 0) + n);
+        const cur = store.cursorFor(rootId, wm, entry.channel);
+        const n = countThreadUnread(EMPTY_REPLIES, cur, snapshot.selfId, entry.summary, entry.rootSeq);
+        addUnreadReplies(counts, entry.channel, n, EMPTY_REPLIES, cur, snapshot.selfId, entry.summary);
     }
 }
 function syncSummariesCache(snapshot, cache, activeChannel, bus, classifyChannel) {
@@ -848,18 +902,25 @@ export function countThreadUnread(replies, cursor, selfId, summary, rootSeq) {
     if (!cursor)
         return 0;
     const liveUnread = countUnreadThreadReplies(replies, cursor, selfId);
-    if (!summary || summary.count <= 0 || summary.lastReplyAt === null)
+    if (!summary || summary.count <= 0)
         return liveUnread;
+    const entries = summary.replies;
+    const hasEntries = entries !== undefined;
+    const baseUnread = hasEntries
+        ? liveUnread + countUnreadSummaryEntries(replies, cursor, selfId, summary).unread
+        : liveUnread;
+    if ((hasEntries && !summary.repliesTruncated) || summary.lastReplyAt === null)
+        return baseUnread;
     const sTs = summary.lastReplyAt;
     const sId = summary.lastReplyId;
     if (!Number.isFinite(sTs) || sTs < 0 || !sameSeqSpace(cursor.s, sTs))
-        return liveUnread;
+        return baseUnread;
     if (typeof rootSeq === 'number' && Number.isFinite(rootSeq) && rootSeq > 0 && !sameSeqSpace(rootSeq, sTs)) {
-        return liveUnread;
+        return baseUnread;
     }
     // `cursor.h` also absorbs the few-ms skew between `body.created_at` and server edge `created_at`.
     if (coversSeq(cursor, sTs, sId) || (sId && cursor.h?.includes(sId)))
-        return liveUnread;
+        return baseUnread;
     const selfLower = normalizeUserHandle(selfId) || 'user';
     let liveInSummary = 0;
     let liveSelfInSummary = 0;
@@ -871,7 +932,7 @@ export function countThreadUnread(replies, cursor, selfId, summary, rootSeq) {
         if (!isCommittedReply(r))
             continue;
         if (r.seq > 0 && !sameSeqSpace(r.seq, sTs))
-            return liveUnread;
+            return baseUnread;
         if (replies.length > 1 && r.id) {
             if (!seen)
                 seen = new Set();
@@ -881,7 +942,7 @@ export function countThreadUnread(replies, cursor, selfId, summary, rootSeq) {
         }
         if (sId !== undefined && r.id === sId) {
             if (coversSeq(cursor, r.seq, r.id))
-                return liveUnread;
+                return baseUnread;
             hasLastLive = true;
         }
         const rTs = r.version === 1 && typeof r.updatedAt === 'number' && r.updatedAt > 0
@@ -898,7 +959,7 @@ export function countThreadUnread(replies, cursor, selfId, summary, rootSeq) {
     }
     const missing = summary.count - liveInSummary;
     if (missing <= 0)
-        return liveUnread;
+        return baseUnread;
     const authors = summary.authors;
     const completeAuthors = authors.length > 0 && (authors.length < 3 || authors.length >= summary.count);
     let hasSelfAuthor = false;
@@ -909,17 +970,26 @@ export function countThreadUnread(replies, cursor, selfId, summary, rootSeq) {
         else
             nonSelfAuthors++;
     }
+    if (entries) {
+        for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            if (e.seq > 0 && !sameSeqSpace(e.seq, sTs))
+                return baseUnread;
+            if (!hasSelfAuthor && isSelfReplyAuthor({ author: e.author }, selfLower))
+                hasSelfAuthor = true;
+        }
+    }
     if (completeAuthors && nonSelfAuthors === 0)
-        return liveUnread;
+        return baseUnread;
     if (hasSelfAuthor && liveSelfInSummary === 0 && missing === 1)
-        return liveUnread;
+        return baseUnread;
     const allAfterCursor = typeof rootSeq === 'number' && Number.isFinite(rootSeq) && rootSeq > cursor.s;
     if (allAfterCursor && completeAuthors && !hasSelfAuthor)
-        return liveUnread + missing;
+        return Math.max(baseUnread, liveUnread + missing);
     if (allAfterCursor && nonSelfAuthors > liveNonSelfInSummary) {
-        return liveUnread + Math.min(missing, nonSelfAuthors - liveNonSelfInSummary);
+        return Math.max(baseUnread, liveUnread + Math.min(missing, nonSelfAuthors - liveNonSelfInSummary));
     }
-    return hasLastLive ? liveUnread : liveUnread + 1;
+    return hasEntries || hasLastLive ? baseUnread : liveUnread + 1;
 }
 function summaryMarker(sum, refSeq) {
     const sTs = sum.lastReplyAt;

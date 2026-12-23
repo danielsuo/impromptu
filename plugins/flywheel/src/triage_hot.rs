@@ -7,28 +7,33 @@
 
 use crate::config::FlywheelConfig;
 use crate::triage::{
-    build_source_label_map, effective_triage_status, serialize_triage_binding_with_labels,
-    title_case_token, FlywheelBinding, TriageRpcError, FLYWHEEL_BINDING_TAG,
+    accumulate_triage_counts, build_source_label_map, effective_triage_status,
+    find_terminal_execution_ids, is_binding_fixing, load_bindings_bounded,
+    serialize_triage_binding_with_labels, title_case_token, FlywheelBinding, TriageCounts,
+    TriageRpcError, TriageState, MAX_TRIAGE_COUNT_SCAN,
 };
-use impromptu_store::{epoch_now_ms, Node, NodeQuery, Store, StoreRead, StoreReadResult};
+use impromptu_store::{epoch_now_ms, Store, StoreRead, StoreReadResult};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-/// Maximum bindings read in the primary `GET /api/flywheel/triage` page
-/// (matches `StoreRead::Nodes`'s single-RPC clamp).
+/// Maximum bindings read in the primary single-RPC `GET /api/flywheel/triage` window
+/// (counts paginate up to [`MAX_TRIAGE_COUNT_SCAN`] when saturated).
 pub const MAX_TRIAGE_LIST_SCAN: usize = 500;
 
 /// Maximum serialized triage items returned in one `GET /api/flywheel/triage` payload.
 pub const MAX_TRIAGE_LIST_ITEMS: usize = 200;
 
-fn decode_bindings(nodes: Vec<Node>, seen: &mut HashSet<String>, out: &mut Vec<FlywheelBinding>) {
-    for node in nodes {
-        if node.deleted || !seen.insert(node.id) {
-            continue;
-        }
-        if let Ok(binding) = serde_json::from_value::<FlywheelBinding>(node.body) {
-            out.push(binding);
-        }
+fn source_matches_filter(binding: &FlywheelBinding, source_lc: &str, filter_lc: &str) -> bool {
+    if filter_lc == "health" {
+        source_lc == "health"
+            || source_lc.starts_with("health:")
+            || binding
+                .metadata
+                .get("health_suite_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+    } else {
+        source_lc == filter_lc
     }
 }
 
@@ -48,9 +53,9 @@ fn read_triage_tag_counts(store: &Store) -> BTreeMap<String, usize> {
 
 /// Builds the bounded, slim UI-ready triage queue payload for `GET /api/flywheel/triage`.
 ///
-/// Omits raw full `body` strings on list entries (the UI renders `body_preview`;
-/// single-item `serialize_triage_binding` retains full `body` for mutations/conflicts)
-/// and caps both scanned rows and returned items.
+/// Exposed `triage_counts: { pending, fixing, snoozed, dismissed }` matches
+/// `/api/flywheel/dashboard` (`summary.triage_counts`) for `source=all` and
+/// `/api/flywheel/health` (`triage_counts`) for `source=health` (`specs/flywheel.md` §2.2).
 pub fn build_triage_list_payload(
     store: &Store,
     config: &FlywheelConfig,
@@ -63,13 +68,16 @@ pub fn build_triage_list_payload(
         .to_ascii_lowercase();
     let status = match status.as_str() {
         "" | "pending" => "pending",
+        "fixing" => "fixing",
         "accepted" => "accepted",
-        "rejected" => "rejected",
+        "snoozed" => "snoozed",
         "deferred" => "deferred",
+        "dismissed" => "dismissed",
+        "rejected" => "rejected",
         "all" => "all",
         other => {
             return Err(TriageRpcError::InvalidParams(format!(
-                "invalid triage status filter '{other}': expected pending, accepted, rejected, deferred, or all"
+                "invalid triage status filter '{other}': expected pending, fixing, accepted, snoozed, deferred, dismissed, rejected, or all"
             )));
         }
     };
@@ -79,42 +87,14 @@ pub fn build_triage_list_payload(
         .map(str::to_ascii_lowercase);
 
     let now_ms = epoch_now_ms();
-    let primary_nodes = store
-        .node_query(NodeQuery {
-            tags: vec![FLYWHEEL_BINDING_TAG.to_string()],
-            limit: Some(MAX_TRIAGE_LIST_SCAN),
-            ..Default::default()
-        })
-        .map_err(TriageRpcError::Internal)?;
-    let scan_saturated = primary_nodes.len() >= MAX_TRIAGE_LIST_SCAN;
-
-    let mut seen = HashSet::with_capacity(primary_nodes.len());
-    let mut bindings = Vec::with_capacity(primary_nodes.len());
-    decode_bindings(primary_nodes, &mut seen, &mut bindings);
-
-    // When the primary 500-row window is saturated (e.g. a flood of pending
-    // bindings), issue one targeted bounded query so filtered tabs/sources stay
-    // reachable without paginating the entire Store.
-    if scan_saturated && (status != "all" || src_filter.is_some()) {
-        let mut tags = vec![FLYWHEEL_BINDING_TAG.to_string()];
-        if status != "all" {
-            tags.push(format!("triage:{status}"));
-        }
-        if let Some(ref sf) = src_filter {
-            tags.push(format!("source:{sf}"));
-        }
-        let targeted = store
-            .node_query(NodeQuery {
-                tags,
-                limit: Some(MAX_TRIAGE_LIST_ITEMS),
-                ..Default::default()
-            })
-            .map_err(TriageRpcError::Internal)?;
-        decode_bindings(targeted, &mut seen, &mut bindings);
-    }
+    let (bindings, scan_saturated) =
+        load_bindings_bounded(store, MAX_TRIAGE_COUNT_SCAN).map_err(TriageRpcError::Internal)?;
+    let terminal_exec_ids = find_terminal_execution_ids(store, &bindings);
 
     let mut source_labels = build_source_label_map(config);
     let mut pending_by_source = BTreeMap::<String, usize>::new();
+    let mut triage_counts = TriageCounts::default();
+    let mut next_defer_expiry_ms: Option<i64> = None;
     let mut pending_count = 0usize;
     let mut accepted_count = 0usize;
     let mut rejected_count = 0usize;
@@ -125,18 +105,44 @@ pub fn build_triage_list_payload(
     for binding in &bindings {
         let src_lc = binding.source_name.to_ascii_lowercase();
         if !source_labels.contains_key(&src_lc) {
+            let src_kind = if src_lc.starts_with("health:") {
+                "health"
+            } else if src_lc == "shift_left" {
+                "shift_left"
+            } else {
+                "external"
+            };
             source_labels.insert(
                 src_lc.clone(),
-                (title_case_token(&binding.source_name), "external".to_string()),
+                (
+                    crate::triage_context::format_source_display_label(&binding.source_name),
+                    src_kind.to_string(),
+                ),
             );
         }
         let (eff_status, _) = effective_triage_status(binding, now_ms);
         if eff_status == "pending" {
             *pending_by_source.entry(src_lc.clone()).or_default() += 1;
         }
-        if src_filter.as_deref().is_some_and(|sf| sf != src_lc) {
+        if !binding.execution_phase.is_terminal() {
+            if let TriageState::Deferred {
+                until_ms: Some(until),
+                ..
+            } = binding.triage_state
+            {
+                if until > now_ms {
+                    next_defer_expiry_ms =
+                        Some(next_defer_expiry_ms.map_or(until, |cur| cur.min(until)));
+                }
+            }
+        }
+        if src_filter
+            .as_deref()
+            .is_some_and(|sf| !source_matches_filter(binding, &src_lc, sf))
+        {
             continue;
         }
+        accumulate_triage_counts(&mut triage_counts, binding, &terminal_exec_ids, now_ms);
         total_count += 1;
         match eff_status {
             "pending" => pending_count += 1,
@@ -145,7 +151,14 @@ pub fn build_triage_list_payload(
             "deferred" => deferred_count += 1,
             _ => {}
         }
-        if status == "all" || status == eff_status {
+        let matches_status = match status {
+            "all" => true,
+            "fixing" => is_binding_fixing(binding, &terminal_exec_ids),
+            "snoozed" => eff_status == "deferred",
+            "dismissed" => eff_status == "rejected",
+            other => other == eff_status,
+        };
+        if matches_status {
             matching.push(binding);
         }
     }
@@ -156,7 +169,11 @@ pub fn build_triage_list_payload(
         accepted_count = accepted_count.max(tag_counts.get("accepted").copied().unwrap_or(0));
         rejected_count = rejected_count.max(tag_counts.get("rejected").copied().unwrap_or(0));
         deferred_count = deferred_count.max(tag_counts.get("deferred").copied().unwrap_or(0));
-        total_count = total_count.max(pending_count + accepted_count + rejected_count + deferred_count);
+        total_count =
+            total_count.max(pending_count + accepted_count + rejected_count + deferred_count);
+        triage_counts.pending = triage_counts.pending.max(pending_count);
+        triage_counts.snoozed = triage_counts.snoozed.max(deferred_count);
+        triage_counts.dismissed = triage_counts.dismissed.max(rejected_count);
     }
 
     matching.sort_by(|a, b| {
@@ -167,9 +184,27 @@ pub fn build_triage_list_payload(
     });
     let truncated = scan_saturated || matching.len() > MAX_TRIAGE_LIST_ITEMS;
     matching.truncate(MAX_TRIAGE_LIST_ITEMS);
+    let health_snaps = crate::triage_context::load_health_snapshots_for_bindings(store, &matching);
     let items_json: Vec<Value> = matching
         .into_iter()
-        .map(|b| serialize_triage_binding_with_labels(b, &source_labels, now_ms, false))
+        .map(|b| {
+            let snap = b
+                .metadata
+                .get("health_suite_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| b.source_name.strip_prefix("health:"))
+                .and_then(|sid| health_snaps.get(sid));
+            serialize_triage_binding_with_labels(
+                b,
+                &source_labels,
+                now_ms,
+                false,
+                Some(config),
+                snap,
+            )
+        })
         .collect();
 
     let mut executors = vec![json!({
@@ -208,9 +243,14 @@ pub fn build_triage_list_payload(
         "status": status,
         "source": src_filter.unwrap_or_else(|| "all".to_string()),
         "now_ms": now_ms,
+        "next_defer_expiry_ms": next_defer_expiry_ms,
         "truncated": truncated,
+        "triage_counts": triage_counts,
         "counts": {
             "pending": pending_count,
+            "fixing": triage_counts.fixing,
+            "snoozed": triage_counts.snoozed,
+            "dismissed": triage_counts.dismissed,
             "accepted": accepted_count,
             "rejected": rejected_count,
             "deferred": deferred_count,

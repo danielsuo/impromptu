@@ -52,9 +52,22 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         NotificationCenter.default.removeObserver(self)
     }
 
+    private static var launchSurfaceColor: UIColor {
+        UIColor(named: "LaunchBackground") ?? .systemBackground
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        switch overrideUserInterfaceStyle {
+        case .dark: return .lightContent
+        case .light: return .darkContent
+        default: return .default
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        applyTheme(RegistryPrefs().theme)
+        view.backgroundColor = Self.launchSurfaceColor
         setupZoneA()
         setupZoneBAndEscapeHatch()
         observeKeyboard()
@@ -71,7 +84,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        instanceManager.updateInsets(currentSafeInsets())
+        syncInsets()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncInsets()
     }
 
     override func didReceiveMemoryWarning() {
@@ -101,8 +119,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.bounces = false
+        wv.scrollView.alwaysBounceVertical = false
+        wv.scrollView.alwaysBounceHorizontal = false
         wv.isOpaque = false
-        wv.backgroundColor = .systemBackground
+        wv.backgroundColor = Self.launchSurfaceColor
+        wv.scrollView.backgroundColor = Self.launchSurfaceColor
         #if DEBUG
         wv.isInspectable = true
         #endif
@@ -119,7 +141,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func setupZoneBAndEscapeHatch() {
         zoneBContainer.translatesAutoresizingMaskIntoConstraints = false
-        zoneBContainer.backgroundColor = .systemBackground
+        zoneBContainer.backgroundColor = Self.launchSurfaceColor
         zoneBContainer.isHidden = true
         view.addSubview(zoneBContainer)
 
@@ -187,14 +209,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let overlap = max(0, view.bounds.maxY - endFrame.minY)
         if overlap != keyboardHeight {
             keyboardHeight = overlap
-            instanceManager.updateInsets(currentSafeInsets())
+            syncInsets()
         }
     }
 
     @objc private func handleKeyboardWillHide(_ notification: Notification) {
         if keyboardHeight != 0 {
             keyboardHeight = 0
-            instanceManager.updateInsets(currentSafeInsets())
+            syncInsets()
         }
     }
 
@@ -207,6 +229,39 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             left: Double(sa.left),
             keyboard: Double(keyboardHeight)
         )
+    }
+
+    private func syncInsets() {
+        let insets = currentSafeInsets()
+        instanceManager.updateInsets(insets)
+        updateZoneAInsets(insets)
+    }
+
+    private func updateZoneAInsets(_ insets: SafeInsets) {
+        guard let zoneAWebView, zoneAWebView.url != nil else { return }
+        let script = """
+        const root = document.documentElement;
+        if (root) {
+          root.style.setProperty('--imp-inset-top', top + 'px');
+          root.style.setProperty('--imp-inset-right', right + 'px');
+          root.style.setProperty('--imp-inset-bottom', bottom + 'px');
+          root.style.setProperty('--imp-inset-left', left + 'px');
+          root.style.setProperty('--imp-inset-kb', keyboard + 'px');
+          window.dispatchEvent(new Event('resize'));
+        }
+        """
+        zoneAWebView.callAsyncJavaScript(
+            script,
+            arguments: [
+                "top": insets.top,
+                "right": insets.right,
+                "bottom": insets.bottom,
+                "left": insets.left,
+                "keyboard": insets.keyboard,
+            ],
+            in: nil,
+            in: .page
+        ) { _ in }
     }
 
     private func showZoneB() {
@@ -223,6 +278,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneBContainer.isHidden = true
         escapeButton.isHidden = true
         zoneAWebView.accessibilityElementsHidden = false
+        updateZoneAInsets(currentSafeInsets())
     }
 
     private func applyTheme(_ theme: ThemePreference) {
@@ -231,6 +287,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case .light: overrideUserInterfaceStyle = .light
         case .dark: overrideUserInterfaceStyle = .dark
         }
+        viewIfLoaded?.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     // MARK: - Scene Lifecycle & Deep Links
@@ -633,8 +691,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        updateZoneAInsets(currentSafeInsets())
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         zoneAReady = true
+        updateZoneAInsets(currentSafeInsets())
         let queuedEvents = pendingZoneAEvents
         pendingZoneAEvents.removeAll()
         for event in queuedEvents {

@@ -7,7 +7,7 @@ import { attachFloating } from '../core/floating.js';
 import { getActiveModalRoot, isEditableElement, isElementInert, pushFocusScope, registerEscapePreemptor, setFocusRestoreGuard } from '../core/focus.js';
 import { DEFAULT_CHORD_TIMEOUT_MS, detectPlatform, eventToStroke, getPresetBindings } from '../core/key.js';
 import { presence } from '../core/motion.js';
-import { ENTER_NEWLINE_MEDIA, PAGE_SEARCH_HOST_ATTR, SUPPRESS_AUTO_FOCUS_MEDIA, buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, findPageSearch, getOmniboxFrecency, groupAndCapOmniboxResults, hasPageSearchHost, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchOmniboxTokenDelete, matchOmniboxTrigger, mergeAsyncOmniboxRows, mergeOmniboxMention, omniboxDedupKey, parseOmniboxMode, parsePageSearchQuery, pickInitialOmniboxIndex, prefersEnterNewline, recordOmniboxFrecency, registerPageSearch, registerPageSearchHost, renderOmniboxOptionRow, requestPageSearch, resolveEnterKeyAction, resolveEnterKeyHint, resolveOmniboxEmptyText, resolveOmniboxInlineInsert, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, scorePageSearchCandidate, scrollSelectionIntoView, setComboboxAria, setOmniboxPersistenceHost, shouldSuppressAutoFocus, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActionButton, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncOmniboxModeChrome, syncSearchTagHighlights, syncTargetPill, upgradeProps, watchEnterNewline } from './omnibox_helpers.js';
+import { ENTER_NEWLINE_MEDIA, PAGE_SEARCH_HOST_ATTR, SUPPRESS_AUTO_FOCUS_MEDIA, buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, findPageSearch, getOmniboxFrecency, groupAndCapOmniboxResults, hasPageSearchHost, hidePopoverSafe, ingestOmniboxItems, isImeComposing, isOmniboxCommandText, keepStickyDismiss, loadTargetDraft, makeEl, makeIcon, matchOmniboxTokenDelete, matchOmniboxTrigger, mergeAsyncOmniboxRows, omniboxDedupKey, parseOmniboxMode, parsePageSearchQuery, pickInitialOmniboxIndex, prefersEnterNewline, recordOmniboxFrecency, registerPageSearch, registerPageSearchHost, renderOmniboxOptionRow, requestPageSearch, resolveEnterKeyAction, resolveEnterKeyHint, resolveOmniboxEmptyText, resolveOmniboxFilterSwitch, resolveOmniboxInlineInsert, resolveOmniboxTabFill, saveTargetDraft, scoreFuzzyQuery, scrollSelectionIntoView, setComboboxAria, setOmniboxPersistenceHost, shouldSuppressAutoFocus, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActionButton, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncOmniboxModeChrome, syncSearchTagHighlights, syncTargetPill, upgradeProps, watchEnterNewline } from './omnibox_helpers.js';
 import { attachOmniboxMarkdownEditor } from './omnibox_markdown.js';
 import { attachPress } from '../core/press.js';
 import { effect, signal } from '../core/reactive.js';
@@ -15,8 +15,7 @@ import { createVirtualizer } from '../core/virtual.js';
 import { defineBadge } from './badge.js';
 import { defineIcon } from './icon.js';
 import { defineKbd } from './kbd.js';
-export { scoreFuzzyQuery };
-const DEFAULT_PLACEHOLDER = 'Message \u00b7 ? \u00b7 / \u00b7 @';
+const DEFAULT_PLACEHOLDER = 'Message \u00b7 ? > # / @';
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2';
 const ROW_PX = 48;
 const MAX_INPUT_PX = 168;
@@ -65,7 +64,7 @@ export function bindOmniboxHost(opts) {
     opts.signal?.addEventListener('abort', restore, { once: true });
     return restore;
 }
-export { ENTER_NEWLINE_MEDIA, PAGE_SEARCH_HOST_ATTR, SUPPRESS_AUTO_FOCUS_MEDIA, clearOmniboxPersistence, emitImp, findPageSearch, getOmniboxFrecency, hasPageSearchHost, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, prefersEnterNewline, recordOmniboxFrecency, registerPageSearch, registerPageSearchHost, requestPageSearch, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, setComboboxAria, shouldSuppressAutoFocus, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline };
+export { ENTER_NEWLINE_MEDIA, PAGE_SEARCH_HOST_ATTR, SUPPRESS_AUTO_FOCUS_MEDIA, clearOmniboxPersistence, emitImp, findPageSearch, getOmniboxFrecency, hasPageSearchHost, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, prefersEnterNewline, recordOmniboxFrecency, registerPageSearch, registerPageSearchHost, requestPageSearch, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, setComboboxAria, shouldSuppressAutoFocus, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline };
 /** Prevents overlay close focus-restore from re-focusing editable/composer controls on mobile/coarse viewports. */
 export const installComposerFocusRestoreGuard = () => {
     setFocusRestoreGuard((el) => shouldSuppressAutoFocus(el.ownerDocument?.defaultView) && (isEditableElement(el) || Boolean(el.closest?.('imp-omnibox, imp-composer'))));
@@ -135,7 +134,7 @@ export class ImpOmnibox extends HTMLElement {
     _emptyEl = null;
     // Exact 6-prop public surface (ui/SPEC.md §7.2.4): value, placeholder, target, providers, mode, loading.
     get value() { return this._value; }
-    set value(v) { this._explicit = true; this._preCmd = ''; this._setValue(typeof v === 'string' ? v : '', false, true); }
+    set value(v) { this._explicit = true; this._preCmd = ''; this._dismissed = null; this._setValue(typeof v === 'string' ? v : '', false, true); }
     get placeholder() { return this.getAttribute('placeholder') ?? (this._isSearch() ? 'Search this page\u2026' : DEFAULT_PLACEHOLDER); }
     set placeholder(v) { if (v)
         this.setAttribute('placeholder', v);
@@ -159,7 +158,7 @@ export class ImpOmnibox extends HTMLElement {
     }
     get providers() { return this._providers; }
     set providers(v) { this._providers = Array.isArray(v) ? [...v] : []; this._syncFilterChips(); const s = this._isSearch(); if (this._ac && (this._match || (s && this._modalOpen.peek())))
-        this._evalTrigger(s); this._drivable?.bumpEpoch(); }
+        this._evalTrigger(s || this._isPageOpen()); this._drivable?.bumpEpoch(); }
     get mode() { return parseOmniboxMode(this.getAttribute('mode')); }
     set mode(v) { this.setAttribute('mode', parseOmniboxMode(v)); }
     get loading() { return this.hasAttribute('loading'); }
@@ -170,24 +169,31 @@ export class ImpOmnibox extends HTMLElement {
     openAndFocus(opts) { if (!this._input)
         return; if (this._isOverlay())
         this._setModal(true); this._input.focus({ preventScroll: opts?.preventScroll ?? true }); }
-    openBrowse(trig = '?') {
+    openBrowse(trig = '?', query) {
         if (!this._input)
             return;
         this._dismissed = null;
         this.openAndFocus();
         if (this._isSearch())
             return;
-        if (!this._value.startsWith(trig)) {
+        if (query !== undefined || !this._value.startsWith(trig)) {
             if (!this._isCmd(this._value))
                 this._preCmd = this._value;
-            this._setValue(`${trig}${this._value.replace(/^[?/@ ]+/, '')}`, true, false);
+            const next = `${trig}${query ?? this._value.replace(/^[?>#/@ ]+/, '')}`;
+            if (this._value !== next)
+                this._setValue(next, true, false);
+            else
+                this._evalTrigger();
         }
         else
             this._evalTrigger();
         const end = this._value.length;
         this._input.setSelectionRange(end, end);
     }
-    closeModal(restoreFocus = true) { this._closePopup(); if (this._isOverlay())
+    closeModal(restoreFocus = true) { if (this._isPageQuery()) {
+        this._restoreFocus = restoreFocus;
+        this._clearStep();
+    } this._closePopup(); if (this._isOverlay())
         this._setModal(false, restoreFocus); }
     connectedCallback() {
         defineIcon();
@@ -281,7 +287,13 @@ export class ImpOmnibox extends HTMLElement {
     }
     _isSearch() { return this.mode === 'search'; }
     _isOverlay() { return this.mode !== 'dock'; }
-    _isCmd(s) { return !this._isSearch() && (s.startsWith('?') || s.startsWith('/')) && !s.includes('\n'); }
+    _isCmd(s) { return !this._isSearch() && isOmniboxCommandText(s, this._allowedTriggers()); }
+    _clrDismiss(v) { this._dismissed = keepStickyDismiss(this._dismissed, v); }
+    _isPageQuery(s = this._value) { return !this._isOverlay() && s.startsWith('?') && !s.includes('\n') && this._providers.some((p) => p.pageSearch); }
+    _isPageOpen() { return this._popOpen.peek() && this._isPageQuery(); }
+    _setPageAttr(on) { const was = this.hasAttribute('data-page-search'); if (was === on)
+        return; this.toggleAttribute('data-page-search', on); const rf = this._restoreFocus; this._restoreFocus = false; if (!on)
+        emitImp(this, 'imp-close', { restoreFocus: rf }); }
     _ensureDom(sig) {
         const doc = this.ownerDocument, listId = `imp-omnibox-list-${this._uid}`;
         if (!this._frame) {
@@ -292,7 +304,7 @@ export class ImpOmnibox extends HTMLElement {
             pClr.appendChild(makeIcon(doc, 'x'));
             pill.append(pTxt, pClr);
             const actions = makeEl(doc, 'div', 'imp-omnibox-actions', 'actions'), inpEl = makeEl(doc, 'div', 'imp-omnibox-input', 'input');
-            const md = attachOmniboxMarkdownEditor(inpEl, { allowQuote: () => !this._isOverlay(), isMac: () => detectPlatform() === 'mac', onChange: () => { }, onUserEdit: () => { this._dismissed = null; }, matchTokenDelete: (r, text, caret) => matchOmniboxTokenDelete(r, text, caret, this._isSearch(), () => this._allowedTriggers()) });
+            const md = attachOmniboxMarkdownEditor(inpEl, { allowQuote: () => !this._isOverlay() && (this._dismissed === '>' || !this._allowedTriggers().has('>')), isMac: () => detectPlatform() === 'mac', onChange: () => { }, onUserEdit: () => this._clrDismiss(this._input?.value ?? ''), matchTokenDelete: (r, text, caret) => matchOmniboxTokenDelete(r, text, caret, this._isSearch(), () => this._allowedTriggers(), this._isPageQuery(text), this._dismissed) });
             const inp = md.element;
             inp.placeholder = this.placeholder;
             setComboboxAria(inp, listId);
@@ -324,11 +336,13 @@ export class ImpOmnibox extends HTMLElement {
         this._virt = createVirtualizer({ count: 0, estimateSize: ROW_PX, overscan: 4, signal: sig });
         presence(this._popup, this._popOpen, { keepAlive: true, effect, signal: sig, onExited: () => { if (!this._popOpen.peek())
                 hidePopoverSafe(this._popup); } });
-        this._sendBtn.addEventListener('click', (ev) => { if (this._isSearch()) {
+        this._sendBtn.addEventListener('click', (ev) => { if (this._isSearch() || this._isPageOpen()) {
             ev.preventDefault();
             ev.stopPropagation();
         } }, { signal: sig });
-        attachPress(this._sendBtn, { signal: sig, disabled: () => !this._isSearch() && (this.loading || !this._canSend()), onPress: () => { if (!this._isSearch())
+        attachPress(this._sendBtn, { signal: sig, disabled: () => !this._isSearch() && !this._isPageOpen() && (this.loading || !this._canSend()), onPress: () => { if (this._isPageOpen())
+                this.closeModal(true);
+            else if (!this._isSearch())
                 this._submit();
             else {
                 if (this._value) {
@@ -344,16 +358,10 @@ export class ImpOmnibox extends HTMLElement {
         this._md?.bindSignal(sig);
         this._syncFilterChips();
         this._filtersEl.addEventListener('click', (ev) => {
-            const btn = ev.target?.closest('[data-trig]');
-            if (!btn || btn.hidden)
+            const next = resolveOmniboxFilterSwitch(ev.target, this._match?.query ?? '');
+            if (next === null)
                 return;
-            const trig = btn.dataset['trig'];
-            if (trig !== '?' && trig !== '/' && trig !== '@')
-                return;
-            const curQ = this._match?.query ?? '';
             this._dismissed = null;
-            const nextQ = trig === '@' ? curQ.trim().replace(/\s+/g, '') : curQ;
-            const next = `${trig}${nextQ}`;
             this._setValue(next, true, false);
             this._input?.focus({ preventScroll: true });
             this._input?.setSelectionRange(next.length, next.length);
@@ -362,7 +370,7 @@ export class ImpOmnibox extends HTMLElement {
         inp.addEventListener('compositionstart', () => { this._composing = true; }, { signal: sig });
         inp.addEventListener('compositionend', () => { this._composing = false; this._evalTrigger(); }, { signal: sig });
         inp.addEventListener('input', () => {
-            this._dismissed = null;
+            this._clrDismiss(inp.value);
             const was = this._isCmd(this._value), now = this._isCmd(inp.value);
             if (!was && now)
                 this._preCmd = this._value;
@@ -370,7 +378,7 @@ export class ImpOmnibox extends HTMLElement {
                 this._preCmd = '';
             this._setValue(inp.value, true, true);
         }, { signal: sig });
-        const onCaret = () => { if (this._isSearch() && (inp.selectionStart ?? -1) !== this._srchCaret)
+        const onCaret = () => { if ((this._isSearch() || this._isPageOpen()) && (inp.selectionStart ?? -1) !== this._srchCaret)
             this._evalTrigger(); };
         inp.addEventListener('keydown', (ev) => this._onKeyDown(ev), { signal: sig });
         inp.addEventListener('keyup', (ev) => { if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')
@@ -389,7 +397,7 @@ export class ImpOmnibox extends HTMLElement {
     }
     _bindGlobal(sig) {
         const doc = this.ownerDocument;
-        registerEscapePreemptor(() => !this._composing && !isElementInert(this) && (this._isSearch() && this._modalOpen.peek() ? (this._setModal(false), true) : this._popOpen.peek() ? (this._dismissPopup(), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(), true) : false), sig);
+        registerEscapePreemptor(() => !this._composing && !isElementInert(this) && (this._isSearch() && this._modalOpen.peek() ? (this._setModal(false), true) : this._popOpen.peek() ? (this._dismissPopup(true), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(), true) : false), sig);
         doc.addEventListener('keydown', (ev) => {
             if (ev.defaultPrevented || isImeComposing(ev, this._composing))
                 return;
@@ -399,7 +407,7 @@ export class ImpOmnibox extends HTMLElement {
                 if (this._isSearch())
                     this._setModal(false);
                 else
-                    this._dismissPopup();
+                    this._dismissPopup(true);
                 return;
             }
             const stroke = eventToStroke(ev), mac = detectPlatform() === 'mac';
@@ -414,6 +422,17 @@ export class ImpOmnibox extends HTMLElement {
                         this.openBrowse('?');
                     else
                         this.openAndFocus();
+                }
+                return;
+            }
+            if ((!live || live.includes('Mod+p')) && stroke === (mac ? 'Meta+p' : 'Ctrl+p')) {
+                this._modKAt = -1e9;
+                if (primaryOmnibox(doc) === this) {
+                    ev.preventDefault();
+                    if (this._value === '?' && this._popOpen.peek())
+                        this._clearStep();
+                    this._closePopup();
+                    this.openAndFocus();
                 }
                 return;
             }
@@ -519,22 +538,25 @@ export class ImpOmnibox extends HTMLElement {
     _enterNewline() { return prefersEnterNewline(this.ownerDocument?.defaultView); }
     _canSend() { return !this._isSearch() && this._value.trim().length > 0 && (!this._popOpen.peek() || (!this._isCmd(this._value) && this._activeIdx < 0)); }
     _syncSend() {
-        const srch = this._isSearch(), hasText = this._value.trim().length > 0, can = this._canSend(), off = this.loading || !can, enterNewline = !srch && this._enterNewline();
+        const srch = this._isSearch(), s = srch || this._isPageOpen(), hasText = this._value.trim().length > 0, can = this._canSend(), off = this.loading || !can, enterNewline = !s && this._enterNewline();
         const hasActive = this._activeIdx >= 0 && !this._results[this._activeIdx]?.item.disabled;
         this.toggleAttribute('data-has-text', hasText);
-        this._input?.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline, search: srch, popupAction: this._popOpen.peek() && !can && (srch ? hasActive : (!enterNewline || hasActive)) }));
-        syncOmniboxActionButton(this._sendBtn, srch, this._value.length > 0, off);
+        this._input?.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline, search: s, popupAction: this._popOpen.peek() && !can && (s ? hasActive : (!enterNewline || hasActive)) }));
+        syncOmniboxActionButton(this._sendBtn, s, this._value.length > (srch ? 0 : 1), off);
     }
     _syncFilterChips() { syncOmniboxFilterChips(this._filtersEl, this._providers); }
     _clearStep() { const b = this._isCmd(this._value) ? this._preCmd : ''; this._preCmd = ''; this._setValue(b, true, true); }
-    _setValue(next, emit, persist, caret) { const srch = this._isSearch(), val = srch ? next.replace(/[\r\n]+/g, ' ') : next; this._value = val; this._syncInput(); if (caret !== undefined)
+    _setValue(next, emit, persist, caret) { const srch = this._isSearch(), val = srch ? next.replace(/[\r\n]+/g, ' ') : next; this._value = val; if (this._dismissed?.length === 1)
+        this._clrDismiss(val); this._syncInput(); if (caret !== undefined)
         this._input?.setSelectionRange(caret, caret); if (persist && !srch && this._ac)
         saveTargetDraft(DRAFTS_KEY, `${this._scope}:${this._target?.id ?? ''}`, this._isCmd(val) ? this._preCmd : val); this._evalTrigger(); this._syncSend(); this._drivable?.bumpEpoch(); if (emit)
         emitImp(this, 'imp-input', { value: val }); }
-    _syncInput() { const inp = this._input, srch = this._isSearch(); if (!inp)
+    _syncInput() { const inp = this._input, srch = this._isSearch(), pq = this._isPageQuery(); if (!inp)
         return; if (inp.value !== this._value)
-        this._md?.setValue(this._value); if (srch)
-        syncSearchTagHighlights(inp, this._value); inp.placeholder = this.placeholder; inp.setAttribute('aria-label', this.getAttribute('aria-label') ?? (srch ? 'Search this page' : 'Message or command')); inp.style.overflowY = !srch && inp.scrollHeight > MAX_INPUT_PX ? 'auto' : 'hidden'; }
+        this._md?.setValue(this._value); if (srch || pq)
+        syncSearchTagHighlights(inp, this._value, pq ? 1 : 0);
+    else if (inp.dataset['hasTagTokens'])
+        syncSearchTagHighlights(inp, ''); inp.placeholder = this.placeholder; inp.setAttribute('aria-label', this.getAttribute('aria-label') ?? (srch ? 'Search this page' : 'Message or command')); inp.style.overflowY = !srch && inp.scrollHeight > MAX_INPUT_PX ? 'auto' : 'hidden'; }
     _allowedTriggers() {
         const allowed = new Set(['?', '/']);
         for (const p of this._providers)
@@ -546,65 +568,26 @@ export class ImpOmnibox extends HTMLElement {
         if (!this._input || !this.isConnected || this._composing)
             return;
         const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, m = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
-        if (!m || mKey(m) === this._dismissed) {
+        if (!m || mKey(m) === this._dismissed || m.trigger === this._dismissed) {
             this._closePopup();
             return;
         }
-        const prevId = keepCursor ? this._results[this._activeIdx]?.item.id : undefined, parsed = srch ? parsePageSearchQuery(this._value, caret) : null;
+        const pg = m.trigger === '?' && this._isPageQuery(), s = srch || pg, off = pg ? 1 : 0, raw = off ? this._value.slice(1) : this._value, rCaret = Math.max(0, caret - off);
+        const prevId = keepCursor ? this._results[this._activeIdx]?.item.id : undefined, parsed = s ? parsePageSearchQuery(raw, rCaret) : null;
+        const tagOnly = Boolean(pg && parsed && (parsed.tags.length > 0 || parsed.activeTag));
         this._srchCaret = caret;
         this._match = m;
         this._qAc?.abort();
         this._pendingAsync = 0;
-        const qac = (this._qAc = new AbortController()), token = ++this._qSeq, now = host.now(), frecencyOf = srch ? () => 0 : snapshotOmniboxFrecency(now);
-        const seen = new Set(), seenCmds = new Set(), syncDedup = new Map(), syncHits = [], seenDedup = new Map();
-        const dedupKeyOf = (it) => omniboxDedupKey(it, m.trigger, srch);
-        const ingest = (items, out, localDedup) => {
-            for (const it of items) {
-                if (!it?.id || (m.start > 0 && !it.insertText && (it.commandId || it.onSelect)))
-                    continue;
-                const dk = dedupKeyOf(it);
-                if (seen.has(it.id) && !(m.trigger === '@' && dk))
-                    continue;
-                const fr = srch ? 0 : Math.min(320, frecencyOf(it.id) + (it.commandId && it.id !== `cmd:${it.commandId}` ? frecencyOf(`cmd:${it.commandId}`) : 0));
-                const res = parsed ? scorePageSearchCandidate(parsed, it) : scoreOmniboxCandidate(m.query, it, fr, now, false);
-                if (res === null)
-                    continue;
-                if (dk) {
-                    const prevIdx = localDedup.get(dk);
-                    if (prevIdx !== undefined && prevIdx < out.length) {
-                        const prev = out[prevIdx];
-                        if (res.score > prev.score) {
-                            out[prevIdx] = { item: mergeOmniboxMention(it, prev.item, m.trigger), score: res.score, spans: res.spans };
-                            seenDedup.set(dk, res.score);
-                        }
-                        else if (m.trigger === '@') {
-                            out[prevIdx] = { item: mergeOmniboxMention(prev.item, it, m.trigger), score: prev.score, spans: prev.spans };
-                        }
-                        seen.add(it.id);
-                        if (it.commandId)
-                            seenCmds.add(it.commandId);
-                        continue;
-                    }
-                    const bestExisting = seenDedup.get(dk);
-                    if (bestExisting !== undefined && res.score <= bestExisting) {
-                        seen.add(it.id);
-                        if (it.commandId)
-                            seenCmds.add(it.commandId);
-                        continue;
-                    }
-                    seenDedup.set(dk, res.score);
-                    localDedup.set(dk, out.length);
-                }
-                seen.add(it.id);
-                if (it.commandId)
-                    seenCmds.add(it.commandId);
-                out.push({ item: it, score: res.score, spans: res.spans });
-            }
-        };
-        const catMax = srch ? 50 : m.trigger === '@' ? 40 : m.trigger === '?' ? 12 : 6, maxTotal = srch ? 200 : 40;
-        const ctx = { trigger: m.trigger, query: m.query, target: this._target, signal: qac.signal, ...(srch ? { rawQuery: this._value, caret } : {}) };
+        this._setPageAttr(pg);
+        const qac = (this._qAc = new AbortController()), token = ++this._qSeq, now = host.now();
+        const st = { m, srch, parsed, now, frecencyOf: srch ? () => 0 : snapshotOmniboxFrecency(now), seen: new Set(), seenCmds: new Set(), seenDedup: new Map() };
+        const syncDedup = new Map(), syncHits = [], dedupKeyOf = (it) => omniboxDedupKey(it, m.trigger, srch);
+        const gOpts = { maxPerCategory: srch ? 50 : m.trigger === '@' || m.trigger === '#' ? 40 : m.trigger === '?' || m.trigger === '>' ? 12 : 6, ...(pg ? { pageCategoryCap: 50 } : {}), maxTotal: s ? 200 : 40, preserveOrder: s };
+        const ctx = { trigger: m.trigger, query: m.query, target: this._target, signal: qac.signal, ...(s ? { rawQuery: raw, caret: rCaret, rangeOffset: off } : {}) };
         for (const prov of this._providers) {
-            if (!(prov.triggers ?? ['?', '/']).includes(m.trigger))
+            const isPg = pg && Boolean(prov.pageSearch);
+            if ((tagOnly && !isPg) || !(prov.triggers ?? ['?', '/']).includes(m.trigger))
                 continue;
             let res;
             try {
@@ -614,7 +597,7 @@ export class ImpOmnibox extends HTMLElement {
                 continue;
             }
             if (Array.isArray(res)) {
-                ingest(res, syncHits, syncDedup);
+                ingestOmniboxItems(st, res, syncHits, syncDedup, isPg);
                 continue;
             }
             if (!res || !('then' in res) || typeof res.then !== 'function')
@@ -626,9 +609,9 @@ export class ImpOmnibox extends HTMLElement {
                 this._pendingAsync = Math.max(0, this._pendingAsync - 1);
                 const arr = [];
                 if (Array.isArray(late))
-                    ingest(late, arr, new Map());
+                    ingestOmniboxItems(st, late, arr, new Map(), isPg);
                 if (arr.length) {
-                    const mg = mergeAsyncOmniboxRows(this._results, arr, this._activeIdx, dedupKeyOf, { maxPerCategory: catMax, maxTotal, preserveOrder: srch });
+                    const mg = mergeAsyncOmniboxRows(this._results, arr, this._activeIdx, dedupKeyOf, gOpts);
                     this._results = mg.rows;
                     if (mg.resetActive)
                         this._activeIdx = pickInitialOmniboxIndex(mg.rows);
@@ -643,10 +626,10 @@ export class ImpOmnibox extends HTMLElement {
                 this._renderList();
             } });
         }
-        if (!srch && (m.trigger === '?' || m.trigger === '/')) {
-            ingest(host.dispatcher.listCommands(this).filter((c) => c.expose?.omnibox !== false && !seenCmds.has(c.id)).map(cmdItem), syncHits, syncDedup);
+        if (!srch && !tagOnly && (m.trigger === '?' || m.trigger === '/')) {
+            ingestOmniboxItems(st, host.dispatcher.listCommands(this).filter((c) => c.expose?.omnibox !== false && !st.seenCmds.has(c.id)).map(cmdItem), syncHits, syncDedup);
         }
-        const grouped = groupAndCapOmniboxResults(syncHits, { maxPerCategory: catMax, maxTotal, preserveOrder: srch });
+        const grouped = groupAndCapOmniboxResults(syncHits, gOpts);
         const kept = prevId ? grouped.findIndex((r) => r.item.id === prevId && !r.item.disabled) : -1;
         this._results = [...grouped];
         this._activeIdx = kept >= 0 ? kept : pickInitialOmniboxIndex(grouped);
@@ -674,14 +657,17 @@ export class ImpOmnibox extends HTMLElement {
         showPopoverSafe(pop);
         this._floatAc?.abort();
         this._floatAc = new AbortController();
-        this._floatUp = attachFloating(this._bar, pop, { placement: this._isOverlay() ? 'bottom-start' : 'top-start', offset: 6, flip: !this._isSearch(), shift: true, matchWidth: true, signal: this._floatAc.signal }).update;
+        this._floatUp = attachFloating(this._bar, pop, { placement: this._isOverlay() ? 'bottom-start' : 'top-start', offset: 6, flip: !this._isSearch() && !this._isPageQuery(), shift: true, matchWidth: true, signal: this._floatAc.signal }).update;
         this.ownerDocument.addEventListener('imp-safe-rect-change', () => this._floatUp?.(), { signal: this._floatAc.signal });
         this._popOpen.value = true;
         this._input?.setAttribute('aria-expanded', 'true');
         this._syncSend();
     }
-    _dismissPopup() { if (this._match)
-        this._dismissed = mKey(this._match); this._closePopup(); }
+    _dismissPopup(esc = false) { if (this._isPageOpen()) {
+        this.closeModal(true);
+        return;
+    } const m = this._match; if (m)
+        this._dismissed = esc && (m.trigger === '>' || m.trigger === '#') ? m.trigger : mKey(m); this._closePopup(); }
     _closePopup() {
         this._qAc?.abort();
         this._qAc = null;
@@ -700,15 +686,17 @@ export class ImpOmnibox extends HTMLElement {
         this._input?.setAttribute('aria-expanded', 'false');
         this._input?.removeAttribute('aria-activedescendant');
         this._syncSend();
+        this._setPageAttr(false);
     }
     _renderList() {
         const list = this._list, spTop = this._spTop, spBot = this._spBot, empty = this._emptyEl, virt = this._virt;
         if (!list || !spTop || !spBot || !empty || !virt)
             return;
-        const total = this._results.length, doc = this.ownerDocument, active = this._results[this._activeIdx]?.item ?? null, srch = this._isSearch();
+        const total = this._results.length, doc = this.ownerDocument, active = this._results[this._activeIdx]?.item ?? null, srch = this._isSearch(), s = srch || this.hasAttribute('data-page-search');
         syncOmniboxActiveFilterBar(this._filtersEl, this._match?.start ?? 0, this._match?.trigger ?? '', this._value.includes(' '), srch);
         list.setAttribute('aria-busy', String(this._pendingAsync > 0));
-        empty.textContent = resolveOmniboxEmptyText(this._pendingAsync, srch, Boolean(this._value.trim()), this.dataset['emptyText']);
+        syncOmniboxModeChrome(null, null, list, empty, s, null);
+        empty.textContent = resolveOmniboxEmptyText(this._pendingAsync, s, Boolean((srch ? this._value : this._match?.query ?? '').trim()), this.dataset['emptyText'], this._match?.trigger);
         empty.hidden = total > 0;
         list.hidden = !total;
         if (!total) {
@@ -726,7 +714,7 @@ export class ImpOmnibox extends HTMLElement {
             virt.measureIndex(i, this._results[i].groupStart && this._results[i].groupLabel ? ROW_PX + 24 : ROW_PX);
         }
         virt.setPinnedKey(active?.id ?? null);
-        virt.setViewport(list.scrollTop, list.clientHeight || 280);
+        virt.setViewport(list.scrollTop, Math.max(list.clientHeight, 352));
         const r = virt.range(), keep = new Set(), keepHdrs = new Set();
         spTop.style.blockSize = `${r.offsetBefore}px`;
         spBot.style.blockSize = `${r.offsetAfter}px`;
@@ -749,7 +737,7 @@ export class ImpOmnibox extends HTMLElement {
                 uid: this._uid, index: vi.index, active: vi.index === this._activeIdx, item: it, spans: ri.spans,
                 ...(ri.groupStart !== undefined ? { groupStart: ri.groupStart } : {}),
                 ...(ri.groupLabel !== undefined ? { groupLabel: ri.groupLabel } : {}),
-                ...(ch !== undefined ? { chord: ch } : {}), isOneWay: door === 'one-way',
+                ...(ch !== undefined ? { chord: ch } : {}), isOneWay: door === 'one-way', ...(ri.page ? { page: true } : {}),
             });
             if (cur.nextSibling !== row)
                 list.insertBefore(row, cur.nextSibling);
@@ -784,7 +772,7 @@ export class ImpOmnibox extends HTMLElement {
     _onKeyDown(ev) {
         if (isImeComposing(ev, this._composing))
             return;
-        const pop = this._popOpen.peek(), plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey, srch = this._isSearch();
+        const pop = this._popOpen.peek(), plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey, srch = this._isSearch(), pg = this._isPageOpen(), s = srch || pg;
         if (ev.key === 'Escape' && plain && !ev.shiftKey) {
             if (pop || this._value.length || (this._isOverlay() && this._modalOpen.peek())) {
                 ev.preventDefault();
@@ -792,12 +780,20 @@ export class ImpOmnibox extends HTMLElement {
                 if (srch)
                     this._setModal(false);
                 else if (pop)
-                    this._dismissPopup();
+                    this._dismissPopup(true);
                 else if (this._value.length)
                     this._clearStep();
                 else
                     this._setModal(false);
             }
+            return;
+        }
+        if (pop && !srch && plain && ev.key === 'Backspace' && ((pg && this._value === '?') || this._value === '#') && this._preCmd && (this._input?.selectionEnd ?? 1) > 0) {
+            ev.preventDefault();
+            this._clearStep();
+            this._closePopup();
+            const n = this._value.length;
+            this._input?.setSelectionRange(n, n);
             return;
         }
         if (pop && this._results.length && plain) {
@@ -811,24 +807,12 @@ export class ImpOmnibox extends HTMLElement {
             }
             const targetIdx = this._activeIdx >= 0 ? this._activeIdx : this._stepFrom(0, 1);
             const tabHit = this._results[targetIdx]?.item;
-            if (ev.key === 'Tab' && !ev.shiftKey && tabHit && !tabHit.disabled && (!srch || (tabHit.tagToken && !tabHit.preferPassive))) {
+            if (ev.key === 'Tab' && !ev.shiftKey && tabHit && !tabHit.disabled && (!s || (tabHit.tagToken && !tabHit.preferPassive))) {
                 ev.preventDefault();
-                if (srch) {
-                    void this._activate(tabHit);
-                    return;
-                }
-                const m = this._match, rawFill = tabHit.insertText ?? (tabHit.label.startsWith('/') ? tabHit.label : undefined);
-                const cleanFill = rawFill?.trimEnd();
-                const curSlice = m ? this._value.slice(m.start, m.end).trimEnd() : this._value.trimEnd();
-                if (cleanFill && curSlice !== cleanFill) {
-                    const isInline = Boolean(m && m.trigger === '@');
-                    const needsTrailingSpace = isInline || Boolean(rawFill && /\s$/.test(rawFill));
-                    const tok = needsTrailingSpace ? `${cleanFill} ` : cleanFill;
-                    const next = isInline && m ? `${this._value.slice(0, m.start)}${tok}${this._value.slice(m.end)}` : tok;
-                    const pos = isInline && m ? m.start + tok.length : next.length;
-                    this._setValue(next, true, true);
-                    this._input?.setSelectionRange(pos, pos);
-                    if (isInline && m) {
+                const m = this._match, fill = s ? null : resolveOmniboxTabFill(this._value, m, tabHit);
+                if (fill) {
+                    this._setValue(fill.next, true, true, fill.pos);
+                    if (fill.inline && m) {
                         recordOmniboxFrecency(tabHit.id);
                         emitImp(this, 'imp-select', { keys: [tabHit.id], item: tabHit, trigger: m.trigger });
                     }
@@ -844,10 +828,10 @@ export class ImpOmnibox extends HTMLElement {
                 return;
             }
         }
-        if (srch && ev.key === 'Enter') {
+        if ((srch || (pg && !ev.shiftKey)) && ev.key === 'Enter') {
             ev.preventDefault();
             if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey)
-                emitImp(this, 'imp-action', { id: 'apply-filter', value: this._value });
+                emitImp(this, 'imp-action', { id: 'apply-filter', value: srch ? this._value : this._value.slice(1) });
             return;
         }
         const act = resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing });
@@ -870,27 +854,27 @@ export class ImpOmnibox extends HTMLElement {
     async _activate(it, ctx, args) {
         if (!it.commandId && it.door === 'one-way' && ctx)
             return false;
-        const srch = this._isSearch(), m = this._match, bump = () => { recordOmniboxFrecency(it.id); if (it.commandId && it.id !== `cmd:${it.commandId}`)
+        const srch = this._isSearch(), s = srch || this._isPageQuery(), m = this._match, noFrec = srch || Boolean(this._results.find((r) => r.item === it)?.page), bump = () => { recordOmniboxFrecency(it.id); if (it.commandId && it.id !== `cmd:${it.commandId}`)
             recordOmniboxFrecency(`cmd:${it.commandId}`); };
-        const ins = resolveOmniboxInlineInsert(this._value, m, it, srch);
+        const ins = resolveOmniboxInlineInsert(this._value, m, it, s);
         if (ins) {
-            if (!srch)
+            if (!s)
                 this._closePopup();
             this._setValue(ins.next, true, true, ins.pos);
             if (this._input) {
                 this._input.focus({ preventScroll: true });
                 this._input.setSelectionRange(ins.pos, ins.pos);
             }
-            if (!srch)
+            if (!s)
                 bump();
             emitImp(this, 'imp-select', { keys: [it.id], item: it, trigger: ins.trigger });
             return true;
         }
         const restore = srch ? '' : this._preCmd, payload = args ?? it.args;
         this._preCmd = '';
-        this._closePopup();
         if (!srch)
             this._setValue(restore, false, true);
+        this._closePopup();
         if (this._isOverlay())
             this._setModal(false, !srch);
         emitImp(this, 'imp-select', { keys: [it.id], item: it, trigger: m?.trigger ?? '/' });
@@ -901,7 +885,7 @@ export class ImpOmnibox extends HTMLElement {
             await it.onSelect();
         else
             emitImp(this, 'imp-action', { id: 'command', itemKey: it.id, item: it, ...(payload ? { args: payload } : {}), target: this._target });
-        if (ok && !srch)
+        if (ok && !noFrec)
             bump();
         return ok;
     }

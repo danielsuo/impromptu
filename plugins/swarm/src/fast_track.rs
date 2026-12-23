@@ -401,8 +401,8 @@ pub struct DiffInspectRequest {
 }
 
 impl DiffInspectRequest {
-    /// Builds a request from a task ID and task `body`, returning `None` when `pending_cl` is
-    /// absent or invalid.
+    /// Builds a request from a task ID and task `body`, returning `None` when `pending_change`
+    /// (or legacy `pending_cl`) is absent or invalid.
     pub fn from_task_body(task_id: &str, body: &Value) -> Option<Self> {
         let raw_change = extract_pending_change_id(body)?;
         let change_id = normalize_change_id(&raw_change).ok()?;
@@ -484,7 +484,7 @@ impl DiffStatProvider for CmdDiffStatProvider {
         let stdin_payload = serde_json::to_vec(&json!({
             "id": req.task_id,
             "body": {
-                "pending_cl": clean_change,
+                "pending_change": clean_change,
                 "workspace_id": req.workspace_id,
                 "workspace_path": req.workspace_path,
             }
@@ -980,14 +980,10 @@ pub fn is_fast_track_invalidated_for(body: &Value, change_id: &str) -> bool {
     }
 }
 
-/// Extracts a raw `pending_cl` token from a task `body` (string or positive integer).
-pub fn extract_pending_change_id(body: &Value) -> Option<String> {
-    match body.get("pending_cl")? {
-        Value::String(s) => opt_trimmed_str(Some(s)).map(str::to_string),
-        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
-        _ => None,
-    }
-}
+pub use crate::checkpoint::{
+    extract_change_value_token, extract_pending_change_id, extract_submitted_change_id,
+    select_change_field,
+};
 
 /// Strictly validates and normalizes a pending change identifier.
 ///

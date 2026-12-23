@@ -57,8 +57,8 @@
       scrollbar-width: none;
     }
 
-    :scope[mode='search'] .imp-omnibox-input::highlight(imp-search-tag),
-    :scope[mode='search'] .imp-omnibox-input > p::highlight(imp-search-tag) {
+    :scope:is([mode='search'], [data-page-search]) .imp-omnibox-input::highlight(imp-search-tag),
+    :scope:is([mode='search'], [data-page-search]) .imp-omnibox-input > p::highlight(imp-search-tag) {
       background-color: var(--imp-accent-soft);
       color: var(--imp-on-accent-soft);
     }
@@ -366,7 +366,7 @@
         border-color: var(--imp-accent-hover);
       }
 
-      :scope[mode='search'] .imp-omnibox-send:not(:disabled):hover {
+      :scope:is([mode='search'], [data-page-search]) .imp-omnibox-send:not(:disabled):hover {
         background-color: var(--imp-state-hover);
         color: var(--imp-fg);
       }
@@ -625,6 +625,16 @@
       color: var(--imp-on-accent-soft);
     }
 
+    .imp-omnibox-option[data-tag-active] .imp-omnibox-option-icon {
+      color: var(--imp-accent);
+    }
+
+    .imp-omnibox-option[data-tag-active] .imp-omnibox-cat {
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+      font-weight: var(--imp-fw-medium);
+    }
+
     .imp-omnibox-option-desc {
       min-inline-size: 0;
       color: var(--imp-fg-muted);
@@ -679,6 +689,16 @@
 
     .imp-omnibox-empty[hidden] {
       display: none;
+    }
+
+    @media (width <= 26rem) {
+      .imp-omnibox-filters {
+        gap: var(--imp-space-0h);
+      }
+
+      .imp-omnibox-filter-chip {
+        padding-inline: calc(var(--imp-space-1) + var(--imp-space-0h));
+      }
     }
 
     @media (any-pointer: coarse) {
@@ -755,8 +775,9 @@
       .imp-omnibox-filter-chip[data-active],
       .imp-omnibox-mark,
       .imp-omnibox-option[data-tag-option] .imp-omnibox-option-label,
-      :scope[mode='search'] .imp-omnibox-input::highlight(imp-search-tag),
-      :scope[mode='search'] .imp-omnibox-input > p::highlight(imp-search-tag) {
+      .imp-omnibox-option[data-tag-active] .imp-omnibox-cat,
+      :scope:is([mode='search'], [data-page-search]) .imp-omnibox-input::highlight(imp-search-tag),
+      :scope:is([mode='search'], [data-page-search]) .imp-omnibox-input > p::highlight(imp-search-tag) {
         background-color: Highlight;
         color: HighlightText;
       }

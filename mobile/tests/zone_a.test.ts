@@ -957,7 +957,30 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
         readFileSync(join(tmp, 'mobile/www/shell.html'), 'utf8'),
         '<!doctype html><title>Static Shell</title>\n',
       );
+      const themeMetaRun = spawnSync(
+        'python3',
+        [resolve(MOBILE_DIR, 'scripts/sync_theme.py'), '--root', REPO_ROOT, '--json'],
+        { encoding: 'utf8' },
+      );
+      assert.equal(themeMetaRun.status, 0, themeMetaRun.stderr);
+      const themeMeta = JSON.parse(themeMetaRun.stdout) as {
+        default_theme_id: string;
+        default_color_scheme: 'system' | 'light' | 'dark';
+        color_scheme_meta: string;
+        default_theme_color: string;
+        logo: { svg: string };
+      };
       const idx = readFileSync(join(tmp, 'mobile/www/index.html'), 'utf8');
+      const wantHtml =
+        themeMeta.default_color_scheme === 'system'
+          ? `<html lang="en" data-theme="${themeMeta.default_theme_id}">`
+          : `<html lang="en" data-theme="${themeMeta.default_theme_id}" data-scheme="${themeMeta.default_color_scheme}">`;
+      assert.ok(idx.includes(wantHtml), `expected ${wantHtml} in index.html`);
+      assert.match(idx, /name="viewport" content="[^"]*viewport-fit=cover/);
+      assert.ok(idx.includes(`name="color-scheme" content="${themeMeta.color_scheme_meta}"`));
+      assert.ok(idx.includes(`name="theme-color" content="${themeMeta.default_theme_color}"`));
+      assert.ok(idx.includes('<link rel="icon" type="image/svg+xml" href="./icon.svg">'));
+      assert.equal(readFileSync(join(tmp, 'mobile/www/icon.svg'), 'utf8'), themeMeta.logo.svg);
       assert.match(idx, /type="importmap"/);
       assert.match(idx, new RegExp(`\\./assets/${hash}/ui/theme/index\\.js`));
       assert.match(idx, /Content-Security-Policy/);
@@ -988,6 +1011,25 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
       if (!name.endsWith('.ts')) continue;
       const src = readFileSync(resolve(MOBILE_DIR, 'src', name), 'utf8');
       assert.equal(/<select\b|createElement\(\s*['"]select['"]\)|el\(\s*doc\s*,\s*['"]select['"]/.test(src), false, `raw <select> in ${name}`);
+      assert.equal(/from\s+['"][^'"]*plugins\//.test(src), false, `cross-plugin import in ${name}`);
     }
+
+    const appSrc = readFileSync(resolve(MOBILE_DIR, 'src/app.ts'), 'utf8');
+    for (const comp of [
+      'shell', 'pane', 'feed', 'message', 'omnibox', 'list', 'row',
+      'avatar', 'badge', 'chip', 'button', 'field', 'input', 'select',
+      'dialog', 'drawer', 'menu', 'popover', 'icon', 'state_card',
+    ]) {
+      assert.match(appSrc, new RegExp(`@imp/components/${comp}`), `app.ts must reuse @imp/components/${comp}`);
+    }
+    assert.match(appSrc, /setOmniboxPersistenceHost\(\{\s*persist:\s*false\s*\}\)/);
+    assert.match(appSrc, /M24 24H36V52H28V30H24Z/, 'app.ts must render Concept B5 brand mark');
+    assert.equal(/\.imp-za-card\b|\.imp-za-demo-bar\b/.test(css), false, 'legacy boxed card/demo-bar CSS removed');
+
+    const rootVc = readFileSync(resolve(MOBILE_DIR, 'ios/App/RootViewController.swift'), 'utf8');
+    for (const key of ['top', 'right', 'bottom', 'left', 'kb']) {
+      assert.match(rootVc, new RegExp(`--imp-inset-${key}`), `RootViewController must sync --imp-inset-${key} to Zone A`);
+    }
+    assert.match(rootVc, /scrollView\.bounces\s*=\s*false/);
   });
 });

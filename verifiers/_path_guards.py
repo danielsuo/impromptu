@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import tomllib
+import types
 from typing import Iterable, Mapping
 
 SKIP_DIRS = frozenset({"target", ".git", ".jj", "__pycache__", "node_modules"})
@@ -1199,7 +1200,7 @@ RETIRED_EDGE_WRITE_KINDS = frozenset({"reply_to"})
 MAX_OSS_COMMIT_BEFORE_HOOKS = 10  # target: <= 4 pure O(1) commit gates
 TARGET_OSS_COMMIT_BEFORE_HOOKS = 4
 
-OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = {
+OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = types.MappingProxyType({
     "plugins/store/src/policy.rs": 1,
     "plugins/services/src/rbac.rs": 1,
     "plugins/tasks/src/dag.rs": 1,
@@ -1210,18 +1211,22 @@ OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = {
     "plugins/swarm/src/attention_cap.rs": 1,
     "plugins/swarm/src/channel_policy.rs": 1,
     "plugins/swarm/src/goal_sync.rs": 1,
-}
+})
 
-OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS: Mapping[str, int] = {
-    "plugins/services/src/rbac.rs": 1,
-    "plugins/tasks/src/tools.rs": 1,
-    "plugins/flywheel/src/lib.rs": 1,
-}
+OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS: Mapping[str, int] = (
+    types.MappingProxyType({
+        "plugins/services/src/rbac.rs": 1,
+        "plugins/tasks/src/tools.rs": 1,
+        "plugins/flywheel/src/lib.rs": 1,
+    })
+)
 
-OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS: Mapping[str, int] = {
-    # Pre-existing optional `verify_submitted_cmd` hook in LandingGate.
-    "plugins/flywheel/src/landing_gate.rs": 1,
-}
+OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS: Mapping[str, int] = (
+    types.MappingProxyType({
+        # Pre-existing optional `verify_submitted_cmd` hook in LandingGate.
+        "plugins/flywheel/src/landing_gate.rs": 1,
+    })
+)
 
 OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
     ("plugins/store/plugin.toml", "protected_writes"),
@@ -1235,20 +1240,22 @@ OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
     ("plugins/swarm/plugin.toml", "goal_sync"),
 })
 
-OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS: Mapping[str, int] = {
-    "plugins/services/plugin.toml": 1,
-    "plugins/tasks/plugin.toml": 1,
-    "plugins/flywheel/plugin.toml": 1,
-    "plugins/swarm/plugin.toml": 1,
-}
+OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS: Mapping[str, int] = (
+    types.MappingProxyType({
+        "plugins/services/plugin.toml": 1,
+        "plugins/tasks/plugin.toml": 1,
+        "plugins/flywheel/plugin.toml": 1,
+        "plugins/swarm/plugin.toml": 1,
+    })
+)
 
 OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS: frozenset[str] = frozenset(
     OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS.keys()
 )
 
 # Substrate-only untyped `Store::edge_put` definition and raw Store tool/CLI
-# pass-throughs (kept until strict `GraphSchemaRegistry` flips on); plus one
-# grandfathered non-coordination plugin write site (`<= 1`, subtraction-only).
+# pass-throughs (kept until strict `GraphSchemaRegistry` flips on). Zero
+# grandfathered retired `reply_to` edge writes remain in OSS.
 OSS_ALLOWED_UNTYPED_PUT_EDGE_RS: Mapping[str, int] = {
     "plugins/store/src/store.rs": 1,
 }
@@ -1256,12 +1263,8 @@ OSS_ALLOWED_UNTYPED_EDGE_PUT_RS: Mapping[str, int] = {
     "plugins/store/src/tools.rs": 2,
     "plugins/store/src/bin/store.rs": 1,
 }
-OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS: Mapping[str, int] = {
-    "plugins/github/src/store_sync.rs": 1,
-}
-OSS_ALLOWED_LEGACY_PUT_EDGE_TS: Mapping[str, int] = {
-    "plugins/swarm/ui/graph.ts": 1,
-}
+OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS: Mapping[str, int] = {}
+OSS_ALLOWED_LEGACY_PUT_EDGE_TS: Mapping[str, int] = {}
 
 MAX_ROLE_PROMPT_LINES = 60
 MAX_ROLE_PROMPT_TOKENS = 800
@@ -1296,15 +1299,54 @@ _TS_STR_LIT_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`', re.S
 )
 _TS_CONST_STR_RE = re.compile(
-    r"\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*"
+    r"\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\n]+)?=\s*"
     r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`)'
+)
+_TS_VAR_STR_RE = re.compile(
+    r"\b(?:let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;\n]+)?=\s*"
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`)'
+)
+_RS_EXPORT_CONST_STR_RE = re.compile(
+    r"\bpub(?:\s*\([^)]*\))?\s+(?:const|static)\s+([A-Za-z_]\w*)\s*:"
+    r"\s*&\s*(?:'static\s+)?str\s*=\s*"
+    r'(?:r(#*)"(.*?)"\2|"((?:\\.|[^"\\])*)")\s*;',
+    re.S,
+)
+_TS_EXPORT_CONST_STR_RE = re.compile(
+    r"\bexport\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
+    r"\s*(?::[^=;\n]+)?=\s*"
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`)'
+)
+_EXPORT_RETIRED_FAST_RE = re.compile(
+    r"""\b(?:pub|export)\b[^;]{0,240}["'`]\s*reply_to\s*["'`]""",
+    re.I,
+)
+_RS_LET_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:[^=;]+)?\s*=\s*([^;]+);",
+    re.S,
+)
+_ALIAS_IMPORT_RE = re.compile(
+    r"\b([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\b"
+)
+_ALIAS_TYPE_KEYWORDS = frozenset(
+    {"_", "any", "const", "never", "str", "string", "String", "unknown"}
+)
+_TS_WRITES_ARRAY_RE = re.compile(
+    r"""(?:^|[,{\s])(?:writes|["']writes["'])\s*:\s*"""
+    r"""(?:Object\.freeze(?:\s*<[^>()]*>)?\s*\(\s*)?\["""
+)
+_RS_SOME_RE = re.compile(
+    r"^(?:(?:std::option::)?Option::)?Some\s*\((.*)\)$", re.S
 )
 
 
 def is_prod_rust_path(rel: str) -> bool:
   """Returns True when ``rel`` is a production (non-test/bench) Rust source."""
   parts = rel.split("/")
-  if any(seg in ("tests", "benches", "examples", "fixtures", "testdata") for seg in parts[:-1]):
+  if any(
+      seg in ("tests", "benches", "examples", "fixtures", "testdata")
+      for seg in parts[:-1]
+  ):
     return False
   fn = parts[-1]
   return fn.endswith(".rs") and not fn.endswith(("_test.rs", "_tests.rs"))
@@ -1314,12 +1356,28 @@ def is_prod_ts_path(rel: str) -> bool:
   """Returns True when ``rel`` is a production (non-test/dist) TS/JS source."""
   parts = rel.split("/")
   if any(
-      seg in ("dist", "tests", "__tests__", "node_modules", "fixtures", "testdata")
+      seg in (
+          "dist",
+          "tests",
+          "__tests__",
+          "node_modules",
+          "fixtures",
+          "testdata",
+      )
       for seg in parts[:-1]
   ):
     return False
   fn = parts[-1]
-  if fn.endswith((".d.ts", ".test.ts", ".spec.ts", ".test.js", ".spec.js", ".min.js")):
+  if fn.endswith((
+      ".d.ts",
+      ".test.ts",
+      ".spec.ts",
+      ".test.js",
+      ".spec.js",
+      ".test.mjs",
+      ".spec.mjs",
+      ".min.js",
+  )):
     return False
   return fn.endswith((".ts", ".js", ".mjs"))
 
@@ -1562,13 +1620,60 @@ def scan_commit_before_hooks(
     *,
     max_hooks: int = MAX_OSS_COMMIT_BEFORE_HOOKS,
     approved_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_RS,
-    approved_callbacks_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS,
-    approved_groups: frozenset[tuple[str, str]] = OSS_APPROVED_COMMIT_BEFORE_GROUPS,
-    approved_callback_manifests: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS,
-    approved_consumes_manifests: frozenset[str] = OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS,
-    approved_subprocess_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS,
+    approved_callbacks_rs: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS,
+    approved_groups: frozenset[
+        tuple[str, str]
+    ] = OSS_APPROVED_COMMIT_BEFORE_GROUPS,
+    approved_callback_manifests: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS,
+    approved_consumes_manifests: frozenset[
+        str
+    ] = OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS,
+    approved_subprocess_rs: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS,
 ) -> list[tuple[str, str, str]]:
-  """Enforces subtraction-only ``<=`` ratchet on ``store.commit.before`` hooks."""
+  """Enforces subtraction-only ``<=`` ratchet on before-commit hooks."""
+  findings, _ = scan_commit_before_hooks_with_stats(
+      root,
+      tops,
+      max_hooks=max_hooks,
+      approved_rs=approved_rs,
+      approved_callbacks_rs=approved_callbacks_rs,
+      approved_groups=approved_groups,
+      approved_callback_manifests=approved_callback_manifests,
+      approved_consumes_manifests=approved_consumes_manifests,
+      approved_subprocess_rs=approved_subprocess_rs,
+  )
+  return findings
+
+
+def scan_commit_before_hooks_with_stats(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    max_hooks: int = MAX_OSS_COMMIT_BEFORE_HOOKS,
+    approved_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_RS,
+    approved_callbacks_rs: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS,
+    approved_groups: frozenset[
+        tuple[str, str]
+    ] = OSS_APPROVED_COMMIT_BEFORE_GROUPS,
+    approved_callback_manifests: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS,
+    approved_consumes_manifests: frozenset[
+        str
+    ] = OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS,
+    approved_subprocess_rs: Mapping[
+        str, int
+    ] = OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS,
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Returns ``(findings, rs_hook_count)`` for ``store.commit.before`` hooks."""
   (
       rs_hooks,
       rs_callbacks,
@@ -1691,30 +1796,40 @@ def scan_commit_before_hooks(
             ),
         ))
 
-  return findings
+  return findings, len(rs_hooks)
 
 
-def _decode_rust_str_literal(expr: str) -> str | None:
-  """Extracts a string literal value from a simple Rust string/conversion expr."""
+def _unwrap_rust_str_expr(expr: str) -> str:
+  """Strips common Rust string wrappers, borrows, and conversion suffixes."""
   s = expr.strip()
-  # Unwrap common wrappers: String::from(...), Cow::Borrowed(...), EdgeKind::new(...)
-  for _ in range(3):
+  for _ in range(4):
+    prev = s
+    s = re.sub(
+        r"(?:\s*\.\s*(?:into|to_string|to_owned|clone|as_str|as_ref|trim)"
+        r"\s*\(\s*\))+$",
+        "",
+        s,
+    ).strip()
     m_wrap = re.match(
-        r"^(?:(?:std::(?:string::|borrow::))?(?:String::from|Cow::Borrowed)"
-        r"|(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:EdgeKind::(?:new|parse|try_from)|From::from))"
+        r"^(?:(?:std::(?:string::|borrow::))?"
+        r"(?:String::from|Cow::Borrowed|Cow::from)"
+        r"|(?:[A-Za-z_][A-Za-z0-9_]*::)*"
+        r"(?:EdgeKind::(?:new|parse|try_from)|From::from))"
         r"\s*\((.*)\)\s*(?:\?|\.unwrap\(\)|\.expect\([^)]*\))?$",
         s,
         re.S,
     )
-    if not m_wrap:
+    if m_wrap:
+      s = m_wrap.group(1).strip()
+    s = s.lstrip("&").strip()
+    if s == prev:
       break
-    s = m_wrap.group(1).strip()
-  # Strip trailing `.into()`, `.to_string()`, `.to_owned()`, `.as_str()`, etc.
-  s = re.sub(
-      r"(?:\s*\.\s*(?:into|to_string|to_owned|as_str|as_ref|trim)\s*\(\s*\))+$",
-      "",
-      s,
-  ).strip()
+  return s
+
+
+def _decode_rust_str_literal(expr: str) -> str | None:
+  """Extracts a string literal from a simple Rust string/conversion expr."""
+  s = _unwrap_rust_str_expr(expr)
   m = re.match(r'^(?:r(#*)"(.*)"\1|"((?:\\.|[^"\\])*)")$', s, re.S)
   if not m:
     return None
@@ -1725,7 +1840,10 @@ def _classify_bad_edge_kind_value(val: str) -> str | None:
   """Returns reason if ``val`` is empty/whitespace or a retired edge alias."""
   trimmed = val.strip()
   if not trimmed:
-    return "empty/untyped edge kind `\"\"` is forbidden (use a canonical typed EdgeKind)"
+    return (
+        'empty/untyped edge kind `""` is forbidden (use a canonical typed'
+        " EdgeKind)"
+    )
   if trimmed.lower() in RETIRED_EDGE_WRITE_KINDS:
     return (
         f"retired edge kind `\"{trimmed}\"` is forbidden on writes (use"
@@ -1734,30 +1852,88 @@ def _classify_bad_edge_kind_value(val: str) -> str | None:
   return None
 
 
-def _collect_bad_rust_edge_consts(prod_str: str) -> dict[str, str]:
-  """Maps in-file/imported Rust const identifiers to their bad edge value."""
+def _is_retired_edge_value(val: str) -> bool:
+  return val.strip().lower() in RETIRED_EDGE_WRITE_KINDS
+
+
+def _collect_exported_retired_consts(
+    prod_str: str,
+    prod_clean: str,
+    *,
+    is_rust: bool,
+) -> set[str]:
+  """Returns exported const/static names bound to a retired edge kind."""
+  exported: set[str] = set()
+  if is_rust:
+    for m in _RS_EXPORT_CONST_STR_RE.finditer(prod_str):
+      if prod_clean[m.start(1)] == " ":
+        continue
+      val = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+      if _is_retired_edge_value(val):
+        exported.add(m.group(1))
+  else:
+    for m in _TS_EXPORT_CONST_STR_RE.finditer(prod_str):
+      if prod_clean[m.start(1)] == " ":
+        continue
+      val = next((g for g in m.groups()[1:] if g is not None), "")
+      if _is_retired_edge_value(val):
+        exported.add(m.group(1))
+  return exported
+
+
+def _collect_bad_rust_edge_consts(
+    prod_str: str,
+    prod_clean: str | None = None,
+    extra_retired: Iterable[str] = (),
+) -> dict[str, str]:
+  """Maps in-file/imported Rust identifiers to their bad edge value."""
   bad: dict[str, str] = {
       "EDGE_REPLY_TO": "reply_to",
       "LEGACY_EDGE_REPLY_TO": "reply_to",
       "EDGE_KIND_REPLY_TO": "reply_to",
   }
+  for name in extra_retired:
+    bad[name] = "reply_to"
+  shadowed: set[str] = set()
   for m in _RS_CONST_STR_RE.finditer(prod_str):
+    if prod_clean is not None and prod_clean[m.start(1)] == " ":
+      continue
+    name = m.group(1)
     val = m.group(3) if m.group(3) is not None else (m.group(4) or "")
     if _classify_bad_edge_kind_value(val) is not None:
-      bad[m.group(1)] = val
-  for m in re.finditer(
-      r"\b(?:EDGE_REPLY_TO|LEGACY_EDGE_REPLY_TO|EDGE_KIND_REPLY_TO)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b",
-      prod_str,
-  ):
-    bad[m.group(1)] = "reply_to"
+      bad[name] = val
+    else:
+      bad.pop(name, None)
+      shadowed.add(name)
+  alias_src = prod_clean if prod_clean is not None else prod_str
   changed = True
   while changed:
     changed = False
+    for m in _ALIAS_IMPORT_RE.finditer(alias_src):
+      src, dst = m.group(1), m.group(2)
+      if (
+          src in bad
+          and dst not in bad
+          and dst not in shadowed
+          and dst not in _ALIAS_TYPE_KEYWORDS
+      ):
+        bad[dst] = bad[src]
+        changed = True
     for m in _RS_CONST_IDENT_RE.finditer(prod_str):
+      if prod_clean is not None and prod_clean[m.start(1)] == " ":
+        continue
       name, rhs = m.group(1), m.group(2).split("::")[-1]
-      if rhs in bad and name not in bad:
+      if rhs in bad and name not in bad and name not in shadowed:
         bad[name] = bad[rhs]
         changed = True
+  for lm in _RS_LET_BIND_RE.finditer(prod_str):
+    if prod_clean is not None and prod_clean[lm.start(1)] == " ":
+      continue
+    rhs = lm.group(2).strip()
+    sm = _RS_SOME_RE.match(rhs)
+    reason = _check_rust_edge_kind_expr(sm.group(1) if sm else rhs, bad)
+    if reason and "retired edge kind" in reason:
+      bad[lm.group(1)] = "reply_to"
   return bad
 
 
@@ -1770,12 +1946,7 @@ def _check_rust_edge_kind_expr(
   if lit is not None:
     return _classify_bad_edge_kind_value(lit)
   # Strip conversions and check empty constructors / `bad_consts` identifiers.
-  core = re.sub(
-      r"(?:\s*\.\s*(?:into|to_string|to_owned|as_str|as_ref|trim)\s*\(\s*\))+$",
-      "",
-      expr.strip(),
-  ).strip()
-  core = core.lstrip("&").strip()
+  core = _unwrap_rust_str_expr(expr)
   compact = re.sub(r"\s+", "", core)
   if compact in (
       "String::new()",
@@ -1858,6 +2029,8 @@ def _scan_rust_typed_edge_writes_file(
     allowed_untyped_put_edge_rs: Mapping[str, int],
     allowed_untyped_edge_put_rs: Mapping[str, int],
     allowed_legacy_edge_put_kind_rs: Mapping[str, int],
+    extra_retired: Iterable[str] = (),
+    masked: tuple[str, str] | None = None,
 ) -> tuple[list[tuple[str, str, str]], int]:
   """Scans a single production Rust file for untyped/retired edge writes.
 
@@ -1869,8 +2042,12 @@ def _scan_rust_typed_edge_writes_file(
       and "edge_put" not in text
   ):
     return [], 0
-  prod_clean, prod_str = mask_rust_prod_pair(text)
-  bad_consts = _collect_bad_rust_edge_consts(prod_str)
+  prod_clean, prod_str = (
+      masked if masked is not None else mask_rust_prod_pair(text)
+  )
+  bad_consts = _collect_bad_rust_edge_consts(
+      prod_str, prod_clean, extra_retired
+  )
   findings: list[tuple[str, str, str]] = []
   grandfathered = 0
 
@@ -1897,7 +2074,7 @@ def _scan_rust_typed_edge_writes_file(
         window = prod_str[max(0, pm.start() - 320) : pm.start()]
         let_matches = list(
             re.finditer(
-                r"\blet\s+(?:mut\s+)?kind(?:\s*:[^=]+)?=\s*([^;]+);", window
+                r"\blet\s+(?:mut\s+)?kind(?:\s*:[^=;]+)?\s*=\s*([^;]+);", window
             )
         )
         if let_matches:
@@ -1916,7 +2093,9 @@ def _scan_rust_typed_edge_writes_file(
             if sm:
               reason = _check_rust_edge_kind_expr(sm.group(1), bad_consts)
               if reason:
-                findings.append(("typed-edge-writes", f"{rel}:{ln}", f"PutEdge: {reason}"))
+                findings.append(
+                    ("typed-edge-writes", f"{rel}:{ln}", f"PutEdge: {reason}")
+                )
       continue
 
     kexpr = fields_str["kind"].strip()
@@ -1932,12 +2111,18 @@ def _scan_rust_typed_edge_writes_file(
           ),
       ))
       continue
-    sm = re.match(
-        r"^(?:(?:std::option::)?Option::)?Some\s*\((.*)\)$", kexpr, re.S
-    )
+    sm = _RS_SOME_RE.match(kexpr)
     if sm:
       reason = _check_rust_edge_kind_expr(sm.group(1), bad_consts)
       if reason:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{ln}",
+            f"PutEdge: {reason}",
+        ))
+    else:
+      reason = _check_rust_edge_kind_expr(kexpr, bad_consts)
+      if reason and "retired edge kind" in reason:
         findings.append((
             "typed-edge-writes",
             f"{rel}:{ln}",
@@ -1968,30 +2153,52 @@ def _scan_rust_typed_edge_writes_file(
           ),
       ))
 
-  # 3. `.edge_put_kind(caller, src, dst, kind)` / `.edge_put_typed(...)` calls.
+  # 3. `edge_put_kind` / `edge_put_typed` and other `edge_put_*` calls.
   legacy_epk: list[tuple[int, str]] = []
-  for km in re.finditer(
-      r"\.\s*edge_put_(?:kind|typed)\s*\(", prod_clean
-  ):
+  for km in re.finditer(r"\b(edge_put_\w+)\s*\(", prod_clean):
+    prefix = prod_clean[max(0, km.start() - 16) : km.start()]
+    if re.search(r"\bfn\s+$", prefix):
+      continue
     open_p = km.end() - 1
     close_p = _find_matching(prod_clean, open_p, "(", ")")
     if close_p == -1:
       continue
+    fn_name = km.group(1)
     clean_args = _split_top_level(prod_clean[open_p + 1 : close_p])
-    if len(clean_args) < 4:
-      continue
-    offset = open_p + 1 + sum(len(a) + 1 for a in clean_args[:3])
-    kind_arg = prod_str[offset : offset + len(clean_args[3])]
-    reason = _check_rust_edge_kind_expr(kind_arg, bad_consts)
-    if reason:
-      if "retired edge kind" in reason:
-        legacy_epk.append((_line_of(text, km.start()), f"edge_put_kind: {reason}"))
-      else:
-        findings.append((
-            "typed-edge-writes",
-            f"{rel}:{_line_of(text, km.start())}",
-            f"edge_put_kind: {reason}",
-        ))
+    str_args: list[str] = []
+    offset = open_p + 1
+    for ca in clean_args:
+      sa = prod_str[offset : offset + len(ca)].strip()
+      if sa:
+        str_args.append(sa)
+      offset += len(ca) + 1
+    is_method = prefix.rstrip().endswith(".")
+    if fn_name in ("edge_put_kind", "edge_put_typed") and (
+        (is_method and len(str_args) >= 4) or len(str_args) == 4
+    ):
+      reason = _check_rust_edge_kind_expr(str_args[3], bad_consts)
+      if reason:
+        if "retired edge kind" in reason:
+          legacy_epk.append(
+              (_line_of(text, km.start()), f"edge_put_kind: {reason}")
+          )
+        else:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, km.start())}",
+              f"edge_put_kind: {reason}",
+          ))
+    else:
+      for sa in str_args:
+        sm = _RS_SOME_RE.match(sa)
+        reason = _check_rust_edge_kind_expr(
+            sm.group(1) if sm else sa, bad_consts
+        )
+        if reason and "retired edge kind" in reason:
+          legacy_epk.append(
+              (_line_of(text, km.start()), f"{fn_name}: {reason}")
+          )
+          break
 
   cap_epk = allowed_legacy_edge_put_kind_rs.get(rel, 0)
   grandfathered += min(len(legacy_epk), cap_epk)
@@ -2002,6 +2209,8 @@ def _scan_rust_typed_edge_writes_file(
   # 4. Serialized JSON `{"PutEdge": { ... }}` payloads with missing/empty/legacy kind.
   for jm in re.finditer(r'"PutEdge"\s*:\s*\{', prod_str):
     open_b = jm.end() - 1
+    if prod_clean[open_b] != "{":
+      continue
     close_b = _find_matching(prod_clean, open_b, "{", "}")
     if close_b == -1:
       continue
@@ -2047,28 +2256,97 @@ def _decode_ts_str_literal(expr: str) -> str | None:
   return None
 
 
+def _check_ts_edge_kind_expr(
+    expr: str,
+    bad_consts: Mapping[str, str],
+    *,
+    retired_only: bool = False,
+) -> str | None:
+  """Validates a TS/JS edge-kind expression (including ternary branches)."""
+  s = expr.strip()
+  for _ in range(4):
+    if s.startswith("(") and s.endswith(")"):
+      if _find_matching(s, 0, "(", ")") == len(s) - 1:
+        s = s[1:-1].strip()
+        continue
+    ms = re.match(r"^(.*?)\s+as\s+(?:const|string)\s*$", s, re.S)
+    if ms:
+      s = ms.group(1).strip()
+      continue
+    break
+  if not s:
+    return None
+  if not retired_only and s in ("null", "undefined", "void 0"):
+    return f"edge write with `kind: {s}` is forbidden (Axiom 1)"
+  lit = _decode_ts_str_literal(s)
+  if lit is not None:
+    reason = _classify_bad_edge_kind_value(lit)
+    if reason and (not retired_only or "retired edge kind" in reason):
+      return reason
+    return None
+  if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", s) and s in bad_consts:
+    reason = _classify_bad_edge_kind_value(bad_consts[s])
+    if reason and (not retired_only or "retired edge kind" in reason):
+      return f"{reason} (via `{s}`)"
+    return None
+  # Inspect ternary result branches, ignoring the condition so canonicalizers
+  # like `k === 'reply_to' ? 'replies_to' : k` remain allowed.
+  if "?" in s and ":" in s:
+    _, s_ncs = mask_ts(s)
+    depth = 0
+    q_depth = 0
+    q_idx = -1
+    c_idx = -1
+    for idx, ch in enumerate(s_ncs):
+      if ch in "([{":
+        depth += 1
+      elif ch in ")]}":
+        depth = max(0, depth - 1)
+      elif depth == 0:
+        if (
+            ch == "?"
+            and s_ncs[idx : idx + 2] not in ("?.", "??")
+            and (idx == 0 or s_ncs[idx - 1] != "?")
+        ):
+          if q_idx == -1:
+            q_idx = idx
+          else:
+            q_depth += 1
+        elif ch == ":" and q_idx != -1:
+          if q_depth == 0:
+            c_idx = idx
+            break
+          q_depth -= 1
+    if q_idx != -1 and c_idx != -1:
+      return _check_ts_edge_kind_expr(
+          s[q_idx + 1 : c_idx], bad_consts, retired_only=retired_only
+      ) or _check_ts_edge_kind_expr(
+          s[c_idx + 1 :], bad_consts, retired_only=retired_only
+      )
+  return None
+
+
 def _check_ts_edge_obj(
     obj_body: str,
     bad_consts: Mapping[str, str],
 ) -> str | None:
   """Validates ``kind`` property on a TS/JS edge-write object literal."""
-  km = re.search(r"""(?:^|[,{\s])['"]?kind['"]?\s*:\s*([^,}]+)""", obj_body)
-  if not km:
-    # Reject missing kind unless shorthand `kind` identifier is present.
-    if re.search(r"(?:^|,)\s*kind\s*(?:,|$)", obj_body):
-      return None
-    return "edge write missing canonical non-empty `kind` (Axiom 1)"
-  rhs = km.group(1).strip()
-  if rhs in ("null", "undefined", "void 0"):
-    return f"edge write with `kind: {rhs}` is forbidden (Axiom 1)"
-  lit = _decode_ts_str_literal(rhs)
-  if lit is not None:
-    return _classify_bad_edge_kind_value(lit)
-  if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", rhs) and rhs in bad_consts:
-    reason = _classify_bad_edge_kind_value(bad_consts[rhs])
-    if reason is not None:
-      return f"{reason} (via `{rhs}`)"
-  return None
+  _, clean_body = mask_ts(obj_body)
+  offset = 0
+  saw_shorthand = False
+  for clean_part in _split_top_level(clean_body):
+    part = obj_body[offset : offset + len(clean_part)].strip()
+    offset += len(clean_part) + 1
+    if not part:
+      continue
+    km = re.match(r"""^(?:kind|['"]kind['"])\s*:\s*(.+)$""", part, re.S)
+    if km:
+      return _check_ts_edge_kind_expr(km.group(1), bad_consts)
+    if part == "kind":
+      saw_shorthand = True
+  if saw_shorthand:
+    return _check_ts_edge_kind_expr("kind", bad_consts, retired_only=True)
+  return "edge write missing canonical non-empty `kind` (Axiom 1)"
 
 
 def _scan_ts_typed_edge_writes_file(
@@ -2076,24 +2354,56 @@ def _scan_ts_typed_edge_writes_file(
     text: str,
     *,
     allowed_legacy_put_edge_ts: Mapping[str, int],
+    extra_retired: Iterable[str] = (),
+    masked: tuple[str, str] | None = None,
 ) -> tuple[list[tuple[str, str, str]], int]:
   """Scans a single production TS/JS file for untyped/retired edge writes."""
-  if (
-      "PutEdge" not in text
-      and "/api/edges" not in text
-      and "edge_put" not in text
-      and "putEdge" not in text
-  ):
+  extra = tuple(extra_retired)
+  has_edge_marker = (
+      "PutEdge" in text
+      or "/api/edges" in text
+      or "edge_put" in text
+      or "putEdge" in text
+  )
+  has_writes_marker = "writes" in text and (
+      "reply_to" in text.lower() or any(name in text for name in extra)
+  )
+  if not has_edge_marker and not has_writes_marker:
     return [], 0
-  no_comments, no_cs = mask_ts(text)
+  no_comments, no_cs = masked if masked is not None else mask_ts(text)
   bad_consts: dict[str, str] = {
       "EDGE_REPLY_TO": "reply_to",
       "LEGACY_EDGE_REPLY_TO": "reply_to",
+      "EDGE_KIND_REPLY_TO": "reply_to",
   }
+  for name in extra:
+    bad_consts[name] = "reply_to"
+  shadowed: set[str] = set()
   for cm in _TS_CONST_STR_RE.finditer(no_comments):
+    if no_cs[cm.start(1)] == " ":
+      continue
+    name = cm.group(1)
     val = next((g for g in cm.groups()[1:] if g is not None), "")
     if _classify_bad_edge_kind_value(val) is not None:
-      bad_consts[cm.group(1)] = val
+      bad_consts[name] = val
+    else:
+      bad_consts.pop(name, None)
+      shadowed.add(name)
+  for vm in _TS_VAR_STR_RE.finditer(no_comments):
+    if no_cs[vm.start(1)] == " ":
+      continue
+    val = next((g for g in vm.groups()[1:] if g is not None), "")
+    if _is_retired_edge_value(val):
+      bad_consts[vm.group(1)] = val
+  for am in _ALIAS_IMPORT_RE.finditer(no_cs):
+    src, dst = am.group(1), am.group(2)
+    if (
+        src in bad_consts
+        and dst not in bad_consts
+        and dst not in shadowed
+        and dst not in _ALIAS_TYPE_KEYWORDS
+    ):
+      bad_consts[dst] = bad_consts[src]
 
   findings: list[tuple[str, str, str]] = []
   put_edge_hits: list[tuple[int, str]] = []
@@ -2101,6 +2411,8 @@ def _scan_ts_typed_edge_writes_file(
   # 1. `{ PutEdge: { src, dst, kind } }` commit op literals.
   for pm in re.finditer(r"""['"]?PutEdge['"]?\s*:\s*\{""", no_comments):
     open_b = pm.end() - 1
+    if no_cs[open_b] != "{":
+      continue
     close_b = _find_matching(no_cs, open_b, "{", "}")
     if close_b == -1:
       continue
@@ -2172,11 +2484,13 @@ def _scan_ts_typed_edge_writes_file(
           ))
         break
 
-  # 3. Direct `.putEdge(src, dst, kind)` / `edge_put` tool-arg objects.
+  # 3. Direct `putEdge(...)` / `edge_put*(...)` calls and tool-arg objects.
   for tm in re.finditer(
       r"""['"]edge_put['"]\s*,\s*\{""", no_comments
   ):
     ob = tm.end() - 1
+    if no_cs[ob] != "{":
+      continue
     cb = _find_matching(no_cs, ob, "{", "}")
     if cb != -1:
       reason = _check_ts_edge_obj(no_comments[ob + 1 : cb], bad_consts)
@@ -2186,49 +2500,78 @@ def _scan_ts_typed_edge_writes_file(
             f"{rel}:{_line_of(text, tm.start())}",
             f"edge_put: {reason}",
         ))
+  for cm in re.finditer(r"\b(edge_put(?:_\w+)?|putEdge)\s*\(", no_cs):
+    prefix = no_cs[max(0, cm.start() - 16) : cm.start()]
+    if re.search(r"\bfunction\s+$", prefix):
+      continue
+    op = cm.end() - 1
+    cp = _find_matching(no_cs, op, "(", ")")
+    if cp == -1:
+      continue
+    if no_cs[cp + 1 : cp + 16].lstrip().startswith(("{", ":")):
+      continue
+    fn_name = cm.group(1)
+    args: list[tuple[str, str]] = []
+    offset = op + 1
+    for ca in _split_top_level(no_cs[op + 1 : cp]):
+      sa = no_comments[offset : offset + len(ca)]
+      if sa.strip():
+        args.append((ca.strip(), sa.strip()))
+      offset += len(ca) + 1
+    reason: str | None = None
+    if fn_name == "putEdge" and len(args) >= 3:
+      reason = _check_ts_edge_kind_expr(args[2][1], bad_consts)
+    else:
+      for ca_s, sa_s in args:
+        if ca_s.startswith("{"):
+          cb = _find_matching(ca_s, 0, "{", "}")
+          if cb != -1:
+            reason = _check_ts_edge_obj(sa_s[1:cb], bad_consts)
+        else:
+          reason = _check_ts_edge_kind_expr(
+              sa_s, bad_consts, retired_only=True
+          )
+        if reason:
+          break
+    if reason:
+      findings.append((
+          "typed-edge-writes",
+          f"{rel}:{_line_of(text, cm.start())}",
+          f"{fn_name}: {reason}",
+      ))
+
+  # 4. Capability manifest `writes: [...]` declaring retired edge kinds.
+  for wm in _TS_WRITES_ARRAY_RE.finditer(no_comments):
+    open_br = wm.end() - 1
+    if no_cs[open_br] != "[":
+      continue
+    close_br = _find_matching(no_cs, open_br, "[", "]")
+    if close_br == -1:
+      continue
+    offset = open_br + 1
+    for clean_el in _split_top_level(no_cs[open_br + 1 : close_br]):
+      elem = no_comments[offset : offset + len(clean_el)]
+      reason = _check_ts_edge_kind_expr(elem, bad_consts, retired_only=True)
+      if reason:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{_line_of(text, offset)}",
+            f"manifest `writes`: {reason}",
+        ))
+      offset += len(clean_el) + 1
 
   return findings, grandfathered
 
 
-def scan_typed_edge_writes(
+def _iter_prod_edge_files(
     root: pathlib.Path,
     tops: Iterable[pathlib.Path],
     *,
-    include_rust: bool = True,
-    include_ts: bool = True,
-    allowed_untyped_put_edge_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
-    allowed_untyped_edge_put_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
-    allowed_legacy_edge_put_kind_rs: Mapping[str, int] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
-    allowed_legacy_put_edge_ts: Mapping[str, int] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
-) -> list[tuple[str, str, str]]:
-  """Scans production sources under ``tops`` for untyped/legacy edge writes."""
-  findings, _ = scan_typed_edge_writes_with_stats(
-      root,
-      tops,
-      include_rust=include_rust,
-      include_ts=include_ts,
-      allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
-      allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
-      allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
-      allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
-  )
-  return findings
-
-
-def scan_typed_edge_writes_with_stats(
-    root: pathlib.Path,
-    tops: Iterable[pathlib.Path],
-    *,
-    include_rust: bool = True,
-    include_ts: bool = True,
-    allowed_untyped_put_edge_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
-    allowed_untyped_edge_put_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
-    allowed_legacy_edge_put_kind_rs: Mapping[str, int] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
-    allowed_legacy_put_edge_ts: Mapping[str, int] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
-) -> tuple[list[tuple[str, str, str]], int]:
-  """Returns ``(findings, non_store_grandfathered_count)`` across ``tops``."""
-  out: list[tuple[str, str, str]] = []
-  grandfathered_domain = 0
+    include_rust: bool,
+    include_ts: bool,
+) -> list[tuple[str, pathlib.Path, bool]]:
+  """Collects sorted production ``(rel, path, is_rust)`` files under ``tops``."""
+  files: list[tuple[str, pathlib.Path, bool]] = []
   visited: set[str] = set()
   for top in tops:
     if not top.is_dir():
@@ -2243,25 +2586,322 @@ def scan_typed_edge_writes_with_stats(
           continue
         visited.add(rel)
         if include_rust and is_prod_rust_path(rel):
-          rs_findings, gf = _scan_rust_typed_edge_writes_file(
-              rel,
-              fpath.read_text(encoding="utf-8", errors="ignore"),
-              allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
-              allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
-              allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
-          )
-          out.extend(rs_findings)
-          if not rel.startswith("plugins/store/"):
-            grandfathered_domain += gf
+          files.append((rel, fpath, True))
         elif include_ts and is_prod_ts_path(rel):
-          ts_findings, gf_ts = _scan_ts_typed_edge_writes_file(
-              rel,
-              fpath.read_text(encoding="utf-8", errors="ignore"),
-              allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
-          )
-          out.extend(ts_findings)
-          grandfathered_domain += gf_ts
+          files.append((rel, fpath, False))
+  return files
+
+
+def scan_typed_edge_writes(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    include_rust: bool = True,
+    include_ts: bool = True,
+    allowed_untyped_put_edge_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
+    allowed_untyped_edge_put_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
+    allowed_legacy_edge_put_kind_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
+    allowed_legacy_put_edge_ts: Mapping[
+        str, int
+    ] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
+    extra_const_tops: Iterable[pathlib.Path] = (),
+) -> list[tuple[str, str, str]]:
+  """Scans production sources under ``tops`` for untyped/legacy edge writes."""
+  findings, _ = scan_typed_edge_writes_with_stats(
+      root,
+      tops,
+      include_rust=include_rust,
+      include_ts=include_ts,
+      allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
+      allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
+      allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
+      allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
+      extra_const_tops=extra_const_tops,
+  )
+  return findings
+
+
+def scan_typed_edge_writes_with_stats(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    include_rust: bool = True,
+    include_ts: bool = True,
+    allowed_untyped_put_edge_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
+    allowed_untyped_edge_put_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
+    allowed_legacy_edge_put_kind_rs: Mapping[
+        str, int
+    ] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
+    allowed_legacy_put_edge_ts: Mapping[
+        str, int
+    ] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
+    extra_const_tops: Iterable[pathlib.Path] = (),
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Returns ``(findings, non_store_grandfathered_count)`` across ``tops``."""
+  scan_files = _iter_prod_edge_files(
+      root, tops, include_rust=include_rust, include_ts=include_ts
+  )
+  scan_rels = {rel for rel, _, _ in scan_files}
+  const_only = [
+      item
+      for item in _iter_prod_edge_files(
+          root,
+          extra_const_tops,
+          include_rust=include_rust,
+          include_ts=include_ts,
+      )
+      if item[0] not in scan_rels
+  ]
+
+  global_rs: set[str] = set()
+  global_ts: set[str] = set()
+  cached: dict[str, tuple[str, str]] = {}
+  candidates: list[tuple[str, bool, str]] = []
+
+  def _harvest_exports(rel: str, text: str, is_rs: bool, keep: bool) -> None:
+    if "reply_to" not in text.lower() or not _EXPORT_RETIRED_FAST_RE.search(
+        text
+    ):
+      return
+    if is_rs:
+      prod_clean, prod_str = mask_rust_prod_pair(text)
+      global_rs.update(
+          _collect_exported_retired_consts(prod_str, prod_clean, is_rust=True)
+      )
+      if keep:
+        cached[rel] = (prod_clean, prod_str)
+    else:
+      no_comments, no_cs = mask_ts(text)
+      global_ts.update(
+          _collect_exported_retired_consts(no_comments, no_cs, is_rust=False)
+      )
+      if keep:
+        cached[rel] = (no_comments, no_cs)
+
+  for rel, fpath, is_rs in scan_files:
+    text = fpath.read_text(encoding="utf-8", errors="ignore")
+    is_cand = (
+        "PutEdge" in text
+        or "edge_put" in text
+        or (
+            not is_rs
+            and (
+                "/api/edges" in text or "putEdge" in text or "writes" in text
+            )
+        )
+    )
+    _harvest_exports(rel, text, is_rs, is_cand)
+    if is_cand:
+      candidates.append((rel, is_rs, text))
+
+  for rel, fpath, is_rs in const_only:
+    text = fpath.read_text(encoding="utf-8", errors="ignore")
+    _harvest_exports(rel, text, is_rs, False)
+
+  out: list[tuple[str, str, str]] = []
+  grandfathered_domain = 0
+  for rel, is_rs, text in candidates:
+    if is_rs:
+      rs_findings, gf = _scan_rust_typed_edge_writes_file(
+          rel,
+          text,
+          allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
+          allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
+          allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
+          extra_retired=global_rs,
+          masked=cached.get(rel),
+      )
+      out.extend(rs_findings)
+      if not rel.startswith("plugins/store/"):
+        grandfathered_domain += gf
+    else:
+      ts_findings, gf_ts = _scan_ts_typed_edge_writes_file(
+          rel,
+          text,
+          allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
+          extra_retired=global_ts,
+          masked=cached.get(rel),
+      )
+      out.extend(ts_findings)
+      grandfathered_domain += gf_ts
   return out, grandfathered_domain
+
+
+def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
+  """Collects every `TypedEdge::KIND` string registered across `plugins/*/src/**/*.rs`."""
+  plugins_dir = root / "plugins"
+  if not plugins_dir.is_dir():
+    return set()
+  consts: dict[str, str] = {}
+  rs_texts: list[str] = []
+  for dirpath, dirnames, filenames in os.walk(plugins_dir):
+    dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
+    dp = pathlib.Path(dirpath)
+    if dp.name == "tests":
+      continue
+    for fn in sorted(filenames):
+      if not fn.endswith(".rs") or fn.endswith("_test.rs"):
+        continue
+      fpath = dp / fn
+      if "src" not in fpath.relative_to(plugins_dir).parts:
+        continue
+      _, prod_str = mask_rust_prod_pair(
+          fpath.read_text(encoding="utf-8", errors="ignore")
+      )
+      rs_texts.append(prod_str)
+      for cm in _RS_CONST_STR_RE.finditer(prod_str):
+        val = cm.group(3) if cm.group(3) is not None else (cm.group(4) or "")
+        consts[cm.group(1)] = val
+  kinds: set[str] = set()
+  impl_re = re.compile(
+      r"\bimpl\s+(?:[\w:]+::)?TypedEdge\s+for\s+[A-Za-z_][A-Za-z0-9_]*\s*\{([^}]*)\}",
+      re.S,
+  )
+  kind_re = re.compile(r"\bconst\s+KIND\s*:\s*&\s*'static\s+str\s*=\s*([^;]+);")
+  for prod_str in rs_texts:
+    for im in impl_re.finditer(prod_str):
+      km = kind_re.search(im.group(1))
+      if not km:
+        continue
+      rhs = km.group(1).strip()
+      lit = _decode_rust_str_literal(rhs)
+      if lit is not None:
+        kinds.add(lit)
+      else:
+        tail = rhs.split("::")[-1].strip()
+        if tail in consts:
+          kinds.add(consts[tail])
+  return kinds
+
+
+def scan_ts_canonical_edge_kind_parity(
+    root: pathlib.Path,
+    *,
+    check_rust_parity: bool = True,
+) -> list[tuple[str, str, str]]:
+  """Verifies `ui/core/idb.ts` locks `PutEdge.kind` to closed `CanonicalWriteEdgeKind` matching Rust."""
+  idb_path = root / "ui" / "core" / "idb.ts"
+  if not idb_path.is_file():
+    return []
+  rel = "ui/core/idb.ts"
+  text = idb_path.read_text(encoding="utf-8", errors="ignore")
+  no_comments, _ = mask_ts(text)
+  out: list[tuple[str, str, str]] = []
+
+  m_arr = re.search(
+      r"\bexport\s+const\s+CANONICAL_WRITE_EDGE_KINDS\s*=\s*Object\.freeze\(\s*\[([^\]]*)\]\s*as\s+const\s*\)",
+      no_comments,
+      re.S,
+  )
+  if not m_arr:
+    out.append((
+        "typed-edge-writes",
+        rel,
+        (
+            "missing frozen `export const CANONICAL_WRITE_EDGE_KINDS ="
+            " Object.freeze([... ] as const)`"
+        ),
+    ))
+    return out
+
+  items = re.findall(r"""['"]([^'"]*)['"]""", m_arr.group(1))
+  ts_kinds = set(items)
+  if len(items) != len(ts_kinds):
+    out.append((
+        "typed-edge-writes",
+        f"{rel}:{_line_of(text, m_arr.start())}",
+        "`CANONICAL_WRITE_EDGE_KINDS` contains duplicate edge kinds",
+    ))
+  for k in items:
+    reason = _classify_bad_edge_kind_value(k)
+    if reason is not None:
+      out.append((
+          "typed-edge-writes",
+          f"{rel}:{_line_of(text, m_arr.start())}",
+          f"`CANONICAL_WRITE_EDGE_KINDS`: {reason}",
+      ))
+
+  if not re.search(
+      r"\bexport\s+type\s+CanonicalWriteEdgeKind\s*=\s*\(\s*typeof\s+CANONICAL_WRITE_EDGE_KINDS\s*\)\s*\[\s*number\s*\]",
+      no_comments,
+  ):
+    out.append((
+        "typed-edge-writes",
+        rel,
+        (
+            "`CanonicalWriteEdgeKind` must be derived strictly as `(typeof"
+            " CANONICAL_WRITE_EDGE_KINDS)[number]`"
+        ),
+    ))
+
+  m_put = re.search(
+      r"\bexport\s+type\s+PutEdgeOp\s*=\s*\{\s*readonly\s+PutEdge\s*:\s*\{([^}]*)\}\s*\}",
+      no_comments,
+      re.S,
+  )
+  if not m_put or not re.search(
+      r"\breadonly\s+kind\s*:\s*CanonicalWriteEdgeKind\s*(?:;|$)",
+      m_put.group(1),
+  ):
+    out.append((
+        "typed-edge-writes",
+        rel,
+        (
+            "`PutEdgeOp` must require closed `readonly kind:"
+            " CanonicalWriteEdgeKind` (never optional or raw `string`)"
+        ),
+    ))
+
+  m_commit = re.search(
+      r"\bexport\s+type\s+CommitOp\s*=([\s\S]+?);\s*(?:\n\s*export\b|\Z)",
+      no_comments,
+  )
+  if (
+      not m_commit
+      or not re.search(r"\|\s*PutEdgeOp\b", m_commit.group(1))
+      or re.search(r"\bPutEdge\s*:\s*\{", m_commit.group(1))
+  ):
+    out.append((
+        "typed-edge-writes",
+        rel,
+        (
+            "`CommitOp` must reference `PutEdgeOp` (never an inline untyped"
+            " `PutEdge: { ... kind?: string }`)"
+        ),
+    ))
+
+  if check_rust_parity:
+    rust_kinds = _collect_rust_registered_typed_edge_kinds(root)
+    if rust_kinds and ts_kinds != rust_kinds:
+      only_ts = sorted(ts_kinds - rust_kinds)
+      only_rs = sorted(rust_kinds - ts_kinds)
+      parts: list[str] = []
+      if only_ts:
+        parts.append(
+            f"extra in TS (not in Rust GraphSchemaRegistry): {only_ts}"
+        )
+      if only_rs:
+        parts.append(
+            f"missing in TS (registered in Rust GraphSchemaRegistry): {only_rs}"
+        )
+      out.append((
+          "typed-edge-writes",
+          f"{rel}:{_line_of(text, m_arr.start())}",
+          "TS `CANONICAL_WRITE_EDGE_KINDS` drifted from Rust"
+          " `GraphSchemaRegistry` — "
+          + "; ".join(parts),
+      ))
+  return out
 
 
 def estimate_prompt_tokens(text: str) -> int:
@@ -2308,7 +2948,9 @@ def scan_role_prompt_budgets(
     nlines = len(text.splitlines())
     ntokens = estimate_prompt_tokens(text)
     override = role_overrides.get(role)
-    line_cap, tok_cap = override if override is not None else (max_lines, max_tokens)
+    line_cap, tok_cap = (
+        override if override is not None else (max_lines, max_tokens)
+    )
     if override is None:
       max_obs_lines = max(max_obs_lines, nlines)
       max_obs_tokens = max(max_obs_tokens, ntokens)

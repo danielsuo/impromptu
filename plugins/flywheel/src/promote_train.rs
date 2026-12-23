@@ -18,8 +18,9 @@
 use crate::channel::{EDGE_ABOUT, EDGE_REPLIES_TO, FLYWHEEL_CHANNEL_TAG, collect_all_nodes_by_tag};
 use crate::config::FlywheelConfig;
 use crate::landing_gate::{
-    extract_cl_token, has_tag, is_done_status, is_exempt_from_landing_gate, parse_cl_number,
-    task_touches_repo_code,
+    extract_change_value_token, extract_exempt_resolution, extract_pending_token,
+    extract_submitted_token, has_exempt_resolution, has_tag, is_done_status,
+    is_exempt_from_landing_gate, parse_cl_number, select_change_field, task_touches_repo_code,
 };
 use crate::merge_train::{
     ActivePrepState, ActivePromoteBatch, ActivePromoteGuard, EVENT_BATCH_PROMOTED,
@@ -31,9 +32,10 @@ use crate::ui_assets::{
     is_non_runtime_doc_rel, is_ui_asset_rel_with_plugin_roots,
 };
 use impromptu_core::child::{CommandRunOutcome, run_command_pgid, scrub_std_child_env};
+use impromptu_store::tags::node_tag_entries;
 use impromptu_store::{
     Caller, CommitError, CommitOp, Handle, Node, Precondition, Store, format_state_node_id,
-    next_node_id, normalize_tags, opt_trimmed_str,
+    is_human_principal, is_store_principal, next_node_id, normalize_tags, opt_trimmed_str,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,8 +59,11 @@ pub const GATE_TEMPFAIL_EXIT_CODE: i32 = 75;
 pub const DEFAULT_PRESUBMIT_CHECK_TIMEOUT_SECS: u64 = 30;
 /// Maximum failed revisions retained per unpromoted window in [`PromoteTrainState::failed_revs`].
 pub const MAX_TRACKED_FAILED_REVS: usize = 64;
-/// Maximum UTF-8 byte length stored per entry in [`PromoteTrainState::failed_revs`].
+/// Maximum UTF-8 byte length stored per entry in [`PromoteTrainState::failed_revs`] and
+/// lane `last_error` checkpoints.
 pub const MAX_CACHED_FAILURE_ERROR_BYTES: usize = 4096;
+/// Maximum exponential error backoff cap (ms) for [`MergeTrainCoordinator::run_submit_once`].
+pub const MAX_MERGE_TRAIN_BACKOFF_MS: u64 = 300_000;
 /// Maximum in-step newer-`HEAD` fast-forward probes per [`PromoteTrain::run_promote_once`] call.
 pub const MAX_HEAD_PROBES_PER_STEP: usize = 4;
 pub const PROMOTER_STAGE_DIR_NAME: &str = "promoter";
@@ -336,6 +341,10 @@ pub struct PromoteTrainState {
     pub updated_at_ms: i64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Durable Lane 1 (`MergeTrainCoordinator`) checkpoint persisted on its own dedicated Store node
 /// (`STATE_MERGE_TRAIN_KEY`) so Lane 1 and Lane 2 state commits never clobber each other.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +355,41 @@ pub struct MergeTrainState {
     pub next_batch_seq: u64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_errors: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_red: Option<crate::merge_train::BaselineRedDiagnostic>,
+}
+
+impl MergeTrainState {
+    pub(crate) fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_error_phase = None;
+        self.last_error_at_ms = None;
+        self.consecutive_errors = 0;
+        self.backoff_until_ms = None;
+        self.baseline_red = None;
+    }
+}
+
+pub(crate) fn compute_merge_train_backoff_ms(base_ms: u64, consecutive_errors: u32) -> i64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let shift = consecutive_errors.saturating_sub(1).min(16);
+    let factor = 1u64 << shift;
+    let capped = base_ms
+        .saturating_mul(factor)
+        .min(MAX_MERGE_TRAIN_BACKOFF_MS);
+    i64::try_from(capped).unwrap_or(MAX_MERGE_TRAIN_BACKOFF_MS as i64)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,12 +423,32 @@ impl PromoteCmdError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubcmdError {
+    TempFail(String),
+    TimedOut(String),
+    Fatal(String),
+}
+
+impl From<SubcmdError> for PromoteCmdError {
+    fn from(err: SubcmdError) -> Self {
+        match err {
+            SubcmdError::TempFail(msg) | SubcmdError::TimedOut(msg) => Self::TempFail(msg),
+            SubcmdError::Fatal(msg) => Self::Fatal(msg),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SubmitRunReport {
     pub submitted: Vec<(String, u64)>,
     pub conflicts: Vec<String>,
     pub tempfails: Vec<String>,
+    /// Tasks trimmed from a timed-out multi-task stack and left untouched `status:approved`
+    /// for a subsequent batch (without incrementing failures or setting retry backoff).
+    pub deferred: Vec<String>,
     pub failed: Vec<String>,
+    pub baseline_red: Option<crate::merge_train::BaselineRedDiagnostic>,
 }
 
 struct BatchPromoteTarget<'a> {
@@ -429,7 +493,7 @@ struct BisectBatch {
     head_probes_remaining: usize,
 }
 
-fn truncate_cached_failure_error(error: &str) -> String {
+pub(crate) fn truncate_cached_failure_error(error: &str) -> String {
     if error.len() <= MAX_CACHED_FAILURE_ERROR_BYTES {
         return error.to_string();
     }
@@ -783,11 +847,19 @@ fn task_created_timestamp_ms(task: &Node) -> i64 {
 }
 
 pub(crate) fn task_submitted_cl_num(task: &Node) -> Option<u64> {
-    extract_cl_token(&task.body, "submitted_cl").and_then(|s| parse_cl_number(&s))
+    extract_submitted_token(&task.body).and_then(|s| parse_cl_number(&s))
+}
+
+pub(crate) fn task_has_submitted_field(task: &Node) -> bool {
+    select_change_field(&task.body, "submitted_change", "submitted_cl").is_some()
 }
 
 pub(crate) fn task_pending_cl_str(task: &Node) -> Option<String> {
-    extract_cl_token(&task.body, "pending_cl")
+    extract_pending_token(&task.body)
+}
+
+pub(crate) fn task_has_pending_field(task: &Node) -> bool {
+    select_change_field(&task.body, "pending_change", "pending_cl").is_some()
 }
 
 fn is_submit_conflict(detail: &str) -> bool {
@@ -874,6 +946,11 @@ impl SubmitRunner for CmdSubmitRunner {
                 return SubmitOutcome::Submitted {
                     submitted_cl: cl,
                     receipt: json!({ "submitted_cl": cl, "reused": true }),
+                };
+            }
+            if let Some(sub) = extract_submitted_token(&task.body) {
+                return SubmitOutcome::AlreadyExempt {
+                    reason: format!("task already carries submitted_change '{sub}'"),
                 };
             }
             let Some(pending) = task_pending_cl_str(task) else {
@@ -1157,16 +1234,10 @@ pub(crate) fn parse_json_or_summary(raw: &str) -> Value {
 fn parse_submitted_cl_from_output(raw: &str, pending_cl: &str) -> Result<(u64, Value), String> {
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(cl) = val
-            .get("submitted_cl")
-            .and_then(|v| match v {
-                Value::Number(n) => n.as_u64(),
-                Value::String(s) => parse_cl_number(s),
-                _ => None,
-            })
-            .filter(|&n| n > 0)
-        {
-            return Ok((cl, val));
+        if let Some((_, sub_v)) = select_change_field(&val, "submitted_change", "submitted_cl") {
+            if let Some(cl) = extract_change_value_token(sub_v).and_then(|s| parse_cl_number(&s)) {
+                return Ok((cl, val));
+            }
         }
     }
     for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '(')) {
@@ -1217,8 +1288,9 @@ pub(crate) async fn run_task_subcmd_with_extra(
     if let Some(pending) = task_pending_cl_str(task) {
         cmd.env("FLYWHEEL_PENDING_CL", &pending);
     }
-    if let Some(sub) = task_submitted_cl_num(task) {
-        cmd.env("FLYWHEEL_SUBMITTED_CL", sub.to_string());
+    if let Some(sub) = extract_submitted_token(&task.body) {
+        let env_sub = parse_cl_number(&sub).map_or(sub, |n| n.to_string());
+        cmd.env("FLYWHEEL_SUBMITTED_CL", env_sub);
     }
     if let Some(ws) = opt_trimmed_str(task.body.get("workspace_id").and_then(Value::as_str)) {
         cmd.env("FLYWHEEL_WORKSPACE_ID", ws);
@@ -1229,7 +1301,9 @@ pub(crate) async fn run_task_subcmd_with_extra(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    exec_pgid_outcome(cmd, Some(&task_json), stage, prog, timeout).await
+    exec_pgid_outcome(cmd, Some(&task_json), stage, prog, timeout, None)
+        .await
+        .map_err(Into::into)
 }
 
 pub(crate) async fn run_batch_subcmd(
@@ -1238,8 +1312,20 @@ pub(crate) async fn run_batch_subcmd(
     stage: &str,
     timeout: Duration,
 ) -> Result<String, PromoteCmdError> {
+    run_batch_subcmd_cancellable(argv, extra_env, stage, timeout, None)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn run_batch_subcmd_cancellable(
+    argv: &[String],
+    extra_env: &[(&str, String)],
+    stage: &str,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, SubcmdError> {
     let Some((prog, args)) = argv.split_first() else {
-        return Err(PromoteCmdError::Fatal(format!("{stage}_cmd is empty")));
+        return Err(SubcmdError::Fatal(format!("{stage}_cmd is empty")));
     };
     let mut cmd = Command::new(prog);
     cmd.args(args);
@@ -1247,7 +1333,7 @@ pub(crate) async fn run_batch_subcmd(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    exec_pgid_outcome(cmd, None, stage, prog, timeout).await
+    exec_pgid_outcome(cmd, None, stage, prog, timeout, cancel).await
 }
 
 async fn exec_pgid_outcome(
@@ -1256,10 +1342,11 @@ async fn exec_pgid_outcome(
     stage: &str,
     prog: &str,
     timeout: Duration,
-) -> Result<String, PromoteCmdError> {
-    let outcome = run_command_pgid(cmd, stdin_bytes, timeout, None)
+    cancel: Option<&CancellationToken>,
+) -> Result<String, SubcmdError> {
+    let outcome = run_command_pgid(cmd, stdin_bytes, timeout, cancel)
         .await
-        .map_err(|e| PromoteCmdError::Fatal(format!("{stage} failed to run '{prog}': {e}")))?;
+        .map_err(|e| SubcmdError::Fatal(format!("{stage} failed to run '{prog}': {e}")))?;
     match outcome {
         CommandRunOutcome::Exited {
             code: 0, stdout, ..
@@ -1273,21 +1360,21 @@ async fn exec_pgid_outcome(
             let out = String::from_utf8_lossy(&stdout).trim().to_string();
             let detail = if err.is_empty() { out } else { err };
             if code == GATE_TEMPFAIL_EXIT_CODE || matches!(code, 129 | 130 | 143) {
-                Err(PromoteCmdError::TempFail(format!(
+                Err(SubcmdError::TempFail(format!(
                     "{stage} deferred (exit {code}): {detail}"
                 )))
             } else {
-                Err(PromoteCmdError::Fatal(format!(
+                Err(SubcmdError::Fatal(format!(
                     "{stage} exited {code}: {detail}"
                 )))
             }
         }
-        CommandRunOutcome::TimedOut => Err(PromoteCmdError::TempFail(format!(
+        CommandRunOutcome::TimedOut => Err(SubcmdError::TimedOut(format!(
             "{stage} timed out after {}s",
             timeout.as_secs()
         ))),
         CommandRunOutcome::Cancelled => {
-            Err(PromoteCmdError::TempFail(format!("{stage} cancelled")))
+            Err(SubcmdError::TempFail(format!("{stage} cancelled")))
         }
     }
 }
@@ -1309,6 +1396,9 @@ pub struct PromoteTrain {
     last_promote_ended_at_ms: Arc<AtomicI64>,
     boot_recovered: Arc<AtomicBool>,
     batch_seq: Arc<AtomicU64>,
+    candidate_cooldowns: Arc<std::sync::Mutex<BTreeMap<String, i64>>>,
+    tempfail_streaks: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
+    health_recheck: crate::health::PostFixRecheckScheduler,
 }
 
 impl PromoteTrain {
@@ -1329,6 +1419,11 @@ impl PromoteTrain {
         submit_runner: Arc<dyn SubmitRunner>,
         promote_runner: Arc<dyn PromoteRunner>,
     ) -> Self {
+        let health_recheck = crate::health::PostFixRecheckScheduler::new(
+            store.clone(),
+            caller.clone(),
+            Arc::clone(&config),
+        );
         Self {
             store,
             caller,
@@ -1344,7 +1439,23 @@ impl PromoteTrain {
             last_promote_ended_at_ms: Arc::new(AtomicI64::new(0)),
             boot_recovered: Arc::new(AtomicBool::new(false)),
             batch_seq: Arc::new(AtomicU64::new(0)),
+            candidate_cooldowns: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            tempfail_streaks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            health_recheck,
         }
+    }
+
+    pub fn with_health_recheck_scheduler(
+        mut self,
+        scheduler: crate::health::PostFixRecheckScheduler,
+    ) -> Self {
+        self.health_recheck.cancel();
+        self.health_recheck = scheduler;
+        self
+    }
+
+    pub fn health_recheck_scheduler(&self) -> &crate::health::PostFixRecheckScheduler {
+        &self.health_recheck
     }
 
     /// Attaches a custom [`IntegrationWorkspaceOps`] implementation for the speculative Batch K+1
@@ -1476,14 +1587,79 @@ impl PromoteTrain {
         self.load_approved_flywheel_tasks(cfg)
     }
 
-    pub(crate) fn append_task_note_ops_pub(
-        &self,
-        task: &Node,
-        text: &str,
-        now_ms: i64,
-        ops: &mut Vec<CommitOp>,
-    ) -> Result<(), String> {
-        self.append_task_note_ops(task, text, now_ms, ops)
+    pub(crate) fn post_task_note_best_effort_pub(&self, task: &Node, text: &str, now_ms: i64) {
+        self.post_task_note_best_effort(task, text, now_ms);
+    }
+
+    pub(crate) fn is_candidate_cooled_down(&self, task_id: &str, now_ms: i64) -> bool {
+        self.candidate_cooldowns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(task_id).copied())
+            .is_some_and(|until| now_ms < until)
+    }
+
+    pub(crate) fn record_candidate_cooldown(&self, task_id: &str, now_ms: i64, cfg: &FlywheelConfig) {
+        let base_ms = if cfg.landing.retry_backoff_ms > 0 {
+            cfg.landing.retry_backoff_ms.min(MAX_MERGE_TRAIN_BACKOFF_MS)
+        } else {
+            cfg.promotion.poll_interval_ms.clamp(1_000, 30_000)
+        };
+        let delta = i64::try_from(base_ms).unwrap_or(30_000);
+        let until = now_ms.saturating_add(delta);
+        if let Ok(mut m) = self.candidate_cooldowns.lock() {
+            m.retain(|_, &mut exp| exp > now_ms);
+            m.insert(task_id.to_string(), until);
+        }
+    }
+
+    pub(crate) fn clear_candidate_cooldown(&self, task_id: &str) {
+        if let Ok(mut m) = self.candidate_cooldowns.lock() {
+            m.remove(task_id);
+        }
+    }
+
+    pub(crate) fn tempfail_streak(&self, task_id: &str) -> u32 {
+        self.tempfail_streaks
+            .lock()
+            .ok()
+            .and_then(|m| m.get(task_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn had_prior_tempfail_marker(&self, task: &Node) -> bool {
+        task.body
+            .get("submit_next_retry_at_ms")
+            .and_then(Value::as_i64)
+            .is_some_and(|t| t > 0)
+            && task
+                .body
+                .get("last_submit_error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            && task
+                .body
+                .get("submit_consecutive_failures")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+    }
+
+    pub(crate) fn record_tempfail_streak(&self, task_id: &str, had_prior_persisted_tempfail: bool) {
+        if let Ok(mut m) = self.tempfail_streaks.lock() {
+            let next = match m.get(task_id).copied() {
+                Some(prev) => prev.saturating_add(1),
+                None if had_prior_persisted_tempfail => 2,
+                None => 1,
+            };
+            m.insert(task_id.to_string(), next);
+        }
+    }
+
+    pub(crate) fn clear_tempfail_streak(&self, task_id: &str) {
+        if let Ok(mut m) = self.tempfail_streaks.lock() {
+            m.remove(task_id);
+        }
     }
 
     pub(crate) fn emit_flywheel_event_pub(
@@ -1646,9 +1822,10 @@ impl PromoteTrain {
         let pending_queue: Vec<Node> = tasks
             .into_iter()
             .filter(|t| {
-                if task_submitted_cl_num(t).is_some()
+                if task_has_submitted_field(t)
                     || is_exempt_from_landing_gate(&t.tags, &t.body)
                     || task_pending_cl_str(t).is_none()
+                    || self.is_candidate_cooled_down(&t.id, now_ms)
                 {
                     return false;
                 }
@@ -1715,9 +1892,15 @@ impl PromoteTrain {
             };
             active_scopes.retain(|(id, _)| id != &task.id);
             if let Err(err) = self.apply_submit_outcome(&task, outcome, &cfg, &mut report) {
+                self.record_candidate_cooldown(&task.id, self.store.now_ms(), &cfg);
+                if !report.failed.iter().any(|id| id == &task.id) {
+                    report.failed.push(task.id.clone());
+                }
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
+            } else {
+                self.clear_candidate_cooldown(&task.id);
             }
         }
 
@@ -1747,14 +1930,17 @@ impl PromoteTrain {
             if latest.deleted || task_status(&latest).as_deref() != Some("approved") {
                 return Ok(());
             }
+            let mut pending_note: Option<String> = None;
             let res = match &outcome {
                 SubmitOutcome::Submitted {
                     submitted_cl,
                     receipt,
                 } => {
                     let patch = json!({
+                        "pending_change": null,
                         "pending_cl": null,
                         "needs_redispatch": null,
+                        "submitted_change": *submitted_cl,
                         "submitted_cl": *submitted_cl,
                         "submit_receipt": receipt,
                         "submitted_at_ms": now_ms,
@@ -1778,7 +1964,7 @@ impl PromoteTrain {
                 SubmitOutcome::AlreadyExempt { .. } => return Ok(()),
                 SubmitOutcome::Conflict { error } => {
                     let mut patch = build_submit_rebound_patch(&latest, error, 0, now_ms);
-                    let mut ops = vec![
+                    let ops = vec![
                         CommitOp::RemoveTags {
                             id: latest.id.clone(),
                             tags: vec!["status:approved".to_string()],
@@ -1795,15 +1981,10 @@ impl PromoteTrain {
                             actor: self.caller.principal.clone(),
                         },
                     ];
-                    self.append_task_note_ops(
-                        &latest,
-                        &format!(
-                            "[flywheel] submit conflict on {}: {error} (returned to in_progress)",
-                            latest.id
-                        ),
-                        now_ms,
-                        &mut ops,
-                    )?;
+                    pending_note = Some(format!(
+                        "[flywheel] submit conflict on {}: {error} (returned to in_progress)",
+                        latest.id
+                    ));
                     self.store.commit_as(
                         &self.caller,
                         &[Precondition::NodeVersion {
@@ -1814,8 +1995,16 @@ impl PromoteTrain {
                     )
                 }
                 SubmitOutcome::TempFail { error } => {
-                    let retry_at =
-                        now_ms + i64::try_from(cfg.landing.retry_backoff_ms).unwrap_or(30_000);
+                    let had_prior = self.had_prior_tempfail_marker(&latest);
+                    let next_streak = self
+                        .tempfail_streak(&latest.id)
+                        .max(u32::from(had_prior))
+                        .saturating_add(1);
+                    let delay_ms = compute_merge_train_backoff_ms(
+                        cfg.landing.retry_backoff_ms,
+                        next_streak,
+                    );
+                    let retry_at = now_ms.saturating_add(delay_ms);
                     let patch = json!({
                         "last_submit_error": error,
                         "submit_next_retry_at_ms": retry_at,
@@ -1842,7 +2031,7 @@ impl PromoteTrain {
                     let next = prev.saturating_add(1);
                     if next >= cfg.landing.max_consecutive_failures.max(1) {
                         let patch = build_submit_rebound_patch(&latest, error, next, now_ms);
-                        let mut ops = vec![
+                        let ops = vec![
                             CommitOp::RemoveTags {
                                 id: latest.id.clone(),
                                 tags: vec!["status:approved".to_string()],
@@ -1859,15 +2048,10 @@ impl PromoteTrain {
                                 actor: self.caller.principal.clone(),
                             },
                         ];
-                        self.append_task_note_ops(
-                            &latest,
-                            &format!(
-                                "[flywheel] submit failed {next}x for {}: {error} (returned to in_progress)",
-                                latest.id
-                            ),
-                            now_ms,
-                            &mut ops,
-                        )?;
+                        pending_note = Some(format!(
+                            "[flywheel] submit failed {next}x for {}: {error} (returned to in_progress)",
+                            latest.id
+                        ));
                         self.store.commit_as(
                             &self.caller,
                             &[Precondition::NodeVersion {
@@ -1901,14 +2085,31 @@ impl PromoteTrain {
             };
             match res {
                 Ok(_) => {
+                    self.clear_candidate_cooldown(&latest.id);
+                    if let Some(note) = pending_note {
+                        self.post_task_note_best_effort(&latest, &note, now_ms);
+                    }
                     match outcome {
                         SubmitOutcome::Submitted { submitted_cl, .. } => {
+                            self.clear_tempfail_streak(&latest.id);
                             report.submitted.push((latest.id, submitted_cl));
                         }
-                        SubmitOutcome::AlreadyExempt { .. } => {}
-                        SubmitOutcome::Conflict { .. } => report.conflicts.push(latest.id),
-                        SubmitOutcome::TempFail { .. } => report.tempfails.push(latest.id),
-                        SubmitOutcome::Fatal { .. } => report.failed.push(latest.id),
+                        SubmitOutcome::AlreadyExempt { .. } => {
+                            self.clear_tempfail_streak(&latest.id);
+                        }
+                        SubmitOutcome::Conflict { .. } => {
+                            self.clear_tempfail_streak(&latest.id);
+                            report.conflicts.push(latest.id);
+                        }
+                        SubmitOutcome::TempFail { .. } => {
+                            let had_prior = self.had_prior_tempfail_marker(&latest);
+                            self.record_tempfail_streak(&latest.id, had_prior);
+                            report.tempfails.push(latest.id);
+                        }
+                        SubmitOutcome::Fatal { .. } => {
+                            self.clear_tempfail_streak(&latest.id);
+                            report.failed.push(latest.id);
+                        }
                     }
                     return Ok(());
                 }
@@ -1946,40 +2147,91 @@ impl PromoteTrain {
         let approved = self.load_approved_flywheel_tasks(&cfg)?;
 
         // 1. Immediately close exempt/non-code tasks and already-promoted tasks (submitted_cl <= last_promoted_rev).
+        //    Isolate per-task closeout commit failures so one vetoed/malformed task never blocks
+        //    sibling already-promoted tasks or newer submitted batches.
+        let now_ms = self.store.now_ms();
         let mut already_closed = Vec::new();
+        let mut first_close_err: Option<String> = None;
         let mut batch_tasks = Vec::new();
         for task in approved {
             if let Some(cl) = task_submitted_cl_num(&task) {
                 if state.last_promoted_rev > 0 && cl <= state.last_promoted_rev {
-                    if self
-                        .close_task_promoted(
-                            &task,
-                            state.last_promoted_rev,
-                            state.last_batch_tier.unwrap_or(BatchTier::Binary),
-                            &json!({ "already_promoted": true, "promoted_rev": state.last_promoted_rev }),
-                        )?
-                    {
-                        already_closed.push(task.id);
+                    if self.is_candidate_cooled_down(&task.id, now_ms) {
+                        continue;
+                    }
+                    match self.close_task_promoted(
+                        &task,
+                        state.last_promoted_rev,
+                        state.last_batch_tier.unwrap_or(BatchTier::Binary),
+                        &json!({ "already_promoted": true, "promoted_rev": state.last_promoted_rev }),
+                    ) {
+                        Ok(true) => {
+                            self.clear_candidate_cooldown(&task.id);
+                            already_closed.push(task.id);
+                        }
+                        Ok(false) => self.clear_candidate_cooldown(&task.id),
+                        Err(err) => {
+                            self.record_promote_close_failure(
+                                &mut state,
+                                &mut state_ver,
+                                &task.id,
+                                &err,
+                                now_ms,
+                                &cfg,
+                            );
+                            if first_close_err.is_none() {
+                                first_close_err = Some(err);
+                            }
+                        }
                     }
                 } else {
                     batch_tasks.push((cl, task));
                 }
-            } else if task_pending_cl_str(&task).is_none()
-                && (is_exempt_from_landing_gate(&task.tags, &task.body)
-                    || !task_touches_repo_code(&task.tags, &task.body, None, None))
-                && self.close_task_exempt(&task)?
+            } else if !task_has_submitted_field(&task)
+                && (has_exempt_resolution(&task.tags, &task.body)
+                    || (!task_has_pending_field(&task)
+                        && (is_exempt_from_landing_gate(&task.tags, &task.body)
+                            || !task_touches_repo_code(&task.tags, &task.body, None, None))))
+                && !self.is_candidate_cooled_down(&task.id, now_ms)
             {
-                already_closed.push(task.id);
+                match self.close_task_exempt(&task) {
+                    Ok(true) => {
+                        self.clear_candidate_cooldown(&task.id);
+                        already_closed.push(task.id);
+                    }
+                    Ok(false) => self.clear_candidate_cooldown(&task.id),
+                    Err(err) => {
+                        self.record_promote_close_failure(
+                            &mut state,
+                            &mut state_ver,
+                            &task.id,
+                            &err,
+                            now_ms,
+                            &cfg,
+                        );
+                        if first_close_err.is_none() {
+                            first_close_err = Some(err);
+                        }
+                    }
+                }
             }
         }
 
         if batch_tasks.is_empty() {
-            if already_closed.is_empty() {
-                return Ok(PromoteStepOutcome::Idle);
+            if !already_closed.is_empty() {
+                if first_close_err.is_none() && state.last_error.is_some() {
+                    state.last_error = None;
+                    state.updated_at_ms = now_ms;
+                    let _ = self.save_state(&state, state_ver);
+                }
+                return Ok(PromoteStepOutcome::AlreadyPromotedClosed {
+                    closed_tasks: already_closed,
+                });
             }
-            return Ok(PromoteStepOutcome::AlreadyPromotedClosed {
-                closed_tasks: already_closed,
-            });
+            if let Some(err) = first_close_err {
+                return Err(err);
+            }
+            return Ok(PromoteStepOutcome::Idle);
         }
 
         let has_promote_cmds = Self::has_promotion_commands(&cfg);
@@ -3163,13 +3415,40 @@ impl PromoteTrain {
         cfg: &FlywheelConfig,
     ) -> Result<Vec<String>, String> {
         let mut closed = Vec::new();
+        let mut first_err: Option<String> = None;
         for task in self.load_approved_flywheel_tasks(cfg)? {
-            if let Some(cl) = task_submitted_cl_num(&task) {
-                if cl <= promoted_rev
-                    && self.close_task_promoted(&task, promoted_rev, tier, receipt)?
-                {
+            let Some(cl) = task_submitted_cl_num(&task) else {
+                continue;
+            };
+            if cl > promoted_rev {
+                continue;
+            }
+            match self.close_task_promoted(&task, promoted_rev, tier, receipt) {
+                Ok(true) => {
+                    self.clear_candidate_cooldown(&task.id);
+                    self.clear_tempfail_streak(&task.id);
                     closed.push(task.id);
                 }
+                Ok(false) => {
+                    self.clear_candidate_cooldown(&task.id);
+                    self.clear_tempfail_streak(&task.id);
+                }
+                Err(err) => {
+                    let now_ms = self.store.now_ms();
+                    if let Ok((mut st, mut ver)) = self.load_state() {
+                        self.record_promote_close_failure(
+                            &mut st, &mut ver, &task.id, &err, now_ms, cfg,
+                        );
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if closed.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(closed)
@@ -3204,8 +3483,10 @@ impl PromoteTrain {
         .filter(|t| has_tag(&latest.tags, t))
         .map(str::to_string)
         .collect();
-        let patch = json!({
+        let submitted_num = task_submitted_cl_num(&latest);
+        let mut patch = json!({
             "status": "done",
+            "pending_change": null,
             "pending_cl": null,
             "needs_redispatch": null,
             "cl_verified": true,
@@ -3225,6 +3506,15 @@ impl PromoteTrain {
             "next_canary_retry_at_ms": null,
             "submit_next_retry_at_ms": null,
         });
+        if let (Some(sub_cl), Some(obj)) = (submitted_num, patch.as_object_mut()) {
+            for field in ["submitted_change", "submitted_cl"] {
+                if latest.body.get(field).is_none_or(|v| {
+                    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+                }) {
+                    obj.insert(field.to_string(), json!(sub_cl));
+                }
+            }
+        }
         let mut ops = Vec::new();
         if !remove_tags.is_empty() {
             ops.push(CommitOp::RemoveTags {
@@ -3243,28 +3533,30 @@ impl PromoteTrain {
             patch,
             actor: self.caller.principal.clone(),
         });
+        let mut promoted_payload = json!({
+            "task_id": latest.id,
+            "promoted_rev": promoted_rev,
+            "tier": tier.as_str(),
+        });
+        if let (Some(sub_tok), Some(obj)) = (
+            extract_submitted_token(&latest.body),
+            promoted_payload.as_object_mut(),
+        ) {
+            obj.insert("submitted_change".to_string(), json!(sub_tok));
+        }
         ops.push(CommitOp::EmitEvent {
             kind: EVENT_TASK_PROMOTED.to_string(),
             actor: self.caller.principal.clone(),
             target: latest.id.clone(),
-            payload: json!({
-                "task_id": latest.id,
-                "promoted_rev": promoted_rev,
-                "tier": tier.as_str(),
-            }),
+            payload: promoted_payload,
         });
-        let sub_label = task_submitted_cl_num(&latest)
+        let sub_label = submitted_num
             .map(|c| format!("cl/{c}"))
             .unwrap_or_else(|| format!("rev/{promoted_rev}"));
-        self.append_task_note_ops(
-            &latest,
-            &format!(
-                "[flywheel] promoted {sub_label} at rev/{promoted_rev} (tier={}); closed status:done",
-                tier.as_str()
-            ),
-            now_ms,
-            &mut ops,
-        )?;
+        let note = format!(
+            "[flywheel] promoted {sub_label} at rev/{promoted_rev} (tier={}); closed status:done",
+            tier.as_str()
+        );
         self.store
             .commit_as(
                 &self.caller,
@@ -3275,6 +3567,12 @@ impl PromoteTrain {
                 &ops,
             )
             .map_err(|e| e.to_string())?;
+        self.post_task_note_best_effort(&latest, &note, now_ms);
+        self.health_recheck.notify_tasks_promoted(
+            std::slice::from_ref(&latest.id),
+            promoted_rev,
+            now_ms,
+        );
         Ok(true)
     }
 
@@ -3282,20 +3580,94 @@ impl PromoteTrain {
         let Some(latest) = self.store.node_get(&task.id)? else {
             return Ok(false);
         };
-        if latest.deleted || is_done_status(&latest.tags, &latest.body) {
+        let still_exempt = has_exempt_resolution(&latest.tags, &latest.body)
+            || (!task_has_pending_field(&latest)
+                && (is_exempt_from_landing_gate(&latest.tags, &latest.body)
+                    || !task_touches_repo_code(&latest.tags, &latest.body, None, None)));
+        if latest.deleted
+            || is_done_status(&latest.tags, &latest.body)
+            || task_status(&latest).as_deref() != Some("approved")
+            || task_has_submitted_field(&latest)
+            || !still_exempt
+        {
             return Ok(false);
         }
         let now_ms = self.store.now_ms();
-        let remove_tags: Vec<String> = [
+        let has_parked = has_tag(&latest.tags, "parked");
+        let has_circuit = has_tag(&latest.tags, "circuit-open");
+        let (parked_pinned, circuit_pinned) = if (has_parked || has_circuit)
+            && !is_human_principal(&self.caller.principal)
+        {
+            let is_store = is_store_principal(&self.caller.principal);
+            match node_tag_entries(&self.store, Some(&latest.id), None, None) {
+                Ok(entries) => {
+                    let pinned = |tag: &str| {
+                        entries.iter().any(|e| {
+                            e.tag.eq_ignore_ascii_case(tag)
+                                && (is_human_principal(&e.source)
+                                    || (!is_store && is_store_principal(&e.source)))
+                        })
+                    };
+                    (has_parked && pinned("parked"), has_circuit && pinned("circuit-open"))
+                }
+                Err(_) => (has_parked, has_circuit),
+            }
+        } else {
+            (false, false)
+        };
+        let mut remove_tags: Vec<String> = [
             "status:approved",
             "status:in_progress",
             "status:in_review",
             "status:todo",
+            "status:blocked",
         ]
         .into_iter()
         .filter(|t| has_tag(&latest.tags, t))
         .map(str::to_string)
         .collect();
+        if has_parked && !parked_pinned {
+            remove_tags.push("parked".to_string());
+        }
+        if has_circuit && !circuit_pinned {
+            remove_tags.push("circuit-open".to_string());
+        }
+        let mut add_tags = vec!["status:done".to_string()];
+        let exempt_res = extract_exempt_resolution(&latest.tags, &latest.body);
+        let has_superseded_by =
+            opt_trimmed_str(latest.body.get("superseded_by").and_then(Value::as_str)).is_some();
+        if (exempt_res == Some("superseded") || has_superseded_by)
+            && !has_tag(&latest.tags, "superseded")
+        {
+            add_tags.push("superseded".to_string());
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("status".to_string(), json!("done"));
+        patch.insert("completed_at_ms".to_string(), json!(now_ms));
+        for key in [
+            "needs_redispatch",
+            "active_form",
+            "blocked_kind",
+            "blocked_reason",
+            "last_submit_error",
+            "last_promote_error",
+            "last_canary_deferred",
+            "next_canary_retry_at_ms",
+        ] {
+            if latest.body.get(key).is_some() {
+                patch.insert(key.to_string(), Value::Null);
+            }
+        }
+        if !parked_pinned {
+            for key in ["parked_reason", "parked_stage"] {
+                if latest.body.get(key).is_some() {
+                    patch.insert(key.to_string(), Value::Null);
+                }
+            }
+        }
+        if !circuit_pinned && latest.body.get("circuit_open").is_some() {
+            patch.insert("circuit_open".to_string(), Value::Null);
+        }
         let mut ops = Vec::new();
         if !remove_tags.is_empty() {
             ops.push(CommitOp::RemoveTags {
@@ -3306,12 +3678,12 @@ impl PromoteTrain {
         }
         ops.push(CommitOp::AddTags {
             id: latest.id.clone(),
-            tags: vec!["status:done".to_string()],
+            tags: add_tags,
             actor: self.caller.principal.clone(),
         });
         ops.push(CommitOp::PatchNode {
             id: latest.id.clone(),
-            patch: json!({ "status": "done", "promoted_at_ms": now_ms }),
+            patch: Value::Object(patch),
             actor: self.caller.principal.clone(),
         });
         self.store
@@ -3346,7 +3718,7 @@ impl PromoteTrain {
         if is_bisect_culprit {
             patch.insert("bisect_culprit".to_string(), json!(true));
         }
-        let mut ops = vec![
+        let ops = vec![
             CommitOp::RemoveTags {
                 id: latest.id.clone(),
                 tags: vec!["status:approved".to_string()],
@@ -3363,15 +3735,10 @@ impl PromoteTrain {
                 actor: self.caller.principal.clone(),
             },
         ];
-        self.append_task_note_ops(
-            &latest,
-            &format!(
-                "[flywheel] promote failed for {}: {error} (marked status:blocked)",
-                latest.id
-            ),
-            now_ms,
-            &mut ops,
-        )?;
+        let note = format!(
+            "[flywheel] promote failed for {}: {error} (marked status:blocked)",
+            latest.id
+        );
         self.store
             .commit_as(
                 &self.caller,
@@ -3382,7 +3749,64 @@ impl PromoteTrain {
                 &ops,
             )
             .map_err(|e| e.to_string())?;
+        self.post_task_note_best_effort(&latest, &note, now_ms);
         Ok(())
+    }
+
+    fn record_promote_close_failure(
+        &self,
+        state: &mut PromoteTrainState,
+        state_ver: &mut u64,
+        task_id: &str,
+        error: &str,
+        now_ms: i64,
+        cfg: &FlywheelConfig,
+    ) {
+        self.record_candidate_cooldown(task_id, now_ms, cfg);
+        let bounded = truncate_cached_failure_error(error);
+        state.last_error = Some(bounded.clone());
+        state.updated_at_ms = now_ms;
+        if let Ok(v) = self.save_state(state, *state_ver) {
+            *state_ver = v;
+        }
+        let _ = self.emit_flywheel_event_pub(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            task_id,
+            json!({
+                "action": "promote_close_failed",
+                "task_id": task_id,
+                "error": bounded,
+            }),
+        );
+    }
+
+    /// Appends a thread audit note in its own best-effort commit AFTER a task lifecycle
+    /// transition has already committed, so a thread/edge policy veto or missing thread node
+    /// can never roll back `peel_candidate`, `apply_submit_outcome`, or `close_task_promoted`.
+    fn post_task_note_best_effort(&self, task: &Node, text: &str, now_ms: i64) {
+        let mut note_ops = Vec::new();
+        let res = self
+            .append_task_note_ops(task, text, now_ms, &mut note_ops)
+            .and_then(|()| {
+                if note_ops.is_empty() {
+                    return Ok(());
+                }
+                self.store
+                    .commit_as(&self.caller, &[], &note_ops)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(err) = res {
+            let _ = self.emit_flywheel_event_pub(
+                EVENT_TRACE_PROMOTE_TRAIN,
+                &task.id,
+                json!({
+                    "action": "task_note_failed",
+                    "task_id": task.id,
+                    "error": truncate_cached_failure_error(&err),
+                }),
+            );
+        }
     }
 
     fn append_task_note_ops(
@@ -3395,7 +3819,29 @@ impl PromoteTrain {
         let Some(tid) = opt_trimmed_str(task.body.get("thread_id").and_then(Value::as_str)) else {
             return Ok(());
         };
-        let parent_id = tid.strip_prefix("node:").unwrap_or(tid);
+        let parent_id = tid.strip_prefix("node:").unwrap_or(tid).trim();
+        if parent_id.is_empty() {
+            return Ok(());
+        }
+        // Verify the reply target node exists and is not deleted before emitting `replies_to`.
+        // Tasks whose originating message was deleted or imported with a dangling `thread_id`
+        // must never hit `edge replies_to endpoint not found` or drop stray unthreaded posts.
+        let parent_live = self
+            .store
+            .node_get(parent_id)?
+            .is_some_and(|n| !n.deleted);
+        if !parent_live {
+            let _ = self.emit_flywheel_event_pub(
+                EVENT_TRACE_PROMOTE_TRAIN,
+                &task.id,
+                json!({
+                    "action": "task_note_skipped_missing_thread",
+                    "task_id": task.id,
+                    "thread_id": parent_id,
+                }),
+            );
+            return Ok(());
+        }
         let msg_id = next_node_id(now_ms);
         let channel = opt_trimmed_str(task.body.get("channel").and_then(Value::as_str))
             .map(str::to_string)
@@ -3457,20 +3903,24 @@ impl PromoteTrain {
                 if stop_sub.is_cancelled() {
                     break;
                 }
-                if let Err(e) = submit_train.run_submit_once().await {
-                    eprintln!("[flywheel.submit_lane] error: {e}");
+                let mut had_err = false;
+                match submit_train.run_submit_once().await {
+                    Ok(rep) => {
+                        if let Some(diag) = rep.baseline_red {
+                            eprintln!(
+                                "[flywheel.submit_lane] {}",
+                                truncate_cached_failure_error(&diag.summary())
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[flywheel.submit_lane] error: {e}");
+                        had_err = true;
+                    }
                 }
-                let poll = Duration::from_millis(
-                    submit_train
-                        .current_config()
-                        .promotion
-                        .poll_interval_ms
-                        .max(50),
-                );
-                tokio::select! {
-                    _ = stop_sub.cancelled() => break,
-                    _ = submit_wake.notified() => {}
-                    _ = tokio::time::sleep(poll) => {}
+                let poll_ms = submit_train.current_config().promotion.poll_interval_ms;
+                if !wait_lane_tick(&stop_sub, &submit_wake, poll_ms, had_err).await {
+                    break;
                 }
             }
         });
@@ -3500,28 +3950,40 @@ impl PromoteTrain {
                     }
                 }
                 let poll_ms = promote_train.current_config().promotion.poll_interval_ms;
-                if had_err {
-                    // Back off across transient/policy closeout errors without immediately
-                    // re-spinning on an already-armed `promote_wake` permit from unrelated commits.
-                    let backoff = Duration::from_millis(poll_ms.clamp(200, 30_000));
-                    tokio::select! {
-                        _ = stop_prom.cancelled() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                    continue;
-                }
-                let poll = Duration::from_millis(poll_ms.max(50));
-                tokio::select! {
-                    _ = stop_prom.cancelled() => break,
-                    _ = promote_wake.notified() => {}
-                    _ = tokio::time::sleep(poll) => {}
+                if !wait_lane_tick(&stop_prom, &promote_wake, poll_ms, had_err).await {
+                    break;
                 }
             }
+            promote_train.health_recheck.cancel();
         });
 
         tokio::spawn(async move {
             tokio::join!(sub_done, prom_done);
         })
+    }
+}
+
+/// Sleeps between background lane iterations. After an error, ignores already-armed `Notify`
+/// permits so unrelated Store commits cannot spin either lane without backoff.
+async fn wait_lane_tick(
+    stop: &CancellationToken,
+    wake: &Notify,
+    poll_ms: u64,
+    had_err: bool,
+) -> bool {
+    if had_err {
+        let backoff = Duration::from_millis(poll_ms.clamp(200, 30_000));
+        tokio::select! {
+            _ = stop.cancelled() => false,
+            _ = tokio::time::sleep(backoff) => true,
+        }
+    } else {
+        let poll = Duration::from_millis(poll_ms.max(50));
+        tokio::select! {
+            _ = stop.cancelled() => false,
+            _ = wake.notified() => true,
+            _ = tokio::time::sleep(poll) => true,
+        }
     }
 }
 

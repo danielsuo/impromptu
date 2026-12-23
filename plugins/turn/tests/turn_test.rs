@@ -2214,3 +2214,161 @@ async fn turn_compaction_thrash_guard_emits_wire_only_warning_and_clears_on_writ
         "warning must stay wire-only and never mutate persisted TurnState.messages"
     );
 }
+
+#[tokio::test]
+async fn turn_step_budget_wire_notice_paces_drift_zero_edits_compaction_and_final_window() {
+    let seen_last_user: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_last_user);
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_c = Arc::clone(&call_idx);
+    let model = Arc::new(MockModel::dynamic(move |msgs| {
+        let last = msgs
+            .iter()
+            .rfind(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        seen_c.lock().unwrap().push(last);
+        let idx = call_idx_c.fetch_add(1, Ordering::SeqCst);
+        match idx {
+            // Steps 1..=4: read-only exploration (distinct args so spin guard stays quiet).
+            0..=3 => reply_calls(vec![tc("r", "read_file", json!({"offset": idx}))]),
+            // Step 5 (sees read-drift notice): metadata-only write resets steps_since_write,
+            // but file_writes_in_turn is still 0 so step 6 (50%) must still warn.
+            4 => reply_calls(vec![tc("u", "task_update", json!({"step": idx}))]),
+            // Step 6 (sees 0-file-edits half-budget notice): applies real file edit.
+            5 => reply_calls(vec![tc("e", "edit_file", json!({"file_path": "lib.rs"}))]),
+            // Steps 7..=11: continue incremental work through 75% (step 9) and final window.
+            6..=10 => reply_calls(vec![tc("e", "edit_file", json!({"step": idx}))]),
+            _ => reply_text("completed-within-budget"),
+        }
+    }));
+    let model_call_idx = Arc::new(AtomicUsize::new(0));
+    let mc_c = Arc::clone(&model_call_idx);
+    let cfg =
+        TurnConfig { max_steps_per_turn: 12, max_compactions_per_turn: 3, ..Default::default() };
+    let mut ctx = Context::with_model(model).with(|c| {
+        Turn::new(cfg.clone()).register(c);
+        c.tool(Func::tool(spec_t("read_file"), |_| async { Ok(Output::text("lines")) }));
+        c.tool(Func::tool(spec_t("task_update"), |_| async { Ok(Output::text("updated")) }));
+        c.tool(Func::tool(spec_t("edit_file"), |_| async { Ok(Output::text("edited")) }));
+        // Proactive compaction fires inside `model.call` on step 7 (index 6).
+        c.on("compact_in_model_call", ["model.call"], move |_, state| {
+            let idx = mc_c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut out = Output::default();
+                if idx == 6 {
+                    let cur = impromptu_core::state_get(&state, "compaction")
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.get("compaction_count").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    out.state_patch
+                        .insert("compaction".into(), Some(json!({"compaction_count": cur + 1})));
+                }
+                Ok(out)
+            }
+        });
+    });
+    let q = EventQueue::default();
+    q.push(ext("implement slice"));
+    q.push(Event::new("shutdown", json!(null)));
+    ctx.event_queue = Some(q);
+
+    let out = run_turn_loop_with(&mut ctx, cfg).await.unwrap();
+    assert_eq!(out.as_text(), Some("completed-within-budget"));
+
+    let seen = seen_last_user.lock().unwrap();
+    assert_eq!(seen.len(), 12);
+    for quiet_step in 0..4 {
+        assert!(
+            !seen[quiet_step].contains("[turn step budget:"),
+            "step {} should have no step-budget notice: {}",
+            quiet_step + 1,
+            seen[quiet_step]
+        );
+    }
+    assert!(
+        seen[4].contains("[turn step budget: step 5/12 (7 remaining; 4 steps without write progress)"),
+        "step 5 missing read-drift notice: {}",
+        seen[4]
+    );
+    assert!(
+        seen[5].contains("[turn step budget: step 6/12 (6 remaining; 0 file edits so far)"),
+        "step 6 missing zero-file-edits half-budget notice: {}",
+        seen[5]
+    );
+    assert!(
+        seen[6].contains("[context compacted: 1/3 without write progress")
+            && seen[6].contains("[turn step budget: step 7/12 (5 remaining after context compaction)]"),
+        "step 7 missing same-step model.call compaction + step anchor notices: {}",
+        seen[6]
+    );
+    assert!(
+        !seen[7].contains("[turn step budget:") && !seen[7].contains("[context compacted:"),
+        "step 8 should return quiet after edit_file: {}",
+        seen[7]
+    );
+    assert!(
+        seen[8].contains("[turn step budget: step 9/12 (3 remaining)"),
+        "step 9 missing 75% convergence notice: {}",
+        seen[8]
+    );
+    assert!(
+        seen[10].contains("[turn step budget: step 11/12 (1 remaining before hard abort)")
+            && seen[11].contains("[turn step budget: step 12/12 (0 remaining before hard abort)"),
+        "steps 11-12 missing final countdown notices: {:?} / {:?}",
+        seen[10],
+        seen[11]
+    );
+    assert!(
+        ctx.turn_state().messages.iter().all(|m| {
+            !m.content.contains("[turn step budget:") && !m.content.contains("[context compacted:")
+        }),
+        "step-budget and compaction notices must never mutate persisted TurnState.messages"
+    );
+}
+
+#[tokio::test]
+async fn turn_compaction_thrash_guard_trips_immediately_after_model_call_compaction() {
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let mc = Arc::clone(&model_calls);
+    let model = Arc::new(MockModel::dynamic(move |_| {
+        let idx = mc.fetch_add(1, Ordering::SeqCst);
+        reply_calls(vec![tc("r", "read_file", json!({"offset": idx}))])
+    }));
+    let cfg = TurnConfig { max_compactions_per_turn: 2, ..Default::default() };
+    let mut ctx = Context::with_model(model).with(|c| {
+        Turn::new(cfg.clone()).register(c);
+        c.tool(Func::tool(spec_t("read_file"), |_| async { Ok(Output::text("ok")) }));
+        c.on("compact_each_model_call", ["model.call"], |_, state| async move {
+            let cur = impromptu_core::state_get(&state, "compaction")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.get("compaction_count").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let mut out = Output::default();
+            out.state_patch
+                .insert("compaction".into(), Some(json!({"compaction_count": cur + 1})));
+            Ok(out)
+        });
+    });
+    let q = EventQueue::default();
+    q.push(ext("go"));
+    q.push(Event::new("shutdown", json!(null)));
+    ctx.event_queue = Some(q);
+
+    let err = run_turn_loop_with(&mut ctx, cfg).await.unwrap_err();
+    assert!(
+        err.contains(
+            "compaction thrash guard tripped: 2 compaction(s) without write progress in turn 1 (limit 2)"
+        ),
+        "got: {err}"
+    );
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "2nd in-step model.call compaction must abort before invoking model a 2nd time"
+    );
+}

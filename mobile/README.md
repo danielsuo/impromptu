@@ -34,9 +34,18 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
   `mobile/www/` for `capacitor://localhost` (`index.html`, `zone-a/*`,
   SHA-256-verified `assets/<sha16>/ui/*`, built-in plugin `dist/` bundles,
   `sync_manifest.json`, and `ui/dist/shell.html` when present [planned: M1.6]).
-- `mobile/tests/` — deterministic unit tests and headless mobile viewport
-  checks.
-- Native iOS host (`mobile/ios/`) consumes `mobile/www/` and `impZoneA`.
+- `mobile/scripts/release_meta.py` — stdlib helper for lockstep `X.Y.Z` version
+  checks/stamping (`Cargo.toml`, `mobile/ios/Config/Signing.xcconfig`, and
+  `mobile/android/gradle.properties` [planned]) and substantive iOS/Android git
+  diff classification (ignoring lockstep version-only edits).
+- `mobile/scripts/build_android.sh` — validates Zone A web sync and runs
+  Android Gradle `test assembleRelease bundleRelease` (skipping Gradle cleanly
+  until `mobile/android/gradlew` lands [planned]).
+- `mobile/tests/` — deterministic unit tests, toolchain/release checks, and
+  headless mobile viewport checks.
+- Native iOS host (`mobile/ios/`) consumes `mobile/www/` and `impZoneA`
+  (requires Xcode 27+ / iOS 27+ SDK for builds and TestFlight archives; minimum
+  deployment target iOS 17.5).
 
 ## Build, Stage & Test
 
@@ -46,6 +55,8 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 ./mobile/scripts/sync_web.sh
 ./mobile/scripts/sync_web.sh --check
 node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
+./mobile/tests/ios_toolchain_test.sh
+./mobile/tests/mobile_release_test.sh
 ```
 
 Both `mobile/dist/` and `mobile/www/` are generated outputs listed in

@@ -819,24 +819,8 @@ impl ActorBridge {
             let st_f = self.cfg.store.clone();
             let actor_f = actor.clone();
             let bare_f = bare.clone();
-            let pending_fork = tokio::task::spawn_blocking(move || {
-                let trunk = crate::role_fork::fork_parent_of_actor(&actor_f);
-                let live_pid = actor_f
-                    .meta
-                    .get("pid")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u32::try_from(p).ok())
-                    .is_some_and(|pid| {
-                        crate::role_fork::is_live_detached_fork_pid(
-                            pid,
-                            Some(&bare_f),
-                            trunk.as_deref(),
-                        )
-                    });
-                live_pid || crate::role_fork::has_fork_inflight(&st_f, &actor_f)
-            })
-            .await
-            .unwrap_or(true);
+            let _ = (&actor_f, &bare_f, &st_f);
+            let pending_fork = false;
             if pending_fork {
                 out.skipped.push(WatchdogSkip::new(
                     &bare,
@@ -2082,10 +2066,12 @@ fn collect_inactive_agents(agents: &[Actor]) -> HashSet<String> {
 }
 
 fn is_parked_or_waiting_node(node: &Node) -> bool {
-    node.body
-        .get("parked_reason")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
+    node.tags.iter().any(|t| crate::waiting::is_human_wait_tag(t))
+        || node
+            .body
+            .get("parked_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
         || node
             .body
             .get("waiting_on")

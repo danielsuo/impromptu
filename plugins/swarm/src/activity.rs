@@ -21,14 +21,12 @@ use crate::actors::{
     strip_agent_prefix, Actor, ActorLifecycle, TAG_ACTOR, TAG_AGENT,
 };
 use crate::attention_cap::EVENT_WAKE_DELIVER;
-use crate::conversation::MESSAGE_TAG;
-use crate::edges::{
-    is_non_post_node, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_REPLIES_TO, EDGE_KIND_WORKING_ON,
-};
+use crate::conversation::{is_reply_edge_for_walk, BODY_PARENT_REF_KEYS, MESSAGE_TAG};
+use crate::edges::{is_non_post_node, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_WORKING_ON};
 use crate::process::{now_epoch_ms, opt_trimmed};
 use crate::store_util::sanitize_state_segment;
 use impromptu_store::{
-    Caller, CommitOp, Edge, Node, Store, StoreRead, StoreReadResult, STORE_PRINCIPAL,
+    Caller, CommitOp, Node, Store, StoreRead, StoreReadResult, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -382,10 +380,16 @@ fn parse_first_json(raw: &str) -> Option<Value> {
         .or_else(|| t.lines().next().and_then(|l| serde_json::from_str::<Value>(l.trim()).ok()))
 }
 
-fn parse_user_input_json(payload: &Value) -> Option<Value> {
+pub(crate) fn parse_user_input_json(payload: &Value) -> Option<Value> {
     let trimmed = payload.get("user_input").and_then(Value::as_str)?.trim_start();
     if trimmed.starts_with('{') {
         parse_first_json(trimmed)
+    } else if let Some(inner) = trimmed
+        .strip_prefix("<system-reminder>")
+        .and_then(|s| s.trim_end().strip_suffix("</system-reminder>"))
+    {
+        parse_first_json(inner)
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("STORE_EVENT"))
     } else if trimmed.starts_with("[store") {
         let (_, raw_json) = trimmed.split_once("] ")?;
         parse_first_json(raw_json)
@@ -522,25 +526,8 @@ pub(crate) fn extract_explicit_trigger_refs(payload: &Value) -> (Vec<String>, Op
     (nodes, thread_hint)
 }
 
-/// Extracts a single thread-oriented trigger ref (`thread_id` hint when present, otherwise the
-/// first explicit triggering node ID) for callers grouping active turns by root thread.
-pub(crate) fn extract_explicit_trigger_node(payload: &Value) -> Option<String> {
-    let (nodes, thread_hint) = extract_explicit_trigger_refs(payload);
-    thread_hint.or_else(|| nodes.into_iter().next())
-}
-
 fn is_feed_post_node(node: &Node) -> bool {
     !node.deleted && !is_non_post_node(node) && (node.has_tag(MESSAGE_TAG) || node.has_tag(TAG_POST))
-}
-
-fn is_reply_like_edge(edge: &Edge) -> bool {
-    let Some(dst) = edge.dst.strip_prefix("node:") else {
-        return false;
-    };
-    if dst.is_empty() || dst == edge.src {
-        return false;
-    }
-    matches!(edge.kind.trim(), EDGE_KIND_REPLIES_TO | "reply_to" | "parent" | "")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,8 +575,9 @@ fn resolve_message_target_cached(
             .or_else(|| cur.body.get("threadId"))
             .and_then(Value::as_str)
             .and_then(normalize_node_ref);
-        let body_parent = ["reply_to", "replyTo", "parent_id", "parentId"]
-            .into_iter()
+        let body_parent = BODY_PARENT_REF_KEYS
+            .iter()
+            .copied()
             .find_map(|k| cur.body.get(k).and_then(Value::as_str).and_then(normalize_node_ref))
             .filter(|id| id != &cur.id);
         let next_from_body = body_parent
@@ -610,7 +598,7 @@ fn resolve_message_target_cached(
             store.edge_list(Some(&cur.id), None).ok().and_then(|edges| {
                 edges
                     .into_iter()
-                    .filter(is_reply_like_edge)
+                    .filter(is_reply_edge_for_walk)
                     .find_map(|e| normalize_node_ref(&e.dst))
             })
         });

@@ -512,6 +512,73 @@ fn compaction_progress_notice(since_progress: u32, limit: u32) -> Option<String>
     ))
 }
 
+struct StepBudgetSnapshot {
+    step: u64,
+    max_steps: u32,
+    compacted_this_step: bool,
+    has_file_write_tool: bool,
+    file_writes_in_turn: u32,
+    steps_since_write: u32,
+}
+
+fn step_budget_notice(s: StepBudgetSnapshot) -> Option<String> {
+    const MIN_PACED_MAX_STEPS: u64 = 8;
+    let max = u64::from(s.max_steps);
+    if max < MIN_PACED_MAX_STEPS || s.step <= 1 || s.step > max {
+        return None;
+    }
+    let remaining = max.saturating_sub(s.step);
+    let final_window_start = max.saturating_mul(9).div_ceil(10).max(max.saturating_sub(10));
+    if s.step >= final_window_start {
+        return Some(format!(
+            "[turn step budget: step {}/{max} ({remaining} remaining before hard abort) — \
+             stop opening new exploration; save in-flight work, verify minimally, and finish cleanly]",
+            s.step
+        ));
+    }
+    let half_step = max.div_ceil(2);
+    let three_quarter_step = max.saturating_mul(3).div_ceil(4);
+    let quarter = (max / 4).max(4);
+    let drift_stride = (quarter / 2).max(2);
+    let since_write = u64::from(s.steps_since_write);
+    let read_drift = since_write >= quarter
+        && (since_write == quarter || (since_write - quarter) % drift_stride == 0);
+    let no_edit_half = s.has_file_write_tool && s.file_writes_in_turn == 0 && s.step >= half_step;
+    if no_edit_half
+        && (s.step == half_step
+            || s.step == three_quarter_step
+            || s.compacted_this_step
+            || read_drift)
+    {
+        return Some(format!(
+            "[turn step budget: step {}/{max} ({remaining} remaining; 0 file edits so far) — \
+             avoid further bulk reading; apply incremental edits now or conclude with findings]",
+            s.step
+        ));
+    }
+    if read_drift {
+        return Some(format!(
+            "[turn step budget: step {}/{max} ({remaining} remaining; {} steps without write progress) — \
+             shift from reading to incremental edits, record findings, or conclude]",
+            s.step, s.steps_since_write
+        ));
+    }
+    if s.step == three_quarter_step {
+        return Some(format!(
+            "[turn step budget: step {}/{max} ({remaining} remaining) — \
+             converge on remaining edits, verification, and handoff]",
+            s.step
+        ));
+    }
+    if s.compacted_this_step {
+        return Some(format!(
+            "[turn step budget: step {}/{max} ({remaining} remaining after context compaction)]",
+            s.step
+        ));
+    }
+    None
+}
+
 fn append_wire_user_notice(msgs: &mut [Message], notice: &str) {
     let Some(last) = msgs.last_mut().filter(|m| m.role == "user") else {
         return;
@@ -599,6 +666,8 @@ pub(crate) struct TurnCursor {
     pub compactions_in_turn: u32,
     pub compactions_since_progress: u32,
     pub last_seen_compaction_count: Option<u64>,
+    pub file_writes_in_turn: u32,
+    pub steps_since_write: u32,
     pub last_tool_batch_sig: Option<u64>,
     pub identical_tool_streak: u32,
 }
@@ -608,6 +677,8 @@ impl TurnCursor {
         self.compactions_in_turn = 0;
         self.compactions_since_progress = 0;
         self.last_seen_compaction_count = baseline_compaction_count;
+        self.file_writes_in_turn = 0;
+        self.steps_since_write = 0;
         self.last_tool_batch_sig = None;
         self.identical_tool_streak = 0;
     }
@@ -1187,6 +1258,7 @@ async fn record_compaction_delta_and_check(
     t: &mut TurnCursor,
     eff_cfg: &TurnConfig,
     num: u64,
+    compacted_this_step: &mut bool,
 ) -> Option<TurnOutcome> {
     if let Some(cc) = read_compaction_count(ctx).await {
         let prev = t.last_seen_compaction_count.unwrap_or(0);
@@ -1194,6 +1266,7 @@ async fn record_compaction_delta_and_check(
             let delta = (cc - prev).min(u32::MAX as u64) as u32;
             t.compactions_in_turn = t.compactions_in_turn.saturating_add(delta);
             t.compactions_since_progress = t.compactions_since_progress.saturating_add(delta);
+            *compacted_this_step = true;
         }
         t.last_seen_compaction_count = Some(cc);
     }
@@ -1215,7 +1288,7 @@ async fn record_compaction_delta_and_check(
     None
 }
 
-fn is_write_progress_tool(name: &str) -> bool {
+fn is_file_write_tool(name: &str) -> bool {
     matches!(
         name,
         "edit_file"
@@ -1226,22 +1299,29 @@ fn is_write_progress_tool(name: &str) -> bool {
             | "apply_patch"
             | "multi_edit"
             | "replace_file_content"
-            | "node_put"
-            | "commit"
-            | "store_reply"
-            | "knowledge_create"
-            | "knowledge_update"
-            | "task_create"
-            | "task_update"
-            | "task_review"
-            | "channel_post"
-            | "channel_edit_post"
-            | "post_message"
-            | "log_note"
-            | "note_decision"
-            | "aux_publish"
-            | "aux_update"
     )
+}
+
+fn is_write_progress_tool(name: &str) -> bool {
+    is_file_write_tool(name)
+        || matches!(
+            name,
+            "node_put"
+                | "commit"
+                | "store_reply"
+                | "knowledge_create"
+                | "knowledge_update"
+                | "task_create"
+                | "task_update"
+                | "task_review"
+                | "channel_post"
+                | "channel_edit_post"
+                | "post_message"
+                | "log_note"
+                | "note_decision"
+                | "aux_publish"
+                | "aux_update"
+        )
 }
 
 fn hash_value_canonical<H: Hasher>(val: &Value, state: &mut H) {
@@ -1344,7 +1424,10 @@ pub(crate) async fn step_model(
     };
     let eff_token_job = resolve_turn_token_job(ctx, &eff_cfg);
     let eff_effort = eff_cfg.effort;
-    if let Some(abort) = record_compaction_delta_and_check(ctx, t, &eff_cfg, num).await {
+    let mut compacted_this_step = false;
+    if let Some(abort) =
+        record_compaction_delta_and_check(ctx, t, &eff_cfg, num, &mut compacted_this_step).await
+    {
         return Ok(Some(abort));
     }
     let max_retries = eff_cfg.max_model_retries;
@@ -1369,17 +1452,36 @@ pub(crate) async fn step_model(
             ModelPreCallAction::Retry => continue,
             ModelPreCallAction::Exit(out) => return Ok(out),
         }
+        // Re-check immediately after `model.call` hooks run so proactive in-step compaction
+        // updates `compactions_since_progress` and trips/warns before this model invocation.
+        if let Some(abort) =
+            record_compaction_delta_and_check(ctx, t, &eff_cfg, num, &mut compacted_this_step).await
+        {
+            return Ok(Some(abort));
+        }
         let active_model = resolve_turn_model_id(ctx);
         if ctx.model().is_none() {
             return Ok(Some(TurnOutcome::Failure("no model configured on Context".into())));
         }
         let cur = ctx.turn_state();
         let (msgs, specs) = (cur.messages.clone(), cur.tool_specs.clone());
+        let has_file_write_tool =
+            specs.iter().filter_map(|s| s["name"].as_str()).any(is_file_write_tool);
         let mut wire_msgs = stamp_wire_messages(&msgs, &current_wire_now_stamp(&eff_cfg.timezone));
         if let Some(notice) = compaction_progress_notice(
             t.compactions_since_progress,
             eff_cfg.max_compactions_per_turn,
         ) {
+            append_wire_user_notice(&mut wire_msgs, &notice);
+        }
+        if let Some(notice) = step_budget_notice(StepBudgetSnapshot {
+            step: t.step,
+            max_steps: eff_cfg.max_steps_per_turn,
+            compacted_this_step,
+            has_file_write_tool,
+            file_writes_in_turn: t.file_writes_in_turn,
+            steps_since_write: t.steps_since_write,
+        }) {
             append_wire_user_notice(&mut wire_msgs, &notice);
         }
         let att = invoke_model_attempt(ctx, t, num, &wire_msgs, &specs, eff_effort).await?;
@@ -1401,8 +1503,14 @@ pub(crate) async fn step_model(
                 };
                 match handle_model_error_decision(ctx, t, info, &mut counters).await? {
                     ModelErrorAction::Retry => {
-                        if let Some(abort) =
-                            record_compaction_delta_and_check(ctx, t, &eff_cfg, num).await
+                        if let Some(abort) = record_compaction_delta_and_check(
+                            ctx,
+                            t,
+                            &eff_cfg,
+                            num,
+                            &mut compacted_this_step,
+                        )
+                        .await
                         {
                             return Ok(Some(abort));
                         }
@@ -1568,6 +1676,9 @@ pub(crate) async fn step_tools(
         None => (Vec::new(), calls.into_iter().enumerate().collect::<Vec<_>>(), 0u32),
     };
     let mut step_retries: u32 = 0;
+    let mut batch_had_write = completed
+        .iter()
+        .any(|(_, res)| res.output.is_ok() && is_write_progress_tool(&res.name));
     loop {
         let batch_calls: Vec<ToolCall> = pending.iter().map(|(_, c)| c.clone()).collect();
         let batch_results =
@@ -1579,8 +1690,14 @@ pub(crate) async fn step_tools(
                 }
             };
         for ((_, call), res) in pending.iter().zip(batch_results.iter()) {
-            if res.output.is_ok() && is_write_progress_tool(&call.name) {
-                t.compactions_since_progress = 0;
+            if res.output.is_ok() {
+                if is_file_write_tool(&call.name) {
+                    t.file_writes_in_turn = t.file_writes_in_turn.saturating_add(1);
+                }
+                if is_write_progress_tool(&call.name) {
+                    t.compactions_since_progress = 0;
+                    batch_had_write = true;
+                }
             }
         }
         let wait_errored = is_pure_wait && batch_results.iter().any(|r| r.output.is_err());
@@ -1633,6 +1750,11 @@ pub(crate) async fn step_tools(
             continue;
         }
         push_completed_tool_results(ctx, completed);
+        if batch_had_write {
+            t.steps_since_write = 0;
+        } else if !is_pure_wait {
+            t.steps_since_write = t.steps_since_write.saturating_add(1);
+        }
         if is_pure_wait {
             if wait_errored {
                 if let Some(sig) = batch_sig {

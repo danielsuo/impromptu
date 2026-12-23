@@ -3,7 +3,7 @@
 //! feedback directly into Store (and optional `[ui.feedback].channel` for `plugins/flywheel`
 //! triage) with strictly explicit opt-in `[ui.feedback].script` outbound hook delivery.
 
-use crate::api_blobs::store_blob_bytes;
+use crate::blobs::store_blob_bytes_as;
 use crate::api_ops::{
     bounded_op_outcome, resolve_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx,
     ReservedOpResult,
@@ -308,11 +308,12 @@ pub(crate) async fn handle_post_feedback(
         let mut att_inputs: Vec<FeedbackAttachmentInput> = Vec::with_capacity(decoded_images.len());
         let mut hook_images: Vec<(String, Vec<u8>)> = Vec::with_capacity(decoded_images.len());
         for img in decoded_images {
-            let (blob, _) = store_blob_bytes(
+            let (blob, _) = store_blob_bytes_as(
                 &target.store,
+                &op_caller,
                 Some(&img.mime_type),
                 Some(&img.filename),
-                img.bytes.clone(),
+                &img.bytes,
             )?;
             if script_opt.is_some() && config_err.is_none() {
                 hook_images.push((img.filename, img.bytes));

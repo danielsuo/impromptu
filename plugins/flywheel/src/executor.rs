@@ -219,11 +219,7 @@ impl FlywheelExecutor for ImpromptuExecutor {
                 .or_else(|| node.body.get("status").and_then(Value::as_str))
                 .unwrap_or("todo")
                 .to_ascii_lowercase();
-            let has_submitted = node.body.get("submitted_cl").and_then(|v| match v {
-                Value::String(s) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            });
+            let has_submitted = crate::landing_gate::extract_submitted_token(&node.body);
             let oss_commit_sha = node
                 .body
                 .get("oss_commit_sha")

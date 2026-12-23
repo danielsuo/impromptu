@@ -217,6 +217,8 @@ export function createSpeech2TextController(opts) {
     let uploadAbort = null;
     let transcribing = false;
     let destroyed = false;
+    let offlineFlag = false;
+    const isOfflineNow = () => offlineFlag || Boolean(env.isOffline?.());
     const setError = (msg) => {
         lastError = msg;
         errorId += 1;
@@ -236,25 +238,27 @@ export function createSpeech2TextController(opts) {
     };
     const buildState = () => {
         const supported = isSupported();
+        const offline = isOfflineNow();
         if (!config.enabled) {
-            return { phase: 'idle', enabled: false, supported, message: '', errorId };
+            return { phase: 'idle', enabled: false, supported, offline, message: '', errorId };
         }
         if (transcribing || stoppingSession) {
-            return { phase: 'transcribing', enabled: true, supported, message: 'Transcribing…', errorId };
+            return { phase: 'transcribing', enabled: true, supported, offline, message: 'Transcribing…', errorId };
         }
         if (active || startingMedia) {
             return {
                 phase: 'recording',
                 enabled: true,
                 supported,
+                offline,
                 message: env.isCoarsePointer ? 'Listening…' : 'Listening… · Esc to cancel',
                 errorId,
             };
         }
         if (lastError) {
-            return { phase: 'error', enabled: true, supported, message: lastError, errorId };
+            return { phase: 'error', enabled: true, supported, offline, message: lastError, errorId };
         }
-        return { phase: 'idle', enabled: true, supported, message: '', errorId };
+        return { phase: 'idle', enabled: true, supported, offline, message: '', errorId };
     };
     const emitState = () => {
         if (!destroyed) {
@@ -374,7 +378,7 @@ export function createSpeech2TextController(opts) {
     const fetchTranscribeStatus = async () => {
         if (statusCache)
             return statusCache;
-        if (!doFetch)
+        if (!doFetch || isOfflineNow())
             return { enabled: false, provider: 'none' };
         try {
             const resp = await doFetch('/api/transcribe/status', {
@@ -416,6 +420,11 @@ export function createSpeech2TextController(opts) {
     const startMediaRecorderFallback = async () => {
         if (destroyed || !config.enabled)
             return;
+        if (isOfflineNow()) {
+            setError('Unavailable offline');
+            emitState();
+            return;
+        }
         if (env.isSecureContext === false) {
             setError('Dictation requires HTTPS or localhost.');
             emitState();
@@ -539,6 +548,11 @@ export function createSpeech2TextController(opts) {
             }
             const blob = new Blob(chunks, { type: mimeType });
             if (!blob.size || !doFetch) {
+                emitState();
+                return;
+            }
+            if (isOfflineNow()) {
+                setError('Unavailable offline');
                 emitState();
                 return;
             }
@@ -824,6 +838,11 @@ export function createSpeech2TextController(opts) {
             return;
         if (active || stoppingSession || startingMedia || transcribing)
             return;
+        if (isOfflineNow()) {
+            setError('Unavailable offline');
+            emitState();
+            return;
+        }
         if (env.isSecureContext === false) {
             setError('Dictation requires HTTPS or localhost.');
             emitState();
@@ -903,6 +922,20 @@ export function createSpeech2TextController(opts) {
         }
         emitState();
     };
+    const setOffline = (next) => {
+        const flag = Boolean(next);
+        if (offlineFlag === flag)
+            return;
+        offlineFlag = flag;
+        if (flag && (active?.mediaRecorder || stoppingSession || startingMedia || transcribing)) {
+            releaseActive(true);
+            return;
+        }
+        if (!flag && lastError === 'Unavailable offline') {
+            clearError();
+        }
+        emitState();
+    };
     const destroy = () => {
         releaseActive(true);
         destroyed = true;
@@ -911,6 +944,7 @@ export function createSpeech2TextController(opts) {
         isActive: () => Boolean(active || stoppingSession || startingMedia || transcribing),
         getState: buildState,
         updateConfig,
+        setOffline,
         toggle,
         start,
         cancel,

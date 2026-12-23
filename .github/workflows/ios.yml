@@ -28,21 +28,84 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+  group: ios-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect iOS Changes & Version Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ios_touched: ${{ steps.detect.outputs.ios_touched }}
+      mode: ${{ steps.detect.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify lockstep version & detect substantive iOS changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+              --root . \
+              --before "${BEFORE_SHA}" \
+              --after "${AFTER_SHA}" \
+              --forced "${FORCED:-false}" \
+              --fetch-missing-before \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RESULT}"
+            python3 - "${RESULT}" "${VERSION}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print(f"### iOS change detection (`v{sys.argv[2]}`)")
+          print(f"- Mode: `{d['mode']}`")
+          print(f"- Substantive iOS change: `{str(d['ios_touched']).lower()}` ({d['matched_ios_count']} matched)")
+          PY
+          else
+            {
+              echo "ios_touched=false"
+              printf 'mode=%s\n' "${EVENT_NAME}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
   build-and-test:
     name: Web Sync, Swift Tests & Simulator Build
-    runs-on: macos-26
+    needs: [changes]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true')
+    # GA GitHub-hosted macOS 27 / Xcode 27 arm64 runner (one major Xcode per image; no macos-27 label).
+    runs-on: xcode-27
     timeout-minutes: 30
     permissions:
       contents: read
+    concurrency:
+      group: ios-build-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select and verify Xcode 27+ (iOS 27+ SDK)
+        run: |
+          set -euo pipefail
+          ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -70,9 +133,19 @@ jobs:
             mobile/ios/Impromptu.entitlements \
             mobile/ios/ExportOptions.plist \
             mobile/ios/Impromptu.xcodeproj/project.pbxproj
+          bash -n mobile/ios/scripts/select_xcode.sh
           bash -n mobile/ios/scripts/sync_web_phase.sh
           bash -n mobile/ios/scripts/archive_testflight.sh
           bash -n mobile/ios/scripts/bootstrap_testflight.sh
+          bash -n mobile/tests/ios_toolchain_test.sh
+          bash -n mobile/tests/mobile_release_test.sh
+          bash -n mobile/tests/theme_parity_test.sh
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          python3 ./mobile/scripts/sync_theme.py --root . --check --check-bundle
+          ./mobile/tests/ios_toolchain_test.sh
+          ./mobile/tests/mobile_release_test.sh
+          ./mobile/tests/theme_parity_test.sh
+          node --experimental-strip-types --no-warnings ./mobile/tests/zone_a.test.ts
 
       - name: Run ImpromptuIOSCore Swift package tests
         run: |
@@ -96,12 +169,15 @@ jobs:
 
   testflight:
     name: Archive & Upload to TestFlight
-    needs: [build-and-test]
-    if: startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight)
-    runs-on: macos-26
+    needs: [changes, build-and-test]
+    if: startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true')
+    runs-on: xcode-27
     timeout-minutes: 40
     permissions:
       contents: read
+    concurrency:
+      group: ios-testflight-release
+      cancel-in-progress: false
     steps:
       - name: Check App Store Connect signing secrets
         id: secrets_check
@@ -126,6 +202,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select and verify Xcode 27+ (iOS 27+ SDK)
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
       - name: Setup Node.js
         if: steps.secrets_check.outputs.configured == 'true'
@@ -167,9 +249,10 @@ jobs:
             TAG_VER="${RAW_REF#refs/tags/mobile-v}"
             VERSION="${TAG_VER%%-*}"
           fi
-          if [[ -n "${VERSION}" ]]; then
-            export MARKETING_VERSION="${VERSION}"
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="$(PYTHONDONTWRITEBYTECODE=1 python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
           fi
+          export MARKETING_VERSION="${VERSION}"
           ./mobile/ios/scripts/archive_testflight.sh \
             --skip-web-sync \
             --output-dir "${RUNNER_TEMP}/ios-release"

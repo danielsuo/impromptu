@@ -204,10 +204,12 @@ export class ImpModelsQuotaPill extends ImpElement {
   static override readonly props: Readonly<Record<string, PropSpec>> = Object.freeze({
     refreshing: { kind: 'boolean' },
     disabled: { kind: 'boolean' },
+    offline: { kind: 'boolean' },
   });
 
   declare refreshing: boolean;
   declare disabled: boolean;
+  declare offline: boolean;
 
   #snapshot: QuotaSnapshot = evaluateQuotaRisk({});
   #trigger: HTMLButtonElement | null = null;
@@ -341,7 +343,7 @@ export class ImpModelsQuotaPill extends ImpElement {
 
     const requestRefresh = (ev?: Event): void => {
       ev?.stopPropagation();
-      if (this.refreshing || this.disabled) return;
+      if (this.refreshing || this.disabled || this.offline) return;
       this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'pill' });
     };
 
@@ -393,19 +395,21 @@ export class ImpModelsQuotaPill extends ImpElement {
     this.effect(() => {
       const busy = this.refreshing;
       const dis = this.disabled;
+      const off = this.offline;
       trigger.disabled = dis;
       popover.disabled = dis;
       tooltip.disabled = dis || popover.open;
       if (this.#refreshBtn) {
         this.#refreshBtn.loading = busy;
-        this.#refreshBtn.disabled = dis;
-        const label = busy ? 'Refreshing quota…' : 'Refresh quota';
+        this.#refreshBtn.disabled = dis || off;
+        const label = off ? 'Unavailable offline' : busy ? 'Refreshing quota…' : 'Refresh quota';
         this.#refreshBtn.setAttribute('aria-label', label);
         this.#refreshBtn.title = label;
       }
       if (this.#staleRefreshBtn) {
         this.#staleRefreshBtn.loading = busy;
-        this.#staleRefreshBtn.disabled = dis;
+        this.#staleRefreshBtn.disabled = dis || off;
+        this.#staleRefreshBtn.title = off ? 'Unavailable offline' : '';
       }
       if (this.#listEl) this.#listEl.disabled = dis;
     });
@@ -475,6 +479,9 @@ export class ImpModelsQuotaPill extends ImpElement {
           door: 'two-way',
           capabilities: ['plugin.action:models'],
           run: () => {
+            if (this.offline) {
+              throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
+            }
             if (this.refreshing || this.disabled) return;
             this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'pill' });
           },

@@ -365,6 +365,7 @@ export const RESIZE_HYDRA: HydraSpec = Object.freeze({
 
 const MINIMAL: KeyBinding[] = [
   pb('Mod+Shift+p', 'omnibox.focus'),
+  pb('Mod+p', 'omnibox.focus'),
   pb('Mod+Shift+f', 'ui.report_issue'),
   pb('Mod+Period', 'agent.stop_driving', 'agent.driving'),
 ];

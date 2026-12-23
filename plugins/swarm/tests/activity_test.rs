@@ -4,6 +4,7 @@
 use impromptu_core::Event;
 use impromptu_store::{Caller, CommitOp, Handle, MemoryBackend, NodePutReq, Store, StoreEvent};
 use impromptu_swarm::wake_router::EDGE_LEADS;
+use impromptu_swarm::role_fork::META_FORK_ORIGIN_NODE;
 use impromptu_swarm::{
     actor_get, actor_patch_meta, actor_upsert, collect_activity_snapshot, collect_thread_activity,
     configure_swarm_store, delivered_wake_node_id, format_fork_wake_prompt, mark_actor_offline,
@@ -15,7 +16,7 @@ use impromptu_swarm::{
     EVENT_WAKE_DISPATCH, EVENT_WORKER_ERROR, META_ACTIVE_NODE, META_ACTIVE_NODES,
     META_ACTIVE_PHASE, META_ACTIVE_SINCE_MS, META_ACTIVE_THREAD, META_ACTIVE_TOOL,
     META_ACTIVE_TURN, META_CONSUMED_WAKE_SEQ, META_FORK_CONSUMED_SEQS, META_FORK_OF,
-    META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD, TAG_SWARM_WAKE,
+    META_FORK_ORIGIN_THREAD, TAG_SWARM_WAKE,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -40,7 +41,6 @@ fn clocked_store(with_hooks: bool, window_ms: i64, deliver_leading_edge: bool) -
         st.install_hook_plugin(&AttentionCap {
             enabled: true,
             window_ms,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge,
         })
         .unwrap();

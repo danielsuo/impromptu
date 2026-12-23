@@ -1,0 +1,803 @@
+//! Hermetic unit & contract tests for PostgreSQL DSN parsing, Neon/Supabase pooler & TLS
+//! configuration, statement-cache LRU behavior, advisory-lock migration DDL, ORM `TableSpec`
+//! DDL, NUL-byte fail-closed guards, and `NOTIFY` wire framing.
+
+use impromptu_postgres_store::orm::{reject_nul_json, reject_nul_text};
+use impromptu_postgres_store::{
+    advisory_lock_key, build_migrations, build_table_ddl, is_core_table, is_postgres_url,
+    migration_statements, parse_poll_interval, pg_col_type, pg_default_literal, qualify_table,
+    quote_ident, reconnect_backoff_delay, sql_val_to_pg, validate_dynamic_table_name,
+    validate_pg_schema, validate_scope, ChannelBindingMode, LruStatementCache, NotifyPayload,
+    PgValue, PoolerMode, PostgresConfig, PostgresStoreOptions, SslMode, CORE_TABLES,
+    DEFAULT_APPLICATION_NAME, DEFAULT_LISTEN_CATCHUP_POLL_MS, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_NOTIFY_CHANNEL, DEFAULT_PG_PORT, DEFAULT_PG_SCHEMA, DEFAULT_SCOPE,
+    DEFAULT_STATEMENT_CACHE_CAPACITY, DEFAULT_TX_POOLER_POLL_MS, MAX_STATEMENT_CACHE_CAPACITY,
+    PLUGIN_CMD, PLUGIN_NAME, POSTGRES_SCHEMA_VERSION, POSTGRES_STORE_PLUGIN_TOML,
+    SUPABASE_TX_POOLER_PORT,
+};
+use impromptu_store::{
+    ColSpec, ColType, IndexSpec, SqlVal, StoreBackendKind, StoreConfig, TableSpec,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+#[test]
+fn parses_standard_postgres_and_postgresql_urls_and_redacts_secrets() {
+    assert!(is_postgres_url(
+        "postgres://alice:s3cr3t@db.example.com:5433/app"
+    ));
+    assert!(is_postgres_url("POSTGRESQL://alice@localhost/app"));
+    assert!(!is_postgres_url("sqlite:///tmp/store.db"));
+    assert!(!is_postgres_url("mysql://user:pass@localhost:3306/app"));
+
+    let cfg = PostgresConfig::parse(
+        "postgresql://app_user:p%40ss%3Aw0rd!@db.internal:5433/impromptu\
+         ?sslmode=verify-full&sslrootcert=/etc/ssl/pg-ca.pem&channel_binding=require\
+         &application_name=imp-prod&connect_timeout=15&keepalives_idle=45\
+         &statement_cache_capacity=256&max_connections=24\
+         &schema=imp_v1&scope=tenant-a&notify_channel=imp_events_v1\
+         &options=-c%20synchronous_commit%3Don",
+    )
+    .expect("parse full postgresql:// URL");
+
+    assert_eq!(cfg.host, "db.internal");
+    assert_eq!(cfg.port, 5433);
+    assert_eq!(cfg.user.as_deref(), Some("app_user"));
+    assert_eq!(cfg.password(), Some("p@ss:w0rd!"));
+    assert_eq!(cfg.dbname.as_deref(), Some("impromptu"));
+    assert_eq!(cfg.ssl_mode, SslMode::VerifyFull);
+    assert!(cfg.ssl_mode.requires_tls());
+    assert_eq!(
+        cfg.ssl_root_cert.as_deref(),
+        Some(Path::new("/etc/ssl/pg-ca.pem"))
+    );
+    assert_eq!(cfg.channel_binding, ChannelBindingMode::Require);
+    assert_eq!(cfg.application_name, "imp-prod");
+    assert_eq!(cfg.connect_timeout, Duration::from_secs(15));
+    assert_eq!(cfg.keepalive_idle, Duration::from_secs(45));
+    assert_eq!(cfg.statement_cache_capacity, 256);
+    assert_eq!(cfg.max_connections, 24);
+    assert_eq!(cfg.pg_schema, "imp_v1");
+    assert_eq!(cfg.scope, "tenant-a");
+    assert_eq!(cfg.notify_channel, "imp_events_v1");
+    assert_eq!(cfg.options.as_deref(), Some("-c synchronous_commit=on"));
+    assert_eq!(cfg.pooler_mode, PoolerMode::Direct);
+    assert!(cfg.listen_enabled);
+
+    // Secrets must never leak in Debug formatting, redacted_url(), or canonical_target_key().
+    let dbg = format!("{cfg:?}");
+    let redacted = cfg.redacted_url();
+    let key = cfg.canonical_target_key();
+    for surface in [&dbg, &redacted, &key] {
+        assert!(
+            !surface.contains("p@ss:w0rd!"),
+            "password leaked in: {surface}"
+        );
+        assert!(
+            !surface.contains("p%40ss"),
+            "encoded password leaked in: {surface}"
+        );
+    }
+    assert!(
+        redacted.contains("app_user"),
+        "redacted URL preserves user: {redacted}"
+    );
+    assert!(
+        redacted.contains("db.internal:5433/impromptu"),
+        "redacted URL: {redacted}"
+    );
+}
+
+#[test]
+fn parses_minimal_ipv6_and_unix_socket_urls_with_safe_defaults() {
+    let minimal = PostgresConfig::parse("postgres://localhost/mydb").unwrap();
+    assert_eq!(minimal.host, "localhost");
+    assert_eq!(minimal.port, DEFAULT_PG_PORT);
+    assert_eq!(minimal.dbname.as_deref(), Some("mydb"));
+    assert_eq!(minimal.pg_schema, DEFAULT_PG_SCHEMA);
+    assert_eq!(minimal.scope, DEFAULT_SCOPE);
+    assert_eq!(minimal.notify_channel, DEFAULT_NOTIFY_CHANNEL);
+    assert_eq!(minimal.application_name, DEFAULT_APPLICATION_NAME);
+    assert_eq!(
+        minimal.statement_cache_capacity,
+        DEFAULT_STATEMENT_CACHE_CAPACITY
+    );
+    assert_eq!(minimal.max_connections, DEFAULT_MAX_CONNECTIONS);
+    assert_eq!(minimal.ssl_mode, SslMode::Prefer);
+    assert_eq!(
+        minimal.catchup_poll_interval,
+        Some(Duration::from_millis(DEFAULT_LISTEN_CATCHUP_POLL_MS))
+    );
+
+    let ipv6 = PostgresConfig::parse("postgres://u@[::1]:15432/testdb?sslmode=disable").unwrap();
+    assert_eq!(ipv6.host, "::1");
+    assert_eq!(ipv6.port, 15432);
+    assert_eq!(ipv6.ssl_mode, SslMode::Disable);
+    assert!(!ipv6.ssl_mode.requires_tls());
+
+    let sock =
+        PostgresConfig::parse("postgresql:///localdb?host=%2Fvar%2Frun%2Fpostgresql&user=pg")
+            .unwrap();
+    assert_eq!(sock.host, "/var/run/postgresql");
+    assert_eq!(sock.user.as_deref(), Some("pg"));
+    assert_eq!(sock.dbname.as_deref(), Some("localdb"));
+}
+
+#[test]
+fn neon_and_supabase_pooler_detection_and_direct_listen_override() {
+    // 1. Neon direct scale-to-zero endpoint: requires TLS, supports native LISTEN + PREPARE cache.
+    let neon_direct = PostgresConfig::parse(
+        "postgresql://neondb_owner:secret@ep-cool-darkness-123456.us-east-2.aws.neon.tech/neondb",
+    )
+    .unwrap();
+    assert_eq!(neon_direct.pooler_mode, PoolerMode::NeonDirect);
+    assert_eq!(neon_direct.ssl_mode, SslMode::Require);
+    assert!(neon_direct.listen_enabled);
+    assert_eq!(
+        neon_direct.statement_cache_capacity,
+        DEFAULT_STATEMENT_CACHE_CAPACITY
+    );
+
+    // 2. Neon `-pooler` PgBouncer endpoint: requires TLS, auto-disables statement cache (0) and
+    //    falls back to fast catch-up polling unless a direct LISTEN URL is provided.
+    let neon_pooler = PostgresConfig::parse(
+        "postgresql://neondb_owner:secret@ep-cool-darkness-123456-pooler.us-east-2.aws.neon.tech/neondb\
+         ?sslmode=require&channel_binding=require",
+    )
+    .unwrap();
+    assert_eq!(neon_pooler.pooler_mode, PoolerMode::NeonPooler);
+    assert!(neon_pooler.pooler_mode.is_transaction_pooled());
+    assert_eq!(neon_pooler.ssl_mode, SslMode::Require);
+    assert_eq!(neon_pooler.channel_binding, ChannelBindingMode::Require);
+    assert_eq!(neon_pooler.statement_cache_capacity, 0);
+    assert!(!neon_pooler.listen_enabled);
+    assert_eq!(
+        neon_pooler.catchup_poll_interval,
+        Some(Duration::from_millis(DEFAULT_TX_POOLER_POLL_MS))
+    );
+
+    // Attaching a non-pooled direct URL re-enables LISTEN/NOTIFY while keeping pooled writes at
+    // statement_cache_capacity = 0.
+    let neon_hybrid = neon_pooler
+        .with_listen_direct_url(
+            "postgresql://neondb_owner:secret@ep-cool-darkness-123456.us-east-2.aws.neon.tech/neondb?sslmode=require",
+        )
+        .unwrap();
+    assert!(neon_hybrid.listen_enabled);
+    assert_eq!(neon_hybrid.statement_cache_capacity, 0);
+    let listen_cfg = neon_hybrid.effective_listen_config().unwrap();
+    assert_eq!(listen_cfg.pooler_mode, PoolerMode::NeonDirect);
+    assert!(!listen_cfg.host.contains("-pooler."));
+    assert_eq!(listen_cfg.notify_channel, neon_hybrid.notify_channel);
+
+    // 3. Supabase Session Pooler (:5432): session-stateful, TLS required, LISTEN + PREPARE enabled,
+    //    statement_cache_capacity tunable via URL or builder.
+    let supa_session = PostgresConfig::parse(
+        "postgres://postgres.projref:secret@aws-0-us-west-1.pooler.supabase.com:5432/postgres\
+         ?statement_cache_capacity=64",
+    )
+    .unwrap();
+    assert_eq!(supa_session.pooler_mode, PoolerMode::SupabaseSession);
+    assert_eq!(supa_session.ssl_mode, SslMode::Require);
+    assert!(supa_session.listen_enabled);
+    assert_eq!(supa_session.statement_cache_capacity, 64);
+
+    // 4. Supabase Transaction Pooler (:6543): transaction-pooled, statement cache 0, no LISTEN.
+    let supa_tx = PostgresConfig::parse(&format!(
+        "postgres://postgres.projref:secret@aws-0-us-west-1.pooler.supabase.com:{SUPABASE_TX_POOLER_PORT}/postgres"
+    ))
+    .unwrap();
+    assert_eq!(supa_tx.pooler_mode, PoolerMode::TransactionPooler);
+    assert_eq!(supa_tx.ssl_mode, SslMode::Require);
+    assert_eq!(supa_tx.statement_cache_capacity, 0);
+    assert!(!supa_tx.listen_enabled);
+
+    // 5. Generic PgBouncer (`?pgbouncer=true`) forces TransactionPooler with statement cache 0.
+    let pgb =
+        PostgresConfig::parse("postgres://u:p@pgbouncer.local:5432/app?pgbouncer=true").unwrap();
+    assert_eq!(pgb.pooler_mode, PoolerMode::TransactionPooler);
+    assert_eq!(pgb.statement_cache_capacity, 0);
+    assert!(!pgb.listen_enabled);
+}
+
+#[test]
+fn rejects_malformed_configs_scopes_and_identifiers_fail_closed() {
+    for bad in [
+        "",
+        "http://localhost:5432/db",
+        "postgres://",
+        "postgres://localhost:0/db",
+        "postgres://localhost:99999/db",
+        "postgres://localhost/db?sslmode=bogus",
+        "postgres://localhost/db?channel_binding=bogus",
+        "postgres://localhost/db?statement_cache_capacity=999999",
+        "postgres://localhost/db?max_connections=0",
+        "postgres://localhost/db?max_connections=9999",
+        "postgres://localhost/db?connect_timeout=0",
+        "postgres://localhost/db?schema=1bad;drop",
+        "postgres://localhost/db?notify_channel=bad-channel!",
+        "postgres://localhost/db?scope=bad%00scope",
+    ] {
+        assert!(
+            PostgresConfig::parse(bad).is_err(),
+            "expected error for bad DSN: {bad}"
+        );
+    }
+
+    let base = PostgresConfig::parse("postgres://localhost/db").unwrap();
+    assert!(base
+        .clone()
+        .with_statement_cache_capacity(MAX_STATEMENT_CACHE_CAPACITY + 1)
+        .is_err());
+    assert!(base.clone().with_max_connections(0).is_err());
+    assert!(base
+        .clone()
+        .with_listen_reconnect_backoff(Duration::from_millis(500), Duration::from_millis(100))
+        .is_err());
+    assert!(parse_poll_interval(0).unwrap().is_none());
+    assert!(parse_poll_interval(u64::MAX).is_err());
+
+    assert_eq!(
+        validate_scope("prod/team_1:alpha.2").unwrap(),
+        "prod/team_1:alpha.2"
+    );
+    for bad_scope in ["", "   ", "a\0b", "a\nb", &"x".repeat(300)] {
+        assert!(
+            validate_scope(bad_scope).is_err(),
+            "expected scope error for {bad_scope:?}"
+        );
+    }
+
+    assert_eq!(
+        validate_pg_schema("impromptu_prod").unwrap(),
+        "impromptu_prod"
+    );
+    for bad_ident in [
+        "",
+        "1abc",
+        "public; DROP TABLE nodes;--",
+        "pg-bad",
+        "a.b",
+        "a\"b",
+    ] {
+        assert!(
+            validate_pg_schema(bad_ident).is_err(),
+            "expected ident error for {bad_ident:?}"
+        );
+        assert!(quote_ident("col", bad_ident).is_err());
+    }
+    assert_eq!(qualify_table("imp", "nodes").unwrap(), "\"imp\".\"nodes\"");
+
+    for core in CORE_TABLES {
+        assert!(is_core_table(core));
+        assert!(
+            validate_dynamic_table_name(core).is_err(),
+            "dynamic ORM table must not collide with core table {core}"
+        );
+    }
+    assert!(validate_dynamic_table_name("pg_catalog_shadow").is_err());
+    assert_eq!(
+        validate_dynamic_table_name("quota_buckets").unwrap(),
+        "quota_buckets"
+    );
+}
+
+#[test]
+fn store_config_and_env_options_resolve_postgres_and_postgresql_targets() {
+    assert_eq!(
+        StoreBackendKind::parse("postgres").unwrap(),
+        StoreBackendKind::Plugin("postgres".into())
+    );
+    assert_eq!(
+        StoreBackendKind::parse("postgresql").unwrap(),
+        StoreBackendKind::Plugin("postgres".into())
+    );
+    assert_eq!(
+        StoreBackendKind::parse("postgres_store").unwrap(),
+        StoreBackendKind::Plugin("postgres_store".into())
+    );
+
+    let cfg: StoreConfig = serde_json::from_value(json!({
+        "backend": "postgres",
+        "path": "postgresql://u:p@db.example.com:5432/imp",
+        "postgres": { "scope": "team-x" }
+    }))
+    .unwrap();
+    let resolved = cfg.resolve_primary_target(None).unwrap();
+    assert_eq!(resolved.kind, StoreBackendKind::Plugin("postgres".into()));
+    assert_eq!(
+        resolved.target.as_deref(),
+        Some("postgresql://u:p@db.example.com:5432/imp")
+    );
+    assert_eq!(resolved.scope.as_deref(), Some("team-x"));
+
+    // Explicit `postgresql://` override normalizes to canonical `postgres` plugin backend.
+    let default_cfg = StoreConfig::default();
+    let ov = default_cfg
+        .resolve_primary_target(Some("postgresql://u@ep-1.us-east-2.aws.neon.tech/neondb"))
+        .unwrap();
+    assert_eq!(ov.kind, StoreBackendKind::Plugin("postgres".into()));
+    assert_eq!(ov.scope, None);
+
+    // `PostgresStoreOptions::from_env_map` honors IMP_POSTGRES_* overrides cleanly.
+    let mut env = BTreeMap::new();
+    env.insert(
+        "IMP_POSTGRES_URL".into(),
+        "postgres://u:p@aws-0-us-east-1.pooler.supabase.com:6543/postgres".into(),
+    );
+    env.insert(
+        "IMP_POSTGRES_DIRECT_URL".into(),
+        "postgres://u:p@aws-0-us-east-1.pooler.supabase.com:5432/postgres".into(),
+    );
+    env.insert("IMP_POSTGRES_SCOPE".into(), "workspace_42".into());
+    env.insert("IMP_POSTGRES_SCHEMA".into(), "imp_store".into());
+    let opts = PostgresStoreOptions::from_env_map(&env);
+    let pg = opts.resolve_config("").unwrap();
+    assert_eq!(pg.pooler_mode, PoolerMode::TransactionPooler);
+    assert_eq!(pg.statement_cache_capacity, 0);
+    assert!(
+        pg.listen_enabled,
+        "direct URL enables LISTEN on :6543 tx pooler"
+    );
+    assert_eq!(pg.scope, "workspace_42");
+    assert_eq!(pg.pg_schema, "imp_store");
+}
+
+#[test]
+fn lru_statement_cache_and_backoff_behave_deterministically() {
+    let mut disabled: LruStatementCache<u32> = LruStatementCache::new(0);
+    assert_eq!(disabled.capacity(), 0);
+    assert!(disabled.is_empty());
+    assert!(disabled.get("SELECT 1").is_none());
+    assert_eq!(disabled.record_miss_and_insert("SELECT 1".into(), 1), None);
+    assert_eq!(disabled.len(), 0);
+    assert_eq!(disabled.stats().misses, 1);
+    assert_eq!(disabled.stats().evictions, 0);
+
+    let mut cache: LruStatementCache<u32> = LruStatementCache::new(2);
+    assert_eq!(cache.record_miss_and_insert("q1".into(), 10), None);
+    assert_eq!(cache.record_miss_and_insert("q2".into(), 20), None);
+    assert_eq!(cache.get("q1"), Some(10)); // touch q1 -> q2 is LRU
+    assert_eq!(
+        cache.record_miss_and_insert("q3".into(), 30),
+        Some(("q2".into(), 20))
+    );
+    assert_eq!(cache.get("q2"), None);
+    assert_eq!(cache.get("q1"), Some(10));
+    assert_eq!(cache.get("q3"), Some(30));
+    let stats = cache.stats();
+    assert_eq!(stats.capacity, 2);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(stats.hits, 3);
+    assert_eq!(stats.misses, 3);
+    assert_eq!(stats.evictions, 1);
+
+    // Reconnect backoff grows exponentially (with deterministic jitter) and clamps to max without
+    // overflowing on large attempt counts.
+    let base = Duration::from_millis(200);
+    let max = Duration::from_secs(10);
+    let d0 = reconnect_backoff_delay(base, max, 0, 0);
+    let d1 = reconnect_backoff_delay(base, max, 1, 0);
+    let d2 = reconnect_backoff_delay(base, max, 2, 0);
+    let d99 = reconnect_backoff_delay(base, max, 99, 0);
+    assert!(d0 >= base && d1 > d0 && d2 > d1);
+    assert_eq!(d99, max);
+}
+
+#[test]
+fn core_migrations_and_orm_table_ddl_are_idempotent_indexed_and_schema_qualified() {
+    assert_eq!(POSTGRES_SCHEMA_VERSION, 1);
+    let migrations = build_migrations("custom_schema").unwrap();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].version, POSTGRES_SCHEMA_VERSION);
+
+    let stmts = migration_statements("custom_schema").unwrap();
+    let joined = stmts.join("\n");
+    assert!(joined.contains("CREATE SCHEMA IF NOT EXISTS \"custom_schema\""));
+    for table in CORE_TABLES {
+        assert!(
+            joined.contains(&format!(
+                "CREATE TABLE IF NOT EXISTS \"custom_schema\".\"{table}\""
+            )),
+            "missing idempotent CREATE TABLE for {table}"
+        );
+    }
+    // Verify per-scope row-locked monotonic sequence (`events.seq` + `store_meta`), JSONB columns,
+    // GIN indexes (including jsonb_path_ops), and partial/keyset indexes.
+    assert!(
+        joined.contains("PRIMARY KEY (scope, seq)"),
+        "events must be keyed by (scope, seq)"
+    );
+    assert!(
+        joined.contains("CHECK (seq >= 1)"),
+        "events.seq must be positive monotonic BIGINT"
+    );
+    assert!(
+        joined.contains("JSONB NOT NULL"),
+        "graph bodies/payloads must use JSONB"
+    );
+    assert!(joined.contains("BYTEA NOT NULL"), "blobs must use BYTEA");
+    assert!(
+        joined.contains("USING GIN"),
+        "nodes tags/body must have GIN indexes"
+    );
+    assert!(
+        joined.contains("jsonb_path_ops"),
+        "nodes.body must use jsonb_path_ops GIN"
+    );
+    assert!(
+        joined.contains("WHERE "),
+        "expected partial indexes for sparse fields"
+    );
+
+    // Advisory lock keys must be deterministic and domain-separated across schemas and tables.
+    let k1 = advisory_lock_key(&["migrations", "public"]);
+    let k2 = advisory_lock_key(&["migrations", "custom_schema"]);
+    let k3 = advisory_lock_key(&["orm", "public", "models"]);
+    assert_eq!(k1, advisory_lock_key(&["migrations", "public"]));
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+
+    // Dynamic ORM table DDL maps all 6 column types, scopes primary keys, and adds GIN + unique indexes.
+    let spec = TableSpec {
+        name: "model_catalog".into(),
+        primary_key: "model_id".into(),
+        columns: vec![
+            ColSpec {
+                name: "model_id".into(),
+                ty: ColType::Text,
+                nullable: false,
+            },
+            ColSpec {
+                name: "provider".into(),
+                ty: ColType::Text,
+                nullable: false,
+            },
+            ColSpec {
+                name: "context_tokens".into(),
+                ty: ColType::Int,
+                nullable: false,
+            },
+            ColSpec {
+                name: "cost_per_m".into(),
+                ty: ColType::Real,
+                nullable: true,
+            },
+            ColSpec {
+                name: "enabled".into(),
+                ty: ColType::Bool,
+                nullable: false,
+            },
+            ColSpec {
+                name: "fingerprint".into(),
+                ty: ColType::Blob,
+                nullable: true,
+            },
+            ColSpec {
+                name: "capabilities".into(),
+                ty: ColType::Json,
+                nullable: false,
+            },
+        ],
+        indexes: vec![
+            IndexSpec {
+                name: "idx_provider_model".into(),
+                columns: vec!["provider".into(), "model_id".into()],
+                unique: true,
+            },
+            IndexSpec {
+                name: "idx_enabled".into(),
+                columns: vec!["enabled".into()],
+                unique: false,
+            },
+            IndexSpec {
+                name: "idx_capabilities".into(),
+                columns: vec!["capabilities".into()],
+                unique: false,
+            },
+        ],
+        versioned: true,
+    };
+    let orm_ddl = build_table_ddl("custom_schema", &spec).unwrap().join("\n");
+    assert!(orm_ddl.contains("CREATE TABLE IF NOT EXISTS \"custom_schema\".\"model_catalog\""));
+    assert!(orm_ddl.contains("PRIMARY KEY (\"scope\", \"model_id\")"));
+    assert!(orm_ddl.contains("\"version\" BIGINT NOT NULL"));
+    assert!(orm_ddl.contains("CREATE UNIQUE INDEX IF NOT EXISTS"));
+    assert!(orm_ddl.contains("USING GIN (\"capabilities\" jsonb_path_ops)"));
+
+    assert_eq!(pg_col_type(ColType::Text), "TEXT");
+    assert_eq!(pg_col_type(ColType::Int), "BIGINT");
+    assert_eq!(pg_col_type(ColType::Real), "DOUBLE PRECISION");
+    assert_eq!(pg_col_type(ColType::Bool), "BOOLEAN");
+    assert_eq!(pg_col_type(ColType::Blob), "BYTEA");
+    assert_eq!(pg_col_type(ColType::Json), "JSONB");
+    assert_eq!(pg_default_literal(ColType::Json), "'null'::JSONB");
+
+    // Strict SqlVal -> PgValue validation (including non-finite float and NUL-byte rejection).
+    assert_eq!(
+        sql_val_to_pg(&SqlVal::Int(42), ColType::Int).unwrap(),
+        PgValue::int64(42)
+    );
+    assert!(sql_val_to_pg(&SqlVal::Real(f64::NAN), ColType::Real).is_err());
+    assert!(sql_val_to_pg(&SqlVal::Real(f64::INFINITY), ColType::Real).is_err());
+    assert!(sql_val_to_pg(&SqlVal::Text("bad\0str".into()), ColType::Text).is_err());
+    assert!(reject_nul_text("embedded\0nul").is_err());
+    assert!(reject_nul_json(&json!({"nested": ["ok", "bad\0val"]})).is_err());
+    assert!(reject_nul_json(&json!({"bad\0key": 1})).is_err());
+    assert!(reject_nul_json(&json!({"ok": [1, true, "clean"]})).is_ok());
+}
+
+#[test]
+fn notify_payload_roundtrips_and_manifest_matches_plugin_constants() {
+    let encoded = NotifyPayload::encode("scope:alpha", 12345).unwrap();
+    assert!(encoded.len() < 7900);
+    let decoded = NotifyPayload::decode(&encoded).expect("decode NOTIFY payload");
+    assert_eq!(decoded.scope, "scope:alpha");
+    assert_eq!(decoded.seq, 12345);
+    assert!(NotifyPayload::decode("not-json").is_none());
+
+    assert!(POSTGRES_STORE_PLUGIN_TOML.contains(&format!("name = \"{PLUGIN_NAME}\"")));
+    assert!(POSTGRES_STORE_PLUGIN_TOML.contains(&format!("cmd = [\"{PLUGIN_CMD}\"]")));
+    assert!(POSTGRES_STORE_PLUGIN_TOML.contains("store = 1"));
+    assert!(POSTGRES_STORE_PLUGIN_TOML.contains("default_enabled = false"));
+}
+
+#[test]
+fn store_open_params_layers_config_toml_env_uri_scope_poll_ms_and_rejects_read_only() {
+    use impromptu_postgres_store::{
+        PostgresStoreSection, DEFAULT_APPLICATION_NAME, DEFAULT_CONNECT_TIMEOUT_MS,
+        DEFAULT_LISTEN_CATCHUP_POLL_MS, DEFAULT_MAX_CONNECTIONS, DEFAULT_NOTIFY_CHANNEL,
+        DEFAULT_PG_SCHEMA, DEFAULT_SCOPE, DEFAULT_STATEMENT_CACHE_CAPACITY,
+        DEFAULT_TX_POOLER_POLL_MS, MAX_CONNECT_TIMEOUT_MS, MAX_POLL_MS, MAX_POOL_CONNECTIONS,
+        MAX_SCOPE_LEN, MAX_STATEMENT_CACHE_CAPACITY,
+    };
+    use impromptu_store::StoreOpenParams;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[store]
+backend = "postgres_store"
+
+[store.postgres]
+database = "postgres://app:s3cr3t@db.internal:5433/appdb"
+direct_url = "postgres://app:s3cr3t@direct.internal:5432/appdb?sslmode=verify-full"
+scope = "cfg-tenant"
+schema = "cfg_schema"
+sslmode = "verify-full"
+sslrootcert = "/etc/ssl/pg-ca.pem"
+channel_binding = "require"
+statement_cache_capacity = 0
+max_connections = 24
+listen = false
+poll_ms = 180
+connect_timeout_ms = 4500
+notify_channel = "cfg_events"
+application_name = "imp-cfg-test"
+"#,
+    )
+    .unwrap();
+
+    // 1. Opening `"default"` with `params.config_path` honors every `[store.postgres]` key.
+    let opts = PostgresStoreOptions::default();
+    let cfg = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect("resolve full [store.postgres]");
+    assert_eq!(cfg.host, "db.internal");
+    assert_eq!(cfg.port, 5433);
+    assert_eq!(cfg.dbname.as_deref(), Some("appdb"));
+    assert_eq!(cfg.scope, "cfg-tenant");
+    assert_eq!(cfg.pg_schema, "cfg_schema");
+    assert_eq!(cfg.ssl_mode, SslMode::VerifyFull);
+    assert_eq!(
+        cfg.ssl_root_cert.as_deref(),
+        Some(std::path::Path::new("/etc/ssl/pg-ca.pem"))
+    );
+    assert_eq!(cfg.channel_binding, ChannelBindingMode::Require);
+    assert_eq!(cfg.statement_cache_capacity, 0);
+    assert_eq!(cfg.max_connections, 24);
+    assert!(!cfg.listen_enabled);
+    assert!(cfg.listen_direct_url.is_some());
+    assert_eq!(cfg.catchup_poll_interval, Some(Duration::from_millis(180)));
+    assert_eq!(cfg.connect_timeout, Duration::from_millis(4500));
+    assert_eq!(cfg.notify_channel, "cfg_events");
+    assert_eq!(cfg.application_name, "imp-cfg-test");
+    assert!(!cfg.redacted_url().contains("s3cr3t"));
+
+    // 2. Explicit `params.scope` and `params.poll_ms` win over URI, env, and `[store.postgres]`,
+    //    while explicit URI query keys win over `[store.postgres]` defaults.
+    let env_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        ("IMP_POSTGRES_SCOPE".into(), "env-tenant".into()),
+        ("IMP_POSTGRES_SCHEMA".into(), "env_schema".into()),
+    ]))
+    .with_config_path(Some(cfg_path.clone()));
+    let overridden = env_opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://app@db.internal:5433/appdb?scope=uri-tenant&sslmode=disable&statement_cache_capacity=32&poll_ms=900".into(),
+            scope: Some("rpc-tenant".into()),
+            poll_ms: Some(75),
+            read_only: false,
+            config_path: None,
+        })
+        .unwrap();
+    assert_eq!(overridden.scope, "rpc-tenant");
+    assert_eq!(
+        overridden.catchup_poll_interval,
+        Some(Duration::from_millis(75))
+    );
+    assert_eq!(overridden.ssl_mode, SslMode::Disable);
+    assert_eq!(overridden.statement_cache_capacity, 32);
+    assert_eq!(overridden.pg_schema, "env_schema");
+    assert_eq!(overridden.max_connections, 24);
+    assert!(!overridden.listen_enabled);
+
+    // `poll_ms = Some(0)` disables periodic polling; out-of-range `poll_ms` and empty `scope` fail closed.
+    let no_poll = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            poll_ms: Some(0),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(no_poll.catchup_poll_interval, None);
+    assert!(opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://localhost/imp".into(),
+            scope: Some("   ".into()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://localhost/imp".into(),
+            poll_ms: Some(MAX_POLL_MS + 1),
+            ..Default::default()
+        })
+        .is_err());
+
+    // `listen = false` without explicit `poll_ms` recomputes topology default to `DEFAULT_TX_POOLER_POLL_MS`.
+    let listen_off_cfg = tmp.path().join("listen_off.toml");
+    std::fs::write(
+        &listen_off_cfg,
+        "[store.postgres]\ntarget = \"postgres://localhost/imp\"\nlisten = false\n",
+    )
+    .unwrap();
+    let listen_off = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            config_path: Some(listen_off_cfg.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!listen_off.listen_enabled);
+    assert_eq!(
+        listen_off.catchup_poll_interval,
+        Some(Duration::from_millis(DEFAULT_TX_POOLER_POLL_MS))
+    );
+
+    // 3. `read_only = true`, unknown `[store.postgres]` keys, empty target, and dual sections fail closed.
+    let ro_err = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://localhost/imp".into(),
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(ro_err.contains("read_only"), "unexpected error: {ro_err}");
+
+    let unknown_cfg = tmp.path().join("unknown.toml");
+    std::fs::write(
+        &unknown_cfg,
+        "[store.postgres]\ntarget = \"postgres://localhost/imp\"\nunexpected_knob = 42\n",
+    )
+    .unwrap();
+    assert!(PostgresStoreSection::load_from_path(&unknown_cfg).is_err());
+
+    let dual_cfg = tmp.path().join("dual.toml");
+    std::fs::write(
+        &dual_cfg,
+        "[store.postgres]\ntarget = \"postgres://localhost/a\"\n[store.postgres_store]\ntarget = \"postgres://localhost/b\"\n",
+    )
+    .unwrap();
+    assert!(PostgresStoreSection::load_from_path(&dual_cfg).is_err());
+
+    let blank_target_cfg = tmp.path().join("blank.toml");
+    std::fs::write(&blank_target_cfg, "[store.postgres]\ntarget = \"   \"\n").unwrap();
+    assert!(PostgresStoreSection::load_from_path(&blank_target_cfg).is_err());
+
+    // 4. Mechanical parity gate: `plugin.toml` `[config_schema.properties]` keys, defaults, and
+    //    bounds match `PostgresStoreSection` and `config.rs` constants 1:1.
+    let manifest: serde_json::Value =
+        impromptu_core::config::parse_toml_str(POSTGRES_STORE_PLUGIN_TOML).unwrap();
+    let props = manifest["config_schema"]["properties"]
+        .as_object()
+        .expect("config_schema.properties object");
+    let roundtrip_sample = serde_json::Map::from_iter(
+        props
+            .iter()
+            .filter_map(|(k, v)| v.get("default").map(|d| (k.clone(), d.clone()))),
+    );
+    let parsed_defaults: PostgresStoreSection =
+        serde_json::from_value(serde_json::Value::Object(roundtrip_sample))
+            .expect("all plugin.toml defaults must deserialize into PostgresStoreSection");
+    assert_eq!(parsed_defaults.scope.as_deref(), Some(DEFAULT_SCOPE));
+    assert_eq!(parsed_defaults.schema.as_deref(), Some(DEFAULT_PG_SCHEMA));
+    assert_eq!(parsed_defaults.sslmode.as_deref(), Some("prefer"));
+    assert_eq!(parsed_defaults.channel_binding.as_deref(), Some("prefer"));
+    assert_eq!(
+        parsed_defaults.statement_cache_capacity,
+        Some(DEFAULT_STATEMENT_CACHE_CAPACITY)
+    );
+    assert_eq!(
+        parsed_defaults.max_connections,
+        Some(DEFAULT_MAX_CONNECTIONS)
+    );
+    assert_eq!(parsed_defaults.listen, Some(true));
+    assert_eq!(
+        parsed_defaults.poll_ms,
+        Some(DEFAULT_LISTEN_CATCHUP_POLL_MS)
+    );
+    assert_eq!(
+        parsed_defaults.connect_timeout_ms,
+        Some(DEFAULT_CONNECT_TIMEOUT_MS)
+    );
+    assert_eq!(
+        parsed_defaults.notify_channel.as_deref(),
+        Some(DEFAULT_NOTIFY_CHANNEL)
+    );
+    assert_eq!(
+        parsed_defaults.application_name.as_deref(),
+        Some(DEFAULT_APPLICATION_NAME)
+    );
+    assert_eq!(
+        props["scope"]["maxLength"].as_u64(),
+        Some(MAX_SCOPE_LEN as u64)
+    );
+    assert_eq!(
+        props["statement_cache_capacity"]["maximum"].as_u64(),
+        Some(MAX_STATEMENT_CACHE_CAPACITY as u64)
+    );
+    assert_eq!(
+        props["max_connections"]["maximum"].as_u64(),
+        Some(MAX_POOL_CONNECTIONS as u64)
+    );
+    assert_eq!(props["poll_ms"]["maximum"].as_u64(), Some(MAX_POLL_MS));
+    assert_eq!(
+        props["connect_timeout_ms"]["maximum"].as_u64(),
+        Some(MAX_CONNECT_TIMEOUT_MS)
+    );
+    for nullable_key in ["target", "database", "uri", "direct_url", "sslrootcert"] {
+        assert!(
+            props.contains_key(nullable_key),
+            "plugin.toml missing property '{nullable_key}'"
+        );
+    }
+}
+
+#[cfg(feature = "postgres-client")]
+#[test]
+fn tokio_postgres_client_config_maps_host_port_auth_and_keepalives() {
+    let cfg = PostgresConfig::parse(
+        "postgresql://alice:secret@ep-demo.us-east-2.aws.neon.tech:5432/neondb\
+         ?sslmode=require&channel_binding=require&connect_timeout=12&keepalives_idle=20\
+         &application_name=imp-neon",
+    )
+    .unwrap();
+    let pg_cfg = impromptu_postgres_store::build_pg_client_config(&cfg);
+    assert_eq!(pg_cfg.get_user(), Some("alice"));
+    assert_eq!(pg_cfg.get_dbname(), Some("neondb"));
+    assert_eq!(pg_cfg.get_ports(), &[5432]);
+    assert_eq!(pg_cfg.get_application_name(), Some("imp-neon"));
+    assert_eq!(pg_cfg.get_connect_timeout(), Some(&Duration::from_secs(12)));
+    assert!(pg_cfg.get_keepalives());
+    assert_eq!(pg_cfg.get_keepalives_idle(), Duration::from_secs(20));
+}

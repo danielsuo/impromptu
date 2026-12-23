@@ -35,11 +35,6 @@ path = "tests/channel_policy_test.rs"
 required-features = ["store"]
 
 [[test]]
-name = "goal_sync_test"
-path = "tests/goal_sync_test.rs"
-required-features = ["store"]
-
-[[test]]
 name = "goal_pm_test"
 path = "tests/goal_pm_test.rs"
 required-features = ["store"]
@@ -112,6 +107,16 @@ required-features = ["store"]
 [[test]]
 name = "waiting_test"
 path = "tests/waiting_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "tool_access_wait_test"
+path = "tests/tool_access_wait_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "migrate_test"
+path = "tests/migrate_test.rs"
 required-features = ["store"]
 
 [dependencies]

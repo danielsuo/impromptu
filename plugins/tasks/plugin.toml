@@ -42,6 +42,7 @@ reads_edges = [
     "about",
     "awaits",
     "blocks",
+    "child_of",
     "claims",
     "relates_to",
     "replies_to",
@@ -115,7 +116,7 @@ additionalProperties = false
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
-default_tab = { type = "string", enum = ["auto", "attention", "global"], default = "auto", title = "Default Tasks tab", description = "Initial Tasks tab selection when opening Tasks view.", "x-reload" = "hot" }
+default_tab = { type = "string", enum = ["global", "explore", "auto", "attention"], default = "global", title = "Default Tasks tab", description = "Initial Tasks tab selection when opening Tasks view (legacy auto/attention normalize to global).", "x-reload" = "hot" }
 override_roles = { type = "array", items = { type = "string", minLength = 1 }, default = ["role:lead", "role:pm", "role:program_manager", "role:owner", "role:admin"], title = "Override roles", description = "Explicit role tags allowed to pass force = true on task updates.", "x-reload" = "hot" }
 store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to task_* tools.", "x-reload" = "hot" }
 expose_task_crud = { type = "boolean", default = true, title = "Expose task_create/update/get/list/review", description = "Expose canonical single-owner task_create, task_update, task_get, task_list, and task_review tools from plugins/tasks (set false only when bridged to an external task board).", "x-reload" = "hot" }
@@ -131,7 +132,7 @@ additionalProperties = false
 "x-reload" = "hot"
 
 [groups.config_schema."x-sections".properties]
-preset = { type = "string", enum = ["in_progress", "needs_decision", "attention", "active", "open", "none", "custom"], default = "in_progress", title = "Badge preset", description = "Which task states increment the primary Tasks navigation badge (active blocked tasks show separately in the bottom-right corner unless set to none).", "x-reload" = "hot" }
+preset = { type = "string", enum = ["in_progress", "needs_you", "waiting_on_me", "needs_decision", "attention", "active", "open", "none", "custom"], default = "in_progress", title = "Badge preset", description = "Which task states increment the primary Tasks navigation badge (active blocked tasks show separately in the bottom-right corner unless set to none).", "x-reload" = "hot" }
 scope = { type = "string", enum = ["leaves", "roots", "all"], default = "leaves", title = "Badge scope", description = "Whether in_progress/active/open/custom presets and the blocked count cover leaves, roots, or all non-terminal tasks.", "x-reload" = "hot" }
 include_proposals = { type = "boolean", default = true, title = "Include pending proposals", description = "Include pending task_proposal nodes in needs_decision and attention presets.", "x-reload" = "hot" }
 include_owner_blocked = { type = "boolean", default = true, title = "Include owner-blocked tasks", description = "Include status:blocked tasks with blocked_kind = owner in needs_decision and attention presets.", "x-reload" = "hot" }
@@ -158,11 +159,29 @@ prefix = { type = ["string", "null"], minLength = 1, title = "Required tag prefi
 [[groups.config_schema."x-sections"]]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.tasks.sla"
+"x-category" = "plugins"
+"x-title" = "Tasks Stall SLA"
+"x-description" = "Thresholds for promoting stalled or repeatedly peeled tasks into Needs You."
+"x-order" = 45
+"x-reload" = "hot"
+
+[groups.config_schema."x-sections".properties]
+in_progress_ms = { type = "integer", minimum = 0, default = 1800000, title = "In-progress idle SLA (ms)", description = "Milliseconds without progress before an in-progress leaf is flagged stalled (0 disables).", "x-reload" = "hot" }
+in_review_ms = { type = "integer", minimum = 0, default = 1800000, title = "In-review idle SLA (ms)", description = "Milliseconds without progress before an in-review leaf is flagged stalled (0 disables).", "x-reload" = "hot" }
+approved_ms = { type = "integer", minimum = 0, default = 900000, title = "Approved idle SLA (ms)", description = "Milliseconds without progress before an approved leaf is flagged stalled (0 disables).", "x-reload" = "hot" }
+external_ms = { type = "integer", minimum = 0, default = 0, title = "External wait SLA (ms)", description = "Milliseconds before an external wait is flagged stalled (0 keeps healthy external waits quiet).", "x-reload" = "hot" }
+peel_threshold = { type = "integer", minimum = 0, default = 2, title = "Conflict peel threshold", description = "Minimum conflict peel count before flagging a task as conflict_peeled (0 disables).", "x-reload" = "hot" }
+default_defer_ms = { type = "integer", minimum = 60000, default = 14400000, title = "Default defer window (ms)", description = "Default inline Defer snooze duration in milliseconds (default 4 hours).", "x-reload" = "hot" }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
 "x-section" = "plugins.tasks.organize"
 "x-category" = "plugins"
 "x-title" = "Tasks Auto-Organization"
 "x-description" = "Hybrid deterministic clustering and proposal thresholds."
-"x-order" = 45
+"x-order" = 46
 "x-reload" = "hot"
 
 [groups.config_schema."x-sections".properties]
@@ -347,6 +366,7 @@ blocked_reason = { type = ["string", "null"] }
 parked_reason = { type = ["string", "null"] }
 resolution = { anyOf = [{ type = "string", enum = ["already_shipped", "no_code", "duplicate", "wontfix", "cancelled", "superseded", "ungrouped", "orphan_wrapper"] }, { type = "null" }] }
 clear_resolution = { type = ["boolean", "null"] }
+superseded_by = { type = ["string", "null"] }
 origin_message_id = { type = ["string", "null"] }
 add_origins = { type = ["array", "null"], default = [], items = { type = "string" } }
 remove_origins = { type = ["array", "null"], default = [], items = { type = "string" } }
@@ -355,6 +375,7 @@ pending_change = {}
 submitted_change = {}
 reviewers = { type = ["array", "null"], items = { type = "string" } }
 required_approvals = { type = ["integer", "null"], minimum = 0 }
+deferred_until_ms = { type = ["integer", "null"] }
 comment = { type = ["string", "null"] }
 
 [[tools]]
@@ -375,7 +396,7 @@ timeline_limit = { type = ["integer", "null"], minimum = 0 }
 
 [[tools]]
 name = "task_list"
-description = "List tasks filtered by view (global/attention/all), status, owner, reviewer, channel, tag, parent_id, or query string with cursor pagination."
+description = "List tasks filtered by view (global/explore/needs_you/attention/all), status, owner, reviewer, channel, tag, parent_id, or query string with cursor pagination."
 door = "read"
 
 [tools.parameters]
@@ -384,7 +405,7 @@ additionalProperties = false
 
 [tools.parameters.properties]
 store = { type = ["string", "null"] }
-view = { anyOf = [{ type = "string", enum = ["global", "attention", "all"] }, { type = "null" }] }
+view = { anyOf = [{ type = "string", enum = ["global", "explore", "needs_you", "attention", "all"] }, { type = "null" }] }
 focus = { type = ["string", "null"] }
 scope = { type = ["string", "null"] }
 status = { anyOf = [{ type = "string", enum = ["todo", "in_progress", "in_review", "approved", "needs_decision", "blocked", "done", "archived"] }, { type = "null" }] }
@@ -603,14 +624,55 @@ type = ["boolean", "null"]
 [tools.parameters.properties.backfill_prose_origins]
 type = ["boolean", "null"]
 
+[tools.parameters.properties.preserve_legacy_change_fields]
+type = ["boolean", "null"]
+
 [ui]
 entry = "ui/dist/index.js"
 styles = ["ui/tasks.css"]
-widgets = ["tasks.board", "tasks.detail"]
-route = "?view=tasks"
 
 [ui.omnibox]
 enabled = true
+
+[[ui.blocks]]
+kind = "tasks.board"
+title = "Tasks"
+description = "Attention queue, semantic-zoom task DAG overview, Kahn waves, and decision actions."
+icon = "check-square"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "state.read", "state.write"]
+reads = ["tasks:*", "sync:*"]
+writes = ["tasks:*"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "interactive"
+entry = "ui/dist/tasks_board.js"
+
+[[ui.blocks]]
+kind = "tasks.detail"
+title = "Task Detail"
+description = "Inspect and act on a single task, its dependencies, origins, decisions, and timeline."
+icon = "check-square"
+cardinality = "singleton_per_target"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "state.read", "state.write"]
+reads = ["tasks:*", "sync:*"]
+writes = ["tasks:*"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "float", "fullscreen"]
+offline = "interactive"
+entry = "ui/dist/tasks_detail.js"
 
 [ui.capabilities]
 capabilities = [
@@ -622,28 +684,74 @@ capabilities = [
 reads = ["tasks:*", "sync:*"]
 writes = ["tasks:*"]
 
-[[ui.chrome]]
+[[ui.pages]]
 id = "tasks"
-region = "bottom-nav"
-order = 30
+title = "Tasks"
+description = "Open Tasks board, decision queue, and workstream DAG."
 icon = "check-square"
 aria_label = "Tasks"
-view = "tasks"
+nav = "primary"
+nav_order = 30
+default_priority = 20
+mode = "module"
+layout = "split"
+widget = "tasks.board"
+detail_widget = "tasks.detail"
+detail_title = "Task"
+detail_param = "task"
+params = ["task", "tab", "scope", "focus", "status", "q"]
+param_defaults = { status = "all" }
+filter_params = ["tab", "scope", "status", "q"]
+keep_inactive_filters = true
+unwind_params = ["task", "focus"]
+slash = "tasks"
+slash_arg_param = "focus"
+omnibox = true
+focus = true
+
+[ui.pages.split]
+ratios = [0.58, 0.42]
+min_sizes_px = [340, 320]
+persist_key = "tasks.split"
+allow_swap_float = false
+drawer_below_px = 1120
+stack_below_px = 768
+
+[ui.pages.search]
+enabled = true
+label = "Tasks"
+placeholder = "Search tasks on this page…"
+icon = "check-square"
+detail_label = "Task"
+detail_placeholder = "Search this task…"
+
+[ui.pages.offline]
+node_tag_tiers = [["task", "goal"], ["actor", "agent", "channel"]]
+row_table_tiers = []
+row_budget_pct = 25
+edge_budget_pct = 15
+
+[[ui.layouts]]
+id = "tasks"
+title = "Tasks"
+description = "Open Tasks board & decision queue."
+command = "workbench.view.tasks"
+icon = "check-square"
 
 [[ui.commands]]
 id = "tasks.open"
 title = "Tasks"
-description = "Open the Tasks view (Attention queue and Global semantic-zoom DAG)."
+description = "Open the Tasks view (Global status and Explore workstream DAG)."
 door = "read"
 target = "?view=tasks"
 aliases = ["tasks", "/tasks"]
 
 [[ui.commands]]
 id = "tasks.attention"
-title = "Tasks: Attention"
-description = "Open Tasks directly on the Attention queue."
+title = "Tasks: Needs You"
+description = "Open Tasks on the Global tab with pinned Needs You buckets."
 door = "read"
-target = "?view=tasks&tab=attention"
+target = "?view=tasks&tab=global"
 aliases = ["attention", "/attention"]
 
 [[ui.commands]]
@@ -653,3 +761,11 @@ description = "Open Tasks directly on the Global overview."
 door = "read"
 target = "?view=tasks&tab=global"
 aliases = ["tasks global"]
+
+[[ui.commands]]
+id = "tasks.explore"
+title = "Tasks: Explore"
+description = "Open Tasks directly on the Explore workstream DAG view."
+door = "read"
+target = "?view=tasks&tab=explore"
+aliases = ["tasks explore"]

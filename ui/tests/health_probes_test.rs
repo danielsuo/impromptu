@@ -1224,7 +1224,7 @@ async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_
     std::fs::create_dir_all(disk_oop.join("ui/dist")).unwrap();
     std::fs::write(
         disk_oop.join("plugin.toml"),
-        "name = \"oop_extra\"\nversion = \"0.1.0\"\n",
+        "name = \"oop_extra\"\nversion = \"0.1.0\"\n\n[ui]\n\n[[ui.blocks]]\nkind = \"oop_extra.panel\"\ntitle = \"OOP Panel\"\n\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -1243,7 +1243,7 @@ async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_
     std::fs::write(
         &cfg_path,
         format!(
-            "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.demo_core]\nenabled = true\n\n[plugins.oop_extra]\nenabled = true\n",
+            "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.demo_core]\nenabled = true\n\n[plugins.oop_extra]\nenabled = true\nallow = [\"widgets\"]\n",
             link_plugins.join("demo_core").display(),
             link_plugins.join("oop_extra").display(),
         ),
@@ -1328,7 +1328,27 @@ async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_
     .await;
     assert_eq!(leak_resp.status, 404);
 
-    // Non-embedded OOP plugin remains served from disk.
+    // Non-embedded OOP plugin remains served from disk with immutable `sandboxed`/`ring2` trust
+    // and zero `entryUrl`/`bootUrl` (even when also staged inside `UiAssetOverlay`).
+    let oop_entry = mvp_iso["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "oop_extra")
+        .expect("oop_extra entry");
+    assert_eq!(oop_entry["trust"], "sandboxed");
+    assert_eq!(oop_entry["ring"], "ring2");
+    assert!(oop_entry.get("entryUrl").is_none() && oop_entry.get("bootUrl").is_none());
+    assert_eq!(oop_entry["blocks"][0]["kind"], "oop_extra.panel");
+    let core_entry = mvp_iso["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "demo_core")
+        .expect("demo_core entry");
+    assert_eq!(core_entry["trust"], "first-party");
+    assert_eq!(core_entry["ring"], "ring1a");
+    assert!(core_entry["entryUrl"].as_str().is_some());
     let oop_sha = plugin_sha16(&mvp_iso, "oop_extra").expect("oop_extra bundle");
     let oop_js = raw_http(
         addr,
@@ -1340,6 +1360,32 @@ async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_
     .await;
     assert_eq!(oop_js.status, 200);
     assert!(oop_js.body().contains("from_disk"));
+
+    // Staging `oop_extra` in `UiAssetOverlay` updates its assets/blocks but NEVER promotes it to `first-party`.
+    let ov_oop = overlay_root.join("plugins/oop_extra");
+    std::fs::create_dir_all(ov_oop.join("ui/dist")).unwrap();
+    std::fs::write(
+        ov_oop.join("plugin.toml"),
+        "name = \"oop_extra\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"oop_extra.panel\"\ntitle = \"Staged OOP\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+    )
+    .unwrap();
+    std::fs::write(ov_oop.join("ui/dist/index.js"), "export const oop = 'staged';\n").unwrap();
+    let mvp_ov_oop: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/mvp/plugins", &[], None).await.body(),
+    )
+    .unwrap();
+    let ov_oop_entry = mvp_ov_oop["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "oop_extra")
+        .expect("staged oop_extra");
+    assert_eq!(ov_oop_entry["trust"], "sandboxed");
+    assert_eq!(ov_oop_entry["ring"], "ring2");
+    assert!(ov_oop_entry.get("entryUrl").is_none() && ov_oop_entry.get("bootUrl").is_none());
+    assert_eq!(ov_oop_entry["blocks"][0]["representations"].as_array().unwrap().len(), 1);
+    assert_eq!(ov_oop_entry["blocks"][0]["representations"][0]["paradigm"], "imp.frame@1");
+    std::fs::remove_dir_all(&overlay_root).unwrap();
 
     // Mutating un-staged disk `demo_core` must NOT flip `/readyz` `ui_version`.
     let r0: Value =
@@ -1413,7 +1459,9 @@ async fn discovery_handshake_root_persistence_and_zero_leak() {
     let sync_meta = seed.sync_meta().unwrap();
 
     let secret = "top-secret-m1-1-token-value";
-    let mut cfg = ServerConfig::new(&db).with_human_user("secretviewer");
+    let mut cfg = ServerConfig::new(&db)
+        .with_ui_assets_root(None)
+        .with_human_user("secretviewer");
     cfg.port = 0;
     cfg.auth_token = Some(secret.into());
     cfg.auth_dir = Some(auth_dir.clone());
@@ -1491,7 +1539,7 @@ async fn discovery_handshake_root_persistence_and_zero_leak() {
     );
     assert_eq!(
         wk_json["limits"],
-        serde_json::json!({ "max_blob_bytes": 2 * 1024 * 1024, "sse_max_gap": 2000 })
+        serde_json::json!({ "max_blob_bytes": 8 * 1024 * 1024, "sse_max_gap": 2000 })
     );
     assert_eq!(
         wk_json["push"],
@@ -1514,6 +1562,16 @@ async fn discovery_handshake_root_persistence_and_zero_leak() {
             "discovery payload leaked {forbidden:?}: {raw_body}"
         );
     }
+
+    // Root /shell.html conditional GET stays deterministic right after fresh startup.
+    let root_shell = raw_http(addr, "GET", "/shell.html", &[], None).await;
+    assert_eq!(root_shell.status, 200, "{}", root_shell.body());
+    let root_etag = header_val(&root_shell.headers, "etag").expect("/shell.html ETag");
+    assert_shell_not_modified(addr, "/shell.html", root_etag, root_shell.body()).await;
+    assert!(
+        !root_shell.body().contains("imp-schema-version"),
+        "static shell must omit live store schema_version"
+    );
 
     // Verify 0700 auth_dir and 0600 instance_id file on disk.
     let id_path = auth_dir.join("instance_id");
@@ -1551,7 +1609,7 @@ async fn discovery_and_routes_honor_base_path_subpath() {
     let _seed = impromptu_store::open_store_path(&db).unwrap();
 
     let token = "subpath-secret-tok";
-    let mut cfg = ServerConfig::new(&db);
+    let mut cfg = ServerConfig::new(&db).with_ui_assets_root(None);
     cfg.port = 0;
     cfg.auth_token = Some(token.into());
     cfg.auth_dir = Some(auth_dir);
@@ -1671,10 +1729,12 @@ async fn discovery_and_routes_honor_base_path_subpath() {
     assert!(!ss_body.contains("imp-user-name"), "static shell must omit user PII");
     assert!(!ss_body.contains("imp-mvp-plugins"), "static shell must omit plugin inventory");
     assert!(!ss_body.contains(token), "static shell must omit secrets");
-    if let Some(etag) = header_val(&static_shell.headers, "etag") {
-        let ss_304 = raw_http(addr, "GET", "/imp/shell.html", &[("if-none-match", etag)], None).await;
-        assert_eq!(ss_304.status, 304);
-    }
+    let etag = header_val(&static_shell.headers, "etag").expect("/imp/shell.html ETag");
+    assert_shell_not_modified(addr, "/imp/shell.html", etag, ss_body).await;
+    assert!(
+        !ss_body.contains("imp-schema-version"),
+        "static shell must omit live store schema_version"
+    );
     let mf = raw_http(addr, "GET", "/imp/manifest.webmanifest", &[], None).await;
     assert_eq!(mf.status, 200);
     let mf_json: Value = serde_json::from_str(mf.body()).unwrap();
@@ -1998,4 +2058,172 @@ async fn trusted_proxies_gate_forwarded_headers_and_reject_spoofing() {
     assert_eq!(trusted_user.status, 200);
     assert!(trusted_user.body().contains("content=\"alice\""));
     tsrv.shutdown().await;
+}
+
+fn diff_lines(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let mut out = String::new();
+    for i in 0..a.len().max(b.len()) {
+        let (la, lb) = (a.get(i).copied(), b.get(i).copied());
+        if la != lb {
+            out.push_str(&format!("line {}: - {la:?}\nline {}: + {lb:?}\n", i + 1, i + 1));
+        }
+    }
+    out
+}
+
+async fn assert_shell_not_modified(
+    addr: std::net::SocketAddr,
+    path: &str,
+    etag: &str,
+    prev_body: &str,
+) {
+    let resp = raw_http(addr, "GET", path, &[("if-none-match", etag)], None).await;
+    assert_eq!(
+        resp.status,
+        304,
+        "{path} ETag drifted: sent={etag} got={:?}\n{}",
+        header_val(&resp.headers, "etag"),
+        diff_lines(prev_body, resp.body()),
+    );
+    assert!(resp.bytes.is_empty(), "{path} 304 must have empty body");
+    assert_eq!(header_val(&resp.headers, "etag"), Some(etag));
+}
+
+fn bump_store_schema_version(store: &impromptu_store::Store, table: &str) -> u64 {
+    use impromptu_store::{ColSpec, ColType, TableSpec};
+    let before = store.sync_meta().unwrap().schema_version;
+    store
+        .ensure_table_spec(&TableSpec::new(table, "id", vec![ColSpec::new("id", ColType::Text)]))
+        .unwrap();
+    let after = store.sync_meta().unwrap().schema_version;
+    assert!(after > before, "expected {table} DDL to bump schema_version: {before} -> {after}");
+    after
+}
+
+#[tokio::test]
+async fn static_shell_etag_ignores_schema_ddl_and_rotates_on_asset_or_base_path_change() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    let auth_dir = tmp.path().join("auth");
+    let overlay_dir = tmp.path().join("ui-assets");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("shell_etag.db");
+    let seed = impromptu_store::open_store_path(&db).unwrap();
+
+    let token = "shell-etag-tok";
+    let auth_hdr = format!("Bearer {token}");
+    let make_cfg = |base_path: &str| {
+        let mut cfg = ServerConfig::new(&db).with_ui_assets_root(Some(overlay_dir.clone()));
+        cfg.port = 0;
+        cfg.auth_token = Some(token.into());
+        cfg.auth_dir = Some(auth_dir.clone());
+        cfg.base_path = base_path.into();
+        cfg.hot_reload = false;
+        cfg.poll_ms = 25;
+        cfg
+    };
+
+    // 1. Root /shell.html stays 304 across ORM DDL (like background startup ensure_model_tables),
+    //    while mismatched If-None-Match returns 200 and live SSR GET / still carries schema_version.
+    let root_srv = start_server(make_cfg("")).await.unwrap();
+    let raddr = root_srv.addr();
+    let r0 = raw_http(raddr, "GET", "/shell.html", &[], None).await;
+    assert_eq!(r0.status, 200, "{}", r0.body());
+    let r0_etag = header_val(&r0.headers, "etag").expect("/shell.html ETag").to_string();
+
+    let sv_after = bump_store_schema_version(&seed, "shell_etag_ddl_root");
+    assert_shell_not_modified(raddr, "/shell.html", &r0_etag, r0.body()).await;
+
+    let r0_weak = format!("W/{r0_etag}");
+    let r0_gz_304 = raw_http(
+        raddr,
+        "GET",
+        "/shell.html",
+        &[("if-none-match", &r0_weak), ("accept-encoding", "gzip")],
+        None,
+    )
+    .await;
+    assert_eq!(r0_gz_304.status, 304);
+    assert_eq!(header_val(&r0_gz_304.headers, "etag"), Some(r0_weak.as_str()));
+
+    let r0_miss =
+        raw_http(raddr, "GET", "/shell.html", &[("if-none-match", "\"stale-mismatch\"")], None)
+            .await;
+    assert_eq!(r0_miss.status, 200);
+    assert_eq!(header_val(&r0_miss.headers, "etag"), Some(r0_etag.as_str()));
+    assert_eq!(r0_miss.body(), r0.body());
+    assert!(!r0.body().contains("imp-schema-version"));
+
+    let ssr = raw_http(raddr, "GET", "/", &[("authorization", &auth_hdr)], None).await;
+    assert_eq!(ssr.status, 200);
+    let sv_cap = seed.sync_meta().unwrap().schema_version;
+    let ssr_sv: u64 = ssr
+        .body()
+        .split_once("name=\"imp-schema-version\" content=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("live SSR / must emit imp-schema-version")
+        .0
+        .parse()
+        .expect("numeric imp-schema-version");
+    assert!(
+        sv_after <= ssr_sv && ssr_sv <= sv_cap,
+        "SSR imp-schema-version out of bounds: {sv_after} <= {ssr_sv} <= {sv_cap}"
+    );
+
+    // 2. Genuine UI asset change invalidates /shell.html ETag (200 + new ETag, then 304).
+    let overlay_css = overlay_dir.join("ui/dist/theme.css");
+    std::fs::create_dir_all(overlay_css.parent().unwrap()).unwrap();
+    std::fs::write(&overlay_css, ":root { --imp-shell-etag-probe: 1; }\n").unwrap();
+    let r1 = raw_http(raddr, "GET", "/shell.html", &[("if-none-match", &r0_etag)], None).await;
+    assert_eq!(r1.status, 200, "asset change must return 200 for stale ETag");
+    let r1_etag = header_val(&r1.headers, "etag").expect("updated /shell.html ETag").to_string();
+    assert_ne!(r1_etag, r0_etag, "asset change must rotate /shell.html ETag");
+    assert_eq!(
+        raw_http(raddr, "GET", "/shell.html", &[("if-none-match", &r1_etag)], None).await.status,
+        304
+    );
+    root_srv.shutdown().await;
+
+    // 3. Changing base_path (same auth_dir/instance_id and assets) rotates ETag; /imp/shell.html
+    //    stays 304 across ORM DDL and ?v= query, and rotates on a further asset change.
+    let sub_srv = start_server(make_cfg("/imp")).await.unwrap();
+    let saddr = sub_srv.addr();
+    let s0 = raw_http(saddr, "GET", "/imp/shell.html", &[("if-none-match", &r1_etag)], None).await;
+    assert_eq!(s0.status, 200, "base_path change must return 200 for root ETag");
+    let s0_etag = header_val(&s0.headers, "etag").expect("/imp/shell.html ETag").to_string();
+    assert_ne!(s0_etag, r1_etag, "base_path change must rotate /shell.html ETag");
+    assert!(s0.body().contains("name=\"imp-base-path\" content=\"/imp\""));
+    assert!(!s0.body().contains("imp-schema-version"));
+
+    let _ = bump_store_schema_version(&seed, "shell_etag_ddl_sub");
+    for path in ["/imp/shell.html", "/imp/shell.html?v=probe"] {
+        assert_shell_not_modified(saddr, path, &s0_etag, s0.body()).await;
+    }
+    let s0_miss = raw_http(
+        saddr,
+        "GET",
+        "/imp/shell.html",
+        &[("if-none-match", "\"stale-mismatch\"")],
+        None,
+    )
+    .await;
+    assert_eq!(s0_miss.status, 200);
+    assert_eq!(header_val(&s0_miss.headers, "etag"), Some(s0_etag.as_str()));
+
+    std::fs::write(&overlay_css, ":root { --imp-shell-etag-probe: 22; }\n").unwrap();
+    let s1 = raw_http(saddr, "GET", "/imp/shell.html", &[("if-none-match", &s0_etag)], None).await;
+    assert_eq!(s1.status, 200, "subpath asset change must return 200 for stale ETag");
+    let s1_etag =
+        header_val(&s1.headers, "etag").expect("updated /imp/shell.html ETag").to_string();
+    assert_ne!(s1_etag, s0_etag, "subpath asset change must rotate ETag");
+    assert_eq!(
+        raw_http(saddr, "GET", "/imp/shell.html", &[("if-none-match", &s1_etag)], None)
+            .await
+            .status,
+        304
+    );
+    sub_srv.shutdown().await;
 }

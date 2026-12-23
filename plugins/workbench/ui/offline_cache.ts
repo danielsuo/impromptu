@@ -9,6 +9,7 @@ import type {
   CheckpointInput,
   EdgeRecord,
   IdbStorage,
+  IdbStorageStats,
   JsonObject,
   JsonValue,
   NodeRecord,
@@ -17,7 +18,7 @@ import type {
   SaveOutboxOptions,
   TableRowRecord,
 } from '@imp/core/idb';
-import { MAX_BOOT_SNAPSHOT_BYTES, purgeInstance } from '@imp/core/idb';
+import { MAX_BOOT_SNAPSHOT_BYTES, purgeInstance, putEdge } from '@imp/core/idb';
 import type { StateStorage } from '@imp/core/state';
 import { purgeServiceWorkerCaches } from '@imp/core/sw';
 
@@ -447,15 +448,7 @@ export function rankBootSnapshot(viewId: string, cp: CheckpointInput): BootSnaps
   return { viewId: v, meta: cp.meta, nodes, rows: rowsPicked.items, edges, truncated };
 }
 
-export interface OfflineCacheStats {
-  readonly records: { readonly count: number; readonly bytes: number };
-  readonly bootSnapshots: { readonly count: number; readonly bytes: number };
-  readonly pages: { readonly count: number; readonly bytes: number };
-  readonly cachedBlobs: { readonly count: number; readonly bytes: number };
-  readonly stagedBlobs: { readonly count: number; readonly bytes: number };
-  readonly outbox: { readonly count: number; readonly bytes: number };
-  readonly drafts: { readonly count: number; readonly bytes: number };
-}
+export type OfflineCacheStats = IdbStorageStats;
 
 export interface BlobUrlLease {
   readonly url: string;
@@ -515,6 +508,8 @@ export interface OfflineCache {
   ): Promise<BlobUrlLease>;
   revokeAllBlobUrls(): void;
   clearMemory(): void;
+  clearRemoteCache(opts?: { readonly includePinnedPages?: boolean }): Promise<void>;
+  clearDraftsAndStagedBlobs(opts?: { readonly keepBlobIds?: ReadonlySet<string> }): Promise<void>;
   stats(): Promise<OfflineCacheStats>;
 }
 
@@ -522,6 +517,7 @@ export interface OfflineCacheOptions {
   readonly idb: IdbStorage;
   readonly client?: Pick<ImpClient, 'fetch'>;
   readonly isOnline?: () => boolean;
+  readonly onDurableWrite?: () => void;
   readonly now?: () => number;
   readonly maxPages?: number;
   readonly maxPagesBytes?: number;
@@ -550,6 +546,12 @@ const txP = (t: IDBTransaction): Promise<void> =>
 
 const normalizeMime = (raw: string | null | undefined): string =>
   (raw ?? '').split(';')[0]!.trim().toLowerCase();
+
+export const UNAVAILABLE_OFFLINE = 'Unavailable offline';
+
+export function makeOfflineOneWayError(message = UNAVAILABLE_OFFLINE): Error & { code: 'E_OFFLINE_ONE_WAY' } {
+  return Object.assign(new Error(message), { code: 'E_OFFLINE_ONE_WAY' as const });
+}
 
 export function makeOfflineUncachedError(message = 'Unavailable offline'): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'E_OFFLINE_UNCACHED' });
@@ -1184,6 +1186,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       tx.objectStore('drafts').put({ key, value, updatedAt: t });
       return txP(tx);
     });
+    opts.onDurableWrite?.();
   };
 
   const deleteDraft: OfflineCache['deleteDraft'] = async (key) => {
@@ -1247,6 +1250,7 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
       };
       return txP(tx);
     });
+    if (Object.keys(entries).length > 0) opts.onDurableWrite?.();
   };
 
   const makeLease = (blobId: string, rec: CachedBlobRecord, signal?: AbortSignal): BlobUrlLease => {
@@ -1356,52 +1360,89 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     revokeAllBlobUrls();
   };
 
-  const stats = async (): Promise<OfflineCacheStats> => {
-    const empty = () => ({ count: 0, bytes: 0 });
-    const out = {
-      records: empty(),
-      bootSnapshots: empty(),
-      pages: empty(),
-      cachedBlobs: empty(),
-      stagedBlobs: empty(),
-      outbox: empty(),
-      drafts: empty(),
-    };
-    const d = await idb.open();
-    if (!d) {
-      for (const p of memPages.values()) { out.pages.count++; out.pages.bytes += p.bytes; }
-      for (const b of memBlobs.values()) {
-        const slot = b.pinned === 1 ? out.stagedBlobs : out.cachedBlobs;
-        slot.count++; slot.bytes += b.size;
+  const clearRemoteCache: OfflineCache['clearRemoteCache'] = async (cOpts) => {
+    const dropPinnedPages = cOpts?.includePinnedPages === true;
+    for (const [k, p] of [...memPages.entries()]) {
+      if (dropPinnedPages || p.pinned !== 1) memPages.delete(k);
+    }
+    for (const [id, b] of [...memBlobs.entries()]) {
+      if (b.pinned !== 1) {
+        memBlobs.delete(id);
+        lastBlobTouch.delete(id);
+        const leased = activeUrls.get(id);
+        if (leased) {
+          try { rmUrl(leased.url); } catch { /* ignore */ }
+          activeUrls.delete(id);
+        }
       }
-      for (const dr of memDrafts.values()) { out.drafts.count++; out.drafts.bytes += byteLen(dr); }
-      return out;
     }
-    const names = ['records', 'boot_snapshot', 'pages', 'blobs', 'outbox', 'drafts'].filter((n) =>
-      d.objectStoreNames.contains(n),
-    );
-    if (!names.length) return out;
-    const tx = d.transaction(names, 'readonly');
-    const read = (n: string): Promise<unknown[]> =>
-      d.objectStoreNames.contains(n) ? reqP(tx.objectStore(n).getAll()).catch(() => []) : Promise.resolve([]);
-    const [recs, snaps, pages, blobs, ob, drafts] = await Promise.all([
-      read('records'),
-      read('boot_snapshot'),
-      read('pages'),
-      read('blobs'),
-      read('outbox'),
-      read('drafts'),
-    ]);
-    for (const r of recs) if (isObj(r)) { out.records.count++; out.records.bytes += typeof r['bytes'] === 'number' ? r['bytes'] : 0; }
-    for (const s of snaps) if (isObj(s)) { out.bootSnapshots.count++; out.bootSnapshots.bytes += ArrayBuffer.isView(s['b']) ? s['b'].byteLength : 0; }
-    for (const p of pages) if (isObj(p)) { out.pages.count++; out.pages.bytes += typeof p['bytes'] === 'number' ? p['bytes'] : 0; }
-    for (const b of blobs) if (isObj(b)) {
-      const slot = b['pinned'] === 1 ? out.stagedBlobs : out.cachedBlobs;
-      slot.count++; slot.bytes += typeof b['size'] === 'number' ? b['size'] : 0;
+    await idb.clearRemoteCache(true);
+    if (dropPinnedPages) {
+      await idb.runWrite(async (d) => {
+        if (!d.objectStoreNames.contains('pages')) return;
+        const tx = d.transaction('pages', 'readwrite');
+        tx.objectStore('pages').clear();
+        await txP(tx);
+      });
     }
-    for (const o of ob) { out.outbox.count++; out.outbox.bytes += byteLen(o); }
-    for (const dr of drafts) { out.drafts.count++; out.drafts.bytes += byteLen(dr); }
-    return out;
+  };
+
+  const clearDraftsAndStagedBlobs: OfflineCache['clearDraftsAndStagedBlobs'] = async (cOpts) => {
+    const keep = cOpts?.keepBlobIds;
+    memDrafts.clear();
+    for (const [id, b] of [...memBlobs.entries()]) {
+      if (keep?.has(id)) continue;
+      if (b.pinned === 1 || b.state === 'staged') {
+        if (b.state === 'staged') {
+          memBlobs.delete(id);
+          lastBlobTouch.delete(id);
+          const leased = activeUrls.get(id);
+          if (leased) {
+            try { rmUrl(leased.url); } catch { /* ignore */ }
+            activeUrls.delete(id);
+          }
+        } else {
+          memBlobs.set(id, { ...b, pinned: 0, pinRefs: [] });
+        }
+      }
+    }
+    await idb.runWrite(async (d) => {
+      const names = ['drafts', 'blobs'].filter((n) => d.objectStoreNames.contains(n));
+      if (!names.length) return;
+      const tx = d.transaction(names, 'readwrite');
+      if (d.objectStoreNames.contains('drafts')) tx.objectStore('drafts').clear();
+      if (d.objectStoreNames.contains('blobs')) {
+        const bs = tx.objectStore('blobs');
+        const q = bs.getAll();
+        q.onsuccess = () => {
+          for (const raw of q.result) {
+            if (!isObj(raw) || !isStr(raw['id']) || keep?.has(raw['id'])) continue;
+            if (raw['pinned'] === 1 || raw['state'] === 'staged') {
+              if (raw['state'] === 'staged') bs.delete(raw['id']);
+              else bs.put({ ...raw, pinned: 0, pinRefs: [] });
+            }
+          }
+        };
+      }
+      await txP(tx);
+    });
+  };
+
+  const stats = async (): Promise<OfflineCacheStats> => {
+    const base = await idb.stats();
+    const d = await idb.open();
+    if (d) return base;
+    const pages = { count: 0, bytes: 0 };
+    const cachedBlobs = { count: 0, bytes: 0 };
+    const stagedBlobs = { count: 0, bytes: 0 };
+    const drafts = { count: 0, bytes: 0 };
+    for (const p of memPages.values()) { pages.count++; pages.bytes += p.bytes; }
+    for (const b of memBlobs.values()) {
+      const slot = b.pinned === 1 ? stagedBlobs : cachedBlobs;
+      slot.count++; slot.bytes += b.size;
+    }
+    for (const dr of memDrafts.values()) { drafts.count++; drafts.bytes += byteLen(dr); }
+    return { ...base, pages, cachedBlobs, stagedBlobs, drafts };
   };
 
   return {
@@ -1425,6 +1466,8 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     acquireBlobUrl,
     revokeAllBlobUrls,
     clearMemory,
+    clearRemoteCache,
+    clearDraftsAndStagedBlobs,
     stats,
   };
 }
@@ -1635,6 +1678,7 @@ export async function migrateLegacyWorkbenchDb(opts: {
 }
 
 export interface WorkbenchIdbAdapterOptions {
+  readonly onDurableWrite?: () => void;
   readonly idb: IdbStorage;
   readonly indexedDB?: IDBFactory | null;
   readonly caches?: CacheStorage | null;
@@ -1686,23 +1730,46 @@ export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions)
     return { ...dump, localPersisted: next };
   };
 
+  const canonicalizeOutbox = (entries: readonly OutboxEntry[]): readonly OutboxEntry[] => {
+    let anyChanged = false;
+    const next = entries.map((entry): OutboxEntry => {
+      if (entry.status === 'acked' || !entry.ops.length) return entry;
+      let opChanged = false;
+      const ops = entry.ops.map((op) => {
+        if (!('PutEdge' in op)) return op;
+        const rawKind = (op.PutEdge as { readonly kind?: unknown }).kind;
+        if (typeof rawKind !== 'string' || rawKind.trim().toLowerCase() !== 'reply_to') return op;
+        opChanged = true;
+        return putEdge(op.PutEdge.src, op.PutEdge.dst, 'replies_to');
+      });
+      if (!opChanged) return entry;
+      anyChanged = true;
+      const probe = entry.status === 'queued' && entry.attempts > 0 && !entry.needsProbe;
+      return probe ? { ...entry, ops, needsProbe: true } : { ...entry, ops };
+    });
+    return anyChanged ? next : entries;
+  };
+
   return {
     get degraded() { return idb.degraded; },
     async load(viewId?: string): Promise<PersistedCacheDump> {
       const dump = await migrateLegacyLocal(await idb.load(viewId));
-      if (migratedIdb || (!opts.indexedDB && !opts.caches)) return dump;
-      migratedIdb = true;
-      const outbox = await migrateLegacyWorkbenchDb({
-        idb,
-        indexedDB: opts.indexedDB,
-        ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
-        ...(opts.storeId ? { storeId: opts.storeId } : {}),
-        allowCopy: opts.allowLegacyMigration ?? !opts.authRequired,
-        existingOutbox: dump.outbox,
-      });
+      let outbox = dump.outbox;
+      if (!migratedIdb && (opts.indexedDB || opts.caches)) {
+        migratedIdb = true;
+        outbox = await migrateLegacyWorkbenchDb({
+          idb,
+          indexedDB: opts.indexedDB,
+          ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
+          ...(opts.storeId ? { storeId: opts.storeId } : {}),
+          allowCopy: opts.allowLegacyMigration ?? !opts.authRequired,
+          existingOutbox: dump.outbox,
+        });
+      }
+      outbox = canonicalizeOutbox(outbox);
       return outbox === dump.outbox ? dump : { ...dump, outbox };
     },
-    loadOutbox: () => idb.loadOutbox(),
+    loadOutbox: async () => canonicalizeOutbox(await idb.loadOutbox()),
     getBlob: async (id) => (await idb.getBlob(id)) ?? (await opts.offlineCache?.getBlob(id)) ?? null,
     async saveCheckpoint(cp): Promise<void> {
       const lastTxSeq = opts.normalizeLastTxSeq
@@ -1719,6 +1786,7 @@ export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions)
     async saveOutbox(entries, saveOpts): Promise<void> {
       await idb.saveOutbox(entries, saveOpts);
       opts.offlineCache?.reconcileOutboxBlobPins(entries, saveOpts);
+      if (entries.length > 0 && !idb.degraded) opts.onDurableWrite?.();
     },
     saveLocal: (key, value) => idb.saveLocal(key, value),
     async clearRemoteCache(includeBlobs?: boolean): Promise<void> {
@@ -1742,6 +1810,10 @@ export interface SignOutWipeOptions {
   readonly onFenceAndClear?: () => void | Promise<void>;
   readonly logoutFetch?: (signal: AbortSignal) => Promise<unknown>;
   readonly logoutTimeoutMs?: number;
+  /** When false (e.g. offline), fires best-effort logout without awaiting it after local wipe finishes. */
+  readonly waitForLogout?: boolean;
+  /** Invoked immediately after local IDB + SW + scoped Web Storage wipe completes (before awaiting logout). */
+  readonly onLocalWiped?: () => void;
   /** Invoked after local storage wipe completes so native hosts can tear down the WebView/data store. */
   readonly platformSignOut?: () => void | Promise<void>;
 }
@@ -1781,7 +1853,12 @@ export async function performInstanceSignOut(opts: SignOutWipeOptions): Promise<
       ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
     }),
   ]);
-  await logoutTask;
+  opts.onLocalWiped?.();
+  if (opts.waitForLogout !== false) {
+    await logoutTask;
+  } else {
+    void logoutTask;
+  }
   if (opts.platformSignOut) {
     await Promise.resolve().then(() => opts.platformSignOut!()).catch(() => undefined);
   }

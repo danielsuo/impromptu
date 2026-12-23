@@ -3,7 +3,7 @@
 use crate::channel::query_all_nodes_by_tag;
 use crate::config::{FlywheelConfig, TriageMode};
 pub use impromptu_store::is_human_principal;
-use impromptu_store::{Caller, CommitOp, Node, Precondition, Store, epoch_now_ms};
+use impromptu_store::{Caller, CommitError, CommitOp, Node, Precondition, Store, epoch_now_ms};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,37 @@ pub const FLYWHEEL_BINDING_TAG: &str = "flywheel_binding";
 pub const FLYWHEEL_BINDING_PREFIX: &str = "flywheel_binding:";
 pub const METHOD_FLYWHEEL_TRIAGE: &str = "flywheel/triage";
 pub const EVENT_TRACE_FLYWHEEL_TRIAGE: &str = "trace.flywheel_triage";
+/// Minimum consecutive clean executed runs of a health suite required before auto-resolving an
+/// untriaged `Pending` (or expired `Deferred`) health triage binding (`specs/flywheel.md` `OD-5`).
+pub const HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE: usize = 2;
+/// Upper bound on indexed bindings scanned when computing un-clamped triage counts past
+/// `FAST_NODES_CLAMP` (500).
+pub const MAX_TRIAGE_COUNT_SCAN: usize = 10_000;
+
+/// Canonical 4-bucket triage counts shared across `/api/flywheel/dashboard`,
+/// `/api/flywheel/health` (health subset), and `/api/flywheel/triage` (`specs/flywheel.md` §2.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TriageCounts {
+    /// Awaiting human decision right now (non-terminal `Pending` + expired `Deferred`).
+    pub pending: usize,
+    /// `Accepted` with a non-terminal execution/task.
+    pub fixing: usize,
+    /// `Deferred` with future `until_ms > now_ms` (or open-ended `until_ms == None`).
+    pub snoozed: usize,
+    /// Explicitly `Rejected` by a human reviewer.
+    pub dismissed: usize,
+}
+
+/// Receipt returned by [`reconcile_clean_health_bindings`] for each auto-resolved binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthBindingAutoResolution {
+    pub binding_id: String,
+    pub suite_id: String,
+    pub clean_runs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    pub note: String,
+}
 
 /// Normalized kind of an ingested flywheel work item.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -366,10 +397,19 @@ impl FlywheelBinding {
     }
 
     pub fn node_tags(&self) -> Vec<String> {
+        let triage_tag = if self.execution_phase.is_terminal()
+            && matches!(
+                self.triage_state,
+                TriageState::Pending { .. } | TriageState::Deferred { .. }
+            ) {
+            "resolved"
+        } else {
+            self.triage_state.status_str()
+        };
         let mut tags = vec![
             FLYWHEEL_BINDING_TAG.to_string(),
             format!("source:{}", self.source_name),
-            format!("triage:{}", self.triage_state.status_str()),
+            format!("triage:{triage_tag}"),
             format!("phase:{}", self.execution_phase.as_str()),
         ];
         if let Some(ref exec) = self.executor_name {
@@ -863,15 +903,31 @@ pub fn handle_triage_rpc(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let bindings = all
+        let now_list_ms = epoch_now_ms();
+        let all_bindings: Vec<FlywheelBinding> = all.into_iter().map(|(_, b)| b).collect();
+        let terminal_ids = if filter.as_deref() == Some("fixing") {
+            find_terminal_execution_ids(store, &all_bindings)
+        } else {
+            std::collections::HashSet::new()
+        };
+        let bindings = all_bindings
             .into_iter()
-            .map(|(_, b)| b)
             .filter(|b| {
-                filter
-                    .as_deref()
-                    .is_none_or(|f| b.triage_state.status_str() == f)
-                    && src_filter.is_none_or(|s| b.source_name == s)
-                    && id_filter.is_none_or(|id| b.binding_id == id)
+                let status_ok = filter.as_deref().is_none_or(|f| match f {
+                    "fixing" => is_binding_fixing(b, &terminal_ids),
+                    "snoozed" => effective_triage_status(b, now_list_ms).0 == "deferred",
+                    "dismissed" => effective_triage_status(b, now_list_ms).0 == "rejected",
+                    other => effective_triage_status(b, now_list_ms).0 == other,
+                });
+                let source_ok = src_filter.is_none_or(|s| {
+                    if s.eq_ignore_ascii_case("health") {
+                        b.source_name.eq_ignore_ascii_case("health")
+                            || b.source_name.starts_with("health:")
+                    } else {
+                        b.source_name == s
+                    }
+                });
+                status_ok && source_ok && id_filter.is_none_or(|id| b.binding_id == id)
             })
             .collect();
         return Ok(TriageResp {
@@ -915,6 +971,18 @@ pub fn handle_triage_rpc(
                 return Err(TriageRpcError::Conflict(format!(
                     "stale revision_fingerprint for '{}': expected '{}', current '{}'",
                     binding.binding_id, expected, binding.revision_fingerprint
+                )));
+            }
+            if binding.execution_phase.is_terminal()
+                && matches!(
+                    binding.triage_state,
+                    TriageState::Pending { .. } | TriageState::Deferred { .. }
+                )
+            {
+                return Err(TriageRpcError::Conflict(format!(
+                    "binding '{}' is already {} and no longer awaiting triage",
+                    binding.binding_id,
+                    binding.execution_phase.as_str()
                 )));
             }
             let requested_exec = if let Some(ref exec) = req.executor {
@@ -1215,6 +1283,11 @@ fn sanitize_execution_url(raw: Option<&str>) -> Option<String> {
 
 pub fn effective_triage_status(binding: &FlywheelBinding, now_ms: i64) -> (&'static str, Option<String>) {
     match &binding.triage_state {
+        TriageState::Pending { .. } | TriageState::Deferred { .. }
+            if binding.execution_phase.is_terminal() =>
+        {
+            ("resolved", None)
+        }
         TriageState::Pending {
             re_triage_reason, ..
         } => ("pending", re_triage_reason.clone()),
@@ -1223,9 +1296,7 @@ pub fn effective_triage_status(binding: &FlywheelBinding, now_ms: i64) -> (&'sta
         TriageState::Deferred {
             until_ms: Some(until),
             ..
-        } if now_ms >= *until && !binding.execution_phase.is_terminal() => {
-            ("pending", Some("defer_expired".to_string()))
-        }
+        } if now_ms >= *until => ("pending", Some("defer_expired".to_string())),
         TriageState::Deferred { .. } => ("deferred", None),
     }
 }
@@ -1236,6 +1307,12 @@ fn classify_triage_kind(binding: &FlywheelBinding) -> (&'static str, &'static st
         SourceItemKind::PullRequest => ("github_pr", "GitHub PR"),
         SourceItemKind::Issue => ("github_issue", "GitHub Issue"),
         SourceItemKind::ChangeList => ("inbound_cl", "Inbound CL"),
+        SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("health_finding") => {
+            ("health_finding", "Health check")
+        }
+        SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("shift_left_ratchet") => {
+            ("shift_left", "Recurring defect")
+        }
         SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("media") => ("media", "Media"),
         SourceItemKind::Feedback => {
             if src_lc.contains("media") {
@@ -1312,7 +1389,7 @@ pub fn serialize_triage_binding(
     now_ms: i64,
 ) -> Value {
     let source_labels = build_source_label_map(config);
-    serialize_triage_binding_with_labels(binding, &source_labels, now_ms, true)
+    serialize_triage_binding_with_labels(binding, &source_labels, now_ms, true, Some(config), None)
 }
 
 pub(crate) fn serialize_triage_binding_with_labels(
@@ -1320,6 +1397,8 @@ pub(crate) fn serialize_triage_binding_with_labels(
     source_labels: &BTreeMap<String, (String, String)>,
     now_ms: i64,
     include_body: bool,
+    config: Option<&FlywheelConfig>,
+    health_snapshot: Option<&Value>,
 ) -> Value {
     let (eff_status, re_triage_reason) = effective_triage_status(binding, now_ms);
     let (_, prior_revision) = binding.triage_state.re_triage_info();
@@ -1327,7 +1406,7 @@ pub(crate) fn serialize_triage_binding_with_labels(
     let source_label = source_labels
         .get(&binding.source_name.to_ascii_lowercase())
         .map(|(l, _)| l.clone())
-        .unwrap_or_else(|| title_case_token(&binding.source_name));
+        .unwrap_or_else(|| crate::triage_context::format_source_display_label(&binding.source_name));
     let safe_url = sanitize_https_url(binding.url.as_deref());
     let safe_exec_url = sanitize_execution_url(binding.execution_url.as_deref()).or_else(|| {
         binding
@@ -1377,6 +1456,13 @@ pub(crate) fn serialize_triage_binding_with_labels(
             TriageState::Pending { .. } => (None, None, None, None, None),
         };
 
+    let context = crate::triage_context::build_binding_triage_context(
+        binding,
+        &source_label,
+        re_triage_reason.clone(),
+        config,
+        health_snapshot,
+    );
     let mut out = json!({
         "binding_id": binding.binding_id,
         "source_name": binding.source_name,
@@ -1390,6 +1476,7 @@ pub(crate) fn serialize_triage_binding_with_labels(
         "trusted_author": binding.trusted_author,
         "title": binding.title,
         "body_preview": body_preview_snippet(&binding.body),
+        "context": context,
         "url": safe_url,
         "labels": binding.labels,
         "file_scopes": binding.file_scopes,
@@ -1460,6 +1547,240 @@ pub fn build_triage_conflict_payload(
         "item": item_json,
     })
 }
+
+const FAST_BINDINGS_PAGE: usize = 500;
+
+fn fetch_live_nodes_chunked(store: &Store, ids: &[String]) -> Result<Vec<Node>, String> {
+    use impromptu_store::backend::MAX_SNAPSHOT_READS;
+    use impromptu_store::{StoreRead, StoreReadResult};
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(MAX_SNAPSHOT_READS) {
+        let reads = chunk
+            .iter()
+            .map(|id| StoreRead::Node { id: id.clone() })
+            .collect();
+        if let StoreReadResult::Snapshot(snap) = store.read(StoreRead::Snapshot { reads })? {
+            for res in snap.results {
+                if let StoreReadResult::Node(Some(node)) = res {
+                    if !node.deleted {
+                        out.push(node);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Loads up to `max_entries` live [`FlywheelBinding`] records, paginating past the 500-row
+/// `NodeQuery` clamp via indexed tag pages so triage counts stay exact on large stores.
+pub fn load_bindings_bounded(
+    store: &Store,
+    max_entries: usize,
+) -> Result<(Vec<FlywheelBinding>, bool), String> {
+    use impromptu_store::NodeQuery;
+    use std::collections::HashSet;
+    let first_lim = max_entries.clamp(1, FAST_BINDINGS_PAGE);
+    let fast = store.node_query(NodeQuery {
+        tags: vec![FLYWHEEL_BINDING_TAG.to_string()],
+        limit: Some(first_lim),
+        ..Default::default()
+    })?;
+    let saturated = fast.len() >= first_lim;
+    let mut seen = HashSet::with_capacity(fast.len());
+    let mut bindings = Vec::with_capacity(fast.len());
+    for node in fast {
+        let id = node.id;
+        let deleted = node.deleted;
+        seen.insert(id);
+        if !deleted {
+            if let Ok(b) = serde_json::from_value::<FlywheelBinding>(node.body) {
+                bindings.push(b);
+            }
+        }
+    }
+    if !saturated {
+        return Ok((bindings, false));
+    }
+    if max_entries <= FAST_BINDINGS_PAGE {
+        return Ok((bindings, true));
+    }
+    let mut extra_ids = Vec::new();
+    let mut before_ts: Option<i64> = None;
+    let mut before_id: Option<String> = None;
+    let mut truncated = false;
+    loop {
+        let page =
+            store.tag_entries_page(FLYWHEEL_BINDING_TAG, before_ts, before_id.as_deref(), Some(1_000))?;
+        let Some(last) = page.last() else { break };
+        let next_ts = last.created_at;
+        let next_id = last.node_id.clone();
+        let len = page.len();
+        for ent in page {
+            if seen.insert(ent.node_id.clone()) {
+                if bindings.len() + extra_ids.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                extra_ids.push(ent.node_id);
+            }
+        }
+        if truncated
+            || len < 1_000
+            || (before_ts == Some(next_ts) && before_id.as_deref() == Some(next_id.as_str()))
+        {
+            break;
+        }
+        before_ts = Some(next_ts);
+        before_id = Some(next_id);
+    }
+    if !extra_ids.is_empty() {
+        for node in fetch_live_nodes_chunked(store, &extra_ids)? {
+            if node.tags.iter().any(|t| t == FLYWHEEL_BINDING_TAG) {
+                if let Ok(b) = serde_json::from_value::<FlywheelBinding>(node.body) {
+                    bindings.push(b);
+                }
+            }
+        }
+    }
+    Ok((bindings, truncated))
+}
+
+fn is_task_status_terminal(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done"
+            | "resolved"
+            | "closed"
+            | "archived"
+            | "cancelled"
+            | "canceled"
+            | "superseded"
+            | "wontfix"
+            | "duplicate"
+    )
+}
+
+/// Resolves which non-terminal `Accepted` binding `execution_id`s point to deleted or terminal
+/// Store task nodes so `triage_counts.fixing` matches `/api/flywheel/dashboard` and `/health` 1:1.
+pub fn find_terminal_execution_ids(
+    store: &Store,
+    bindings: &[FlywheelBinding],
+) -> std::collections::HashSet<String> {
+    use impromptu_store::backend::MAX_SNAPSHOT_READS;
+    use impromptu_store::{StoreRead, StoreReadResult};
+    use std::collections::HashSet;
+    let mut candidate_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for b in bindings {
+        if !matches!(b.triage_state, TriageState::Accepted { .. })
+            || b.execution_phase.is_terminal()
+        {
+            continue;
+        }
+        if let Some(tid) = b
+            .execution_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seen.insert(tid.to_string()) {
+                candidate_ids.push(tid.to_string());
+            }
+        }
+    }
+    let mut terminal = HashSet::new();
+    for chunk in candidate_ids.chunks(MAX_SNAPSHOT_READS) {
+        let reads = chunk
+            .iter()
+            .map(|id| StoreRead::Node { id: id.clone() })
+            .collect();
+        let Ok(StoreReadResult::Snapshot(snap)) = store.read(StoreRead::Snapshot { reads }) else {
+            continue;
+        };
+        for (id, res) in chunk.iter().zip(snap.results) {
+            if let StoreReadResult::Node(Some(node)) = res {
+                if node.deleted {
+                    terminal.insert(id.clone());
+                    continue;
+                }
+                let status = node
+                    .tag_value("status:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| node.body.get("status").and_then(Value::as_str));
+                if status.is_some_and(is_task_status_terminal) {
+                    terminal.insert(id.clone());
+                }
+            }
+        }
+    }
+    terminal
+}
+
+/// Returns `true` iff `binding` is `Accepted` with a non-terminal execution/task.
+pub fn is_binding_fixing(
+    binding: &FlywheelBinding,
+    terminal_exec_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if !matches!(binding.triage_state, TriageState::Accepted { .. })
+        || binding.execution_phase.is_terminal()
+    {
+        return false;
+    }
+    binding
+        .execution_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|id| !terminal_exec_ids.contains(id))
+}
+
+/// Accumulates `binding` into the canonical 4-bucket [`TriageCounts`] (`specs/flywheel.md` §2.2).
+pub fn accumulate_triage_counts(
+    counts: &mut TriageCounts,
+    binding: &FlywheelBinding,
+    terminal_exec_ids: &std::collections::HashSet<String>,
+    now_ms: i64,
+) {
+    match &binding.triage_state {
+        TriageState::Pending { .. } => {
+            if !binding.execution_phase.is_terminal() {
+                counts.pending += 1;
+            }
+        }
+        TriageState::Deferred {
+            until_ms: Some(until),
+            ..
+        } if now_ms >= *until => {
+            if !binding.execution_phase.is_terminal() {
+                counts.pending += 1;
+            }
+        }
+        TriageState::Deferred { .. } => {
+            if !binding.execution_phase.is_terminal() {
+                counts.snoozed += 1;
+            }
+        }
+        TriageState::Accepted { .. } => {
+            if is_binding_fixing(binding, terminal_exec_ids) {
+                counts.fixing += 1;
+            }
+        }
+        TriageState::Rejected { .. } => {
+            counts.dismissed += 1;
+        }
+    }
+}
+
+#[path = "triage_reconcile.rs"]
+mod triage_reconcile;
+pub use triage_reconcile::{
+    reconcile_after_health_run, reconcile_clean_health_bindings, reconcile_health_run_report,
+};
 
 #[cfg(test)]
 mod tests {

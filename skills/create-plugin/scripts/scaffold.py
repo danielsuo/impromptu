@@ -42,6 +42,10 @@ SKILL_MAX_BYTES = 16 * 1024
 SKILL_DESC_MAX_BYTES = 512
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,62}")
+CONTRACT_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,62}")
+SETUP_BINARY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+SETUP_SECRET_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
+SETUP_RECIPE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 # Matches `core::plugin::is_valid_plugin_ident` (core/src/plugin/validate.rs).
 PLUGIN_IDENT_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
@@ -176,6 +180,90 @@ VALID_GROUP_KINDS = frozenset({"capability", "policy", "adapter", "observer"})
 VALID_DOORS = frozenset({"read", "two_way", "one_way"})
 VALID_CALLBACK_MODES = frozenset({"blocking", "async", "observe"})
 
+# Mirrors specs/plugin-setup.md §2 (`plugin.toml [setup]` static rules).
+VALID_SETUP_KEYS = frozenset({
+    "require_any_binary",
+    "docs_url",
+    "requires_binaries",
+    "auth",
+    "secrets",
+})
+VALID_SETUP_BINARY_KEYS = frozenset({
+    "name",
+    "binary",
+    "config_key",
+    "version_args",
+    "version_regex",
+    "identity_match",
+    "min_version",
+    "optional",
+    "any_of",
+    "docs_url",
+    "install",
+    "uninstall",
+    "manual_uninstall_instructions",
+})
+VALID_SETUP_OS_KEYS = frozenset({"macos", "linux", "windows"})
+VALID_SETUP_RECIPE_KEYS = frozenset({
+    "id",
+    "label",
+    "manager",
+    "cmd",
+    "shell",
+    "requires_bin",
+    "docs_url",
+})
+VALID_SETUP_AUTH_KEYS = frozenset({
+    "label",
+    "probe_cmd",
+    "probe_rpc",
+    "probe_format",
+    "ok_json_path",
+    "login_cmd",
+    "device_login_cmd",
+    "logout_cmd",
+    "satisfies_secrets",
+    "docs_url",
+    "help",
+})
+VALID_SETUP_AUTH_FORMATS = frozenset({"exit_code", "json"})
+VALID_SETUP_SECRET_KEYS = frozenset({
+    "key",
+    "label",
+    "required",
+    "inject_env",
+    "help",
+    "console_url",
+    "placeholder",
+    "shared",
+    "validate",
+})
+VALID_SETUP_VALIDATE_KINDS = frozenset({"http_get", "rpc", "auth_probe"})
+SHELL_INTERPRETERS = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "pwsh",
+    "pwsh.exe",
+    "powershell",
+    "powershell.exe",
+    "cmd",
+    "cmd.exe",
+})
+SHELL_CMD_FLAGS_LOWER = frozenset({
+    "-c",
+    "/c",
+    "-command",
+    "-enc",
+    "-encodedcommand",
+})
+POSIX_SHELL_SHORT_C_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+
 # Mirrors core/src/plugin/validate.rs::is_reserved_core_table.
 RESERVED_CORE_TABLES = frozenset({
     "nodes",
@@ -248,6 +336,12 @@ class ScaffoldOptions:
   imp_bin: str | None
   no_imp_check: bool
   json_out: bool
+  contracts: tuple[str, ...] = ()
+  requires_bins: tuple[str, ...] = ()
+  require_any_binary: bool = False
+  secrets: tuple[str, ...] = ()
+  with_auth_probe: bool = False
+  with_config_schema: bool = False
 
 
 def validate_name(raw: str) -> PluginNames:
@@ -368,6 +462,203 @@ def _render_template(rel_template: str, values: Mapping[str, str]) -> str:
 
   rendered = PLACEHOLDER_RE.sub(replace, raw)
   return rendered.rstrip("\n") + "\n"
+
+
+def _dedup_validated(
+    raw_items: Sequence[str],
+    pattern: re.Pattern[str],
+    flag: str,
+    expectation: str,
+) -> tuple[str, ...]:
+  """Validates repeatable CLI tokens and preserves first-seen order."""
+  seen: set[str] = set()
+  ordered: list[str] = []
+  for raw in raw_items:
+    if not pattern.fullmatch(raw) or ".." in raw:
+      raise ValidationError(
+          f"invalid {flag} value {raw!r}: must match {expectation}"
+      )
+    if raw not in seen:
+      seen.add(raw)
+      ordered.append(raw)
+  return tuple(ordered)
+
+
+def _humanize_secret_key(key: str) -> str:
+  """Turns `DEMO_API_KEY` into `Demo API Key`."""
+  acronyms = {"API", "URL", "URI", "ID", "OAUTH", "JWT", "SSH", "TLS", "HTTP"}
+  return " ".join(
+      part if part in acronyms else part.capitalize() for part in key.split("_")
+  )
+
+
+def _is_shell_wrapper_cmd(argv: Sequence[str]) -> bool:
+  """Returns True when an `argv` invokes a shell interpreter with `-c`."""
+  if not argv:
+    return False
+  idx = 0
+  prog = PurePosixPath(argv[0].replace("\\", "/")).name
+  if prog == "env":
+    idx = 1
+    while idx < len(argv) and (
+        argv[idx].startswith("-") or "=" in argv[idx]
+    ):
+      idx += 1
+    if idx >= len(argv):
+      return False
+    prog = PurePosixPath(argv[idx].replace("\\", "/")).name
+  if prog.lower() not in SHELL_INTERPRETERS:
+    return False
+  return any(
+      arg.lower() in SHELL_CMD_FLAGS_LOWER
+      or bool(POSIX_SHELL_SHORT_C_RE.fullmatch(arg))
+      for arg in argv[idx + 1 :]
+  )
+
+
+def _render_contracts_block(contracts: Sequence[str]) -> str:
+  if not contracts:
+    return ""
+  lines = ["", "[contracts]"]
+  for cname in contracts:
+    lines.append(f"{cname} = {CORE_PLUGIN_RPC_VERSION}")
+  return "\n".join(lines) + "\n"
+
+
+def _render_setup_block(opts: ScaffoldOptions) -> str:
+  """Renders declarative `[setup]` stanzas (`specs/plugin-setup.md` §2)."""
+  if (
+      not opts.requires_bins
+      and not opts.secrets
+      and not opts.with_auth_probe
+  ):
+    return ""
+
+  use_config_key = opts.with_config_schema and opts.flavor != "inproc"
+  multi_optional = opts.require_any_binary and len(opts.requires_bins) >= 1
+  blocks: list[str] = []
+
+  if multi_optional:
+    blocks.append("[setup]\nrequire_any_binary = true")
+
+  for idx, binary in enumerate(opts.requires_bins):
+    entry = [
+        "[[setup.requires_binaries]]",
+        f"name = {json.dumps(f'{binary} CLI')}",
+        f"binary = {json.dumps(binary)}",
+    ]
+    if use_config_key and idx == 0 and not multi_optional:
+      entry.append('config_key = "binary_path"')
+    if multi_optional:
+      entry.append("optional = true")
+      entry.append(f"any_of = {json.dumps(f'{opts.names.snake}_cli')}")
+    entry.append('version_args = ["--version"]')
+    entry.append('version_regex = "(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)"')
+    blocks.append("\n".join(entry))
+
+  if opts.with_auth_probe:
+    auth_lines = [
+        "[setup.auth]",
+        f"label = {json.dumps(f'{opts.names.title} account')}",
+    ]
+    if opts.requires_bins and not multi_optional:
+      first_bin = opts.requires_bins[0]
+      auth_lines.extend([
+          f'probe_cmd = [{json.dumps(first_bin)}, "auth", "status"]',
+          'probe_format = "exit_code"',
+          f'login_cmd = [{json.dumps(first_bin)}, "auth", "login"]',
+          f'logout_cmd = [{json.dumps(first_bin)}, "auth", "logout"]',
+      ])
+    else:
+      rpc_prefix = (
+          opts.contracts[0] if opts.contracts else opts.names.snake
+      )
+      auth_lines.extend([
+          f'probe_rpc = {json.dumps(f"{rpc_prefix}/auth_status")}',
+          'probe_format = "json"',
+          'ok_json_path = "authenticated"',
+      ])
+    if opts.secrets:
+      auth_lines.append(
+          f"satisfies_secrets = {json.dumps(list(opts.secrets))}"
+      )
+      joined = ", ".join(opts.secrets)
+      help_msg = (
+          f"Sign in with {opts.names.title}, or store {joined} via "
+          "`imp secret set`."
+      )
+    else:
+      help_msg = (
+          f"Authenticate {opts.names.title} via"
+          f" `imp plugin setup {opts.names.name}`."
+      )
+    auth_lines.append(f"help = {json.dumps(help_msg)}")
+    blocks.append("\n".join(auth_lines))
+
+  for key in opts.secrets:
+    req_toml = '"unless_auth"' if opts.with_auth_probe else "true"
+    help_msg = (
+        f"Stored in OS keychain or 0600 AEAD vault (`imp secret set {key}`); "
+        "never placed in config.toml or CLI argv."
+    )
+    sec_lines = [
+        "[[setup.secrets]]",
+        f"key = {json.dumps(key)}",
+        f"label = {json.dumps(_humanize_secret_key(key))}",
+        f"required = {req_toml}",
+        "shared = true",
+        f"help = {json.dumps(help_msg)}",
+    ]
+    blocks.append("\n".join(sec_lines))
+
+  return "\n" + "\n\n".join(blocks) + "\n"
+
+
+def _render_setup_readme_section(opts: ScaffoldOptions) -> str:
+  """Renders the optional README setup and secret-onboarding instructions."""
+  if (
+      not opts.requires_bins
+      and not opts.secrets
+      and not opts.with_auth_probe
+  ):
+    return ""
+  lines = ["", "", "## Setup & Secrets", ""]
+  if opts.requires_bins:
+    bins = ", ".join(f"`{b}`" for b in opts.requires_bins)
+    qualifier = (
+        " (at least one required via `require_any_binary = true`)"
+        if opts.require_any_binary
+        else ""
+    )
+    lines.append(
+        f"-   **Required CLI binaries**: {bins}{qualifier}. Pair any"
+        " `install.<os>` recipe with a matching `uninstall.<os>` recipe"
+        " (`DoorClass::OneWay`; never auto-run on `plugin enable`)."
+    )
+  if opts.with_auth_probe:
+    lines.append(
+        "-   **Authentication**: declared in `[setup.auth]` (non-interactive"
+        ' probe; satisfies `required = "unless_auth"` secrets when signed'
+        " in)."
+    )
+  if opts.secrets:
+    keys = ", ".join(f"`{k}`" for k in opts.secrets)
+    lines.append(
+        f"-   **Secrets**: {keys} — stored in OS keychain or the `0600` AEAD"
+        " vault and injected only into this plugin's scrubbed child environment"
+        " (never persisted in `config.toml`, `Store`, logs, or `--value` argv)."
+    )
+  lines.extend(["", "```bash"])
+  for key in opts.secrets:
+    lines.append(
+        f"imp secret set {key}            # silent TTY prompt (or --stdin)"
+    )
+  lines.extend([
+      f"imp plugin setup {opts.names.name}",
+      f"imp plugin status {opts.names.name}",
+      "```",
+  ])
+  return "\n".join(lines)
 
 
 def _tool_schema(names: PluginNames, tool_desc: str) -> list[dict[str, Any]]:
@@ -498,8 +789,31 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
       "OPTIONAL_LAYOUT_BULLETS": "".join(optional_bullets),
       "SKILL_DESCRIPTION_YAML": json.dumps(skill_desc, ensure_ascii=False),
       "SKILL_USAGE_NOTE": skill_usage,
+      "CONTRACTS_BLOCK": _render_contracts_block(opts.contracts),
+      "SETUP_BLOCK": _render_setup_block(opts),
+      "CONFIG_SCHEMA_BLOCK": "",
+      "CONFIG_SCHEMA_EXTRA_PROPS": "",
+      "SETUP_SECTION": _render_setup_readme_section(opts),
       "WIDGET_BLOCK": "",
   }
+  if opts.with_config_schema and opts.flavor != "inproc":
+    if opts.requires_bins and not opts.require_any_binary:
+      first_bin = opts.requires_bins[0]
+      base_values["CONFIG_SCHEMA_EXTRA_PROPS"] = (
+          "\n\n[config_schema.properties.binary_path]\n"
+          'type = ["string", "null"]\n'
+          f'title = {json.dumps(f"{first_bin} binary override")}\n'
+          "description ="
+          f' {json.dumps(f"Optional path override for the {first_bin} executable.")}\n'
+          '"x-reload" = "hot"\n'
+      )
+    base_values["CONFIG_SCHEMA_BLOCK"] = (
+        "\n"
+        + _render_template(
+            "shared/config_schema.toml.tmpl", base_values
+        ).rstrip("\n")
+        + "\n"
+    )
   if opts.with_ui:
     base_values["WIDGET_BLOCK"] = _render_template(
         "shared/widget.toml.tmpl", base_values
@@ -752,6 +1066,451 @@ def _validate_widget_ts(rel_path: str, text: str) -> None:
       raise ValidationError(f"{rel_path}:{lineno}: forbidden raw `#hex` color")
 
 
+def _validate_https_url(url: Any, field: str) -> None:
+  """Requires a non-empty `https://` URL string."""
+  if (
+      not isinstance(url, str)
+      or not url.startswith("https://")
+      or len(url) <= 8
+  ):
+    raise ValidationError(f"{field} must be a non-empty https:// URL: {url!r}")
+
+
+def _validate_direct_argv(
+    argv: Any, field: str, *, forbid_shell_hint: str
+) -> list[str]:
+  """Validates a direct argv array and rejects shell-wrapper invocations."""
+  if (
+      not isinstance(argv, list)
+      or not argv
+      or not all(isinstance(part, str) and part.strip() for part in argv)
+  ):
+    raise ValidationError(f"{field} must be a non-empty string list")
+  if _is_shell_wrapper_cmd(argv):
+    raise ValidationError(
+        f"{field} invokes a shell interpreter with -c; {forbid_shell_hint}"
+    )
+  return list(argv)
+
+
+def _contains_secret_interpolation(text: str, keys: set[str]) -> str | None:
+  for key in sorted(keys):
+    if f"${key}" in text or f"${{{key}}}" in text or f"{{{{{key}}}}}" in text:
+      return key
+  return None
+
+
+def _validate_setup_and_schema(
+    data: Mapping[str, Any], plugin_name: str, flavor: str
+) -> None:
+  """Validates `[contracts]`, `[setup]`, and `[config_schema]` fail-closed."""
+  contracts = data.get("contracts")
+  if contracts is not None:
+    if flavor == "asset":
+      raise ValidationError("asset plugin.toml must not declare `[contracts]`")
+    if not isinstance(contracts, dict) or not contracts:
+      raise ValidationError("`[contracts]` must be a non-empty table")
+    for cname, cver in contracts.items():
+      if not isinstance(cname, str) or not CONTRACT_NAME_RE.fullmatch(cname):
+        raise ValidationError(f"invalid [contracts] name: {cname!r}")
+      if isinstance(cver, bool) or cver != CORE_PLUGIN_RPC_VERSION:
+        raise ValidationError(
+            f"[contracts].{cname} must equal {CORE_PLUGIN_RPC_VERSION}"
+            f" (got {cver!r})"
+        )
+
+  secret_keys: set[str] = set()
+  inject_envs: set[str] = set()
+  shell_strings_to_scan: list[tuple[str, str]] = []
+
+  setup = data.get("setup")
+  if setup is not None:
+    if not isinstance(setup, dict):
+      raise ValidationError("`[setup]` must be a table")
+    unknown_setup = set(setup) - VALID_SETUP_KEYS
+    if unknown_setup:
+      raise ValidationError(
+          f"unknown [setup] keys: {sorted(unknown_setup)}"
+      )
+    req_any = setup.get("require_any_binary", False)
+    if not isinstance(req_any, bool):
+      raise ValidationError("[setup].require_any_binary must be a boolean")
+    if "docs_url" in setup:
+      _validate_https_url(setup["docs_url"], "[setup].docs_url")
+
+    raw_secrets = setup.get("secrets", [])
+    if not isinstance(raw_secrets, list):
+      raise ValidationError("`[[setup.secrets]]` must be an array of tables")
+    unless_auth_keys: list[str] = []
+    for sec in raw_secrets:
+      if not isinstance(sec, dict):
+        raise ValidationError("each [[setup.secrets]] entry must be a table")
+      unknown_sec = set(sec) - VALID_SETUP_SECRET_KEYS
+      if unknown_sec:
+        raise ValidationError(
+            f"unknown [[setup.secrets]] keys: {sorted(unknown_sec)}"
+        )
+      key = sec.get("key")
+      if not isinstance(key, str) or not SETUP_SECRET_KEY_RE.fullmatch(key):
+        raise ValidationError(
+            f"invalid [[setup.secrets]].key {key!r}: must match"
+            " ^[A-Z][A-Z0-9_]{1,63}$"
+        )
+      if key in secret_keys:
+        raise ValidationError(f"duplicate [[setup.secrets]].key: {key!r}")
+      secret_keys.add(key)
+      inject = sec.get("inject_env", key)
+      if not isinstance(inject, str) or not SETUP_SECRET_KEY_RE.fullmatch(
+          inject
+      ):
+        raise ValidationError(
+            f"invalid [[setup.secrets]].inject_env {inject!r}"
+        )
+      if inject in inject_envs:
+        raise ValidationError(
+            f"duplicate [[setup.secrets]].inject_env: {inject!r}"
+        )
+      inject_envs.add(inject)
+      if not isinstance(sec.get("label"), str) or not sec["label"].strip():
+        raise ValidationError(
+            f"[[setup.secrets]] {key} requires non-empty label"
+        )
+      req = sec.get("required", True)
+      if req == "unless_auth":
+        unless_auth_keys.append(key)
+      elif not isinstance(req, bool):
+        raise ValidationError(
+            f'[[setup.secrets]] {key} required must be bool or "unless_auth"'
+        )
+      if "console_url" in sec:
+        _validate_https_url(
+            sec["console_url"], f"[[setup.secrets]] ({key}).console_url"
+        )
+      if "shared" in sec and not isinstance(sec["shared"], bool):
+        raise ValidationError(f"[[setup.secrets]] {key} shared must be boolean")
+      val = sec.get("validate")
+      if val is not None:
+        if (
+            not isinstance(val, dict)
+            or val.get("kind") not in VALID_SETUP_VALIDATE_KINDS
+        ):
+          raise ValidationError(
+              f"[[setup.secrets]] {key} validate.kind must be in"
+              f" {sorted(VALID_SETUP_VALIDATE_KINDS)}"
+          )
+        if "url" in val:
+          _validate_https_url(
+              val["url"], f"[[setup.secrets]] ({key}).validate.url"
+          )
+          shell_strings_to_scan.append(
+              (f"[[setup.secrets]] ({key}).validate.url", val["url"])
+          )
+
+    auth = setup.get("auth")
+    satisfies: set[str] = set()
+    if auth is not None:
+      if not isinstance(auth, dict):
+        raise ValidationError("`[setup.auth]` must be a table")
+      unknown_auth = set(auth) - VALID_SETUP_AUTH_KEYS
+      if unknown_auth:
+        raise ValidationError(
+            f"unknown [setup.auth] keys: {sorted(unknown_auth)}"
+        )
+      if not isinstance(auth.get("label"), str) or not auth["label"].strip():
+        raise ValidationError("[setup.auth] requires non-empty label")
+      has_cmd = "probe_cmd" in auth
+      has_rpc = "probe_rpc" in auth
+      if has_cmd == has_rpc:
+        raise ValidationError(
+            "[setup.auth] must declare exactly one of `probe_cmd` or"
+            " `probe_rpc`"
+        )
+      if has_rpc:
+        if flavor == "asset":
+          raise ValidationError(
+              "asset [setup.auth] cannot use `probe_rpc` without a runtime"
+          )
+        if (
+            not isinstance(auth["probe_rpc"], str)
+            or not auth["probe_rpc"].strip()
+        ):
+          raise ValidationError("[setup.auth].probe_rpc must be non-empty")
+      for cmd_field in (
+          "probe_cmd",
+          "login_cmd",
+          "device_login_cmd",
+          "logout_cmd",
+      ):
+        if cmd_field in auth:
+          argv = _validate_direct_argv(
+              auth[cmd_field],
+              f"[setup.auth].{cmd_field}",
+              forbid_shell_hint="auth commands must be direct argv",
+          )
+          for part in argv:
+            shell_strings_to_scan.append((f"[setup.auth].{cmd_field}", part))
+      pfmt = auth.get("probe_format", "exit_code")
+      if pfmt not in VALID_SETUP_AUTH_FORMATS:
+        raise ValidationError(f"invalid [setup.auth].probe_format: {pfmt!r}")
+      if "docs_url" in auth:
+        _validate_https_url(auth["docs_url"], "[setup.auth].docs_url")
+      raw_sat = auth.get("satisfies_secrets", [])
+      if not isinstance(raw_sat, list) or not all(
+          isinstance(item, str) for item in raw_sat
+      ):
+        raise ValidationError(
+            "[setup.auth].satisfies_secrets must be a string list"
+        )
+      unknown_sat = sorted(set(raw_sat) - secret_keys)
+      if unknown_sat:
+        raise ValidationError(
+            "[setup.auth].satisfies_secrets references undeclared secret(s):"
+            f" {unknown_sat}"
+        )
+      satisfies = set(raw_sat)
+
+    for key in unless_auth_keys:
+      if key not in satisfies:
+        raise ValidationError(
+            f'[[setup.secrets]] {key} uses required = "unless_auth" but is not'
+            " listed in [setup.auth].satisfies_secrets"
+        )
+
+    raw_bins = setup.get("requires_binaries", [])
+    if not isinstance(raw_bins, list):
+      raise ValidationError(
+          "`[[setup.requires_binaries]]` must be an array of tables"
+      )
+    if req_any and not raw_bins:
+      raise ValidationError(
+          "[setup].require_any_binary = true requires at least one"
+          " [[setup.requires_binaries]] entry"
+      )
+    for entry in raw_bins:
+      if not isinstance(entry, dict):
+        raise ValidationError(
+            "each [[setup.requires_binaries]] entry must be a table"
+        )
+      unknown_bin = set(entry) - VALID_SETUP_BINARY_KEYS
+      if unknown_bin:
+        raise ValidationError(
+            f"unknown [[setup.requires_binaries]] keys: {sorted(unknown_bin)}"
+        )
+      bname = entry.get("binary")
+      if not isinstance(bname, str) or not SETUP_BINARY_RE.fullmatch(bname):
+        raise ValidationError(
+            f"invalid [[setup.requires_binaries]].binary: {bname!r}"
+        )
+      if not isinstance(entry.get("name"), str) or not entry["name"].strip():
+        raise ValidationError(
+            f"[[setup.requires_binaries]] ({bname}) requires non-empty name"
+        )
+      if "version_args" in entry:
+        _validate_direct_argv(
+            entry["version_args"],
+            f"[[setup.requires_binaries]] ({bname}).version_args",
+            forbid_shell_hint="version probes must be direct argv",
+        )
+      if "optional" in entry and not isinstance(entry["optional"], bool):
+        raise ValidationError(
+            f"[[setup.requires_binaries]] ({bname}).optional must be boolean"
+        )
+      if "any_of" in entry and (
+          not isinstance(entry["any_of"], str) or not entry["any_of"].strip()
+      ):
+        raise ValidationError(
+            f"[[setup.requires_binaries]] ({bname}).any_of must be non-empty"
+        )
+      if "docs_url" in entry:
+        _validate_https_url(
+            entry["docs_url"],
+            f"[[setup.requires_binaries]] ({bname}).docs_url",
+        )
+      has_manual_uninstall = (
+          isinstance(entry.get("manual_uninstall_instructions"), str)
+          and bool(entry["manual_uninstall_instructions"].strip())
+      )
+      install_ids_by_os: dict[str, set[str]] = {}
+      uninstall_ids_by_os: dict[str, set[str]] = {}
+      for kind, target_map in (
+          ("install", install_ids_by_os),
+          ("uninstall", uninstall_ids_by_os),
+      ):
+        os_map = entry.get(kind)
+        if os_map is None:
+          continue
+        if not isinstance(os_map, dict):
+          raise ValidationError(
+              f"[[setup.requires_binaries]] ({bname}).{kind} must be a table"
+          )
+        bad_os = set(os_map) - VALID_SETUP_OS_KEYS
+        if bad_os:
+          raise ValidationError(
+              f"unknown OS keys in ({bname}).{kind}: {sorted(bad_os)}"
+          )
+        for os_key, recipes in os_map.items():
+          if not isinstance(recipes, list) or not recipes:
+            raise ValidationError(
+                f"({bname}).{kind}.{os_key} must be a non-empty recipe list"
+            )
+          seen_ids: set[str] = set()
+          for rec in recipes:
+            if not isinstance(rec, dict):
+              raise ValidationError(
+                  f"each ({bname}).{kind}.{os_key} entry must be a table"
+              )
+            bad_rk = set(rec) - VALID_SETUP_RECIPE_KEYS
+            if bad_rk:
+              raise ValidationError(
+                  f"unknown recipe keys in ({bname}).{kind}.{os_key}:"
+                  f" {sorted(bad_rk)}"
+              )
+            rid = rec.get("id")
+            if not isinstance(rid, str) or not SETUP_RECIPE_ID_RE.fullmatch(
+                rid
+            ):
+              raise ValidationError(
+                  f"invalid recipe id in ({bname}).{kind}.{os_key}: {rid!r}"
+              )
+            if rid in seen_ids:
+              raise ValidationError(
+                  f"duplicate recipe id {rid!r} in ({bname}).{kind}.{os_key}"
+              )
+            seen_ids.add(rid)
+            if kind == "install" and (
+                not isinstance(rec.get("label"), str)
+                or not rec["label"].strip()
+            ):
+              raise ValidationError(
+                  f"install recipe {rid!r} in ({bname}).install.{os_key}"
+                  " requires non-empty label"
+              )
+            has_rcmd = "cmd" in rec
+            has_rshell = "shell" in rec
+            if has_rcmd == has_rshell:
+              raise ValidationError(
+                  f"recipe {rid!r} in ({bname}).{kind}.{os_key} must set"
+                  " exactly one of `cmd` or `shell`"
+              )
+            if has_rcmd:
+              rargv = _validate_direct_argv(
+                  rec["cmd"],
+                  f"({bname}).{kind}.{os_key}[{rid}].cmd",
+                  forbid_shell_hint=(
+                      "declare `shell = ...` explicitly so DoorClass::OneWay"
+                      " shell warnings are never bypassed"
+                  ),
+              )
+              for part in rargv:
+                shell_strings_to_scan.append(
+                    (f"({bname}).{kind}.{os_key}[{rid}].cmd", part)
+                )
+            else:
+              if not isinstance(rec["shell"], str) or not rec["shell"].strip():
+                raise ValidationError(
+                    f"({bname}).{kind}.{os_key}[{rid}].shell must be non-empty"
+                )
+              shell_strings_to_scan.append(
+                  (f"({bname}).{kind}.{os_key}[{rid}].shell", rec["shell"])
+              )
+            if "docs_url" in rec:
+              _validate_https_url(
+                  rec["docs_url"],
+                  f"({bname}).{kind}.{os_key}[{rid}].docs_url",
+              )
+          target_map[os_key] = seen_ids
+      if not has_manual_uninstall:
+        for os_key, inst_ids in install_ids_by_os.items():
+          missing_uninst = sorted(
+              inst_ids - uninstall_ids_by_os.get(os_key, set())
+          )
+          if missing_uninst:
+            raise ValidationError(
+                f"({bname}).install.{os_key} recipe(s) {missing_uninst} lack"
+                f" matching uninstall.{os_key} entries (or"
+                " manual_uninstall_instructions)"
+            )
+    if (
+        raw_bins
+        and not req_any
+        and all(
+            bool(entry.get("optional")) and "any_of" not in entry
+            for entry in raw_bins
+        )
+    ):
+      raise ValidationError(
+          "all [[setup.requires_binaries]] entries are optional without"
+          " `any_of`; set `[setup] require_any_binary = true` so missing CLIs"
+          " surface NeedsBinary"
+      )
+
+  for top_field in ("cmd", "args"):
+    top_val = data.get(top_field)
+    if isinstance(top_val, list):
+      for part in top_val:
+        if isinstance(part, str):
+          shell_strings_to_scan.append((top_field, part))
+  all_secret_names = secret_keys | inject_envs
+  if all_secret_names:
+    for where, text in shell_strings_to_scan:
+      leaked_key = _contains_secret_interpolation(text, all_secret_names)
+      if leaked_key is not None:
+        raise ValidationError(
+            f"{where} interpolates secret {leaked_key!r}; inject via scoped"
+            " child environment only"
+        )
+
+  secret_prop_re = re.compile(
+      r"(?:^|_)(?:api_key|secret|password|passwd|credential|private_key)s?$"
+      r"|(?:^|_)(?:access|auth|bearer|oauth|refresh|session)_token$"
+      r"|^token$",
+      re.I,
+  )
+  cfg_schema = data.get("config_schema")
+  if cfg_schema is not None:
+    if not isinstance(cfg_schema, dict) or cfg_schema.get("type") != "object":
+      raise ValidationError("`[config_schema]` must be a JSON Schema object")
+    add_props = cfg_schema.get("additionalProperties")
+    if not isinstance(add_props, bool) or add_props:
+      raise ValidationError(
+          "`[config_schema]` must set `additionalProperties = false`"
+      )
+    expected_section = f"plugins.{plugin_name}"
+    if cfg_schema.get("x-section") != expected_section:
+      raise ValidationError(
+          f'[config_schema]."x-section" must be {expected_section!r}'
+      )
+    props = cfg_schema.get("properties", {})
+    if not isinstance(props, dict):
+      raise ValidationError("[config_schema].properties must be a table")
+    leaked_props = sorted(
+        k
+        for k in props
+        if str(k).upper() in all_secret_names or secret_prop_re.search(str(k))
+    )
+    if leaked_props:
+      raise ValidationError(
+          f"secret field(s) must not appear in [config_schema]:"
+          f" {leaked_props}"
+      )
+
+  for grp in data.get("groups", []):
+    if isinstance(grp, dict) and isinstance(grp.get("config_schema"), dict):
+      gprops = grp["config_schema"].get("properties", {})
+      if isinstance(gprops, dict):
+        leaked_gprops = sorted(
+            k
+            for k in gprops
+            if str(k).upper() in all_secret_names
+            or secret_prop_re.search(str(k))
+        )
+        if leaked_gprops:
+          raise ValidationError(
+              "secret field(s) must not appear in [groups.config_schema]:"
+              f" {leaked_gprops}"
+          )
+
+
 def validate_offline(
     opts: ScaffoldOptions, files: Sequence[RenderedFile]
 ) -> None:
@@ -910,6 +1669,8 @@ def validate_offline(
       raise ValidationError(f"invalid [[groups]].scope: {grp.get('scope')!r}")
     if grp.get("kind") not in VALID_GROUP_KINDS:
       raise ValidationError(f"invalid [[groups]].kind: {grp.get('kind')!r}")
+
+  _validate_setup_and_schema(data, opts.names.name, opts.flavor)
 
   for skill_rel in data.get("skills", []):
     if "skills" not in allow:
@@ -1306,11 +2067,21 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
       f"tsc -p {d}/ui/tsconfig.json --noEmit false --outDir {d}/ui/dist",
       f"imp ui check {d} --strict",
   ]
+  has_setup = bool(
+      opts.requires_bins or opts.secrets or opts.with_auth_probe
+  )
+  setup_steps = [f"imp secret set {key}" for key in opts.secrets]
+  if has_setup:
+    setup_steps.extend([
+        f"imp plugin setup {n.name}",
+        f"imp plugin status {n.name}",
+    ])
   if opts.flavor == "asset":
     steps.append(verify_cmd)
     if opts.with_ui:
       steps.extend(ui_build_steps)
     steps.append(f"imp plugin add {d}")
+    steps.extend(setup_steps)
   elif opts.flavor == "oop":
     steps.extend([
         verify_cmd,
@@ -1319,6 +2090,7 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
     if opts.with_ui:
       steps.extend(ui_build_steps)
     steps.append(f"imp plugin add {d}")
+    steps.extend(setup_steps)
   else:
     steps.extend([
         (
@@ -1327,6 +2099,7 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
         ),
         verify_cmd,
     ])
+    steps.extend(setup_steps)
     if opts.with_ui:
       steps.extend([
           (
@@ -1390,6 +2163,60 @@ def build_parser() -> argparse.ArgumentParser:
       help="Include a bundled skills/<name>/SKILL.md and manifest entry.",
   )
   parser.add_argument(
+      "--contract",
+      action="append",
+      default=[],
+      metavar="NAME",
+      help=(
+          "Declare `[contracts] <NAME> = 1` (repeatable, e.g. `agent_runtime`"
+          " or `diff_provider`; valid for oop and inproc)."
+      ),
+  )
+  parser.add_argument(
+      "--requires-bin",
+      action="append",
+      default=[],
+      metavar="BIN",
+      help=(
+          "Add a `[[setup.requires_binaries]]` probe entry (repeatable;"
+          " DoorClass::OneWay install/uninstall recipes stay opt-in)."
+      ),
+  )
+  parser.add_argument(
+      "--require-any-binary",
+      action="store_true",
+      help=(
+          "Set `[setup] require_any_binary = true` and group `--requires-bin`"
+          " entries via `any_of` so at least one preset binary must exist."
+      ),
+  )
+  parser.add_argument(
+      "--secret",
+      action="append",
+      default=[],
+      metavar="KEY",
+      help=(
+          "Add a `[[setup.secrets]]` entry matching ^[A-Z][A-Z0-9_]{1,63}$"
+          " (repeatable; stored in OS keychain or 0600 AEAD vault)."
+      ),
+  )
+  parser.add_argument(
+      "--with-auth-probe",
+      action="store_true",
+      help=(
+          "Add `[setup.auth]` (pairs with `--secret` as"
+          ' `required = "unless_auth"` + `satisfies_secrets`).'
+      ),
+  )
+  parser.add_argument(
+      "--with-config-schema",
+      action="store_true",
+      help=(
+          "Emit a typed `[config_schema]` (`additionalProperties = false`,"
+          ' `"x-section" = "plugins.<name>"`; built-in on inproc).'
+      ),
+  )
+  parser.add_argument(
       "--dry-run",
       action="store_true",
       help="Render and validate in a temp dir without writing to --out.",
@@ -1441,6 +2268,44 @@ def parse_options(argv: Sequence[str] | None = None) -> ScaffoldOptions:
 
   _check_not_protected_root(out_dir)
 
+  contracts = _dedup_validated(
+      args.contract,
+      CONTRACT_NAME_RE,
+      "--contract",
+      "^[a-z][a-z0-9_]{0,62}$",
+  )
+  if contracts and args.flavor == "asset":
+    raise ValidationError(
+        "--contract is only valid with --flavor oop or --flavor inproc"
+    )
+  requires_bins = _dedup_validated(
+      args.requires_bin,
+      SETUP_BINARY_RE,
+      "--requires-bin",
+      "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$",
+  )
+  require_any_binary = bool(args.require_any_binary)
+  if require_any_binary and not requires_bins:
+    raise ValidationError(
+        "--require-any-binary requires at least one --requires-bin <BIN>"
+    )
+  secrets = _dedup_validated(
+      args.secret,
+      SETUP_SECRET_KEY_RE,
+      "--secret",
+      "^[A-Z][A-Z0-9_]{1,63}$",
+  )
+  with_auth_probe = bool(args.with_auth_probe)
+  if (
+      with_auth_probe
+      and args.flavor == "asset"
+      and (not requires_bins or require_any_binary)
+  ):
+    raise ValidationError(
+        "--with-auth-probe on --flavor asset requires a single --requires-bin"
+        " (asset bundles have no RPC process for `probe_rpc`)"
+    )
+
   default_desc = f"{names.title} plugin for Impromptu."
   description = validate_description(
       args.description if args.description is not None else default_desc
@@ -1458,6 +2323,12 @@ def parse_options(argv: Sequence[str] | None = None) -> ScaffoldOptions:
       imp_bin=args.imp,
       no_imp_check=bool(args.no_imp_check),
       json_out=bool(args.json),
+      contracts=contracts,
+      requires_bins=requires_bins,
+      require_any_binary=require_any_binary,
+      secrets=secrets,
+      with_auth_probe=with_auth_probe,
+      with_config_schema=bool(args.with_config_schema),
   )
 
 

@@ -9,7 +9,7 @@ use impromptu_tasks::{
     TaskDecideReq, TaskDefaultTab, TaskEngine, TaskFreshness, TaskFreshnessConfig, TaskGetReq,
     TaskLinkReq, TaskListReq, TaskListView, TaskMigrateReq, TaskMigrator, TaskOrganizeAction,
     TaskOrganizeApplier, TaskOrganizeConfig, TaskOrganizePlanner, TaskOrganizeReq, TaskReadinessReq,
-    TaskStatus, TaskUpdateReq, TasksConfig, Tasks, OrganizeMode, EDGE_KIND_DEPENDS_ON,
+    TaskResolution, TaskStatus, TaskUpdateReq, TasksConfig, Tasks, OrganizeMode, EDGE_KIND_DEPENDS_ON,
     EDGE_KIND_DERIVED_FROM, EDGE_KIND_RELATES_TO, EDGE_KIND_SUBTASK_OF, EDGE_KIND_SUPERSEDED_BY,
     EVENT_CRON_TICK, EVENT_TASK_DECIDED, EVENT_TASK_DONE, EVENT_TASK_FORCE_OVERRIDE,
     EVENT_TASK_GROUPED, EVENT_TASK_NEEDS_DECISION, EVENT_TASK_PROPOSAL_CREATED,
@@ -18,8 +18,8 @@ use impromptu_tasks::{
     TAG_PARKED, TAG_SUPERSEDED, TAG_TASK, TAG_TASK_CONTAINER, TAG_TASK_PROPOSAL,
 };
 use impromptu_store::{
-    Caller, CommitError, CommitOp, Handle, MemoryBackend, NodePutReq, Precondition, Store,
-    StoreBackend, StoreHooks, TagPredicate,
+    in_memory_store, Caller, CommitError, CommitOp, Handle, MemoryBackend, NodePutReq, Precondition,
+    Store, StoreBackend, StoreHooks, TagPredicate,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -3239,6 +3239,134 @@ fn prose_only_parked_and_blocked_reasons_require_typed_depends_on_edges() {
 }
 
 #[test]
+fn extract_task_id_refs_and_dag_guard_cover_slash_chains_and_boundaries() {
+    use impromptu_tasks::{
+        configure_tasks_store, create_task_in_store, extract_task_id_refs, link_task_in_store,
+        TaskCreateReq, TaskDag, TaskLinkReq, TaskStatus,
+    };
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "Sequenced behind P0 task-95/task-112 and task-88 (plugins/flywheel);",
+            &["task-95", "task-112", "task-88"],
+        ),
+        (
+            "Sequenced behind task-148 and task-182/183/184 (Tasks UI).",
+            &["task-148", "task-182", "task-183", "task-184"],
+        ),
+        (
+            "Sequenced behind task-148, task-143, task-165, and task-182/183/184/185.",
+            &[
+                "task-148", "task-143", "task-165", "task-182", "task-183", "task-184", "task-185",
+            ],
+        ),
+        ("waiting on task-fw-1/task-fw-2 and task-0042/0043. Next", &["task-fw-1", "task-fw-2", "task-0042", "task-0043"]),
+        ("waiting on task-95/task-112/113 and task-182/183/task-190", &["task-95", "task-112", "task-113", "task-182", "task-183", "task-190"]),
+        ("dedup task-95/task-95 task-182/182 task-FW-1 task-fw-1", &["task-95", "task-182", "task-FW-1"]),
+        ("handle (node:task-42) and node:task-10/task-11", &["task-42", "task-10", "task-11"]),
+        // Ignored paths, compounds, flags, and non-task schemes.
+        (
+            "/task-123 tasks/task-95/task-112 tasks/task-1078/held_out.patch worker-task-17/18 --task-7",
+            &[],
+        ),
+        (
+            "external:task-1 human:task-1 agent:task-1 role:task-1 foo.task-1 .task-2 foo:node:task-1 /node:task-3 a.node:task-4",
+            &[],
+        ),
+        // Non-numeric prefix or path/decimal/extension continuations keep the root without
+        // inventing spurious chained task IDs.
+        ("task-fw-1/2", &["task-fw-1"]),
+        ("task-1/2/out.log", &["task-1"]),
+        ("task-1/2/", &["task-1"]),
+        ("task-1/2.5", &["task-1"]),
+        ("task-1/2a task-3/4_x task-5/6-y", &["task-1", "task-3", "task-5"]),
+        ("task-95/task-112.md", &["task-95"]),
+        ("task-95/task-112/out.log task-88", &["task-95", "task-88"]),
+        ("task-95/foo/task-112", &["task-95"]),
+        ("task-1078/held_out.patch", &["task-1078"]),
+    ];
+    for (input, expected) in cases {
+        let got = extract_task_id_refs(input);
+        let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(got, want, "input: {input:?}");
+    }
+
+    let store = in_memory_store();
+    configure_tasks_store(&store).unwrap();
+    store.install_hook_plugin(&TaskDag::default()).unwrap();
+    let lead = Caller::new("agent:lead");
+    for id in ["task-95", "task-112", "task-182", "task-183", "task-184"] {
+        create_task_in_store(
+            &store,
+            &lead,
+            TaskCreateReq {
+                id: Some(id.into()),
+                title: format!("Prereq {id}"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // Creating with only the first ref of a slash-chain fails closed.
+    let err_pair = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-125".into()),
+            title: "Consumer".into(),
+            status: Some(TaskStatus::Blocked),
+            depends_on: vec!["task-95".into()],
+            parked_reason: Some("task-95/task-112".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_pair.contains("task-112") && err_pair.contains("depends_on"), "{err_pair}");
+
+    let err_num = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-185".into()),
+            title: "Numeric chain consumer".into(),
+            status: Some(TaskStatus::Blocked),
+            depends_on: vec!["task-182".into()],
+            parked_reason: Some("Sequenced behind task-182/183/184".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_num.contains("task-183") && err_num.contains("task-184"), "{err_num}");
+
+    // Supplying all chained prerequisites succeeds; unlinking the second fails closed via TaskDag.
+    create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-125".into()),
+            title: "Consumer".into(),
+            status: Some(TaskStatus::Blocked),
+            depends_on: vec!["task-95".into(), "task-112".into()],
+            parked_reason: Some("task-95/task-112".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err_unlink = link_task_in_store(
+        &store,
+        &lead,
+        TaskLinkReq {
+            task_id: "task-125".into(),
+            remove_depends_on: vec!["task-112".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_unlink.contains("task-112") && err_unlink.contains("depends_on"), "{err_unlink}");
+}
+
+#[test]
 fn single_owner_task_review_self_approval_and_shift_left_defect_rollup() {
     use impromptu_tasks::{
         configure_tasks_store, create_task_in_store, review_task_in_store, update_task_in_store,
@@ -3408,4 +3536,1704 @@ fn single_owner_task_review_self_approval_and_shift_left_defect_rollup() {
     assert_eq!(app.approvals, 1);
 }
 
+#[tokio::test]
+async fn terminal_done_resolutions_close_to_done_clear_stale_state_and_stay_visible_in_done_list() {
+    let (eng, store, backend, hooks) = open_engine_with_hooks();
+    let human = Caller::human("alice").unwrap();
+    let lead = Caller::agent("lead").unwrap();
+    let cfg = TasksConfig::default();
 
+    eng.create(
+        &lead,
+        TaskCreateReq {
+            id: Some("t-repl".into()),
+            title: "Replacement task".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Seed a blocked, parked, circuit-open task with an abandoned draft pending_cl.
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-old".into()),
+                tags: vec![
+                    TAG_TASK.into(),
+                    "status:blocked".into(),
+                    TAG_PARKED.into(),
+                    TAG_CIRCUIT_OPEN.into(),
+                ],
+                body: json!({
+                    "title": "Old draft",
+                    "status": "blocked",
+                    "blocked_kind": "owner",
+                    "blocked_reason": "stale",
+                    "parked_reason": "step cap",
+                    "parked_stage": "dispatch",
+                    "circuit_open": true,
+                    "needs_redispatch": true,
+                    "active_form": "Running",
+                    "pending_cl": "cl/9001",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Reject parking in status:blocked with a terminal resolution or superseded_by, self-link, and missing target.
+    for bad in [
+        TaskUpdateReq {
+            task_id: "t-old".into(),
+            status: Some(TaskStatus::Blocked),
+            resolution: Some(TaskResolution::Superseded),
+            ..Default::default()
+        },
+        TaskUpdateReq {
+            task_id: "t-old".into(),
+            status: Some(TaskStatus::Blocked),
+            superseded_by: Some("t-repl".into()),
+            ..Default::default()
+        },
+        TaskUpdateReq {
+            task_id: "t-old".into(),
+            resolution: Some(TaskResolution::Superseded),
+            superseded_by: Some("t-old".into()),
+            ..Default::default()
+        },
+        TaskUpdateReq {
+            task_id: "t-old".into(),
+            resolution: Some(TaskResolution::Superseded),
+            superseded_by: Some("t-missing".into()),
+            ..Default::default()
+        },
+        TaskUpdateReq {
+            task_id: "t-old".into(),
+            status: Some(TaskStatus::Done),
+            resolution: Some(TaskResolution::Superseded),
+            parked_reason: Some("still parked".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(eng.update(&lead, &cfg, bad).is_err());
+    }
+
+    // Omitting status with resolution=superseded transitions directly to status:done, records
+    // superseded_by edge + superseded tag, and clears stale parked/circuit-open state.
+    let closed = eng
+        .update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-old".into(),
+                resolution: Some(TaskResolution::Superseded),
+                superseded_by: Some("node:t-repl".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.task.status, TaskStatus::Done);
+    assert_eq!(closed.task.resolution, Some(TaskResolution::Superseded));
+    assert_eq!(closed.task.superseded_by.as_deref(), Some("t-repl"));
+    assert!(has_tag(&closed.node.tags, TAG_SUPERSEDED));
+    assert!(!has_tag(&closed.node.tags, TAG_PARKED));
+    assert!(!has_tag(&closed.node.tags, TAG_CIRCUIT_OPEN));
+    for cleared in [
+        "parked_reason",
+        "parked_stage",
+        "circuit_open",
+        "needs_redispatch",
+        "blocked_kind",
+        "blocked_reason",
+        "active_form",
+    ] {
+        assert!(closed.node.body.get(cleared).is_none(), "expected {cleared} cleared");
+    }
+    assert_eq!(closed.node.body["pending_cl"], json!("cl/9001"));
+    assert_eq!(
+        store
+            .edge_list_kind(Some("t-old"), Some("node:t-repl"), Some(EDGE_KIND_SUPERSEDED_BY))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Explicit in_review keeps status:in_review for worker already_shipped handoff.
+    eng.create(
+        &lead,
+        TaskCreateReq {
+            id: Some("t-ship-rev".into()),
+            title: "Verify 0-diff".into(),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let in_rev = eng
+        .update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-ship-rev".into(),
+                status: Some(TaskStatus::InReview),
+                resolution: Some(TaskResolution::AlreadyShipped),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(in_rev.task.status, TaskStatus::InReview);
+    assert!(!has_tag(&in_rev.node.tags, TAG_SUPERSEDED));
+
+    // Edge-only superseded_by hydrates on get() and list(); archived wrapper and legacy non-done
+    // superseded nodes stay hidden while status:done + superseded remains visible.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("t-edge-only".into()),
+                    tags: vec![TAG_TASK.into(), "status:done".into(), TAG_SUPERSEDED.into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "title": "Edge only", "status": "done", "resolution": "duplicate" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:alice".into(),
+                    src: "t-edge-only".into(),
+                    dst: Handle::Node("t-repl".into()),
+                    kind: Some(EDGE_KIND_SUPERSEDED_BY.into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-arch-wrap".into()),
+                    tags: vec![TAG_TASK.into(), "status:archived".into(), TAG_SUPERSEDED.into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "title": "Wrapper", "status": "archived", "resolution": "superseded" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-legacy-sup".into()),
+                    tags: vec![TAG_TASK.into(), "status:blocked".into(), TAG_SUPERSEDED.into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "title": "Legacy sup", "status": "blocked" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-legacy-res-blk".into()),
+                    tags: vec![TAG_TASK.into(), "status:blocked".into(), TAG_CIRCUIT_OPEN.into()],
+                    owner: "human:alice".into(),
+                    body: json!({
+                        "title": "Legacy blocked resolved",
+                        "status": "blocked",
+                        "blocked_kind": "owner",
+                        "resolution": "already_shipped",
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+
+    let got_edge = eng.get(TaskGetReq { task_id: "t-edge-only".into(), ..Default::default() }).unwrap();
+    assert_eq!(got_edge.task.superseded_by.as_deref(), Some("t-repl"));
+
+    let active_list = eng
+        .list(TaskListReq { view: Some(TaskListView::Global), ..Default::default() })
+        .unwrap();
+    let active_ids: Vec<&str> = active_list.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert!(!active_ids.contains(&"t-old"));
+    assert!(!active_ids.contains(&"t-edge-only"));
+    assert!(!active_ids.contains(&"t-legacy-sup"));
+
+    let done_list = eng
+        .list(TaskListReq { status: Some(TaskStatus::Done), ..Default::default() })
+        .unwrap();
+    let done_ids: Vec<&str> = done_list.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert!(done_ids.contains(&"t-old") && done_ids.contains(&"t-edge-only"), "{done_ids:?}");
+    assert_eq!(
+        done_list.tasks.iter().find(|t| t.id == "t-edge-only").unwrap().superseded_by.as_deref(),
+        Some("t-repl")
+    );
+
+    let all_list = eng
+        .list(TaskListReq { include_archived: Some(true), ..Default::default() })
+        .unwrap();
+    let all_ids: Vec<&str> = all_list.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert!(all_ids.contains(&"t-old"));
+    assert!(!all_ids.contains(&"t-arch-wrap"));
+    assert!(!all_ids.contains(&"t-legacy-sup"));
+
+    // Legacy blocked task carrying a terminal-done resolution is excluded from blocked/attention counts.
+    let badge = evaluate_badge(&store, &TaskBadgeConfig::default()).unwrap();
+    assert_eq!(badge.blocked_count, 0);
+    assert_eq!(badge.attention_count, 0);
+
+    // Reopening and clearing both resolution and superseded_by drops the managed superseded tag and edge.
+    let reopened = eng
+        .update(
+            &human,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-old".into(),
+                status: Some(TaskStatus::Todo),
+                clear_resolution: Some(true),
+                superseded_by: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(reopened.task.status, TaskStatus::Todo);
+    assert_eq!(reopened.task.resolution, None);
+    assert_eq!(reopened.task.superseded_by, None);
+    assert!(!has_tag(&reopened.node.tags, TAG_SUPERSEDED));
+    assert!(store
+        .edge_list_kind(Some("t-old"), None, Some(EDGE_KIND_SUPERSEDED_BY))
+        .unwrap()
+        .is_empty());
+    flush_hooks(&hooks, &backend).await;
+}
+
+#[tokio::test]
+async fn task_migrate_canonicalizes_change_fields_respects_opt_out_and_avoids_thread_ping_pong() {
+    let store = in_memory_store();
+    let human = Caller::new("human:owner");
+
+    // 1. Legacy submitted_cl only (int) + mirrored thread_id == activity_thread_id (must stay).
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("fw-t-1".into()),
+                tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                body: json!({ "body": "[task] task-1", "channel": "imp::flywheel" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-1".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({
+                    "title": "Done with legacy submitted_cl",
+                    "status": "done",
+                    "submitted_cl": 1051162861,
+                    "thread_id": "fw-t-1",
+                    "activity_thread_id": "fw-t-1",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // 2. Approved task with newer canonical pending_change + stale legacy pending_cl (never clobber).
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-2".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Approved canonical wins",
+                    "status": "approved",
+                    "pending_change": "rev-new-2",
+                    "pending_cl": "rev-old-1",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // 3. Approved task with pending_change + legacy submitted_cl (preserve pending_change, copy submitted).
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-3".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Submitted awaiting promote",
+                    "status": "approved",
+                    "pending_change": "1051082737",
+                    "submitted_cl": 1051166194,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // 4. In-review task with legacy pending_cl only + multi-status matching body.status.
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-4".into()),
+                tags: vec!["task".into(), "status:in_review".into(), "status:todo".into()],
+                body: json!({
+                    "title": "Legacy pending_cl and multi-status",
+                    "status": "todo",
+                    "pending_cl": "  9001  ",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // 5. Shipped parent goal with 2 done children (stages via todo so TaskDag rolls up to done).
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-5".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Second done child", "status": "done" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &Caller::store(),
+            NodePutReq {
+                id: Some("goal-auto-task-1".into()),
+                tags: vec!["goal".into(), "status:shipped".into()],
+                body: json!({ "title": "Shipped wrapper", "status": "shipped" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .edge_put_kind(&human, "task-1", &Handle::Node("goal-auto-task-1".into()), "step_of")
+        .unwrap();
+    store
+        .edge_put_kind(&human, "task-5", &Handle::Node("goal-auto-task-1".into()), "step_of")
+        .unwrap();
+
+    // 6. Superseded task carrying legacy submitted_cl also gets canonicalized.
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("task-6".into()),
+                tags: vec!["task".into(), "status:done".into(), "superseded".into()],
+                body: json!({
+                    "title": "Superseded legacy",
+                    "status": "done",
+                    "submitted_cl": 777,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Install TaskDag after seeding pre-migration legacy rows.
+    store.install_hook_plugin(&TaskDag::default()).unwrap();
+
+    // Dry-run mutates zero rows/events.
+    let head_before = store.head_seq().unwrap();
+    let dry = TaskMigrator::migrate(
+        &store,
+        &human,
+        TaskMigrateReq {
+            dry_run: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert!(!dry.already_converged);
+    assert_eq!(store.head_seq().unwrap(), head_before);
+
+    // Rolling-upgrade apply: preserve_legacy_change_fields = true populates canonical, keeps legacy.
+    let keep = TaskMigrator::migrate(
+        &store,
+        &human,
+        TaskMigrateReq {
+            dry_run: Some(false),
+            preserve_legacy_change_fields: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!keep.already_converged);
+    assert_eq!(keep.change_fields_migrated, 4);
+
+    let t1 = store.node_get("task-1").unwrap().unwrap();
+    assert_eq!(t1.body["submitted_change"], json!(1051162861));
+    assert_eq!(t1.body["submitted_cl"], json!(1051162861));
+    assert_eq!(t1.body["thread_id"], json!("fw-t-1"));
+    assert_eq!(t1.body["activity_thread_id"], json!("fw-t-1"));
+    assert_eq!(t1.body["_consolidated_at_version"], json!(t1.version));
+
+    let t2 = store.node_get("task-2").unwrap().unwrap();
+    assert_eq!(t2.body["pending_change"], json!("rev-new-2"));
+    assert_eq!(t2.body["pending_cl"], json!("rev-old-1"));
+
+    let t4 = store.node_get("task-4").unwrap().unwrap();
+    assert_eq!(t4.body["pending_change"], json!("9001"));
+    assert_eq!(t4.body["pending_cl"], json!("  9001  "));
+    assert_eq!(status_of_node(&t4), TaskStatus::Todo);
+    assert!(!has_tag(&t4.tags, "status:in_review"));
+
+    let g1 = store.node_get("goal-auto-task-1").unwrap().unwrap();
+    assert!(has_tag(&g1.tags, TAG_TASK));
+    assert!(has_tag(&g1.tags, TAG_TASK_CONTAINER));
+    assert!(!has_tag(&g1.tags, "goal"));
+    assert_eq!(status_of_node(&g1), TaskStatus::Done);
+
+    // Re-running with preserve_legacy_change_fields = true is a strict 0-write no-op.
+    let keep2 = TaskMigrator::migrate(
+        &store,
+        &human,
+        TaskMigrateReq {
+            dry_run: Some(false),
+            preserve_legacy_change_fields: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(keep2.already_converged);
+    assert_eq!(keep2.writes, 0);
+
+    // Full apply (default preserve_legacy_change_fields = false) strips all legacy keys.
+    let strip = TaskMigrator::migrate(
+        &store,
+        &human,
+        TaskMigrateReq {
+            dry_run: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!strip.already_converged);
+    assert_eq!(strip.change_fields_migrated, 5);
+
+    for (id, key) in [
+        ("task-1", "submitted_cl"),
+        ("task-2", "pending_cl"),
+        ("task-3", "submitted_cl"),
+        ("task-4", "pending_cl"),
+        ("task-6", "submitted_cl"),
+    ] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.body.get(key).is_none(), "{id} still carries {key}");
+    }
+    let t2 = store.node_get("task-2").unwrap().unwrap();
+    assert_eq!(t2.body["pending_change"], json!("rev-new-2"));
+    let t3 = store.node_get("task-3").unwrap().unwrap();
+    assert_eq!(t3.body["pending_change"], json!("1051082737"));
+    assert_eq!(t3.body["submitted_change"], json!(1051166194));
+    let t6 = store.node_get("task-6").unwrap().unwrap();
+    assert_eq!(t6.body["submitted_change"], json!(777));
+
+    // Second full apply is a strict 0-write no-op.
+    let head_after = store.head_seq().unwrap();
+    let strip2 = TaskMigrator::migrate(&store, &human, TaskMigrateReq::default()).unwrap();
+    assert!(strip2.already_converged);
+    assert_eq!(strip2.writes, 0);
+    assert_eq!(store.head_seq().unwrap(), head_after);
+}
+
+
+#[test]
+fn task_blocker_precedence_summarization_and_explicit_counts() {
+    use impromptu_tasks::{
+        format_blocked_by_tasks, format_tasks_blocked, node_to_task, resolve_blocker_for_view,
+        resolve_task_blocker, summarize_error_line, BlockerCategory, BlockerDepRef, BlockerInput,
+        BlockerWaitRef,
+    };
+
+    assert_eq!(format_tasks_blocked(0), "0 tasks blocked");
+    assert_eq!(format_tasks_blocked(1), "1 task blocked");
+    assert_eq!(format_tasks_blocked(3), "3 tasks blocked");
+    assert_eq!(format_blocked_by_tasks(1), "Blocked by 1 task");
+    assert_eq!(format_blocked_by_tasks(3), "Blocked by 3 tasks");
+
+    // Multi-line promote health-probe failure skips preamble and trailing log tail.
+    let probe_err = "stage_dev exited 1: cache miss\nbuilding binary\nError: \"ephemeral UI server failed (failed health probes (bound in 1.8s of 60s): GET /api/models returned HTTP 404; server log tail:\\nlistening on 127.0.0.1)\"";
+    assert_eq!(summarize_error_line(probe_err, 140), "GET /api/models returned HTTP 404");
+
+    // Escaped test-runner output surfaces failed target + summary count (OSS-pure fixture).
+    let test_err = "stage_dev exited 1\nError: \"runner test //pkg/a/... failed (exit status: 3): //pkg/a:ok_test PASSED in 1.0s\\n//pkg/b:store_sync_test FAILED in 11.0s\\nExecuted 10 out of 10 tests: 9 tests pass and 1 fails.\\nInvocation failed with message: tests failed; dev LKG rollback: restored 1 binary\"";
+    assert_eq!(
+        summarize_error_line(test_err, 140),
+        "store_sync_test failed (9 tests pass and 1 fails)"
+    );
+
+    // Cargo test output surfaces failed test + passed/failed counts.
+    let cargo_err = "test alpha::round_trip ... FAILED\ntest result: FAILED. 4 passed; 1 failed; 0 ignored";
+    assert_eq!(
+        summarize_error_line(cargo_err, 140),
+        "round_trip failed (4 passed, 1 failed)"
+    );
+
+    // Submit merge conflict compacts file paths to basenames.
+    let submit_err = "submit failed: submit exited with Some(1): Error: \"auto-rebase aborted: 3-way merge conflict in non-generated file(s): plugins/swarm/ui/a.ts, plugins/swarm/ui/b.ts, ui/core/c.ts; run `git rebase`\"";
+    assert_eq!(
+        summarize_error_line(submit_err, 140),
+        "merge conflict in a.ts, b.ts (+1 more)"
+    );
+
+    // Dispatch turn step cap extracts the concise bracketed cause.
+    let dispatch_err = "worker 'worker-1' exited without completing review handoff: [turn step cap reached: step 101 exceeds max_steps_per_turn 100]";
+    assert_eq!(
+        summarize_error_line(dispatch_err, 140),
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+
+    // Non-blocked task without deps -> None; with unresolved deps -> Dependency; terminal -> None.
+    let deps = [
+        BlockerDepRef { id: "task-1", title: Some("Publish schema") },
+        BlockerDepRef { id: "task-2", title: Some("Wire host") },
+        BlockerDepRef { id: "task-3", title: Some("Add guard") },
+    ];
+    assert!(resolve_task_blocker(&BlockerInput { status: TaskStatus::Todo, ..Default::default() }).is_none());
+    let gated = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Todo,
+        unresolved_deps: &deps,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(gated.category, BlockerCategory::Dependency);
+    assert_eq!(gated.summary, "Blocked by 3 tasks: Publish schema, Wire host (+1 more)");
+    assert_eq!(gated.dependency_count, 3);
+    assert!(resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Done,
+        unresolved_deps: &deps,
+        last_promote_error: Some(probe_err),
+        ..Default::default()
+    })
+    .is_none());
+
+    // Precedence: non-agent waiting_on > explicit blocked_reason > stopped/cancelled > deps >
+    // explicit parked_reason > automated failure (auto-copied parked_reason treated as failure).
+    let waits = [
+        BlockerWaitRef { kind: "agent", id: "worker-1" },
+        BlockerWaitRef { kind: "external", id: "promote-fix" },
+    ];
+    let w = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        waiting_on: &waits,
+        last_promote_error: Some(probe_err),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(w.category, BlockerCategory::Waiting);
+    assert_eq!(
+        w.summary,
+        "Waiting on promote-fix: Promote failed: GET /api/models returned HTTP 404"
+    );
+
+    let br = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        blocked_kind: Some(BlockedKind::Owner),
+        blocked_reason: Some("Approve API shape"),
+        unresolved_deps: &deps[..1],
+        parked_reason: Some("Held"),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(br.category, BlockerCategory::Waiting);
+    assert_eq!(br.summary, "Waiting on owner: Approve API shape");
+
+    let dep_over_park = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        unresolved_deps: &deps[..1],
+        parked_reason: Some("Sequenced after task-1"),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(dep_over_park.category, BlockerCategory::Dependency);
+    assert_eq!(dep_over_park.summary, "Blocked by 1 task: Publish schema");
+
+    // Auto-parked failure (parked_reason == raw error) classifies as Failure, not Parked.
+    let auto_fail = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        parked_reason: Some(submit_err),
+        parked_stage: Some("submit"),
+        circuit_open: true,
+        last_submit_error: Some(submit_err),
+        last_dispatch_error: Some(dispatch_err),
+        include_detail: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(auto_fail.category, BlockerCategory::Failure);
+    assert_eq!(auto_fail.label, "Submit failed");
+    assert_eq!(auto_fail.summary, "Submit failed: merge conflict in a.ts, b.ts (+1 more)");
+    assert!(auto_fail.circuit_open);
+    let detail = auto_fail.detail.unwrap();
+    assert!(detail.contains("Last dispatch error:"));
+    assert!(detail.contains("circuit_open=true"));
+
+    // Distinct operator parked_reason overrides stale failure (e.g. superseded continuation).
+    let manual_park = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        parked_reason: Some("Superseded by continuation task-154"),
+        parked_stage: Some("submit"),
+        circuit_open: true,
+        last_submit_error: Some(submit_err),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(manual_park.category, BlockerCategory::Parked);
+    assert_eq!(manual_park.summary, "Parked: Superseded by continuation task-154");
+
+    // circuit_open with no error text reports retry limit reached; stopped beats deps.
+    let co = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        parked_stage: Some("canary"),
+        circuit_open: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(co.category, BlockerCategory::Failure);
+    assert_eq!(co.summary, "Promote failed: retry limit reached (circuit open)");
+
+    let stopped = resolve_task_blocker(&BlockerInput {
+        status: TaskStatus::Blocked,
+        parked_stage: Some("stopped"),
+        unresolved_deps: &deps[..1],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(stopped.category, BlockerCategory::Parked);
+    assert_eq!(stopped.summary, "Parked: stopped by operator");
+
+    // node_to_task extracts failure/park fields and never leaks stale active_form into blocker.
+    let store = Store::from_backend_unhooked(Arc::new(MemoryBackend::new()));
+    let caller = Caller::agent("lead").unwrap();
+    let node = store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("task-blk-1".into()),
+                tags: vec![TAG_TASK.into(), "status:blocked".into(), TAG_CIRCUIT_OPEN.into()],
+                body: json!({
+                    "title": "Bridge catalog route",
+                    "status": "blocked",
+                    "active_form": "Awaiting 1/1 review on change 42",
+                    "last_promote_error": probe_err,
+                    "parked_stage": "promote",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let view = node_to_task(&node).unwrap();
+    assert!(view.circuit_open);
+    assert_eq!(view.parked_stage.as_deref(), Some("promote"));
+    let resolved = resolve_blocker_for_view(&view, &[], &[], false).unwrap();
+    assert_eq!(resolved.summary, "Promote failed: GET /api/models returned HTTP 404");
+    assert!(!resolved.summary.contains("Awaiting 1/1 review"));
+    assert!(resolved.detail.is_none());
+}
+
+#[test]
+fn stalled_attention_projects_structured_diagnosis_and_strips_raw_list_errors() {
+    use impromptu_tasks::query::{build_enriched_task_json, TaskEnrichInput};
+    use impromptu_tasks::{
+        classify_task_attention, summarize_error_line, AttentionInput, AttentionReason, StallKind,
+        TaskEdgeGraph, TaskSlaConfig, TaskWaitSignals,
+    };
+    use std::collections::BTreeMap;
+
+    let abort_err = "worker 'worker-9' exited without completing review handoff: [step aborted: cross-tool repeated failure targeting 'ui/tests/m2b_core.test.ts' (3 failures)]";
+    assert_eq!(
+        summarize_error_line(abort_err, 180),
+        "step aborted: cross-tool repeated failure targeting 'ui/tests/m2b_core.test.ts' (3 failures)"
+    );
+
+    let now = 1_800_000_000_000_i64;
+    let sla = TaskSlaConfig::default();
+    let sig = TaskWaitSignals::default();
+    let store = Store::from_backend_unhooked(Arc::new(MemoryBackend::new()));
+    let lead = Caller::agent("lead").unwrap();
+    let step_cap_err = "worker 'worker-256-a2' exited without completing review handoff: [turn step cap reached: step 101 exceeds max_steps_per_turn 100]";
+
+    // 1. Non-blocked (todo) retry-capped task preserves compact cause while list strips raw error.
+    let retry_node = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-retry".into()),
+                tags: vec![TAG_TASK.into(), "status:todo".into()],
+                body: json!({
+                    "title": "Align wire contract",
+                    "status": "todo",
+                    "consecutive_failures": 2,
+                    "circuit_open": true,
+                    "parked_stage": "dispatch",
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 60_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let retry_att = classify_task_attention(AttentionInput {
+        node: &retry_node,
+        is_container: false,
+        signals: &sig,
+        unblocks_count: 2,
+        sla: &sla,
+        max_consecutive_failures: 2,
+        now_ms: now,
+    })
+    .expect("retry-capped attention");
+    assert_eq!(retry_att.reason, AttentionReason::Stalled);
+    assert_eq!(retry_att.stall_kind, Some(StallKind::RetryCapped));
+    assert!(retry_att.ask.contains("Stopped after 2 of 2 worker attempts"), "{}", retry_att.ask);
+    assert!(retry_att.ask.contains("turn step cap reached"), "{}", retry_att.ask);
+    let retry_json = serde_json::to_value(&retry_att).unwrap();
+    assert_eq!(retry_json["stall"]["stage"], "dispatch");
+    assert_eq!(retry_json["stall"]["label"], "Dispatch failed");
+    assert_eq!(retry_json["stall"]["count"], 2);
+    assert_eq!(retry_json["stall"]["limit"], 2);
+    assert_eq!(retry_json["stall"]["circuit_open"], true);
+    assert_eq!(
+        retry_json["stall"]["cause"],
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+    assert_eq!(retry_json["inline_actions"], json!(["retry", "park", "defer"]));
+
+    let graph = TaskEdgeGraph::load(&store).unwrap();
+    let nodes_map = BTreeMap::new();
+    let enriched = build_enriched_task_json(TaskEnrichInput {
+        node: &retry_node,
+        graph: &graph,
+        nodes_map: &nodes_map,
+        attention: Some(&retry_att),
+        review: None,
+        change: None,
+        unblocks_count: 2,
+        waiting_on: json!([]),
+        wait_refs: &[],
+        extra_blocking_ids: &[],
+        include_blocker_detail: false,
+        descendant_waiting: json!([]),
+    })
+    .unwrap();
+    assert!(enriched.get("last_dispatch_error").is_none(), "list strips raw error");
+    assert!(enriched.get("blocker").is_none(), "non-blocked task keeps blocker absent");
+    assert_eq!(
+        enriched["attention"]["stall"]["cause"],
+        "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
+    );
+
+    // 2. Healthy non-stalled in_progress task with prior dispatch error stays out of Needs You.
+    let healthy_node = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-healthy".into()),
+                tags: vec![TAG_TASK.into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Retrying cleanly",
+                    "status": "in_progress",
+                    "consecutive_failures": 1,
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 60_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    assert!(classify_task_attention(AttentionInput {
+        node: &healthy_node,
+        is_container: false,
+        signals: &sig,
+        unblocks_count: 0,
+        sla: &sla,
+        max_consecutive_failures: 2,
+        now_ms: now,
+    })
+    .is_none());
+
+    // 3. Conflict-peeled task exposes count, threshold, and conflict_files (ignoring stale dispatch error).
+    let peeled_node = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-peel".into()),
+                tags: vec![TAG_TASK.into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Peeled patch",
+                    "status": "in_progress",
+                    "peel_count": 3,
+                    "conflict_files": ["ui/src/api.rs", "ui/src/lib.rs"],
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 60_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let peeled_json = serde_json::to_value(
+        classify_task_attention(AttentionInput {
+            node: &peeled_node,
+            is_container: false,
+            signals: &sig,
+            unblocks_count: 1,
+            sla: &sla,
+            max_consecutive_failures: 2,
+            now_ms: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(peeled_json["stall_kind"], "conflict_peeled");
+    assert_eq!(peeled_json["stall"]["count"], 3);
+    assert_eq!(peeled_json["stall"]["limit"], 2);
+    assert_eq!(peeled_json["stall"]["conflict_files"], json!(["ui/src/api.rs", "ui/src/lib.rs"]));
+    assert!(peeled_json["stall"].get("cause").is_none(), "ignores stale dispatch error on peel");
+    assert!(peeled_json["ask"].as_str().unwrap().contains("Pulled from merge train 3 times"));
+
+    // 4. Idle in_review ignores stale pre-handoff last_dispatch_error and omits retry inline action.
+    let idle_rev = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-idle-rev".into()),
+                tags: vec![TAG_TASK.into(), "status:in_review".into()],
+                body: json!({
+                    "title": "Quiet review",
+                    "status": "in_review",
+                    "last_dispatch_error": step_cap_err,
+                    "updated_at_ms": now - 2_400_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let idle_rev_json = serde_json::to_value(
+        classify_task_attention(AttentionInput {
+            node: &idle_rev,
+            is_container: false,
+            signals: &sig,
+            unblocks_count: 0,
+            sla: &sla,
+            max_consecutive_failures: 2,
+            now_ms: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(idle_rev_json["stall_kind"], "idle_past_sla");
+    assert_eq!(idle_rev_json["stall"]["stage"], "in_review");
+    assert_eq!(idle_rev_json["stall"]["sla_ms"], sla.in_review_ms);
+    assert!(idle_rev_json["stall"].get("cause").is_none(), "ignores stale dispatch error in review");
+    assert_eq!(idle_rev_json["inline_actions"], json!(["defer", "park"]));
+
+    // 5. Idle approved retains submit failure cause while omitting retry inline action.
+    let idle_app = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-idle-app".into()),
+                tags: vec![TAG_TASK.into(), "status:approved".into()],
+                body: json!({
+                    "title": "Quiet approved",
+                    "status": "approved",
+                    "last_dispatch_error": step_cap_err,
+                    "last_submit_error": "submit failed: merge conflict in file(s): a/x.rs",
+                    "updated_at_ms": now - 1_200_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let idle_app_json = serde_json::to_value(
+        classify_task_attention(AttentionInput {
+            node: &idle_app,
+            is_container: false,
+            signals: &sig,
+            unblocks_count: 0,
+            sla: &sla,
+            max_consecutive_failures: 2,
+            now_ms: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(idle_app_json["stall"]["stage"], "approved");
+    assert_eq!(idle_app_json["stall"]["cause"], "merge conflict in x.rs");
+    assert_eq!(idle_app_json["inline_actions"], json!(["defer", "park"]));
+
+    // 6. Approved submitted promote retry-cap omits retry inline action; blocked external includes unblock.
+    let app_sub = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-app-sub".into()),
+                tags: vec![TAG_TASK.into(), "status:approved".into(), TAG_CIRCUIT_OPEN.into()],
+                body: json!({
+                    "title": "Submitted promote stall",
+                    "status": "approved",
+                    "submitted_change": "rev-99",
+                    "parked_stage": "promote",
+                    "last_promote_error": "Error: failed health probe: HTTP 503",
+                    "updated_at_ms": now - 60_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let app_sub_json = serde_json::to_value(
+        classify_task_attention(AttentionInput {
+            node: &app_sub,
+            is_container: false,
+            signals: &sig,
+            unblocks_count: 0,
+            sla: &sla,
+            max_consecutive_failures: 2,
+            now_ms: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_sub_json["stall"]["stage"], "promote");
+    assert_eq!(app_sub_json["stall"]["cause"], "HTTP 503");
+    assert_eq!(app_sub_json["inline_actions"], json!(["defer", "park"]));
+
+    let ext_blk = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-ext".into()),
+                tags: vec![TAG_TASK.into(), "status:blocked".into()],
+                body: json!({
+                    "title": "External outage",
+                    "status": "blocked",
+                    "blocked_kind": "external",
+                    "blocked_reason": "Upstream registry unavailable",
+                    "updated_at_ms": now - 60_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let ext_json = serde_json::to_value(
+        classify_task_attention(AttentionInput {
+            node: &ext_blk,
+            is_container: false,
+            signals: &sig,
+            unblocks_count: 0,
+            sla: &sla,
+            max_consecutive_failures: 2,
+            now_ms: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ext_json["stall"]["stage"], "external");
+    assert_eq!(ext_json["stall"]["cause"], "Upstream registry unavailable");
+    assert_eq!(ext_json["inline_actions"], json!(["unblock", "retry", "park", "defer"]));
+}
+
+#[test]
+fn remove_circuit_open_resets_retry_state_for_authorized_callers_only() {
+    use impromptu_tasks::{
+        classify_task_attention, AttentionInput, AttentionReason, StallKind, TaskWaitSignals,
+    };
+
+    let (eng, store, _backend, _hooks) = open_engine_with_hooks();
+    let cfg = TasksConfig::default();
+    let human = Caller::human("alice").unwrap();
+    let lead = Caller::agent("lead").unwrap();
+    let worker = Caller::agent("worker-t-cap-a2").unwrap();
+    let other_worker = Caller::agent("worker-other").unwrap();
+
+    for (id, role) in [
+        ("agent:lead", "role:lead"),
+        ("agent:worker-t-cap-a2", "role:worker"),
+        ("agent:worker-other", "role:worker"),
+    ] {
+        store
+            .node_put(
+                &human,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["actor".into(), "agent".into(), role.into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // Already-stripped `circuit-open` tag on a `todo` task retaining stale failure body fields.
+    let seeded = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-cap".into()),
+                tags: vec![TAG_TASK.into(), "status:todo".into(), "priority:1".into()],
+                body: json!({
+                    "title": "Retry-capped task",
+                    "status": "todo",
+                    "priority": 1,
+                    "circuit_open": true,
+                    "circuit_opened_at_ms": 1_000,
+                    "parked_stage": "dispatch",
+                    "parked_reason": "step cap reached",
+                    "consecutive_failures": 2,
+                    "submit_consecutive_failures": 2,
+                    "submit_next_retry_at_ms": 9_999,
+                    "canary_failures": 1,
+                    "next_canary_retry_at_ms": 9_999,
+                    "last_dispatch_deferred": "wip",
+                    "last_canary_deferred": "busy",
+                    "dispatch_attempts": 2,
+                    "last_dispatch_error": "turn step cap reached",
+                    "dispatched_worker": "worker-t-cap-a2",
+                    "dispatched_workers": ["worker-t-cap", "worker-t-cap-a2"],
+                    "workspace_id": "dev-t-cap-a1",
+                    "updated_at_ms": 2_000,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let signals = TaskWaitSignals::default();
+    let classify = |node: &impromptu_store::Node| {
+        classify_task_attention(AttentionInput {
+            node,
+            is_container: false,
+            signals: &signals,
+            unblocks_count: 1,
+            sla: &cfg.sla,
+            max_consecutive_failures: 2,
+            now_ms: 5_000,
+        })
+    };
+    let before = classify(&seeded).expect("seeded task is stalled");
+    assert_eq!(before.reason, AttentionReason::Stalled);
+    assert_eq!(before.stall_kind, Some(StallKind::RetryCapped));
+
+    // Assigned worker and unrelated role:worker cannot reset counters or stamp circuit_reset_at_ms.
+    for actor in [&worker, &other_worker] {
+        let res = eng
+            .update(
+                actor,
+                &cfg,
+                TaskUpdateReq {
+                    task_id: "t-cap".into(),
+                    status: Some(TaskStatus::Todo),
+                    remove_tags: vec![TAG_CIRCUIT_OPEN.into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res.node.body["circuit_open"], json!(true));
+        assert_eq!(res.node.body["consecutive_failures"], json!(2));
+        assert_eq!(res.node.body["parked_stage"], json!("dispatch"));
+        assert!(res.node.body.get("circuit_reset_at_ms").is_none());
+        assert_eq!(classify(&res.node).unwrap().stall_kind, Some(StallKind::RetryCapped));
+    }
+
+    // Human retry while still blocked or parked does not stamp a circuit reset.
+    let still_blocked = eng
+        .plan_update(
+            &human,
+            &cfg,
+            &TaskUpdateReq {
+                task_id: "t-cap".into(),
+                status: Some(TaskStatus::Blocked),
+                remove_tags: vec![TAG_CIRCUIT_OPEN.into()],
+                ..Default::default()
+            },
+            5_000,
+        )
+        .unwrap();
+    assert!(still_blocked.body.get("circuit_reset_at_ms").is_none());
+    assert_eq!(still_blocked.body["consecutive_failures"], json!(2));
+
+    let still_parked = eng
+        .plan_update(
+            &human,
+            &cfg,
+            &TaskUpdateReq {
+                task_id: "t-cap".into(),
+                status: Some(TaskStatus::Todo),
+                add_tags: vec![TAG_PARKED.into()],
+                remove_tags: vec![TAG_CIRCUIT_OPEN.into()],
+                ..Default::default()
+            },
+            5_000,
+        )
+        .unwrap();
+    assert!(still_parked.body.get("circuit_reset_at_ms").is_none());
+
+    // Human retry onto unparked `todo` clears failure latches even without the tag, preserves
+    // prior-attempt error/workspace/dispatched_worker, and stamps monotonic circuit_reset_at_ms.
+    let plan1 = eng
+        .plan_update(
+            &human,
+            &cfg,
+            &TaskUpdateReq {
+                task_id: "t-cap".into(),
+                status: Some(TaskStatus::Todo),
+                remove_tags: vec![TAG_CIRCUIT_OPEN.into()],
+                comment: Some("Retry requested".into()),
+                ..Default::default()
+            },
+            5_000,
+        )
+        .unwrap();
+    let committed = store
+        .commit_as(&human, &plan1.preconditions, &plan1.ops)
+        .unwrap();
+    let after = committed.nodes.into_iter().find(|n| n.id == "t-cap").unwrap();
+    for key in [
+        "circuit_open",
+        "circuit_opened_at_ms",
+        "parked_stage",
+        "parked_reason",
+        "consecutive_failures",
+        "submit_consecutive_failures",
+        "submit_next_retry_at_ms",
+        "canary_failures",
+        "next_canary_retry_at_ms",
+        "last_dispatch_deferred",
+        "last_canary_deferred",
+        "dispatch_attempts",
+    ] {
+        assert!(after.body.get(key).is_none(), "expected {key} removed");
+    }
+    assert_eq!(after.body["last_dispatch_error"], json!("turn step cap reached"));
+    assert_eq!(after.body["dispatched_worker"], json!("worker-t-cap-a2"));
+    assert_eq!(after.body["workspace_id"], json!("dev-t-cap-a1"));
+    assert_eq!(after.body["circuit_reset_at_ms"], json!(5_000));
+    assert!(classify(&after).is_none(), "task must leave retry_capped stalled bucket");
+
+    // Same-millisecond (or older-clock) second retry advances circuit_reset_at_ms monotonically.
+    let plan2 = eng
+        .plan_update(
+            &lead,
+            &cfg,
+            &TaskUpdateReq {
+                task_id: "t-cap".into(),
+                status: Some(TaskStatus::Todo),
+                remove_tags: vec![TAG_CIRCUIT_OPEN.into()],
+                ..Default::default()
+            },
+            5_000,
+        )
+        .unwrap();
+    assert_eq!(plan2.body["circuit_reset_at_ms"], json!(5_001));
+
+    // Role:lead unparking a blocked + parked + circuit-open task in one update also resets it.
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("t-cap-2".into()),
+                tags: vec![
+                    TAG_TASK.into(),
+                    "status:blocked".into(),
+                    TAG_PARKED.into(),
+                    TAG_CIRCUIT_OPEN.into(),
+                ],
+                body: json!({
+                    "title": "Blocked circuit-open",
+                    "status": "blocked",
+                    "circuit_open": true,
+                    "parked_stage": "dispatch",
+                    "parked_reason": "failed twice",
+                    "consecutive_failures": 2,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let unparked = eng
+        .update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-cap-2".into(),
+                status: Some(TaskStatus::Todo),
+                remove_tags: vec![TAG_PARKED.into(), TAG_CIRCUIT_OPEN.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!has_tag(&unparked.node.tags, TAG_PARKED));
+    assert!(!has_tag(&unparked.node.tags, TAG_CIRCUIT_OPEN));
+    assert!(unparked.node.body.get("circuit_open").is_none());
+    assert!(unparked.node.body.get("consecutive_failures").is_none());
+    assert!(unparked.node.body.get("parked_stage").is_none());
+    assert!(unparked.node.body.get("parked_reason").is_none());
+    assert!(unparked.node.body["circuit_reset_at_ms"].as_i64().unwrap_or(0) > 0);
+    assert!(classify(&unparked.node).is_none());
+}
+
+#[test]
+fn retry_and_unpark_paths_clear_parked_and_circuit_atomically_while_preserving_holds() {
+    let (eng, store, _backend, _hooks) = open_engine_with_hooks();
+    let cfg = TasksConfig::default();
+    let human = Caller::human("alice").unwrap();
+    let lead = Caller::agent("lead").unwrap();
+    let worker = Caller::agent("worker-1").unwrap();
+
+    for (id, role) in [("agent:lead", "role:lead"), ("agent:worker-1", "role:worker")] {
+        store
+            .node_put(
+                &human,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["actor".into(), "agent".into(), role.into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let seed_parked = |id: &str, status: &str, caller: &Caller| {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec![
+                        TAG_TASK.into(),
+                        format!("status:{status}"),
+                        TAG_PARKED.into(),
+                        TAG_CIRCUIT_OPEN.into(),
+                    ],
+                    body: json!({
+                        "title": format!("Parked {id}"),
+                        "status": status,
+                        "parked": true,
+                        "circuit_open": true,
+                        "circuit_opened_at_ms": 1_000,
+                        "parked_stage": "dispatch",
+                        "parked_reason": "step cap exceeded",
+                        "blocked_kind": if status == "blocked" { json!("parked") } else { json!(null) },
+                        "consecutive_failures": 2,
+                        "canary_failures": 1,
+                        "next_canary_retry_at_ms": 9_999,
+                        "last_dispatch_deferred": "wip",
+                        "last_canary_deferred": "busy",
+                        "needs_redispatch": true,
+                        "last_dispatch_error": "step cap exceeded",
+                        "dispatched_worker": "worker-1",
+                        "workspace_id": "dev-w1",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    let assert_fully_unparked = |node: &impromptu_store::Node| {
+        assert!(!has_tag(&node.tags, TAG_PARKED), "{}: parked tag left", node.id);
+        assert!(!has_tag(&node.tags, TAG_CIRCUIT_OPEN), "{}: circuit-open tag left", node.id);
+        for key in [
+            "parked",
+            "circuit_open",
+            "circuit_opened_at_ms",
+            "parked_stage",
+            "parked_reason",
+            "blocked_kind",
+            "consecutive_failures",
+            "canary_failures",
+            "next_canary_retry_at_ms",
+            "last_dispatch_deferred",
+            "last_canary_deferred",
+            "needs_redispatch",
+        ] {
+            assert!(node.body.get(key).is_none_or(Value::is_null), "{}: {key} left", node.id);
+        }
+        assert!(
+            node.body["circuit_reset_at_ms"].as_i64().unwrap_or(0) > 0,
+            "{}: missing circuit_reset_at_ms",
+            node.id
+        );
+        assert_eq!(node.body["last_dispatch_error"], json!("step cap exceeded"));
+        assert_eq!(node.body["dispatched_worker"], json!("worker-1"));
+        assert_eq!(node.body["workspace_id"], json!("dev-w1"));
+    };
+
+    // 1. Direct `task_update(status: 'todo')` (no remove_tags/parked_reason) unparks both
+    //    `blocked + parked + circuit-open` and already-`todo + parked + circuit-open` tasks.
+    seed_parked("t-direct-blk", "blocked", &lead);
+    seed_parked("t-direct-todo", "todo", &lead);
+    // Worker cannot self-unpark via bare `status: 'todo'`.
+    let w_try = eng
+        .update(
+            &worker,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-direct-blk".into(),
+                status: Some(TaskStatus::Todo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(has_tag(&w_try.node.tags, TAG_PARKED));
+    assert!(has_tag(&w_try.node.tags, TAG_CIRCUIT_OPEN));
+    assert!(w_try.node.body.get("circuit_reset_at_ms").is_none());
+
+    for (tid, actor) in [("t-direct-blk", &human), ("t-direct-todo", &lead)] {
+        // Unrelated metadata update preserves parked/circuit state.
+        let meta = eng
+            .update(
+                actor,
+                &cfg,
+                TaskUpdateReq {
+                    task_id: tid.into(),
+                    priority: Some(0),
+                    comment: Some("triaging".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(has_tag(&meta.node.tags, TAG_PARKED));
+        assert!(has_tag(&meta.node.tags, TAG_CIRCUIT_OPEN));
+        assert_eq!(meta.node.body["parked_reason"], json!("step cap exceeded"));
+
+        // Explicit `status: todo` clears all park/circuit latches and stamps circuit_reset_at_ms.
+        let retried = eng
+            .update(
+                actor,
+                &cfg,
+                TaskUpdateReq {
+                    task_id: tid.into(),
+                    status: Some(TaskStatus::Todo),
+                    comment: Some("Retry requested".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(retried.task.status, TaskStatus::Todo);
+        assert_fully_unparked(&retried.node);
+    }
+
+    // 2. Unblocking `blocked + parked + circuit-open -> in_progress`, clearing `parked_reason: ""`,
+    //    and `remove_tags: ["parked"]` each clear both `parked` + `circuit-open` and stamp reset.
+    seed_parked("t-unblock-ip", "blocked", &lead);
+    let ip = eng
+        .update(
+            &human,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-unblock-ip".into(),
+                status: Some(TaskStatus::InProgress),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ip.task.status, TaskStatus::InProgress);
+    assert_fully_unparked(&ip.node);
+
+    seed_parked("t-clear-reason", "todo", &lead);
+    let cr = eng
+        .update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-clear-reason".into(),
+                parked_reason: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_fully_unparked(&cr.node);
+
+    seed_parked("t-rm-parked", "todo", &lead);
+    let rp = eng
+        .update(
+            &human,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-rm-parked".into(),
+                remove_tags: vec![TAG_PARKED.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_fully_unparked(&rp.node);
+
+    // 3. Explicit `status: todo` WITH `parked_reason` sets/preserves park without reset; and
+    //    `role:lead` calling `status: todo` on a human-parked task preserves the pinned human hold.
+    seed_parked("t-human-hold", "blocked", &human);
+    let lead_todo = eng
+        .update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-human-hold".into(),
+                status: Some(TaskStatus::Todo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(has_tag(&lead_todo.node.tags, TAG_PARKED));
+    assert_eq!(lead_todo.node.body["parked_reason"], json!("step cap exceeded"));
+    assert!(lead_todo.node.body.get("circuit_reset_at_ms").is_none());
+
+    let reparked = eng
+        .update(
+            &human,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-human-hold".into(),
+                status: Some(TaskStatus::Todo),
+                parked_reason: Some("hold for maintenance window".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(has_tag(&reparked.node.tags, TAG_PARKED));
+    assert_eq!(reparked.node.body["parked_reason"], json!("hold for maintenance window"));
+    assert!(reparked.node.body.get("circuit_reset_at_ms").is_none());
+
+    let human_release = eng
+        .update(
+            &human,
+            &cfg,
+            TaskUpdateReq {
+                task_id: "t-human-hold".into(),
+                status: Some(TaskStatus::Todo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_fully_unparked(&human_release.node);
+
+    // 4. Non-override role:worker (assigned or unrelated) cannot self-unpark an agent:lead-parked
+    //    or circuit-open task via full Retry payload (`parked_reason: ""`, `remove_tags`) OR `tags`
+    //    replacement — both `parked` and `circuit-open` tags plus `parked_reason` remain intact.
+    seed_parked("t-lead-parked", "blocked", &lead);
+    let other_worker = Caller::new("agent:worker-other");
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("agent:worker-other".into()),
+                tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+                body: json!({ "name": "worker-other", "role": "worker" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let assigned_worker = Caller::new("agent:worker-1");
+    for actor in [&assigned_worker, &other_worker] {
+        let retry_attempt = eng
+            .update(
+                actor,
+                &cfg,
+                TaskUpdateReq {
+                    task_id: "t-lead-parked".into(),
+                    status: Some(TaskStatus::Todo),
+                    parked_reason: Some(String::new()),
+                    remove_tags: vec![TAG_PARKED.into(), TAG_CIRCUIT_OPEN.into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(has_tag(&retry_attempt.node.tags, TAG_PARKED));
+        assert!(has_tag(&retry_attempt.node.tags, TAG_CIRCUIT_OPEN));
+        assert_eq!(retry_attempt.node.body["parked_reason"], json!("step cap exceeded"));
+        assert_eq!(retry_attempt.node.body["circuit_open"], json!(true));
+        assert_eq!(retry_attempt.node.body["consecutive_failures"], json!(2));
+        assert!(retry_attempt.node.body.get("circuit_reset_at_ms").is_none());
+
+        let replace_attempt = eng
+            .update(
+                actor,
+                &cfg,
+                TaskUpdateReq {
+                    task_id: "t-lead-parked".into(),
+                    tags: Some(vec!["keep".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(has_tag(&replace_attempt.node.tags, "keep"));
+        assert!(has_tag(&replace_attempt.node.tags, TAG_PARKED));
+        assert!(has_tag(&replace_attempt.node.tags, TAG_CIRCUIT_OPEN));
+        assert_eq!(replace_attempt.node.body["parked_reason"], json!("step cap exceeded"));
+        assert!(replace_attempt.node.body.get("circuit_reset_at_ms").is_none());
+    }
+}
+
+#[tokio::test]
+async fn task_dependency_sequencing_parked_reason_routes_to_blocked_reason_and_auto_unblocks() {
+    use impromptu_tasks::{create_task_in_store, update_task_in_store};
+
+    let (store, _, _) = open_hooked_store_with_roles(vec!["lead".into()]);
+    let cfg = TasksConfig::default();
+    let lead = Caller::agent("lead").unwrap();
+    let worker = Caller::agent("worker-seq").unwrap();
+    for (id, role) in [("lead", "role:lead"), ("worker-seq", "role:worker")] {
+        store
+            .node_put(
+                &Caller::store(),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["actor".into(), "agent".into(), role.into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // Create two M2a prerequisite slices plus M2b/M3 downstream cards whose sequencing note was
+    // passed in `parked_reason` (live Diff Mode `task-254` / `task-255` regression shape).
+    for id in ["task-0256", "task-0300"] {
+        create_task_in_store(
+            &store,
+            &lead,
+            TaskCreateReq {
+                id: Some(id.into()),
+                title: format!("Slice {id}"),
+                status: Some(TaskStatus::Todo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let m2b = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-0254".into()),
+            title: "Diff Mode M2b UI".into(),
+            status: Some(TaskStatus::Blocked),
+            blocked_kind: Some(BlockedKind::Dependency),
+            depends_on: vec!["task-0256".into(), "task-0300".into()],
+            parked_reason: Some(
+                "Sequenced immediately after prerequisite wave-1/M2a slices land at @HEAD.".into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!has_tag(&m2b.node.tags, TAG_PARKED), "tags: {:?}", m2b.node.tags);
+    assert_eq!(m2b.task.parked_reason, None);
+    assert_eq!(m2b.task.blocked_kind, Some(BlockedKind::Dependency));
+    assert_eq!(
+        m2b.task.blocked_reason.as_deref(),
+        Some("Sequenced immediately after prerequisite wave-1/M2a slices land at @HEAD.")
+    );
+
+    let m3 = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-0255".into()),
+            title: "Diff Mode M3 validation".into(),
+            status: Some(TaskStatus::Blocked),
+            depends_on: vec!["task-0254".into()],
+            parked_reason: Some("Sequenced immediately after task-0254 is submitted.".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!has_tag(&m3.node.tags, TAG_PARKED), "tags: {:?}", m3.node.tags);
+    assert_eq!(m3.task.parked_reason, None);
+    assert_eq!(m3.task.blocked_kind, Some(BlockedKind::Dependency));
+    assert_eq!(
+        m3.task.blocked_reason.as_deref(),
+        Some("Sequenced immediately after task-0254 is submitted.")
+    );
+
+    // Non-dependency holds (human approval, explicit BlockedKind::Parked, or lead-set park edited
+    // by a worker) must keep `TAG_PARKED` intact.
+    let human_hold = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-0260".into()),
+            title: "Needs owner sign-off".into(),
+            status: Some(TaskStatus::Blocked),
+            depends_on: vec!["task-0256".into()],
+            parked_reason: Some(
+                "Sequenced after task-0256; also waiting on human:owner approval.".into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(has_tag(&human_hold.node.tags, TAG_PARKED));
+    assert!(human_hold.task.parked_reason.is_some());
+
+    let worker_spoof = update_task_in_store(
+        &store,
+        &worker,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-0260".into(),
+            parked_reason: Some("Sequenced after task-0256".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        has_tag(&worker_spoof.node.tags, TAG_PARKED),
+        "non-override worker must never strip lead-set TAG_PARKED via sequencing parked_reason"
+    );
+
+    // Lead updating an unparked task to `status:blocked` with `depends_on` + sequencing
+    // `parked_reason` also demotes cleanly.
+    let upd_seq = create_task_in_store(
+        &store,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-0261".into()),
+            title: "Updated consumer".into(),
+            status: Some(TaskStatus::Todo),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let upd_seq = update_task_in_store(
+        &store,
+        &lead,
+        &cfg,
+        TaskUpdateReq {
+            task_id: upd_seq.task.id,
+            status: Some(TaskStatus::Blocked),
+            depends_on: Some(vec!["task-0256".into()]),
+            parked_reason: Some("Blocked on task-0256 landing.".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!has_tag(&upd_seq.node.tags, TAG_PARKED));
+    assert_eq!(upd_seq.task.parked_reason, None);
+    assert_eq!(upd_seq.task.blocked_reason.as_deref(), Some("Blocked on task-0256 landing."));
+
+    // Completing M2a auto-unblocks M2b (and `task-0261`), while keeping `task-0260` parked;
+    // completing M2b then cascades auto-unblock to M3.
+    for id in ["task-0256", "task-0300"] {
+        update_task_in_store(
+            &store,
+            &lead,
+            &cfg,
+            TaskUpdateReq { task_id: id.into(), status: Some(TaskStatus::Done), ..Default::default() },
+        )
+        .unwrap();
+    }
+    let m2b_after = store.node_get("task-0254").unwrap().unwrap();
+    assert_eq!(m2b_after.body["status"], json!("todo"));
+    assert_eq!(store.node_get("task-0261").unwrap().unwrap().body["status"], json!("todo"));
+    assert_eq!(store.node_get("task-0260").unwrap().unwrap().body["status"], json!("blocked"));
+    assert_eq!(store.node_get("task-0255").unwrap().unwrap().body["status"], json!("blocked"));
+
+    update_task_in_store(
+        &store,
+        &lead,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-0254".into(),
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(store.node_get("task-0255").unwrap().unwrap().body["status"], json!("todo"));
+}

@@ -20,6 +20,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub const MESSAGE_TAG: &str = "message";
 pub const BRANCH_TAG: &str = "branch";
 pub const EDGE_KIND_FORKED_FROM: &str = "forked_from";
+/// Retired reply edge-kind alias retained solely for read-side matching, write rejection, and
+/// idempotent `store_migrate` / `backfill_typed_graph` canonicalization into
+/// [`EDGE_KIND_REPLIES_TO`].
+pub(crate) const RETIRED_REPLY_EDGE_KIND: &str = "reply_to";
+/// JSON body field naming a parent message/node ID on legacy messages and `note` nodes.
+pub(crate) const BODY_FIELD_REPLY_TO: &str = "reply_to";
+pub(crate) const BODY_PARENT_REF_KEYS: &[&str] =
+    &[BODY_FIELD_REPLY_TO, "replyTo", "parent_id", "parentId"];
 pub const THREAD_FORKED_EVENT: &str = "thread.forked";
 pub(crate) const MAX_THREAD_ROOT_HOPS: usize = 32;
 const MAX_LINEAGE_DEPTH: usize = 256;
@@ -45,7 +53,16 @@ pub const EXCLUDED_CHAT_POST_TAGS: &[&str] = &[
     "decision",
     "runbook",
     "note",
+    "diff_comment",
+    "diff_review",
 ];
+
+pub const DIFF_COMMENT_TAG: &str = "diff_comment";
+pub const DIFF_REVIEW_TAG: &str = "diff_review";
+
+pub fn is_diff_review_entity_node(n: &Node) -> bool {
+    n.has_tag(DIFF_COMMENT_TAG) || n.has_tag(DIFF_REVIEW_TAG)
+}
 
 pub fn is_excluded_chat_post_node(n: &Node) -> bool {
     EXCLUDED_CHAT_POST_TAGS.iter().any(|t| n.has_tag(t))
@@ -53,6 +70,7 @@ pub fn is_excluded_chat_post_node(n: &Node) -> bool {
 
 pub fn is_chat_message_node(n: &Node) -> bool {
     !n.deleted
+        && !is_diff_review_entity_node(n)
         && (n.has_tag(MESSAGE_TAG)
             || (n.has_tag("post") && !is_non_post_node(n) && !is_excluded_chat_post_node(n)))
 }
@@ -60,28 +78,30 @@ pub fn is_chat_message_node(n: &Node) -> bool {
 pub(crate) fn is_valid_thread_parent(node: &Node) -> bool {
     !node.deleted
         && !is_non_post_node(node)
+        && !is_diff_review_entity_node(node)
         && (node.has_tag(MESSAGE_TAG)
             || (node.has_tag("post") && !is_excluded_chat_post_node(node))
             || node.has_tag(BRANCH_TAG))
 }
 
 pub(crate) fn is_reply_edge_kind(kind: &str) -> bool {
-    matches!(kind.trim(), EDGE_KIND_REPLIES_TO | "reply_to" | "parent")
+    matches!(kind.trim(), EDGE_KIND_REPLIES_TO | RETIRED_REPLY_EDGE_KIND | "parent")
 }
+
+pub(crate) const REPLY_PARENT_BODY_KEYS: &[&str] =
+    &[BODY_FIELD_REPLY_TO, "replyTo", "parent_id", "parentId", "thread_id", "threadId"];
 
 pub(crate) fn parent_thread_ref(node: &Node) -> Option<String> {
-    ["reply_to", "replyTo", "parent_id", "parentId", "thread_id", "threadId"].into_iter().find_map(
-        |k| {
-            node.body
-                .get(k)
-                .and_then(Value::as_str)
-                .and_then(normalize_node_ref)
-                .filter(|id| id != &node.id)
-        },
-    )
+    REPLY_PARENT_BODY_KEYS.iter().find_map(|k| {
+        node.body
+            .get(*k)
+            .and_then(Value::as_str)
+            .and_then(normalize_node_ref)
+            .filter(|id| id != &node.id)
+    })
 }
 
-fn is_reply_edge_for_walk(edge: &Edge) -> bool {
+pub(crate) fn is_reply_edge_for_walk(edge: &Edge) -> bool {
     let Some(dst) = edge.dst.strip_prefix("node:") else {
         return false;
     };
@@ -109,8 +129,9 @@ pub(crate) fn walk_to_thread_root(store: &Store, start: Node) -> Option<Node> {
             .and_then(Value::as_str)
             .and_then(normalize_node_ref)
             .is_some();
-        let next_node = ["reply_to", "replyTo", "parent_id", "parentId", "thread_id", "threadId"]
-            .into_iter()
+        let next_node = REPLY_PARENT_BODY_KEYS
+            .iter()
+            .copied()
             .filter_map(|k| cur.body.get(k).and_then(Value::as_str).and_then(normalize_node_ref))
             .filter(|id| id != &cur.id && !seen.contains(id))
             .find_map(|nid| store.node_get(&nid).ok().flatten().filter(is_valid_thread_parent))
@@ -214,7 +235,7 @@ impl ConversationMessage {
             thread_id: opt_trimmed(
                 n.body["thread_id"]
                     .as_str()
-                    .or_else(|| n.body["reply_to"].as_str())
+                    .or_else(|| n.body[BODY_FIELD_REPLY_TO].as_str())
                     .or_else(|| n.body["parent_id"].as_str())
                     .or_else(|| n.body["parentId"].as_str()),
             ),
@@ -239,8 +260,11 @@ pub struct ReplyReq {
     pub channel: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub to: Vec<String>,
-    /// Optional canonical wait targets (`human:<id>`, `agent:<id>`, `role:<name>`,
-    /// `external:<label>`) applied as `waiting:<target>` tags on the created message.
+    /// Canonical wait targets (`human:<id>`, `agent:<id>`, `role:<name>`, `external:<label>`)
+    /// applied as `waiting:<target>` tags on the created message. Always pass
+    /// `["human:<id>"]` (e.g. `["human:owner"]`) when asking a human a question, confirmation,
+    /// or decision — it syncs the linked active goal/task and auto-clears when that human
+    /// replies. Omit on routine updates, or pass `[]` for intentionally non-blocking asks.
     #[serde(default, deserialize_with = "de_null_vec")]
     #[schemars(with = "Option<Vec<String>>")]
     pub waiting_on: Vec<String>,
@@ -707,7 +731,7 @@ pub fn reply_in_store_with_peers(
         id: Some(msg_id.clone()),
         tags: node_tags.clone(),
         owner: actor.clone(),
-        body: node_body,
+        body: node_body.clone(),
     }];
     let mut edge_dsts: Vec<Handle> = Vec::new();
     let mut typed_edges: Vec<(Handle, &'static str)> = Vec::new();
@@ -775,49 +799,22 @@ pub fn reply_in_store_with_peers(
         pl["handles"] = json!(ev_handles);
     }
     let mut pre = Vec::new();
-    if impromptu_store::is_human_principal(&actor) {
-        if let Some(caller_wait_tag) =
-            crate::waiting::wait_target_for_actor(&actor).map(|t| t.to_tag())
-        {
-            if !desired_waits.contains(&caller_wait_tag) {
-                let mut seen = std::collections::BTreeSet::new();
-                for target_id in node_id.iter().chain(thread_id.iter()) {
-                    if !seen.insert(target_id.as_str()) {
-                        continue;
-                    }
-                    if let Some(target_node) =
-                        s.node_get(target_id).map_err(StoreError::Internal)?.filter(|n| !n.deleted)
-                    {
-                        if target_node.has_tag(MESSAGE_TAG) && target_node.has_tag(&caller_wait_tag)
-                        {
-                            let cur = crate::waiting::collect_waiting_tags(&target_node.tags);
-                            let mut next = cur.clone();
-                            next.remove(&caller_wait_tag);
-                            let clear_delta = crate::waiting::WaitTagDelta::from_sets(&cur, &next)
-                                .map_err(StoreError::BadRequest)?;
-                            let sources =
-                                crate::waiting::load_waiting_tag_sources(s, &target_node.id);
-                            let fallback = crate::waiting::node_wait_requester(&target_node);
-                            pre.push(impromptu_store::Precondition::NodeVersion {
-                                id: target_node.id.clone(),
-                                expected: target_node.version,
-                            });
-                            ops.extend(clear_delta.tag_ops(&target_node.id, &actor));
-                            ops.extend(clear_delta.event_ops(&crate::waiting::WaitEventCtx {
-                                node_id: &target_node.id,
-                                actor: &actor,
-                                resolved_by: None,
-                                open_reason: None,
-                                resolve_reason: Some(crate::waiting::WAIT_REASON_REPLIED),
-                                tag_sources: Some(&sources),
-                                fallback_requester: fallback.as_deref(),
-                                wake_via_lifecycle: false,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
+    if is_human_principal(&actor) {
+        let (clear_pre, clear_ops, _) = crate::waiting_sync::plan_human_reply_clear_sync(
+            s,
+            &crate::waiting_sync::HumanReplyClearSpec {
+                actor: &actor,
+                msg_id: &msg_id,
+                msg_body: &node_body,
+                msg_own_waits: &desired_waits,
+                msg_edges: &[],
+                extra_human_handles: &[],
+                now_ms,
+            },
+        )
+        .map_err(StoreError::Internal)?;
+        pre.extend(clear_pre);
+        ops.extend(clear_ops);
     }
     if !wait_delta.is_empty() {
         ops.extend(wait_delta.event_ops(&crate::waiting::WaitEventCtx {
@@ -830,6 +827,20 @@ pub fn reply_in_store_with_peers(
             fallback_requester: Some(&actor),
             wake_via_lifecycle: false,
         }));
+        crate::waiting_sync::append_reply_work_wait_sync_ops(
+            s,
+            &crate::waiting_sync::ReplyWorkWaitSyncSpec {
+                actor: &actor,
+                desired_waits: &desired_waits,
+                target_node: target_node.as_ref(),
+                thread_node: thread_node.as_ref(),
+                isolated_branch,
+                now_ms,
+            },
+            &mut pre,
+            &mut ops,
+        )
+        .map_err(StoreError::Internal)?;
     }
     ops.push(CommitOp::EmitEvent {
         kind: EVENT_KIND_MESSAGE.into(),
@@ -1304,4 +1315,85 @@ pub fn query_conversation(
     msgs.sort_by(|a, b| msg_order_key(a).cmp(&msg_order_key(b)));
     msgs.truncate(lim);
     Ok(msgs)
+}
+
+/// Loads a bounded, deduplicated JSON thread view (root message plus conversation replies,
+/// each enriched with typed `waiting_on`) for a task or legacy goal node.
+pub fn load_node_thread_json(
+    store: &Store,
+    node: &Node,
+    thread_id: Option<String>,
+    limit: usize,
+) -> (Option<String>, Vec<Value>) {
+    fn body_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+        body.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }
+    let query = match thread_id {
+        Some(ref id) => ConversationQuery {
+            thread_id: Some(id.clone()),
+            limit: Some(limit),
+            ..Default::default()
+        },
+        None => ConversationQuery {
+            node_id: Some(node.id.clone()),
+            limit: Some(limit),
+            ..Default::default()
+        },
+    };
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(ref id) = thread_id {
+        if let Ok(Some(root)) = store.node_get(id) {
+            if !root.deleted && !crate::store_util::has_tag(&root.tags, crate::edges::TAG_TASK) {
+                if let Some(body) =
+                    body_str(&root.body, "body").or_else(|| body_str(&root.body, "text"))
+                {
+                    seen.insert(root.id.clone());
+                    rows.push(json!({
+                        "id": root.id,
+                        "author": body_str(&root.body, "author").unwrap_or(&root.owner),
+                        "body": body,
+                        "thread_id": id,
+                        "node_id": root.body.get("node_id").cloned().unwrap_or(Value::Null),
+                        "waiting_on": crate::waiting::project_waiting_on(&root.tags),
+                        "created_at": root.body.get("created_at").and_then(Value::as_i64).unwrap_or(root.updated_at),
+                    }));
+                }
+            }
+        }
+    }
+    let push_msg = |rows: &mut Vec<Value>, seen: &mut BTreeSet<String>, q: ConversationQuery| {
+        if let Ok(msgs) = query_conversation(store, q) {
+            for m in msgs {
+                if !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                rows.push(json!({
+                    "id": m.id,
+                    "author": m.author,
+                    "body": m.body,
+                    "thread_id": m.thread_id,
+                    "node_id": m.node_id,
+                    "waiting_on": crate::waiting::project_wait_targets(&m.waiting_on),
+                    "created_at": m.created_at,
+                }));
+            }
+        }
+    };
+    push_msg(&mut rows, &mut seen, query);
+    if thread_id.is_some()
+        && body_str(&node.body, "discussion_thread_id").is_none()
+        && body_str(&node.body, "thread_id").is_none()
+    {
+        push_msg(
+            &mut rows,
+            &mut seen,
+            ConversationQuery {
+                node_id: Some(node.id.clone()),
+                limit: Some(limit),
+                ..Default::default()
+            },
+        );
+    }
+    (thread_id, rows)
 }

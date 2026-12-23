@@ -2,7 +2,9 @@
 //! and watcher urgency/control event policy built on top of `impromptu_store`.
 
 use crate::actors::{actor_cursor_get, canonical_actor_id, touch_actor_heartbeat};
-use crate::conversation::{require_existing_node, EDGE_KIND_FORKED_FROM};
+use crate::conversation::{
+    require_existing_node, DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, EDGE_KIND_FORKED_FROM,
+};
 use impromptu_store::backend::{
     canonical_caller_principal, epoch_now_ms, next_node_id, validate_id, validate_non_empty,
 };
@@ -172,37 +174,22 @@ pub fn configure_swarm_store(store: &Store) {
     store.isolate_edge_kind(EDGE_KIND_DERIVED_FROM);
     store.isolate_edge_kind(crate::waiting::EDGE_KIND_AWAITS);
     let _ = store.register_graph_schemas(crate::waiting::register_waiting_graph_schemas);
-    let mut pw = store.protected_writes().clone();
-    let mut changed = false;
-    for raw_prefix in [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX] {
-        let prefix = raw_prefix.to_string();
-        if !pw.mutable_tag_prefixes.contains(&prefix) {
-            pw.mutable_tag_prefixes.push(prefix.clone());
-            changed = true;
-        }
-        if !pw.store_mutable_tag_prefixes.contains(&prefix) {
-            pw.store_mutable_tag_prefixes.push(prefix);
-            changed = true;
-        }
-    }
-    if changed {
-        let _ = store.mutate_hook_context(|ctx| {
-            let is_pw = |f: &impromptu_core::Func| {
-                f.name == impromptu_store::PROTECTED_WRITES_PLUGIN
-                    || f.meta.get("plugin").and_then(Value::as_str)
-                        == Some(impromptu_store::PROTECTED_WRITES_PLUGIN)
-            };
-            if ctx.funcs.iter().any(is_pw) {
-                let mut tmp = impromptu_core::Context::new();
-                tmp.install(&pw)?;
-                ctx.funcs.retain(|f| !is_pw(f));
-                for f in tmp.funcs {
-                    ctx.func(f);
-                }
+    let _ = store.update_protected_writes(|pw| {
+        for raw_prefix in [
+            crate::waiting::WAITING_TAG_PREFIX,
+            crate::waiting::ATTENTION_TAG_PREFIX,
+            "diff:",
+            "change:",
+        ] {
+            let prefix = raw_prefix.to_string();
+            if !pw.mutable_tag_prefixes.contains(&prefix) {
+                pw.mutable_tag_prefixes.push(prefix.clone());
             }
-            Ok(())
-        });
-    }
+            if !pw.store_mutable_tag_prefixes.contains(&prefix) {
+                pw.store_mutable_tag_prefixes.push(prefix);
+            }
+        }
+    });
     let _ = crate::schema::register_swarm_schemas_on_store(store);
     let _ = crate::reactions::ensure_reaction_tables(store);
     let _ = crate::read_markers::ensure_read_marker_table(store);
@@ -211,10 +198,15 @@ pub fn configure_swarm_store(store: &Store) {
 // --- Domain node & edge ontology ---
 
 pub const NOTE_TAG: &str = "note";
+/// Legacy `goal` container tag kept for read compatibility with pre-migration `store.db` rows
+/// (explicit parent tasks with `subtask_of` edges in `plugins/tasks` are the canonical model).
+pub const TAG_GOAL: &str = "goal";
 pub const STATUS_TODO: &str = "status:todo";
 pub const STATUS_DONE: &str = "status:done";
 
 pub const EDGE_KIND_ABOUT: &str = "about";
+pub const EDGE_KIND_CITES: &str = "cites";
+pub const EDGE_KIND_MENTIONS: &str = "mentions";
 pub const EDGE_KIND_LEADS: &str = "leads";
 pub const EDGE_KIND_DEPENDS_ON: &str = "depends_on";
 pub const EDGE_KIND_BLOCKS: &str = "blocks";
@@ -275,9 +267,12 @@ pub fn swarm_protected_writes_rules() -> ProtectedWritesRules {
             .collect(),
         mutable_tag_prefixes: {
             let mut p = host.mutable_tag_prefixes;
-            for raw_prefix in
-                [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX]
-            {
+            for raw_prefix in [
+                crate::waiting::WAITING_TAG_PREFIX,
+                crate::waiting::ATTENTION_TAG_PREFIX,
+                "diff:",
+                "change:",
+            ] {
                 let prefix = raw_prefix.to_string();
                 if !p.contains(&prefix) {
                     p.push(prefix);
@@ -287,9 +282,12 @@ pub fn swarm_protected_writes_rules() -> ProtectedWritesRules {
         },
         store_mutable_tag_prefixes: {
             let mut p = host.store_mutable_tag_prefixes;
-            for raw_prefix in
-                [crate::waiting::WAITING_TAG_PREFIX, crate::waiting::ATTENTION_TAG_PREFIX]
-            {
+            for raw_prefix in [
+                crate::waiting::WAITING_TAG_PREFIX,
+                crate::waiting::ATTENTION_TAG_PREFIX,
+                "diff:",
+                "change:",
+            ] {
                 let prefix = raw_prefix.to_string();
                 if !p.contains(&prefix) {
                     p.push(prefix);
@@ -328,6 +326,8 @@ pub const NON_POST_NODE_TAGS: &[&str] = &[
     "tool",
     "state",
     "lock",
+    DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG,
     crate::activity::TAG_SWARM_WAKE,
 ];
 
@@ -552,7 +552,7 @@ pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, Str
             break;
         }
         let Some(next_anc) = store
-            .edge_list_kind(Some(&cur), None, Some(crate::goal_sync_tasks::EDGE_KIND_SUBTASK_OF))
+            .edge_list_kind(Some(&cur), None, Some(EDGE_KIND_SUBTASK_OF))
             .map_err(|e| e.to_string())?
             .into_iter()
             .find_map(|e| e.dst.strip_prefix("node:").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))

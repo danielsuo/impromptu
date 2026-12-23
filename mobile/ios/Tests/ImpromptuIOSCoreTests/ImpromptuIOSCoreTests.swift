@@ -367,6 +367,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let instA = try makeSavedInstance(pairingId: pairingA, baseURL: "https://a.example.com", warmedVersion: "v1", queued: 4)
         let instB = try makeSavedInstance(pairingId: pairingB, baseURL: "https://b.example.com", warmedVersion: "v2", queued: 7)
         let initial = InstanceRegistry(activePairingId: pairingA, instances: [instA, instB])
+        XCTAssertEqual(initial.prefs.theme, .dark)
 
         let encoded = try initial.encodeData()
         let rawText = String(decoding: encoded, as: UTF8.self)

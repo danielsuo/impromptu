@@ -13,6 +13,16 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
   `rollback_binaries`), `HeadSyncLock`, `ExecAutoreloader`,
   `SystemdAutoreloader`, `CommandAutoreloader`, and `probe_busy_live_agents`
   without any downstream/internal build-system coupling.
+- **`blocks`** (`src/blocks.rs`): Headless Unified Blocks trust-ring model
+  (`TrustRing` -> two-tier `BrowserTrust`, `OD-5(A)`), shared
+  `CapabilityManifest` and taint-clamping helpers (`is_valid_ui_capability`,
+  `is_taint_safe_capability`, `clamp_tainted_manifest`), strict
+  `deny_unknown_fields` `[[ui.blocks]]` parser/validator (`BlockKindDecl`,
+  `RepresentationOffer`, `BlockMethodDecl`, `BlockAffordanceDecl`, using
+  `impromptu_turn::DoorClass`), read-only `sandboxed` legacy `[[widgets]]`
+  adapter (`adapt_legacy_widget`, `adapt_legacy_widgets`), and fail-closed
+  Stage-A filter (`StageAFilter`, `filter_block_stage_a`,
+  `filter_blocks_stage_a`).
 - **`services`** (`src/services.rs`): Unified headless startup initialization
   (`AgentServices::init`, `AgentServicesInitOpts`, `StartupDiagnostic`,
   `DiagnosticSeverity`, `validate_models_config_from_path`) that loads config,

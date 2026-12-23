@@ -1,11 +1,12 @@
 // workbench.settings — Unified rolled-up core + plugin Settings over GET/PATCH /api/settings & GET /api/settings/raw.
 import type { ImpClient } from '@imp/core/client';
 import { type DrivableRegistry } from '@imp/core/drivable';
-import { copyText, formatDate } from '@imp/core/format';
+import { MISSING_VALUE, copyText, formatBytes, formatDate, formatRelativeTime } from '@imp/core/format';
 import { KEYMAP_PRESET_IDS, type KeymapPresetId, canonicalizeChord } from '@imp/core/key';
 import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive';
 import type { ShellWarmState } from './ios_shell_warm';
+import { type OfflineCacheStats, UNAVAILABLE_OFFLINE } from './offline_cache';
 import {
   type ColorSchemePref,
   type ContrastPref,
@@ -325,9 +326,9 @@ function matchesQuery(field: SettingFieldView, q: string): boolean {
 
 const SETTINGS_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
   { tag: 'modified', description: 'Modified from default', icon: 'edit', alwaysShow: true },
-  { tag: 'locked', description: 'Read-only or locked setting', icon: 'lock' },
-  { tag: 'restart', description: 'Pending restart', icon: 'refresh-cw' },
-  { tag: 'advanced', description: 'Advanced setting', icon: 'settings' },
+  { tag: 'locked', description: 'Read-only or locked setting', icon: 'lock', alwaysShow: true },
+  { tag: 'restart', description: 'Pending restart', icon: 'refresh-cw', alwaysShow: true },
+  { tag: 'advanced', description: 'Advanced setting', icon: 'settings', alwaysShow: true },
 ]);
 
 function collectSettingSearchTags(sec: SettingsSectionView, field: SettingFieldView): readonly string[] {
@@ -382,7 +383,7 @@ export function filterSettingsSections(
   return out;
 }
 
-/** Extracts active v2 shortcut overrides from `ui.shortcuts` (strict 2 built-ins unless explicitly overridden). */
+/** Extracts active v2 shortcut overrides from `ui.shortcuts` (strict 3 built-ins unless explicitly overridden). */
 export function extractShortcutOverrides(snapshot: SettingsSnapshot): ShortcutOverrides {
   const bindings: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const mapPath of ['ui.shortcuts.custom', 'ui.shortcuts.bindings']) {
@@ -648,7 +649,7 @@ export function resolveStaticLogoColors(overrides: LogoColorOverrides = {}): Log
 }
 
 /**
- * Resolves the live theme-reactive monochrome web mark & SVG tab favicon palette (1:1 with
+ * Resolves the live theme-reactive monochrome SVG tab favicon palette (1:1 with
  * `LogoColorOverrides::resolve_for_theme` in `ui/src/logo.rs`, plus arbitrary custom themes).
  */
 export function resolveThemeLogoColors(
@@ -698,24 +699,15 @@ export function paintLogoMarkSvg(svg: Element, fgRaw: string, bgRaw: string, acc
   return true;
 }
 
-/** Creates an inline Concept B5 Prompt-Cursor `i` SVG (`kind: 'brand'` tracks active theme live). */
-export function createLogoMarkSvg(
-  doc: Document,
-  sizePx: number,
-  opts?: { readonly kind?: 'brand' | 'preview'; readonly colors?: LogoColors },
-): SVGSVGElement {
-  const kind = opts?.kind ?? 'preview';
+/** Creates an inline Concept B5 Prompt-Cursor `i` preview SVG. */
+function createLogoMarkSvg(doc: Document, sizePx: number): SVGSVGElement {
   const svg = doc.createElementNS(LOGO_SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 64 64');
   svg.setAttribute('width', String(sizePx));
   svg.setAttribute('height', String(sizePx));
-  svg.setAttribute('data-imp-logo-mark', kind);
-  if (kind === 'preview') {
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', 'Logo preview');
-  } else {
-    svg.setAttribute('aria-hidden', 'true');
-  }
+  svg.setAttribute('data-imp-logo-mark', 'preview');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Logo preview');
 
   const bgRect = doc.createElementNS(LOGO_SVG_NS, 'rect');
   bgRect.setAttribute('width', '64');
@@ -746,12 +738,7 @@ export function createLogoMarkSvg(
   bodyPath.setAttribute('data-logo-part', 'fg');
 
   svg.append(bgRect, ringRect, dotRect, bodyPath);
-  const initial =
-    opts?.colors ??
-    (kind === 'brand'
-      ? resolveThemeLogoColors(getResolvedTheme(), readDomLogoOverrides(doc))
-      : { fg: DEFAULT_LOGO_FG, bg: DEFAULT_LOGO_BG, accent: DEFAULT_LOGO_ACCENT });
-  paintLogoMarkSvg(svg, initial.fg, initial.bg, initial.accent);
+  paintLogoMarkSvg(svg, DEFAULT_LOGO_FG, DEFAULT_LOGO_BG, DEFAULT_LOGO_ACCENT);
   return svg;
 }
 
@@ -802,13 +789,14 @@ function syncDocumentLogoLinks(
   for (const img of d.querySelectorAll('img[data-imp-logo-mark]')) {
     setLogoAttr(img, 'src', liveSvgHref);
   }
-  const svgSel = paintPreview ? 'svg[data-imp-logo-mark]' : 'svg[data-imp-logo-mark="brand"]';
-  for (const svg of d.querySelectorAll(svgSel)) {
-    paintLogoMarkSvg(svg, live.fg, live.bg, live.accent);
+  if (paintPreview) {
+    for (const svg of d.querySelectorAll('svg[data-imp-logo-mark]')) {
+      paintLogoMarkSvg(svg, live.fg, live.bg, live.accent);
+    }
   }
 }
 
-/** Syncs the live SVG tab favicon + in-app header brand mark to the active theme (honoring `ui.logo_*`). */
+/** Syncs the live SVG tab favicon to the active theme (honoring `ui.logo_*`). */
 export function syncThemeLogoToDocument(
   theme: Pick<ResolvedTheme, 'id' | 'scheme' | 'contrast' | 'colors'> = getResolvedTheme(),
   targetDoc?: Document,
@@ -1744,6 +1732,51 @@ export function formatOfflineShellStatus(state: ShellWarmState, offline: boolean
   return [ver, detail, suffix].filter(Boolean).join(' ');
 }
 
+export interface WorkbenchSwShellState {
+  readonly phase: 'idle' | 'warming' | 'ready' | 'skipped' | 'failed';
+  readonly uiVersion: string | null;
+  readonly reason?: 'hot_reload' | 'unsupported' | 'error';
+}
+
+export interface WorkbenchOfflineStorageSnapshot {
+  readonly stats: OfflineCacheStats;
+  readonly usageBytes: number | null;
+  readonly quotaBytes: number | null;
+  readonly persisted: boolean | null;
+  readonly visibleOutboxCount: number;
+  readonly lastSyncedAt: number | null;
+  readonly storageDegraded: boolean;
+}
+
+export interface WorkbenchOfflineStorageOptions {
+  readonly swState?: ReadonlySignal<WorkbenchSwShellState>;
+  readonly authRequired?: ReadonlySignal<boolean>;
+  readonly outboxVersion?: ReadonlySignal<number>;
+  readonly loadSnapshot: () => Promise<WorkbenchOfflineStorageSnapshot>;
+  readonly requestPersist?: () => Promise<boolean>;
+  readonly clearOfflineCache: () => Promise<void>;
+  readonly clearAppShell?: () => Promise<void>;
+  readonly discardQueueAndDrafts: () => Promise<void>;
+  readonly signOut?: () => Promise<void>;
+  readonly now?: () => number;
+}
+
+export function formatSwShellStatus(state: WorkbenchSwShellState, offline: boolean): string {
+  const ver = state.uiVersion ? `Service Worker shell: ${state.uiVersion}.` : 'Service Worker shell: not cached yet.';
+  let detail = '';
+  if (state.phase === 'ready') detail = 'Ready for offline launch.';
+  else if (state.phase === 'warming') detail = 'Caching offline shell\u2026';
+  else if (state.phase === 'skipped') {
+    detail = state.reason === 'hot_reload'
+      ? 'Skipped while hot reload is active.'
+      : 'Skipped (Service Worker unavailable).';
+  } else if (state.phase === 'failed') {
+    detail = 'Last precache failed; will retry on reconnect.';
+  }
+  const suffix = offline ? 'Reconnect to clear and reload the app shell.' : '';
+  return [ver, detail, suffix].filter(Boolean).join(' ');
+}
+
 export function matchesOfflineShellFilter(query: string, modifiedOnly: boolean, sectionFilter = ''): boolean {
   if (modifiedOnly) return false;
   const sec = sectionFilter.trim().toLowerCase();
@@ -1751,7 +1784,7 @@ export function matchesOfflineShellFilter(query: string, modifiedOnly: boolean, 
     return false;
   }
   const q = query.trim().toLowerCase();
-  return !q || 'offline storage app shell cache clear reload warm'.includes(q);
+  return !q || 'offline storage app shell cache clear reload warm quota usage persist outbox queue queued draft drafts blobs records pages sign out logout'.includes(q);
 }
 
 export interface WorkbenchSettingsApi extends Partial<WorkbenchDeviceAuthApi> {
@@ -1772,6 +1805,7 @@ export interface WorkbenchSettingsOptions {
   readonly initialLoad?: Promise<SettingsSnapshot | null>;
   readonly offline?: ReadonlySignal<boolean>;
   readonly offlineShell?: WorkbenchOfflineShellOptions;
+  readonly offlineStorage?: WorkbenchOfflineStorageOptions;
   readonly setQuery: (q: string) => void;
   readonly setModifiedOnly: (on: boolean) => void;
   readonly setSection?: (section: string) => void;
@@ -1783,6 +1817,7 @@ export interface MountedWorkbenchSettings {
   reload(): Promise<void>;
   refreshRawIfOpen(): Promise<void>;
   refreshDevices(opts?: { readonly reprobe?: boolean; readonly silent?: boolean }): Promise<void>;
+  refreshOfflineStorage(): Promise<void>;
   closePairingDialog(): void;
 }
 
@@ -2025,7 +2060,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
   page.dataset['inShell'] = inShell ? 'true' : 'false';
   let tomlTriggerEl: HTMLButtonElement | null = null;
-  let searchTriggerEl: HTMLButtonElement | null = null;
   const searchVersion = signal(0);
 
   const tomlBtn = doc.createElement('imp-button') as ImpButton;
@@ -2178,11 +2212,22 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   confirmGate.reversibility = 'one-way';
   confirmGate.tone = 'warn';
 
+  const isOfflineNow = (): boolean => {
+    if (opts.offline?.peek() === true) return true;
+    const sp = opts.syncPhase?.peek();
+    if (sp === 'offline' || sp === 'reconnecting') return true;
+    if (sp === 'live' || opts.offline !== undefined) return false;
+    return doc.defaultView?.navigator?.onLine === false;
+  };
+
   let offlineShellSection: HTMLElement | null = null;
   let renderOfflineShell: () => void = () => {};
+  let refreshOfflineStorage: () => Promise<void> = async () => {};
   let stopOfflineShell: (() => void) | null = null;
-  if (opts.offlineShell) {
+  let stopOfflineStorage: (() => void) | null = null;
+  if (opts.offlineShell || opts.offlineStorage) {
     const shellOpts = opts.offlineShell;
+    const storageOpts = opts.offlineStorage;
     const secWrap = doc.createElement('section');
     secWrap.className = 'imp-wb-settings-cat';
     secWrap.dataset['part'] = 'offline-shell';
@@ -2198,19 +2243,22 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     headText.className = 'imp-wb-devices-head-text';
     const title = doc.createElement('h3');
     title.className = 'imp-wb-settings-sec-title';
-    title.textContent = 'Offline app shell';
+    title.textContent = storageOpts ? 'Offline cache & app shell' : 'Offline app shell';
     const desc = doc.createElement('p');
     desc.className = 'imp-wb-settings-sec-desc';
     desc.dataset['part'] = 'offline-shell-status';
     headText.append(title, desc);
     const actions = doc.createElement('div');
     actions.className = 'imp-wb-devices-actions';
-    const clearBtn = doc.createElement('imp-button') as ImpButton;
-    clearBtn.size = 'sm';
-    clearBtn.variant = 'secondary';
-    clearBtn.dataset['action'] = 'clear-shell-cache';
-    clearBtn.append(doc.createTextNode('Clear app shell & reload'));
-    actions.append(clearBtn);
+    const clearShellFn = shellOpts?.clearShellCache ?? storageOpts?.clearAppShell;
+    const clearBtn = clearShellFn ? (doc.createElement('imp-button') as ImpButton) : null;
+    if (clearBtn) {
+      clearBtn.size = 'sm';
+      clearBtn.variant = 'secondary';
+      clearBtn.dataset['action'] = 'clear-shell-cache';
+      clearBtn.append(doc.createTextNode('Clear app shell & reload'));
+      actions.append(clearBtn);
+    }
     secHead.append(headText, actions);
     const notice = doc.createElement('imp-callout') as ImpCallout;
     notice.tone = 'warning';
@@ -2219,64 +2267,341 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const noticeText = doc.createElement('span');
     notice.append(noticeText);
     sec.append(secHead, notice);
+
+    let storageSnap: WorkbenchOfflineStorageSnapshot | null = null;
+    let storageBusy = false;
+    let storageStatusMsg = '';
+    let storageStatusTone: ImpCallout['tone'] = 'warning';
+    let storageLoadGen = 0;
+    let quotaEl: HTMLSpanElement | null = null;
+    let syncedEl: HTMLSpanElement | null = null;
+    let persistBadge: ImpBadge | null = null;
+    let degradedEl: HTMLParagraphElement | null = null;
+    let persistBtn: ImpButton | null = null;
+    let clearCacheBtn: ImpButton | null = null;
+    let discardBtn: ImpButton | null = null;
+    let signOutBtn: ImpButton | null = null;
+    const statCells = new Map<string, HTMLElement>();
+
+    if (storageOpts) {
+      const meta = doc.createElement('div');
+      meta.className = 'imp-wb-storage-meta';
+      meta.dataset['part'] = 'offline-storage-meta';
+      quotaEl = doc.createElement('span');
+      quotaEl.dataset['part'] = 'offline-storage-quota';
+      quotaEl.textContent = 'Storage: Loading\u2026';
+      persistBadge = doc.createElement('imp-badge') as ImpBadge;
+      persistBadge.size = 'sm';
+      persistBadge.variant = 'soft';
+      persistBadge.tone = 'neutral';
+      persistBadge.dataset['part'] = 'offline-storage-persisted';
+      persistBadge.textContent = 'Unavailable';
+      syncedEl = doc.createElement('span');
+      syncedEl.dataset['part'] = 'offline-storage-synced';
+      syncedEl.textContent = 'Last synced: Never';
+      meta.append(quotaEl, persistBadge, syncedEl);
+
+      degradedEl = doc.createElement('p');
+      degradedEl.className = 'imp-wb-settings-sec-desc';
+      degradedEl.dataset['part'] = 'offline-storage-degraded';
+      degradedEl.textContent = 'Offline persistence is unavailable across reloads.';
+      degradedEl.hidden = true;
+
+      const grid = doc.createElement('dl');
+      grid.className = 'imp-wb-storage-grid';
+      grid.dataset['part'] = 'offline-storage-breakdown';
+      const rows: ReadonlyArray<readonly [string, string]> = [
+        ['records', 'Records'],
+        ['pages', 'Pages'],
+        ['cachedBlobs', 'Cached blobs'],
+        ['stagedBlobs', 'Staged blobs'],
+        ['outbox', 'Outbox'],
+        ['drafts', 'Drafts'],
+      ];
+      for (const [key, label] of rows) {
+        const cell = doc.createElement('div');
+        cell.className = 'imp-wb-storage-cell';
+        const dt = doc.createElement('dt');
+        dt.textContent = label;
+        const dd = doc.createElement('dd');
+        dd.dataset['stat'] = key;
+        dd.textContent = '0 \u00b7 0 B';
+        cell.append(dt, dd);
+        grid.append(cell);
+        statCells.set(key, dd);
+      }
+
+      const sActions = doc.createElement('div');
+      sActions.className = 'imp-wb-storage-actions';
+      clearCacheBtn = doc.createElement('imp-button') as ImpButton;
+      clearCacheBtn.size = 'sm';
+      clearCacheBtn.variant = 'secondary';
+      clearCacheBtn.dataset['action'] = 'clear-offline-cache';
+      clearCacheBtn.append(doc.createTextNode('Clear offline cache'));
+      sActions.append(clearCacheBtn);
+
+      if (storageOpts.requestPersist) {
+        persistBtn = doc.createElement('imp-button') as ImpButton;
+        persistBtn.size = 'sm';
+        persistBtn.variant = 'ghost';
+        persistBtn.dataset['action'] = 'request-persist';
+        persistBtn.hidden = true;
+        persistBtn.append(doc.createTextNode('Keep offline data'));
+        sActions.append(persistBtn);
+      }
+
+      discardBtn = doc.createElement('imp-button') as ImpButton;
+      discardBtn.size = 'sm';
+      discardBtn.variant = 'outline';
+      discardBtn.tone = 'danger';
+      discardBtn.dataset['action'] = 'discard-queue-drafts';
+      discardBtn.hidden = true;
+      discardBtn.append(doc.createTextNode('Discard queued writes & drafts'));
+      sActions.append(discardBtn);
+
+      if (storageOpts.signOut) {
+        signOutBtn = doc.createElement('imp-button') as ImpButton;
+        signOutBtn.size = 'sm';
+        signOutBtn.variant = 'danger';
+        signOutBtn.dataset['action'] = 'sign-out';
+        signOutBtn.hidden = true;
+        signOutBtn.append(doc.createTextNode('Sign out'));
+        sActions.append(signOutBtn);
+      }
+
+      sec.append(meta, degradedEl, grid, sActions);
+    }
+
     secWrap.append(catTitle, sec);
     offlineShellSection = secWrap;
 
     let clearing = false;
     let clearError = '';
-    const shellOfflineNow = (): boolean =>
-      opts.offline?.peek() === true
-      || opts.syncPhase?.peek() === 'offline'
-      || doc.defaultView?.navigator?.onLine === false;
+    const fmtStat = (s: { readonly count: number; readonly bytes: number }): string =>
+      `${s.count} \u00b7 ${formatBytes(s.bytes, { base: 'iec' })}`;
     renderOfflineShell = () => {
       if (opts.signal.aborted) return;
-      secWrap.hidden = !matchesOfflineShellFilter(
+      const off = isOfflineNow();
+      const forceShow = off && opts.snapshot.peek() === null;
+      secWrap.hidden = !forceShow && !matchesOfflineShellFilter(
         opts.query.peek(),
         opts.modifiedOnly.peek(),
         opts.section.peek(),
       );
-      const off = shellOfflineNow();
-      const nextText = formatOfflineShellStatus(shellOpts.state.peek(), off);
+      const nextText = shellOpts
+        ? formatOfflineShellStatus(shellOpts.state.peek(), off)
+        : storageOpts?.swState
+          ? formatSwShellStatus(storageOpts.swState.peek(), off)
+          : 'Cached data stays on this device for offline reading. Drafts and queued writes are protected from cache eviction.';
       if (desc.textContent !== nextText) desc.textContent = nextText;
-      clearBtn.disabled = off || clearing;
-      if (clearing) clearBtn.setAttribute('aria-busy', 'true');
-      else clearBtn.removeAttribute('aria-busy');
-      notice.hidden = !clearError;
-      if (clearError && noticeText.textContent !== clearError) noticeText.textContent = clearError;
-    };
-    clearBtn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      if (clearing || opts.signal.aborted || shellOfflineNow()) return;
-      clearing = true;
-      clearError = '';
-      renderOfflineShell();
-      // Invoke directly inside the click handler so transient user activation stays intact.
-      let pending: Promise<void>;
-      try {
-        pending = Promise.resolve(shellOpts.clearShellCache());
-      } catch (err) {
-        pending = Promise.reject(err);
+      if (clearBtn) {
+        clearBtn.disabled = off || clearing;
+        clearBtn.title = off ? UNAVAILABLE_OFFLINE : '';
+        if (clearing) clearBtn.setAttribute('aria-busy', 'true');
+        else clearBtn.removeAttribute('aria-busy');
       }
-      void pending.then(
-        () => {
-          clearing = false;
+      const msg = clearError || storageStatusMsg;
+      notice.tone = clearError ? 'warning' : storageStatusTone;
+      notice.hidden = !msg;
+      if (msg && noticeText.textContent !== msg) noticeText.textContent = msg;
+
+      if (storageOpts) {
+        if (storageSnap) {
+          const { usageBytes, quotaBytes, persisted, stats, lastSyncedAt, storageDegraded } = storageSnap;
+          const qText = usageBytes !== null && quotaBytes !== null
+            ? `Storage: ${formatBytes(usageBytes, { base: 'iec' })} of ${formatBytes(quotaBytes, { base: 'iec' })}`
+            : usageBytes !== null
+              ? `Storage: ${formatBytes(usageBytes, { base: 'iec' })} used`
+              : 'Storage: Unavailable';
+          if (quotaEl && quotaEl.textContent !== qText) quotaEl.textContent = qText;
+          if (persistBadge) {
+            persistBadge.tone = persisted === true ? 'ok' : 'neutral';
+            persistBadge.textContent = persisted === true ? 'Persistent' : persisted === false ? 'Best-effort' : 'Unavailable';
+          }
+          if (persistBtn) {
+            persistBtn.hidden = persisted !== false;
+            persistBtn.disabled = storageBusy;
+          }
+          if (syncedEl) {
+            const rel = lastSyncedAt !== null
+              ? formatRelativeTime(lastSyncedAt, { now: (storageOpts.now ?? Date.now)(), style: 'short' })
+              : '';
+            syncedEl.textContent = rel && rel !== MISSING_VALUE ? `Last synced: ${rel}` : 'Last synced: Never';
+          }
+          if (degradedEl) degradedEl.hidden = !storageDegraded;
+          const pairs: ReadonlyArray<readonly [string, { readonly count: number; readonly bytes: number }]> = [
+            ['records', stats.records],
+            ['pages', stats.pages],
+            ['cachedBlobs', stats.cachedBlobs],
+            ['stagedBlobs', stats.stagedBlobs],
+            ['outbox', stats.outbox],
+            ['drafts', stats.drafts],
+          ];
+          for (const [k, v] of pairs) {
+            const dd = statCells.get(k);
+            const t = fmtStat(v);
+            if (dd && dd.textContent !== t) dd.textContent = t;
+          }
+          const hasUnsent = stats.outbox.count > 0 || stats.stagedBlobs.count > 0 || stats.drafts.count > 0;
+          if (discardBtn) {
+            discardBtn.hidden = !hasUnsent;
+            discardBtn.disabled = storageBusy;
+          }
+        }
+        if (clearCacheBtn) clearCacheBtn.disabled = storageBusy;
+        if (signOutBtn) {
+          signOutBtn.hidden = storageOpts.authRequired?.peek() !== true;
+          signOutBtn.disabled = storageBusy;
+        }
+      }
+    };
+
+    if (clearBtn && clearShellFn) {
+      clearBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        if (clearing || opts.signal.aborted || isOfflineNow()) return;
+        clearing = true;
+        clearError = '';
+        renderOfflineShell();
+        // Invoke directly inside the click handler so transient user activation stays intact.
+        let pending: Promise<void>;
+        try {
+          pending = Promise.resolve(clearShellFn());
+        } catch (err) {
+          pending = Promise.reject(err);
+        }
+        void pending.then(
+          () => {
+            clearing = false;
+            renderOfflineShell();
+          },
+          (err: unknown) => {
+            clearing = false;
+            clearError = err instanceof Error && err.message ? err.message : 'Could not clear app shell cache.';
+            renderOfflineShell();
+          },
+        );
+      }, { signal: opts.signal });
+    }
+
+    if (storageOpts) {
+      refreshOfflineStorage = async (): Promise<void> => {
+        const g = ++storageLoadGen;
+        try {
+          const next = await storageOpts.loadSnapshot();
+          if (opts.signal.aborted || g !== storageLoadGen) return;
+          storageSnap = next;
           renderOfflineShell();
-        },
-        (err: unknown) => {
-          clearing = false;
-          clearError = err instanceof Error && err.message ? err.message : 'Could not clear app shell cache.';
+        } catch {
+          if (!opts.signal.aborted && g === storageLoadGen && !storageSnap && quotaEl) {
+            quotaEl.textContent = 'Storage: Unavailable';
+          }
+        }
+      };
+
+      const runStorageAction = async (fn: () => Promise<string | void>): Promise<void> => {
+        if (storageBusy || opts.signal.aborted) return;
+        storageBusy = true;
+        storageStatusMsg = '';
+        clearError = '';
+        renderOfflineShell();
+        try {
+          const msg = await fn();
+          if (msg) {
+            storageStatusTone = 'info';
+            storageStatusMsg = msg;
+          }
+          if (!opts.signal.aborted) await refreshOfflineStorage();
+        } catch (err) {
+          storageStatusTone = 'warning';
+          storageStatusMsg = err instanceof Error && err.message ? err.message : 'Storage action failed.';
+        } finally {
+          storageBusy = false;
+          if (!opts.signal.aborted) renderOfflineShell();
+        }
+      };
+
+      clearCacheBtn?.addEventListener('click', () => {
+        void runStorageAction(async () => {
+          await storageOpts.clearOfflineCache();
+          return 'Offline cache cleared. Drafts and queued writes were kept.';
+        });
+      }, { signal: opts.signal });
+
+      persistBtn?.addEventListener('click', () => {
+        if (!storageOpts.requestPersist) return;
+        void runStorageAction(async () => {
+          const granted = await storageOpts.requestPersist!();
+          return granted ? 'Persistent storage enabled.' : 'Browser kept storage as best-effort.';
+        });
+      }, { signal: opts.signal });
+
+      discardBtn?.addEventListener('click', () => {
+        if (storageBusy || opts.signal.aborted) return;
+        void (async () => {
+          await refreshOfflineStorage();
+          if (opts.signal.aborted || !storageSnap) return;
+          const ops = storageSnap.stats.outbox.count;
+          const blobs = storageSnap.stats.stagedBlobs.count;
+          const drafts = storageSnap.stats.drafts.count;
+          if (ops + blobs + drafts === 0) return;
+          const ok = await askOneWayConfirm(
+            'Discard queued writes & drafts?',
+            `Permanently deletes ${ops} unsent op${ops === 1 ? '' : 's'}, ${blobs} staged blob${blobs === 1 ? '' : 's'}, and ${drafts} draft${drafts === 1 ? '' : 's'} from this device. This cannot be undone.`,
+            'Discard all',
+            'danger',
+          );
+          if (!ok || opts.signal.aborted) return;
+          await runStorageAction(async () => {
+            await storageOpts.discardQueueAndDrafts();
+            return 'Queued writes and drafts discarded.';
+          });
+        })();
+      }, { signal: opts.signal });
+
+      signOutBtn?.addEventListener('click', () => {
+        if (storageBusy || opts.signal.aborted || !storageOpts.signOut) return;
+        void (async () => {
+          await refreshOfflineStorage();
+          if (opts.signal.aborted) return;
+          const unsent = storageSnap?.visibleOutboxCount ?? 0;
+          const drafts = storageSnap?.stats.drafts.count ?? 0;
+          if (unsent > 0 || drafts > 0) {
+            const ok = await askOneWayConfirm(
+              'Sign out and delete unsent work?',
+              `Signing out wipes cached data for this instance, including ${unsent} unsent write${unsent === 1 ? '' : 's'} and ${drafts} draft${drafts === 1 ? '' : 's'}. This cannot be undone.`,
+              'Sign out',
+              'danger',
+            );
+            if (!ok || opts.signal.aborted) return;
+          }
+          await runStorageAction(async () => {
+            await storageOpts.signOut!();
+          });
+        })();
+      }, { signal: opts.signal });
+
+      stopOfflineStorage = effect(() => {
+        void storageOpts.swState?.value;
+        void storageOpts.authRequired?.value;
+        void storageOpts.outboxVersion?.value;
+        untrack(() => {
           renderOfflineShell();
-        },
-      );
-    }, { signal: opts.signal });
-    stopOfflineShell = effect(() => {
-      void shellOpts.state.value;
-      untrack(renderOfflineShell);
-    });
+          void refreshOfflineStorage();
+        });
+      });
+    }
+
+    if (shellOpts) {
+      stopOfflineShell = effect(() => {
+        void shellOpts.state.value;
+        untrack(renderOfflineShell);
+      });
+    }
   }
 
   if (offlineShellSection) {
-    body.append(conflictBanner, restartBanner, devicesSection, offlineShellSection, loadingEl, content);
+    body.append(conflictBanner, restartBanner, devicesSection, loadingEl, content, offlineShellSection);
   } else {
     body.append(conflictBanner, restartBanner, devicesSection, loadingEl, content);
   }
@@ -2535,6 +2860,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   ): Promise<boolean> => {
     const cur = queuedBaseSnapshot ?? opts.snapshot.peek();
     if (!cur) return Promise.resolve(false);
+    if (isOfflineNow()) {
+      if (ops.length > 0 && ops.every((op) => isAppearanceSettingPath(op.path))) {
+        applyOptimisticAppearance(ops, cur);
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(false);
+    }
     // Apply visual appearance prefs synchronously on the user's click/keydown frame before any network I/O.
     const appearanceTokens = applyOptimisticAppearance(ops, cur);
     return new Promise<boolean>((resolve) => {
@@ -2566,6 +2898,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const resetField = async (field: SettingFieldView): Promise<void> => {
+    if (isOfflineNow() && !isAppearanceSettingPath(field.path)) return;
     if (field.control === 'secret') {
       const ok = await askOneWayConfirm(
         `Clear ${field.title}?`,
@@ -2599,6 +2932,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const setMapEntry = async (field: SettingFieldView, key: string, value: unknown): Promise<boolean> => {
+    if (isOfflineNow()) return false;
     const leafPath = formatSettingLeafPath(field.path, key);
     if (needsOneWayConfirm(field)) {
       const ok = await askOneWayConfirm(
@@ -2615,6 +2949,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const removeMapEntry = async (field: SettingFieldView, key: string): Promise<boolean> => {
+    if (isOfflineNow()) return false;
     const leafPath = formatSettingLeafPath(field.path, key);
     if (needsOneWayConfirm(field)) {
       const ok = await askOneWayConfirm(
@@ -2645,6 +2980,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const setFieldValue = async (field: SettingFieldView, value: unknown): Promise<boolean> => {
+    if (isOfflineNow() && !isAppearanceSettingPath(field.path)) return false;
     if (needsOneWayConfirm(field)) {
       const ok = await askOneWayConfirm(
         `Update ${field.title}?`,
@@ -2664,7 +3000,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     wrap.className = 'imp-wb-setting-ctl';
     const line = doc.createElement('div');
     line.className = 'imp-wb-setting-ctl-line';
-    const disabled = field.locked || !(opts.snapshot.peek()?.file.writable ?? true);
+    const offlineLocked = isOfflineNow() && !isAppearanceSettingPath(field.path);
+    const disabled = field.locked || !(opts.snapshot.peek()?.file.writable ?? true) || offlineLocked;
+    if (offlineLocked) {
+      wrap.title = UNAVAILABLE_OFFLINE;
+      wrap.dataset['offlineDisabled'] = 'true';
+    }
 
     if (field.control === 'boolean') {
       const sw = doc.createElement('imp-switch') as ImpSwitch;
@@ -3001,10 +3342,20 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       resetBtn.dataset['settingReset'] = field.path;
       resetBtn.setAttribute('aria-label', `Reset ${field.title}`);
       resetBtn.textContent = 'Reset';
+      if (offlineLocked) {
+        resetBtn.disabled = true;
+        resetBtn.title = UNAVAILABLE_OFFLINE;
+      }
       resetBtn.addEventListener('click', () => { void resetField(field); });
       line.append(resetBtn);
     }
 
+    if (offlineLocked) {
+      for (const ch of Array.from(line.children)) {
+        const el = ch as HTMLElement;
+        if (!el.title) el.title = UNAVAILABLE_OFFLINE;
+      }
+    }
     if (line.childNodes.length > 0) wrap.append(line);
     if (field.path === 'ui.theme') {
       const strip = doc.createElement('div');
@@ -3065,7 +3416,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const previewWrap = doc.createElement('div');
     previewWrap.className = 'imp-wb-logo-preview';
     previewWrap.dataset['part'] = 'logo-preview';
-    const previewSvg = createLogoMarkSvg(doc, 44, { kind: 'preview' });
+    const previewSvg = createLogoMarkSvg(doc, 44);
     previewWrap.append(previewSvg);
 
     const info = doc.createElement('div');
@@ -3109,7 +3460,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
     const desc = doc.createElement('p');
     desc.className = 'imp-wb-setting-desc';
-    desc.textContent = 'Prompt-Cursor lowercase i icon — live tab and header follow the active theme unless overridden.';
+    desc.textContent = 'Prompt-Cursor lowercase i icon — live tab icon follows the active theme unless overridden.';
 
     const contrastEl = doc.createElement('p');
     contrastEl.className = 'imp-wb-logo-contrast';
@@ -3175,11 +3526,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
     for (const spec of specs) {
       const { field } = spec;
-      const disabledReason = !fileWritable
-        ? (snap.file.path ? `Read-only configuration (${snap.file.path})` : 'Configuration file is read-only')
-        : field.locked
-          ? (field.lockReason?.trim() || `Locked by ${field.source}`)
-          : '';
+      const disabledReason = isOfflineNow()
+        ? UNAVAILABLE_OFFLINE
+        : !fileWritable
+          ? (snap.file.path ? `Read-only configuration (${snap.file.path})` : 'Configuration file is read-only')
+          : field.locked
+            ? (field.lockReason?.trim() || `Locked by ${field.source}`)
+            : '';
       const disabled = disabledReason.length > 0;
       let lastCommitted =
         spec.channel === 'accent' && !accentExplicit
@@ -3305,6 +3658,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       resetBtn.dataset['settingReset'] = 'ui.logo';
       resetBtn.setAttribute('aria-label', 'Reset logo colors to default');
       resetBtn.textContent = 'Reset to default';
+      if (isOfflineNow()) {
+        resetBtn.disabled = true;
+        resetBtn.title = UNAVAILABLE_OFFLINE;
+      }
       resetBtn.addEventListener('click', () => {
         const ops: SettingsPatchOp[] = resettable.map((f) => ({ op: 'unset', path: f.path }));
         const restoreOps: SettingsPatchOp[] = resettable
@@ -3515,9 +3872,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let pairPollTimer: ReturnType<typeof setInterval> | null = null;
   let suppressPairFocusRestore = false;
 
-  const isOfflineNow = (): boolean =>
-    opts.syncPhase?.peek() === 'offline' || doc.defaultView?.navigator?.onLine === false;
-
   const isDeviceAuthConfigured = (): boolean => {
     const snap = opts.snapshot.peek();
     return snap !== null && findSettingField(snap, DEVICE_AUTH_PATH)?.effectiveValue === true;
@@ -3648,11 +4002,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const offline = isOfflineNow();
     const canPair = canStartPairingNow();
     pairUi.startBtn.disabled = pairUi.starting || offline || !canPair;
+    pairUi.startBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
     pairUi.scopeSelect.disabled = pairUi.starting;
     pairUi.labelInput.disabled = pairUi.starting;
     pairUi.checkBtn.disabled = offline || devicesBusy;
+    pairUi.checkBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
     pairUi.newCodeBtn.hidden = !canPair;
     pairUi.newCodeBtn.disabled = offline || !canPair;
+    pairUi.newCodeBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
   };
 
   const finishPairingOffer = (
@@ -3723,6 +4080,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     devicesRetryBtn.hidden = !spec.showRetry;
     devicesEmptyPairBtn.hidden = !spec.showPair;
     devicesEmptyPairBtn.disabled = spec.pairDisabled;
+    devicesEmptyPairBtn.title = isOfflineNow() ? UNAVAILABLE_OFFLINE : '';
     devicesStateActions.hidden = !spec.showRetry && !spec.showPair;
     devicesStateCard.hidden = false;
   };
@@ -3889,6 +4247,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       entry.revokeBtn.hidden = !canRevoke;
       entry.revokeBtn.loading = isRevoking;
       entry.revokeBtn.disabled = !canRevoke || isRevoking || offline || selfRevoked;
+      entry.revokeBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
 
       const curAt = devicesList.children[i] ?? null;
       if (curAt !== entry.row) {
@@ -3941,8 +4300,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       refreshDevicesBtn.hidden = selfRevoked;
       refreshDevicesBtn.loading = devicesBusy;
       refreshDevicesBtn.disabled = devicesBusy || offline || selfRevoked;
+      refreshDevicesBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
       pairDeviceBtn.hidden = !canPair || (devicesLoaded && devices.length === 0);
       pairDeviceBtn.disabled = !canPair || offline;
+      pairDeviceBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
 
       if (!devicesLoaded) {
         devicesList.hidden = true;
@@ -4183,7 +4544,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       isSelf ? 'Revoke this device' : 'Revoke device',
       'danger',
     );
-    if (!confirmed || opts.signal.aborted) return;
+    if (!confirmed || opts.signal.aborted || isOfflineNow()) return;
 
     revokingIds.add(device.device_id);
     devicesActionError = null;
@@ -4676,7 +5037,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
     if (!snap) {
       lastFilteredCount = -1;
-      const isOffline = opts.offline?.peek() === true;
+      const isOffline = opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline';
       filePathEl.textContent = isOffline
         ? 'Offline'
         : loadError ? 'Unable to load settings' : 'Loading settings\u2026';
@@ -4778,13 +5139,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         btn.variant = 'secondary';
         btn.dataset['action'] = 'restart-server';
         btn.textContent = 'Restart';
+        const restartOff = isOfflineNow();
+        btn.disabled = restartOff;
+        if (restartOff) btn.title = UNAVAILABLE_OFFLINE;
         btn.addEventListener('click', () => {
+          if (isOfflineNow()) return;
           void askOneWayConfirm(
             'Restart Impromptu UI?',
             `Applies pending changes to ${snap.pendingRestartKeys.join(', ')}.`,
             'Restart now',
           ).then((ok) => {
-            if (ok) void opts.api.requestRestart();
+            if (ok && !isOfflineNow()) void opts.api.requestRestart();
           });
         });
         act.append(btn);
@@ -4853,7 +5218,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     lastFilteredCount = filtered.length;
     content.replaceChildren();
     if (filtered.length === 0) {
-      if (isDevicesSectionVisible()) {
+      if (isDevicesSectionVisible() || (offlineShellSection !== null && !offlineShellSection.hidden)) {
         content.hidden = true;
         return;
       }
@@ -5062,7 +5427,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         revealPageSearchTarget(row, {
           boundary: page,
           focusTarget: findSettingFocusControl(row),
-          fallbackFocus: searchTriggerEl,
           label: field.title || field.path,
           signal: opts.signal,
         });
@@ -5070,7 +5434,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       onSelectDevices: () => {
         revealPageSearchTarget(devicesSec, {
           boundary: page,
-          fallbackFocus: searchTriggerEl,
           label: 'Paired Devices',
           signal: opts.signal,
         });
@@ -5079,7 +5442,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         const row = devicesSection.querySelector<HTMLElement>(`[data-device-id="${escAttr(device.device_id)}"]`) ?? devicesSec;
         revealPageSearchTarget(row, {
           boundary: page,
-          fallbackFocus: searchTriggerEl,
           label: device.label || device.device_id,
           signal: opts.signal,
         });
@@ -5088,43 +5450,25 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   }, opts.signal);
 
   if (inShell) {
-    let lastIndicator: boolean | null = null;
-    const stopActions = effect(() => {
-      const indicator = settingsFilterActive.value;
-      if (indicator === lastIndicator) return;
-      lastIndicator = indicator;
-      page.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
-        bubbles: true,
-        detail: {
-          view: 'settings',
-          signal: opts.signal,
-          actions: [
-            {
-              id: 'search',
-              icon: 'search',
-              action: 'search-settings',
-              ariaLabel: 'Search settings',
-              title: 'Search settings',
-              hasPopup: 'dialog',
-              indicator,
-              onActivate: () => { filterInput.focus({ preventScroll: true }); },
-              onTriggerChange: (el: HTMLButtonElement | null) => { searchTriggerEl = el; },
-            },
-            {
-              id: 'view-toml',
-              icon: 'file',
-              action: 'view-toml',
-              ariaLabel: 'View TOML',
-              title: 'View TOML',
-              hasPopup: 'dialog',
-              onActivate: () => { void openRawTomlDialog(); },
-              onTriggerChange: (el: HTMLButtonElement | null) => { tomlTriggerEl = el; },
-            },
-          ],
-        },
-      }));
-    });
-    opts.signal.addEventListener('abort', stopActions, { once: true });
+    page.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
+      bubbles: true,
+      detail: {
+        view: 'settings',
+        signal: opts.signal,
+        actions: [
+          {
+            id: 'view-toml',
+            icon: 'file',
+            action: 'view-toml',
+            ariaLabel: 'View TOML',
+            title: 'View TOML',
+            hasPopup: 'dialog',
+            onActivate: () => { void openRawTomlDialog(); },
+            onTriggerChange: (el: HTMLButtonElement | null) => { tomlTriggerEl = el; },
+          },
+        ],
+      },
+    }));
   }
 
   const reload = async (): Promise<void> => {
@@ -5142,15 +5486,19 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       render();
     }
     if (devicesPromise) await devicesPromise;
+    await refreshOfflineStorage();
   };
 
+  let lastOfflineFlag = opts.offline?.peek() === true;
   const stopRender = effect(() => {
     const snap = opts.snapshot.value;
     void opts.query.value;
     void opts.modifiedOnly.value;
     void opts.section.value;
-    void opts.offline?.value;
-    const isExternal = snap !== null && snap !== lastLocalSnap;
+    const offNow = opts.offline?.value === true;
+    const offChanged = offNow !== lastOfflineFlag;
+    lastOfflineFlag = offNow;
+    const isExternal = snap !== null && snap !== lastLocalSnap && !offChanged;
     lastLocalSnap = null;
     untrack(() => {
       render(isExternal);
@@ -5166,15 +5514,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         lastSyncPhase = next;
         if (prev === next) return;
         untrack(() => {
-          if (next === 'offline') {
-            renderDevices();
-            renderOfflineShell();
-          } else if (prev === 'offline' && !selfRevoked) {
-            renderDevices();
-            renderOfflineShell();
-            void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
-          } else if (prev === 'offline') {
-            renderOfflineShell();
+          render();
+          if (next === 'live' && prev !== 'live') {
+            if (!opts.snapshot.peek()) {
+              void reload();
+            } else if (!selfRevoked) {
+              void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+            }
           }
         });
       })
@@ -5182,12 +5528,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   const win = doc.defaultView;
   if (win && typeof win.addEventListener === 'function') {
-    win.addEventListener('offline', () => { renderDevices(); renderOfflineShell(); }, { signal: opts.signal });
+    win.addEventListener('offline', () => { render(); }, { signal: opts.signal });
     win.addEventListener('online', () => {
-      renderOfflineShell();
-      if (opts.signal.aborted || selfRevoked) return;
-      renderDevices();
-      void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+      if (opts.signal.aborted) return;
+      render();
+      if (!opts.snapshot.peek() && !isOfflineNow()) {
+        void reload();
+      } else if (!selfRevoked && !isOfflineNow()) {
+        void refreshDevices({ reprobe: helloState !== 'enabled', silent: devicesLoaded });
+      }
     }, { signal: opts.signal });
   }
 
@@ -5195,6 +5544,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     stopRender();
     stopSyncPhase?.();
     stopOfflineShell?.();
+    stopOfflineStorage?.();
     devicesFetchAc?.abort();
     devicesFetchAc = null;
     teardownPairingDialog(false);
@@ -5235,6 +5585,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     reload,
     refreshRawIfOpen,
     refreshDevices: (rOpts) => refreshDevices(rOpts),
+    refreshOfflineStorage: () => refreshOfflineStorage(),
     closePairingDialog: () => closePairingDialog(false),
   };
 }

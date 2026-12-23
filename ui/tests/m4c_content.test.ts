@@ -419,7 +419,7 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
       'settings', 'alert-triangle', 'gauge', 'bot', 'cat', 'search', 'plus', 'x', 'check', 'copy',
       'chevron-left', 'chevron-right', 'chevron-up', 'chevron-down', 'more-horizontal', 'external-link',
       'info', 'alert-circle', 'refresh-cw', 'eye', 'eye-off', 'sun', 'moon', 'terminal', 'file', 'folder',
-      'trash', 'edit', 'send', 'slash', 'check-square',
+      'trash', 'edit', 'send', 'slash', 'check-square', 'camera', 'video', 'image',
     ] as const;
     for (const name of required) {
       assert.equal(hasIcon(name), true, `missing required icon: ${name}`);

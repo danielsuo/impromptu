@@ -23,6 +23,7 @@ import type {JsonValue, NodeRecord} from '@imp/core/state.js';
 import type {WidgetContext} from '@imp/core/widgets.js';
 
 import {type SwarmSharedBus, focusOmniboxInput, navigateSwarm, queryNodes, readRouteParam} from './bus.js';
+import type {ChannelUnreadToggle} from './mentions.js';
 import {
   CHANNEL_QUERY_TAGS,
   CHANNEL_TAG_PREFIX,
@@ -53,7 +54,15 @@ import {
 import {acquireChannelMuteStore, buildChannelLink} from './channel_mute.js';
 export {buildChannelLink};
 import type {GraphMessage, ReplySummary} from './graph.js';
-import {createChannelHttpRequester, getSwarmOutboxState, wrapChannelsApiWithOutbox} from './outbox.js';
+import {
+  UNAVAILABLE_OFFLINE,
+  createChannelHttpRequester,
+  getChannelPendingLabel,
+  getSwarmOutboxState,
+  isSwarmSyncOffline,
+  isUnsentQueuedChannel,
+  wrapChannelsApiWithOutbox,
+} from './outbox.js';
 
 /** Maximum byte/character length for a canonical user channel name (matches backend `MAX_CHANNEL_LEN`). */
 export const MAX_USER_CHANNEL_LEN = 64;
@@ -176,7 +185,7 @@ export function validateUserChannelName(
   if (opts?.existingIds && norm !== current) {
     for (const existing of opts.existingIds) {
       if (normalizeChannelParam(existing) === norm) {
-        return { ok: false, error: `Channel #${norm} already exists.` };
+        return { ok: false, error: `Channel > ${norm} already exists.` };
       }
     }
   }
@@ -213,7 +222,7 @@ export function formatChannelDeleteImpact(counts: ChannelUsageCounts): string {
   if (tasks > 0) moved.push(plural(tasks, 'task'));
   const sentences: string[] = [];
   if (moved.length > 0) {
-    sentences.push(`${moved.join(' and ')} will move to #main so no history is lost.`);
+    sentences.push(`${moved.join(' and ')} will move to > main so no history is lost.`);
   }
   if (subs > 0) {
     sentences.push(`${plural(subs, 'subscription')} will be removed.`);
@@ -457,6 +466,8 @@ export interface ChannelCrudDeps {
   readonly getLocalCounts: (channelId: string) => ChannelUsageCounts;
   readonly getUnread?: (channelId: string) => number;
   readonly isMuted?: (channelId: string) => boolean;
+  readonly isOffline?: () => boolean;
+  readonly canRenameOffline?: (channelId: string) => boolean;
   readonly onMarkRead?: (channel: ChatChannelItem) => void;
   readonly onSetMuted?: (channel: ChatChannelItem, muted: boolean) => void;
   readonly onCopyLink?: (channel: ChatChannelItem) => void;
@@ -472,6 +483,7 @@ export interface ChannelCrudController {
   openEdit(channel: ChatChannelItem, trigger?: HTMLElement | null): void;
   openDelete(channel: ChatChannelItem, trigger?: HTMLElement | null): void;
   openRowMenu(anchor: HTMLElement, channel: ChatChannelItem): void;
+  syncOffline(): void;
   closeMenu(): void;
   closeAll(): void;
 }
@@ -486,6 +498,7 @@ export function buildChannelRowMenuItems(
   opts: {
     readonly unread?: number;
     readonly muted?: boolean;
+    readonly offline?: boolean;
     readonly onMarkRead?: () => void;
     readonly onToggleMute?: () => void;
     readonly onCopyLink?: () => void;
@@ -506,7 +519,11 @@ export function buildChannelRowMenuItems(
   if (isEditableUserChannel(channel) && (opts.onEdit || opts.onDelete)) {
     if (items.length > 0) items.push({ kind: 'separator' });
     if (opts.onEdit) items.push({ id: 'edit', label: 'Edit channel\u2026', onSelect: opts.onEdit });
-    if (opts.onDelete) items.push({ id: 'delete', label: 'Delete channel\u2026', tone: 'danger', onSelect: opts.onDelete });
+    if (opts.onDelete) {
+      items.push(opts.offline
+        ? { id: 'delete', label: `Delete channel\u2026 (${UNAVAILABLE_OFFLINE})`, tone: 'danger', disabled: true }
+        : { id: 'delete', label: 'Delete channel\u2026', tone: 'danger', onSelect: opts.onDelete });
+    }
   }
   return items;
 }
@@ -574,8 +591,14 @@ export function createChannelCrudController(
   const clearDelBusyTimer = (): void => {
     if (delBusyTimer !== null) { clearTimeout(delBusyTimer); delBusyTimer = null; }
   };
+  const isRenameLocked = (): boolean =>
+    formMode === 'edit' && Boolean(editTarget && deps.isOffline?.() && !deps.canRenameOffline?.(editTarget.id));
   const setFormControlsDisabled = (disabled: boolean): void => {
-    if (nameInput) nameInput.disabled = disabled;
+    const rl = isRenameLocked();
+    if (nameInput) {
+      nameInput.disabled = disabled || rl;
+      nameInput.title = rl ? UNAVAILABLE_OFFLINE : '';
+    }
     if (descInput) descInput.disabled = disabled;
     if (cancelBtn) cancelBtn.disabled = disabled;
   };
@@ -625,7 +648,12 @@ export function createChannelCrudController(
       delDlg.loading = busy;
       delDlg.dismissible = !busy;
     }
-    if (delConfirmBtn) delConfirmBtn.loading = busy;
+    if (delConfirmBtn) {
+      const off = Boolean(deps.isOffline?.());
+      delConfirmBtn.loading = busy;
+      delConfirmBtn.disabled = off;
+      delConfirmBtn.title = off ? UNAVAILABLE_OFFLINE : '';
+    }
     if (busy) {
       delBusyShown = false;
       delBusyTimer = setTimeout(() => {
@@ -762,6 +790,7 @@ export function createChannelCrudController(
 
   const confirmDelete = async (): Promise<void> => {
     if (sig.aborted || delBusy || !delDlg?.open || !delTarget) return;
+    if (deps.isOffline?.()) { setDelError(UNAVAILABLE_OFFLINE); return; }
     const target = delTarget;
     setDelError('');
     setDelBusy(true);
@@ -1000,8 +1029,10 @@ export function createChannelCrudController(
       submitLabel.textContent = 'Create channel';
     } else {
       const ch = channel!;
-      formDlg.title = `Edit #${ch.label}`;
-      formDlg.description = 'Renaming moves existing messages, tasks, and subscriptions automatically.';
+      formDlg.title = `Edit > ${ch.label}`;
+      formDlg.description = isRenameLocked()
+        ? `Renaming is ${UNAVAILABLE_OFFLINE.toLowerCase()}; topic edits queue for sync.`
+        : 'Renaming moves existing messages, tasks, and subscriptions automatically.';
       nameInput.value = ch.id;
       descInput.value = ch.description;
       submitLabel.textContent = 'Save changes';
@@ -1014,6 +1045,10 @@ export function createChannelCrudController(
 
   const openDelete = (channel: ChatChannelItem, trigger?: HTMLElement | null): void => {
     if (sig.aborted || !isEditableUserChannel(channel)) return;
+    if (deps.isOffline?.()) {
+      showToast({ message: UNAVAILABLE_OFFLINE, tone: 'warn', durationMs: 2_500, document: doc });
+      return;
+    }
     ensureMounted();
     if (!delDlg || !delCancelBtn) return;
     if (rowMenu?.open) rowMenu.hide();
@@ -1021,7 +1056,7 @@ export function createChannelCrudController(
     delReturnFocus = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
     setDelError('');
     setDelBusy(false);
-    delDlg.title = `Delete #${channel.label}?`;
+    delDlg.title = `Delete > ${channel.label}?`;
     delDlg.description = 'The channel will be removed for everyone.';
     const localCounts = deps.getLocalCounts(channel.id);
     applyDeleteImpact(localCounts);
@@ -1082,6 +1117,7 @@ export function createChannelCrudController(
       const items = buildChannelRowMenuItems(channel, {
         unread: deps.getUnread?.(channel.id) ?? 0,
         muted,
+        offline: Boolean(deps.isOffline?.()),
         ...(deps.onMarkRead ? { onMarkRead: () => deps.onMarkRead?.(channel) } : {}),
         ...(deps.onSetMuted ? { onToggleMute: () => deps.onSetMuted?.(channel, !muted) } : {}),
         onCopyLink: () => {
@@ -1089,7 +1125,7 @@ export function createChannelCrudController(
           void copyText(buildChannelLink(channel.id, doc.defaultView?.location?.href)).then((ok) => {
             if (sig.aborted) return;
             showToast({
-              message: ok ? `Copied link to #${channel.label}` : 'Could not copy channel link',
+              message: ok ? `Copied link to > ${channel.label}` : 'Could not copy channel link',
               tone: ok ? 'neutral' : 'warn',
               durationMs: 2_500,
               document: doc,
@@ -1100,9 +1136,17 @@ export function createChannelCrudController(
         onDelete: () => openDelete(channel, anchor),
       });
       if (items.length === 0) return;
-      rowMenu.setAttribute('aria-label', `Channel options for #${channel.label}`);
+      rowMenu.setAttribute('aria-label', `Channel options for > ${channel.label}`);
       rowMenu.items = items;
       rowMenu.show(anchor);
+    },
+    syncOffline: () => {
+      if (formDlg?.open) setFormControlsDisabled(formBusyShown);
+      if (delDlg?.open && delConfirmBtn) {
+        const off = Boolean(deps.isOffline?.());
+        delConfirmBtn.disabled = off;
+        delConfirmBtn.title = off ? UNAVAILABLE_OFFLINE : '';
+      }
     },
     closeMenu,
     closeAll,
@@ -1128,10 +1172,10 @@ export interface BindFeedChannelsOpts {
   readonly getFeedUnread?: (channelId: string) => number;
   /** Invoked right after an explicit per-channel or chat-wide Mark as read. */
   readonly onChannelMarkedRead?: (channelId: string, all?: boolean) => void;
-  /** Optional feed filter handle binding the channel-view leaf breadcrumb to the `unread` shortcut. */
+  /** Optional feed filter handle binding the channel breadcrumb and badges to unread/mentions shortcuts. */
   readonly filter?: {
-    readonly shortcutsSig: ReadonlySignal<{ readonly unread: boolean }>;
-    readonly box: { toggleShortcut(id: string): boolean };
+    readonly shortcutsSig: ReadonlySignal<unknown>;
+    readonly unreadToggle: ChannelUnreadToggle;
   };
 }
 
@@ -1184,12 +1228,13 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
   });
   const routedAbout = computed(() => buildRoutedAboutIndex(taskQuery.value.items, registered.value, userChannels.value));
 
+  const obState = getSwarmOutboxState(bus);
   const api = opts.api ?? wrapChannelsApiWithOutbox(
     createChannelsApiClient({
       ...(opts.client && { client: opts.client }),
       getStoreId: () => opts.getStoreId?.().trim() || asStr(paramsSig.peek()['store_id']),
     }),
-    getSwarmOutboxState(bus),
+    obState,
     channelRecordToNode,
   );
 
@@ -1235,6 +1280,8 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
     getExistingIds: () => visible.peek().map((c) => c.id),
     getUnread: (channelId) => Math.max(list.getUnread(channelId), opts.getFeedUnread?.(channelId) ?? 0),
     isMuted: (channelId) => mutes.isMuted(channelId),
+    isOffline: () => isSwarmSyncOffline(ctx.state.sync?.peek()),
+    canRenameOffline: (channelId) => isUnsentQueuedChannel(obState, channelId),
     onMarkRead: (channel) => list.markRead(channel.id),
     onSetMuted: (channel, muted) => { mutes.setMuted(channel.id, muted); },
     getLocalCounts: (channelId) => {
@@ -1318,7 +1365,8 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
     bus,
     unreadTracker: createBusUnreadTracker(bus, ctx.state, sig),
     ...(opts.onChannelMarkedRead ? { onMarkRead: opts.onChannelMarkedRead } : {}),
-    ...(flt ? { unreadToggle: { isActive: () => flt.shortcutsSig.peek().unread, onToggle: () => { flt.box.toggleShortcut('unread'); } } } : {}),
+    ...(flt ? { unreadToggle: flt.unreadToggle } : {}),
+    ...(obState ? { getPendingLabel: (id) => getChannelPendingLabel(obState, id) } : {}),
     onSelect: (nextId) => {
       batch(() => {
         list.syncCrumb(nextId, visible.peek());
@@ -1379,7 +1427,13 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
       }, { signal: sig, owner: ctx.owner });
 
       effect(() => {
+        void ctx.state.sync?.value.phase;
+        crud.syncOffline();
+      }, { signal: sig, owner: ctx.owner });
+
+      effect(() => {
         const vis = visible.value;
+        void obState?.outbox.value;
         const reg = registered.value;
         const users = userChannels.value;
         const req = requested.value;

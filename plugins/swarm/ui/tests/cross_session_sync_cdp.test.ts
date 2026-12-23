@@ -196,6 +196,8 @@ class SharedStoreServer {
   suppressReplaySids = new Set<string>();
   commitGate: ((clientOpId: string) => Promise<void> | void) | null = null;
   feedCursorGate: (() => Promise<void> | void) | null = null;
+  channelFeedGate: ((sid: string, channel: string, url: URL) => Promise<void> | void) | null = null;
+  channelFeedLog: Array<{sid: string; channel: string; beforeTs: string | null; limit: number}> = [];
   headSeq = 0;
   floorSeq = 0;
   nextClientId = 1;
@@ -608,7 +610,7 @@ function buildImportMap(origin: string): string {
   return JSON.stringify({imports}).replace(/</g, '\\u003c');
 }
 
-function buildHtml(origin: string, sid: string): string {
+function buildHtml(origin: string, sid: string, initialSearch = '/', bootOffline = false): string {
   const uiBase = `${origin}/assets/${MANIFEST_HASH}/ui`;
   const compCss = Object.keys(MANIFEST.assets)
     .filter((k) => k.startsWith('ui/components/') && k.endsWith('.css'))
@@ -645,13 +647,26 @@ ${swCss}
     import { mountWorkbench, createMemoryUrlDriver } from '@plugin/workbench/index.js';
     const bootNonce = '${sid}-' + Math.random().toString(36).slice(2);
     const root = document.getElementById('imp-root');
+    const bootOffline = ${bootOffline ? 'true' : 'false'};
+    if (bootOffline) {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    }
     const wb = mountWorkbench(root, {
       connectEvents: true,
       loadPlugins: true,
       uiVersion: '${UI_VERSION}',
-      url: createMemoryUrlDriver('/'),
+      url: createMemoryUrlDriver(${JSON.stringify(initialSearch).replace(/</g, '\\u003c')}),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
     });
+    if (bootOffline) {
+      const forceOff = () => {
+        wb.setOnline(false);
+        window.dispatchEvent(new Event('offline'));
+      };
+      forceOff();
+      window.addEventListener('pageshow', () => queueMicrotask(forceOff));
+      void wb.state.ready.then(() => queueMicrotask(forceOff));
+    }
     window.__t9 = {
       sid: '${sid}',
       bootNonce,
@@ -960,12 +975,14 @@ describe(
 
         if (url.pathname === '/') {
           const pageSid = (url.searchParams.get('sid') || 'anon').replace(/[^a-z0-9_-]/gi, '');
+          const initSearch = url.searchParams.get('init') ?? '/';
+          const bootOffline = url.searchParams.get('offline') === '1';
           res.writeHead(200, {
             'content-type': 'text/html; charset=utf-8',
             'set-cookie': `imp_sid=${pageSid}; Path=/; SameSite=Lax`,
             'cache-control': 'no-store',
           });
-          res.end(buildHtml(origin, pageSid));
+          res.end(buildHtml(origin, pageSid, initSearch, bootOffline));
           return;
         }
         if (url.pathname === '/api/auth/status') {
@@ -985,6 +1002,8 @@ describe(
               enabled: [
                 {
                   name: 'swarm',
+                  trust: 'first-party',
+                  ring: 'ring1a',
                   entryUrl: '/plugin-assets/swarm/index.js',
                   styleUrls: SWARM_CSS_FILES.map((c) => `/plugin-assets/swarm/${c}`),
                   omnibox: {enabled: true, nodeTags: OMNIBOX_NODE_TAGS},
@@ -1035,6 +1054,10 @@ describe(
               res.end(JSON.stringify({ok: false, error: 'thread_root_id or channel required'}));
               return;
             }
+            store.channelFeedLog.push({sid, channel: reqChannel, beforeTs: beforeTsRaw, limit: lim});
+            if (store.channelFeedGate) {
+              await store.channelFeedGate(sid, reqChannel, url);
+            }
             const replySrcs = new Set(
               [...store.edges.values()]
                 .filter((e) => (e.kind === 'reply_to' || e.kind === 'replies_to') && e.dst.startsWith('node:'))
@@ -1052,12 +1075,35 @@ describe(
               : roots.filter((n) => n.updated_at < beforeTs || (n.updated_at === beforeTs && beforeId !== null && n.id < beforeId));
             const chHasMore = filteredRoots.length > lim;
             const chPage = filteredRoots.slice(Math.max(0, filteredRoots.length - lim));
+            const replySummaries: Record<string, {count: number; last_reply_at: number; last_reply_id: string; authors: string[]}> = {};
+            for (const r of chPage) {
+              const dst = `node:${r.id}`;
+              const reps = [...store.edges.values()]
+                .filter((e) => (e.kind === 'reply_to' || e.kind === 'replies_to') && e.dst === dst)
+                .map((e) => ({e, n: store.nodes.get(e.src)}))
+                .filter((x): x is {e: StoreEdge; n: StoreNode} => Boolean(x.n))
+                .sort((a, b) => a.e.created_at - b.e.created_at || (a.n.id < b.n.id ? -1 : a.n.id > b.n.id ? 1 : 0));
+              if (reps.length === 0) continue;
+              const last = reps[reps.length - 1]!;
+              const authors: string[] = [];
+              for (const x of reps) {
+                const auth = (typeof x.n.body['author'] === 'string' && x.n.body['author']) || x.n.owner;
+                if (auth && !authors.includes(auth) && authors.length < 3) authors.push(auth);
+              }
+              replySummaries[r.id] = {
+                count: reps.length,
+                last_reply_at: last.e.created_at,
+                last_reply_id: last.n.id,
+                authors,
+              };
+            }
             res.writeHead(200, {'content-type': 'application/json'});
             res.end(JSON.stringify({
               ok: true,
               channel: reqChannel,
               posts: chPage,
               edges: [],
+              reply_summaries: replySummaries,
               has_more: chHasMore,
               next_cursor: chHasMore && chPage[0] ? {before_ts: chPage[0].updated_at, before_id: chPage[0].id} : null,
             }));
@@ -2185,6 +2231,349 @@ describe(
       );
       await desktop.assertNoReload();
       assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
+    });
+
+    it('backfills page 1 once when reloading in thread view with filter=unread and returning to main (task-fw-218303a447e2bf1a)', async () => {
+      assert.ok(browser);
+      const putRawNode = (id: string, tags: string[], owner: string, body: Record<string, unknown>, ts: number): void => {
+        store.nodes.set(id, {id, tags, owner, body, version: 1, updated_at: ts});
+      };
+      const putRawEdge = (src: string, kind: string, dst: string, ts: number): void => {
+        store.edges.set(`${src}\0${kind}\0${dst}`, {src, dst, kind, created_at: ts});
+      };
+
+      // Seed >75 `main` roots (with `before()`'s 28) so `/api/feed?channel=main&limit=75` returns `has_more: true`,
+      // plus 105 `imp::ops` messages up to `readBase` so `main` roots stay outside the 100-node `StoreRead::Nodes` window.
+      const t0 = Math.max(Date.now(), store.lastTs) + 60_000;
+      for (let i = 1; i <= 60; i++) {
+        const ts = t0 + i * 10;
+        putRawNode(`msg-fw-pad-${i}`, ['message'], 'human:alice', {
+          author: 'human:alice', text: `Older read main post #${i}`, created_at: ts,
+        }, ts);
+      }
+      putRawNode('msg-fw-open', ['message'], 'human:alice', {
+        author: 'human:alice', text: 'Open thread root outside window', created_at: t0 + 10_000,
+      }, t0 + 10_000);
+      putRawNode('msg-fw-mention', ['message'], 'human:alice', {
+        author: 'human:alice', text: 'Mentioned thread root outside window', created_at: t0 + 11_000,
+      }, t0 + 11_000);
+      putRawNode('msg-fw-summary', ['message'], 'human:alice', {
+        author: 'human:alice', text: 'Summary-only unread thread root', created_at: t0 + 12_000,
+      }, t0 + 12_000);
+      putRawNode('msg-fw-read', ['message'], 'human:alice', {
+        author: 'human:alice', text: 'Already read old thread root', created_at: t0 + 13_000,
+      }, t0 + 13_000);
+      for (let i = 1; i <= 105; i++) {
+        const ts = t0 + 15_000 + i * 10;
+        putRawNode(`msg-fw-ops-pre-${i}`, ['message', 'channel:imp::ops'], 'agent:worker1', {
+          author: 'agent:worker1', channel: 'imp::ops', text: `Pre ops #${i}`, created_at: ts,
+        }, ts);
+      }
+      const readBase = t0 + 20_000;
+      putRawNode('msg-fw-ops-anchor', ['message', 'channel:imp::ops'], 'agent:worker1', {
+        author: 'agent:worker1', channel: 'imp::ops', text: 'Read baseline anchor', created_at: readBase,
+      }, readBase);
+
+      const sid = 'fwmob';
+      const {browserContextId} = await browser.send<{browserContextId: string}>('Target.createBrowserContext');
+      const {targetId} = await browser.send<{targetId: string}>('Target.createTarget', {
+        url: 'about:blank',
+        browserContextId,
+      });
+      const {sessionId} = await browser.send<{sessionId: string}>('Target.attachToTarget', {
+        targetId,
+        flatten: true,
+      });
+      const fw = new PageSession(sid, browser, sessionId, browserContextId, targetId);
+      const mainCalls = () => store.channelFeedLog.filter((e) => e.sid === sid && e.channel === 'main');
+      let releaseMainGate: (() => void) | null = null;
+
+      try {
+        await fw.send('Runtime.enable');
+        await fw.send('Page.enable');
+        await fw.send('Emulation.setDeviceMetricsOverride', {
+          width: 443,
+          height: 862,
+          deviceScaleFactor: 2,
+          mobile: true,
+        });
+        await fw.send('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5});
+
+        // 1. Seed persisted read baseline at `readBase` on Settings (without populating `feed:ch:main` page cache).
+        await fw.send('Page.navigate', {url: `${origin}/?sid=${sid}&init=${encodeURIComponent('?view=settings')}`});
+        await fw.waitFor(`window.__t9 && window.__t9.wb.state.sync.peek().phase === 'live'`, 'fwmob settings live', 12_000);
+        await fw.eval(`(async () => {
+          const st = window.__t9.wb.state;
+          await st.ready;
+          const seed = { v: 1, sid: 'default', b: ${readBase}, bf: true, t: {} };
+          st.local('persisted', 'widget:swarm.feed:swarm.thread.read', null).value = seed;
+          st.local('persisted', 'widget:swarm.feed:swarm.channel.read', null).value = seed;
+          await st.flushCheckpoint();
+          await new Promise((r) => setTimeout(r, 100));
+        })()`);
+        assert.equal(mainCalls().length, 0, 'settings seed must not pre-fetch main feed');
+
+        // 2. Insert unread activity pushed past the 100-node window by 105 `imp::ops` messages, leaving only
+        //    1 read `main` root + 2 orphaned unread `@alice` replies inside the newest 100 nodes (no SSE push).
+        putRawNode('msg-fw-unread-root', ['message'], 'agent:worker1', {
+          author: 'agent:worker1', text: 'Unread root outside 100-node window', created_at: t0 + 21_000,
+        }, t0 + 21_000);
+        putRawNode('msg-fw-summary-r1', ['message', 'channel:main'], 'agent:worker1', {
+          author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-summary', text: 'Earlier unread reply outside window', created_at: t0 + 22_000,
+        }, t0 + 22_000);
+        putRawEdge('msg-fw-summary-r1', 'replies_to', 'node:msg-fw-summary', t0 + 22_000);
+        for (let i = 1; i <= 105; i++) {
+          const ts = t0 + 30_000 + i * 10;
+          putRawNode(`msg-fw-ops-post-${i}`, ['message', 'channel:imp::ops'], 'agent:worker1', {
+            author: 'agent:worker1', channel: 'imp::ops', text: `Post ops #${i}`, created_at: ts,
+          }, ts);
+        }
+        putRawNode('msg-fw-live-read', ['message'], 'human:alice', {
+          author: 'human:alice', text: 'Recent read main root', created_at: t0 + 40_000,
+        }, t0 + 40_000);
+        putRawNode('msg-fw-open-r1', ['message', 'channel:main'], 'agent:worker1', {
+          author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-open', text: '@alice Update in open thread', created_at: t0 + 41_000,
+        }, t0 + 41_000);
+        putRawEdge('msg-fw-open-r1', 'replies_to', 'node:msg-fw-open', t0 + 41_000);
+        putRawNode('msg-fw-mention-r1', ['message', 'channel:main'], 'agent:worker1', {
+          author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-mention', text: '@alice Follow-up is live', created_at: t0 + 42_000,
+        }, t0 + 42_000);
+        putRawEdge('msg-fw-mention-r1', 'replies_to', 'node:msg-fw-mention', t0 + 42_000);
+        store.headSeq += 1;
+
+        // 3. Reload directly into `/?thread=msg-fw-open&filter=unread` (matches hot-reload while in thread view)
+        //    with `/api/feed?channel=main` gated and a MutationObserver watching for any premature empty-state flash.
+        await fw.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `(() => {
+            window.__sawEmptyFilter = false;
+            const check = () => {
+              const sc = document.querySelector('.swarm-feed .swarm-feed-state');
+              const t = sc ? (sc.title || sc.getAttribute('title') || '') : '';
+              if (sc && !sc.hidden && t === 'No matching messages') {
+                window.__sawEmptyFilter = true;
+              }
+            };
+            new MutationObserver(check).observe(document, {
+              subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'title'],
+            });
+          })();`,
+        });
+        const mainGate = new Promise<void>((r) => { releaseMainGate = r; });
+        store.channelFeedGate = (reqSid, ch) => (reqSid === sid && ch === 'main' ? mainGate : undefined);
+
+        await fw.send('Page.navigate', {
+          url: `${origin}/?sid=${sid}&init=${encodeURIComponent('?thread=msg-fw-open&filter=unread')}`,
+        });
+        await fw.waitFor(
+          `window.__t9 && document.querySelector('.swarm-thread article[data-message-id="msg-fw-open"]') && document.querySelector('.swarm-thread article[data-message-id="msg-fw-open-r1"]')`,
+          'reloaded thread view hydrated with msg-fw-open and reply',
+          12_000,
+        );
+
+        // Return to `main` via the topbar `main` breadcrumb link (preserving `filter=unread`).
+        await fw.eval(`(() => {
+          const btn = [...document.querySelectorAll('#pane-topbar button.imp-wb-breadcrumb-link')]
+            .find((el) => el.textContent?.trim() === 'main');
+          if (!btn) throw new Error('main breadcrumb link missing');
+          btn.click();
+        })()`);
+        await fw.waitFor(
+          `window.__t9.wb.params.peek().thread === '' && window.__t9.wb.params.peek().filter === 'unread'`,
+          'returned to main with filter=unread',
+        );
+        await fw.waitFrames(3);
+
+        // Expect one-shot `/api/feed?channel=main&limit=75` backfill and zero premature empty-state flash.
+        try {
+          await waitUntil(() => mainCalls().length >= 1, 'initial /api/feed?channel=main backfill while filtered', 3_000);
+        } catch (err) {
+          const diag = await fw.eval(`(() => {
+            const sc = document.querySelector('.swarm-feed .swarm-feed-state');
+            const mb = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]');
+            return {
+              cardHidden: sc?.hidden,
+              cardTitle: sc?.title || sc?.getAttribute('title'),
+              cardDesc: sc?.description,
+              mentionBadge: mb && !mb.hidden ? mb.textContent : '',
+              mainCalls: ${mainCalls().length},
+            };
+          })()`);
+          throw new Error(`${(err as Error).message}; diag=${JSON.stringify(diag)}`);
+        }
+
+        const whileGated = await fw.eval<{sawEmpty: boolean; cardHidden: boolean; mentionBadge: string}>(`(() => {
+          const sc = document.querySelector('.swarm-feed .swarm-feed-state');
+          const mb = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]');
+          return {
+            sawEmpty: Boolean(window.__sawEmptyFilter),
+            cardHidden: Boolean(sc?.hidden),
+            mentionBadge: mb && !mb.hidden ? (mb.textContent ?? '') : '',
+          };
+        })()`);
+        assert.equal(whileGated.sawEmpty, false, 'must not flash "No matching messages" while page 1 is loading');
+        assert.equal(whileGated.cardHidden, true);
+        assert.equal(whileGated.mentionBadge, '@1', 'orphaned live @alice reply remains counted while open thread is read');
+
+        releaseMainGate?.();
+        releaseMainGate = null;
+        store.channelFeedGate = null;
+
+        const expectedIds = ['msg-fw-mention', 'msg-fw-summary', 'msg-fw-unread-root'];
+        const readFeedKeys = `(document.querySelector('.swarm-feed imp-feed')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id)`;
+        await fw.waitFor(
+          `JSON.stringify(${readFeedKeys}) === ${JSON.stringify(JSON.stringify(expectedIds))}`,
+          'backfilled unread main roots rendered under filter=unread',
+        );
+        await fw.waitFrames(3);
+
+        const settled = await fw.eval<{
+          sawEmpty: boolean;
+          cardHidden: boolean;
+          feedHidden: boolean;
+          hasMore: boolean;
+          mentionBadge: string;
+          otherBadge: string;
+          pressed: string | null;
+        }>(`(async () => {
+          const sc = document.querySelector('.swarm-feed .swarm-feed-state');
+          const feed = document.querySelector('.swarm-feed imp-feed');
+          const mb = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]');
+          const ob = document.querySelector('#pane-topbar [data-part="breadcrumb-badge"]');
+          const cur = document.querySelector('#pane-topbar [data-part="breadcrumb-current"]');
+          await feed?.onLoadOlder?.();
+          return {
+            sawEmpty: Boolean(window.__sawEmptyFilter),
+            cardHidden: Boolean(sc?.hidden),
+            feedHidden: Boolean(feed?.hidden),
+            hasMore: Boolean(feed?.hasMore),
+            mentionBadge: mb && !mb.hidden ? (mb.textContent ?? '') : '',
+            otherBadge: ob && !ob.hidden ? (ob.textContent ?? '') : '',
+            pressed: cur?.getAttribute('aria-pressed') ?? null,
+          };
+        })()`);
+        assert.equal(settled.sawEmpty, false, 'zero empty-state flash across backfill settle');
+        assert.equal(settled.cardHidden, true);
+        assert.equal(settled.feedHidden, false);
+        assert.equal(settled.hasMore, false, 'backward load-more stays suppressed while filtered');
+        assert.equal(settled.mentionBadge, '@1');
+        assert.equal(settled.otherBadge, '2', 'summary-only thread + unread root remain unread (not passively marked read)');
+        assert.equal(settled.pressed, 'true');
+        assert.deepEqual(mainCalls(), [{sid, channel: 'main', beforeTs: null, limit: 75}]);
+        await fw.saveShot('fw_218303a4_mobile_443x862_unread');
+        await fw.send('Emulation.setDeviceMetricsOverride', {
+          width: 1440,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await fw.waitFrames(2);
+        await fw.saveShot('fw_218303a4_desktop_1440x900_unread');
+        await fw.send('Emulation.setDeviceMetricsOverride', {
+          width: 443,
+          height: 862,
+          deviceScaleFactor: 2,
+          mobile: true,
+        });
+        await fw.waitFrames(2);
+
+        // 4. 0-match query on a has_more=true channel shows calm empty state + Clear filter with 0 extra fetches.
+        await fw.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'zzz-no-match' })`);
+        await fw.waitFor(
+          `(() => { const sc = document.querySelector('.swarm-feed .swarm-feed-state'); return Boolean(sc && !sc.hidden && sc.title === 'No matching messages' && sc.querySelector('[data-action="reset-filter"]:not([hidden])')); })()`,
+          '0-match filtered empty state with Clear filter button',
+        );
+        await fw.waitFrames(2);
+        assert.equal(await fw.eval<boolean>(`Boolean(window.__sawEmptyFilter)`), true, 'empty-state observer detects real 0-match card');
+        assert.equal(await fw.eval<boolean>(`Boolean(document.querySelector('.swarm-feed imp-feed')?.hasMore)`), false);
+        assert.equal(mainCalls().length, 1, '0-match filter must not trigger runaway backward /api/feed paging');
+
+        await fw.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: '' })`);
+        await fw.waitFor(
+          `JSON.stringify(${readFeedKeys}) === ${JSON.stringify(JSON.stringify(expectedIds))}`,
+          'clearing q restores 3 unread main roots',
+        );
+        assert.equal(mainCalls().length, 1);
+
+        // 5. Channel switch round-trip (main -> imp::ops -> main) resets history scope and restores persisted filter=unread.
+        await fw.eval(`window.__sawEmptyFilter = false;`);
+        await fw.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::ops', thread: '' })`);
+        await fw.waitFor(
+          `window.__t9.wb.params.peek().channel === 'imp::ops' && (${readFeedKeys}).includes('msg-fw-ops-post-105') && Boolean(document.querySelector('.swarm-feed article[data-message-id^="msg-fw-ops-post-"]'))`,
+          'switched to imp::ops',
+        );
+        await fw.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: '' })`);
+        await fw.waitFor(
+          `window.__t9.wb.params.peek().channel === '' && window.__t9.wb.params.peek().filter === 'unread' && JSON.stringify(${readFeedKeys}) === ${JSON.stringify(JSON.stringify(expectedIds))}`,
+          'returned to main from imp::ops with persisted filter=unread and unread roots',
+        );
+        assert.equal(await fw.eval<boolean>(`Boolean(window.__sawEmptyFilter)`), false, 'no empty flash on channel-switch return');
+        assert.equal(mainCalls().some((c) => c.beforeTs !== null), false, 'no cursor-paged fetches while filtered');
+
+        // 6. Offline reload on `/?filter=unread` reads cached page 1 with 0 network `/api/feed` calls;
+        //    uncached `imp::solo` with `filter=unread` shows `Channel not cached yet`.
+        await fw.eval(`(async () => {
+          await window.__t9.wb.state.flushCheckpoint();
+          await new Promise((r) => setTimeout(r, 150));
+        })()`);
+        store.blockedSids.add(sid);
+        const beforeOffline = store.channelFeedLog.filter((e) => e.sid === sid).length;
+        await fw.send('Page.navigate', {
+          url: `${origin}/?sid=${sid}&offline=1&init=${encodeURIComponent('?filter=unread')}`,
+        });
+        await fw.waitFor(
+          `window.__t9 && JSON.stringify(${readFeedKeys}) === ${JSON.stringify(JSON.stringify(expectedIds))}`,
+          'offline reload renders cached unread main roots under filter=unread',
+          12_000,
+        );
+        assert.equal(await fw.eval<boolean>(`Boolean(window.__sawEmptyFilter)`), false, 'no empty flash on offline cached filtered reload');
+        assert.equal(
+          store.channelFeedLog.filter((e) => e.sid === sid).length,
+          beforeOffline,
+          'offline filtered reload must issue 0 network /api/feed calls',
+        );
+        await fw.send('Network.enable');
+        await fw.send('Network.emulateNetworkConditions', {
+          offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0,
+        });
+        await fw.eval(`(() => {
+          window.__t9.wb.setOnline(false);
+          window.dispatchEvent(new Event('offline'));
+          return window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::solo', filter: 'unread' });
+        })()`);
+        try {
+          await fw.waitFor(
+            `(() => { const sc = document.querySelector('.swarm-feed .swarm-feed-state'); return Boolean(sc && !sc.hidden && sc.kind === 'offline' && sc.title === 'Channel not cached yet'); })()`,
+            'uncached offline filtered channel shows Channel not cached yet',
+            4_000,
+          );
+        } catch (err) {
+          const diag = await fw.eval(`(() => {
+            const sc = document.querySelector('.swarm-feed .swarm-feed-state');
+            const ld = document.querySelector('.swarm-feed .swarm-loading');
+            return {
+              phase: window.__t9.wb.state.sync.peek().phase,
+              params: window.__t9.wb.params.peek(),
+              cardHidden: sc?.hidden,
+              cardKind: sc?.kind,
+              cardTitle: sc?.title,
+              loaderHidden: ld?.hidden,
+              items: ${readFeedKeys},
+            };
+          })()`);
+          throw new Error(`${(err as Error).message}; diag=${JSON.stringify(diag)}`);
+        }
+        assert.equal(
+          store.channelFeedLog.filter((e) => e.sid === sid).length,
+          beforeOffline,
+          'uncached offline filtered channel must issue 0 network /api/feed calls',
+        );
+        assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
+      } finally {
+        releaseMainGate?.();
+        store.channelFeedGate = null;
+        store.blockedSids.delete(sid);
+        await browser.send('Target.disposeBrowserContext', {browserContextId}).catch(() => undefined);
+      }
     });
   },
 );

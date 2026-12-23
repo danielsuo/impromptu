@@ -25,9 +25,6 @@ pub const EVENT_CRON_TICK: &str = "cron.tick";
 pub const EVENT_TRACE_LOCK_RELEASED: &str = "trace.lock_released";
 pub const EVENT_TRACE_LOCK_EXPIRED: &str = "trace.lock_expired";
 
-fn default_true() -> bool {
-    true
-}
 fn default_ttl_ms() -> i64 {
     300_000
 }
@@ -58,11 +55,12 @@ pub struct LockIndex {
     pub leases: Vec<LockLease>,
 }
 
-/// Store-scoped file/glob lease arbitration rule (`name() == "path_locks"`).
+/// Opt-in Store-scoped file/glob lease arbitration rule for shared-tree mode
+/// (`name() == "path_locks"`, disabled by default for isolated workspaces).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PathLocks {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_ttl_ms")]
     pub default_ttl_ms: i64,
@@ -70,6 +68,13 @@ pub struct PathLocks {
 
 impl Default for PathLocks {
     fn default() -> Self {
+        Self { enabled: false, default_ttl_ms: default_ttl_ms() }
+    }
+}
+
+impl PathLocks {
+    /// Returns an enabled [`PathLocks`] instance for shared-tree mode with default TTL.
+    pub fn shared_tree() -> Self {
         Self { enabled: true, default_ttl_ms: default_ttl_ms() }
     }
 }

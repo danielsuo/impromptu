@@ -477,6 +477,22 @@ pub(crate) fn validate_combined_config_at(
         if let Some(paths) = p_obj.get("paths") {
             validate_string_array(paths, "plugins.paths")?;
         }
+        if let Some(dv) = p_obj
+            .get("workbench")
+            .and_then(Value::as_object)
+            .and_then(|wb| wb.get("default_view"))
+            .filter(|v| !v.is_null())
+        {
+            if !dv
+                .as_str()
+                .is_some_and(|s| s.is_empty() || crate::mvp_pages::is_valid_page_id(s))
+            {
+                return Err(
+                    "plugins.workbench.default_view must be empty or match ^[a-z][a-z0-9_-]{0,31}$"
+                        .into(),
+                );
+            }
+        }
     }
     for sec in ["panes", "windows"] {
         if let Some(val) = obj.get(sec) {

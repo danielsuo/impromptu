@@ -1061,6 +1061,11 @@ pub struct RoleSlotState {
     /// [`Self::orphan_rewake_key`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub orphan_rewakes: u32,
+    /// `true` when a `TaskClaim` worker exited cleanly while its task had an open pending
+    /// `tool_access_request`, holding failure accounting and re-dispatch until resolution so a
+    /// scoped worker resumes under the same principal-bound grant.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaiting_tool_access: bool,
 }
 
 fn default_one_u32() -> u32 {
@@ -1662,7 +1667,7 @@ pub struct PoolSpawnRequest<'a> {
     pub extra_tags: &'a [String],
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }

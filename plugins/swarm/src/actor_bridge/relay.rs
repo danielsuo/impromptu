@@ -179,15 +179,10 @@ impl ActorBridge {
                 let self_bare =
                     strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
                 let is_self = strip_agent_prefix(agent_id) == self_bare;
-                if is_self && self.role_fork.config().any_enabled() {
-                    if ev
-                        .payload
-                        .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| self.role_fork.was_dispatch_pushed(id))
-                    {
-                        return Ok(false);
-                    }
+                if is_self
+                    && self.role_fork.config().any_enabled()
+                    && !self.self_watcher_unwrapped()
+                {
                     let mid_turn_hint = self.local_turn_active(&canonical);
                     match self
                         .role_fork
@@ -278,16 +273,6 @@ impl ActorBridge {
                     };
                     let mut last_ok_seq = prev_seq;
                     for wake_ev in to_deliver {
-                        if wake_ev
-                            .payload
-                            .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| self.role_fork.was_dispatch_pushed(id))
-                        {
-                            last_ok_seq = last_ok_seq.max(wake_ev.seq);
-                            self.advance_relayed_seq(&canonical, wake_ev.seq);
-                            continue;
-                        }
                         if self.role_fork.config().any_enabled() {
                             match self
                                 .role_fork
@@ -415,100 +400,44 @@ impl ActorBridge {
         .map_err(|e| e.to_string())?
     }
 
-    pub(super) async fn deliver_fork_exit_plan(&self, plan: crate::role_fork::ForkExitPlan) {
-        let mut all_durable = true;
-        if let (Some(orig), Some(receipt)) = (plan.recovery_wake.as_ref(), plan.receipt.as_ref()) {
-            let (dispatch_id, payload, local_ev) =
-                crate::role_fork::build_recovery_wake(&plan.trunk_canonical, orig, receipt);
-            if !self
-                .dispatch_trunk_fork_wake(
-                    &plan.trunk_canonical,
-                    &plan.trunk_bare,
-                    &plan.fork_principal,
-                    dispatch_id,
-                    payload,
-                    local_ev,
-                )
-                .await
-            {
-                all_durable = false;
-            }
-        }
-        let prior_id = plan.receipt.as_ref().map(|r| r.id.as_str());
-        for (idx, fu) in plan.queued_followups.iter().enumerate() {
-            let (dispatch_id, payload, local_ev) =
-                crate::role_fork::build_followup_wake(&plan.trunk_canonical, fu, prior_id, idx);
-            if !self
-                .dispatch_trunk_fork_wake(
-                    &plan.trunk_canonical,
-                    &plan.trunk_bare,
-                    &plan.fork_principal,
-                    dispatch_id,
-                    payload,
-                    local_ev,
-                )
-                .await
-            {
-                all_durable = false;
-            }
-        }
-        if all_durable {
-            let st_clr = self.cfg.store.clone();
-            let tb_clr = plan.trunk_bare.clone();
-            let fp_clr = plan.fork_principal.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::role_fork::RoleForkCoordinator::clear_inflight_sync(
-                    &st_clr, &tb_clr, &fp_clr,
-                );
-            })
-            .await;
-        }
-    }
-
-    async fn dispatch_trunk_fork_wake(
+    pub(super) async fn deliver_fork_exit_plan(
         &self,
-        trunk_canonical: &str,
-        trunk_bare: &str,
         fork_principal: &str,
-        dispatch_id: String,
-        payload: Value,
-        local_ev: Event,
-    ) -> bool {
-        let cfg = self.cfg.spawn.config();
-        let self_bare = strip_agent_prefix(&cfg.self_principal).to_string();
-        // Record `dispatch_id` before emitting the durable Store mirror so the trunk's
-        // `StoreWatcher` wrapper / control loop never delivers a duplicate copy.
-        if trunk_bare == self_bare {
-            if let Some(ref sink) = cfg.parent_sink {
-                self.role_fork.mark_dispatch_pushed(dispatch_id);
-                sink.push(local_ev);
-            }
-        } else if let Some(endpoint) = self.direct_push_endpoint(trunk_bare) {
-            let ev = Event::new(crate::attention_cap::EVENT_WAKE_DELIVER, payload.clone());
-            if self.cfg.spawn.deliver_uri_event(&endpoint, ev).await.is_ok() {
-                self.role_fork.mark_dispatch_pushed(dispatch_id);
-            }
+        plan: crate::role_fork::ForkExitPlan,
+    ) {
+        let mut wakes: Vec<(&'static str, StoreEvent)> = Vec::new();
+        if let Some(orig) = plan.recovery_wake {
+            wakes.push((crate::role_fork::FORK_RECOVERY_SOURCE, orig));
         }
+        for fu in plan.queued_followups {
+            wakes.push((crate::role_fork::FORK_FOLLOWUP_SOURCE, fu));
+        }
+        if wakes.is_empty() {
+            return;
+        }
+        let self_bare = strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
+        let fork_bare = strip_agent_prefix(fork_principal).trim().to_string();
         let st = self.cfg.store.clone();
-        let tc = trunk_canonical.to_string();
-        let fp = fork_principal.to_string();
-        tokio::task::spawn_blocking(move || {
-            match crate::role_fork::emit_durable_trunk_wake(
-                &st,
-                Some(fp.as_str()),
-                &self_bare,
-                &tc,
-                payload,
-            ) {
-                Ok(_) => true,
-                Err(err) => {
-                    eprintln!("[role_fork] failed to emit durable wake for '{tc}': {err}");
-                    false
+        let tc = plan.trunk_canonical.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (src, orig) in wakes {
+                let mut payload = orig.payload;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("source".into(), json!(src));
+                    obj.insert("target".into(), json!(tc));
+                }
+                if let Err(err) = crate::role_fork::emit_durable_trunk_wake(
+                    &st,
+                    Some(fork_bare.as_str()),
+                    &self_bare,
+                    &tc,
+                    payload,
+                ) {
+                    eprintln!("[role_fork] failed to emit {src} wake for '{tc}': {err}");
                 }
             }
         })
-        .await
-        .unwrap_or(false)
+        .await;
     }
 
     fn direct_push_endpoint(&self, agent_id: &str) -> Option<String> {
@@ -1291,18 +1220,7 @@ impl ActorBridge {
                     .get("pid")
                     .and_then(Value::as_u64)
                     .and_then(|p| u32::try_from(p).ok());
-                if is_fork {
-                    let trunk = crate::role_fork::fork_parent_of_actor(&actor);
-                    if actor_pid.is_some_and(|pid| {
-                        crate::role_fork::is_live_detached_fork_pid(
-                            pid,
-                            Some(&bare),
-                            trunk.as_deref(),
-                        )
-                    }) {
-                        continue;
-                    }
-                } else {
+                if !is_fork {
                     let actor_trace_id = actor
                         .meta
                         .get("pool_trace_id")
@@ -1394,68 +1312,11 @@ impl ActorBridge {
         }
     }
 
-    /// Re-adopts surviving detached prefix forks and recovers/drains any interrupted prefix forks
-    /// persisted under this supervisor's trunk state namespace.
-    pub async fn reconcile_persisted_forks(&self) {
-        let self_bare = strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
-        if self_bare.is_empty() {
-            return;
-        }
-        let st = self.cfg.store.clone();
-        let spawn = self.cfg.spawn.clone();
-        let rf = self.role_fork.clone();
-        let plans = tokio::task::spawn_blocking(move || {
-            let mut trunks = std::collections::BTreeSet::new();
-            trunks.insert(self_bare.clone());
-            if let Ok(actors) = agent_list(&st, None, None) {
-                for a in actors {
-                    if a.parent_actor_id().as_deref().map(strip_agent_prefix)
-                        == Some(self_bare.as_str())
-                    {
-                        if let Some(tb) = crate::role_fork::fork_parent_of_actor(&a) {
-                            trunks.insert(tb);
-                        }
-                    }
-                }
-            }
-            let mut out = Vec::new();
-            for tb in trunks {
-                out.extend(rf.reconcile_persisted_forks_sync(&st, &spawn, &tb));
-            }
-            out
-        })
-        .await
-        .unwrap_or_default();
-        for plan in plans {
-            self.deliver_fork_exit_plan(plan).await;
-        }
-        self.poll_adopted_forks().await;
-    }
-
-    async fn poll_adopted_forks(&self) {
-        if !self.role_fork.has_adopted_forks() {
-            return;
-        }
-        let st = self.cfg.store.clone();
-        let spawn = self.cfg.spawn.clone();
-        let rf = self.role_fork.clone();
-        let plans = tokio::task::spawn_blocking(move || rf.poll_adopted_forks_sync(&st, &spawn))
-            .await
-            .unwrap_or_default();
-        for plan in plans {
-            self.deliver_fork_exit_plan(plan).await;
-        }
-    }
-
     pub(super) fn spawn_control_loop(&self, start_seq: u64, shutdown: CancellationToken) {
         let this = self.clone();
         tokio::spawn(async move {
-            if this.role_fork.config().any_enabled() || this.cfg.spawn.config().persistent {
-                this.reconcile_persisted_forks().await;
-            }
             this.reconcile_persisted_children_on_boot(&shutdown).await;
             let mut cursor = start_seq;
-            let mut last_fork_poll = tokio::time::Instant::now();
             loop {
                 if shutdown.is_cancelled() {
                     return;
@@ -1489,12 +1350,6 @@ impl ActorBridge {
                     }
                 }
                 let _ = this.retry_pending_page_ins(epoch_now_ms()).await;
-                if this.role_fork.has_adopted_forks()
-                    && last_fork_poll.elapsed() >= Duration::from_millis(100)
-                {
-                    this.poll_adopted_forks().await;
-                    last_fork_poll = tokio::time::Instant::now();
-                }
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}

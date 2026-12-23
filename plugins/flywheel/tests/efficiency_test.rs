@@ -1244,6 +1244,84 @@ fn queue_wait_share_pct_pairs_only_landed_tasks_and_never_exceeds_100() {
 }
 
 #[test]
+fn efficiency_counts_canonical_submitted_change_forms_as_landed_not_waste() {
+    let (store, caller) = mem_store();
+    let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+    let base = store.now_ms();
+    let cases = [
+        ("t-num", json!(3001)),
+        ("t-str", json!("3002")),
+        ("t-pref", json!("cl/3003")),
+        ("t-obj", json!({ "id": "cl/3004", "url": "https://example.invalid/3004" })),
+        ("t-oss", json!("deadbeef1234")),
+    ];
+    for (i, (tid, sub_val)) in cases.iter().enumerate() {
+        let worker = format!("worker-{tid}");
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some((*tid).into()),
+                    tags: vec!["task".into(), "status:approved".into()],
+                    body: json!({
+                        "title": format!("Canonical {tid}"),
+                        "status": "approved",
+                        "created_ms": base - 20 * 60_000,
+                        "dispatched_at_ms": base - 15 * 60_000,
+                        "dispatched_workers": [worker],
+                        "submitted_cl": 99,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        let updated = impromptu_tasks::update_task_in_store(
+            &store,
+            &caller,
+            &impromptu_tasks::TasksConfig::default(),
+            impromptu_tasks::TaskUpdateReq {
+                task_id: (*tid).into(),
+                status: Some(impromptu_tasks::TaskStatus::Done),
+                submitted_change: Some(sub_val.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(updated.node.body.get("submitted_cl").is_none());
+        assert_eq!(updated.node.body.get("submitted_change"), Some(sub_val));
+        insert_usage(
+            &tel,
+            &caller,
+            &format!("u-canon-{i}"),
+            base - 5_000 + i as i64 * 100,
+            &worker,
+            ("slot-a", "b-a"),
+            (Some(1_000), Some(9_000), None),
+        );
+    }
+    let now = store.now_ms() + 1_000;
+    let report = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_samples: 5,
+            min_task_samples: 5,
+            now_ms: Some(now),
+        },
+    )
+    .unwrap();
+    let metric = |id: &str| report.metrics.iter().find(|m| m.id == id).map(|m| m.value);
+    assert_eq!(metric("uncached_tokens_per_landed_cl"), Some(1_000.0));
+    assert_eq!(metric("non_productive_waste_pct"), Some(0.0));
+    assert!(
+        metric("queue_wait_share_pct").is_some_and(|v| v > 0.0 && v < 100.0),
+        "done tasks with submitted_change (no submitted_at_ms) must count as landed: {:?}",
+        report.metrics
+    );
+    assert!(!report.violations.iter().any(|v| v.gate_id == "EFF-KV-04"));
+}
+
+#[test]
 fn binary_seek_finds_window_events_past_25k_tail() {
     let (store, caller) = mem_store();
     let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
@@ -1317,3 +1395,333 @@ async fn unresolved_store_placeholder_fails_explicitly_in_execute_health_suite()
     }
 }
 
+#[test]
+fn non_shipped_resolutions_are_excluded_from_landed_cl_and_landing_time_metrics() {
+    let (store, caller) = mem_store();
+    let now = current_now_ms() + 1_000;
+    let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+
+    // 2 genuine landed code tasks: 10m landing time, 1000 uncached tokens each.
+    for i in 0..2 {
+        let tid = format!("task-real-{i}");
+        let created = now - 20 * 60_000;
+        let submitted = created + 10 * 60_000;
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(tid.clone()),
+                    tags: vec!["task".into(), "status:done".into()],
+                    body: json!({
+                        "title": format!("Real {i}"),
+                        "status": "done",
+                        "created_ms": created,
+                        "submitted_at_ms": submitted,
+                        "submitted_cl": 3000 + i,
+                        "updated_at_ms": submitted,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        put_usage(
+            &tel,
+            &caller,
+            TestUsageRow {
+                event_id: format!("u-real-{i}"),
+                ts_ms: submitted - 1_000,
+                agent_id: format!("worker-{tid}"),
+                task_id: Some(tid),
+                model: "m1".into(),
+                bucket_key: "b1".into(),
+                http_attempts: 1,
+                completed_turns: 1,
+                input_uncached: Some(1_000),
+                cache_read: Some(9_000),
+                ..Default::default()
+            },
+        );
+    }
+
+    // 3 non-shipped terminal-done tasks (even with legacy promoted_at_ms or submitted_cl)
+    // must NOT be counted as shipped code landings or skew landing_time_p50_mins.
+    for (idx, res) in ["superseded", "already_shipped", "duplicate"].into_iter().enumerate() {
+        let tid = format!("task-skip-{idx}");
+        let created = now - 300 * 60_000;
+        let closed = created + 240 * 60_000;
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(tid.clone()),
+                    tags: vec!["task".into(), "status:done".into()],
+                    body: json!({
+                        "title": format!("Skip {res}"),
+                        "status": "done",
+                        "resolution": res,
+                        "created_ms": created,
+                        "promoted_at_ms": closed,
+                        "submitted_cl": 3000,
+                        "updated_at_ms": closed,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        put_usage(
+            &tel,
+            &caller,
+            TestUsageRow {
+                event_id: format!("u-skip-{idx}"),
+                ts_ms: closed - 1_000,
+                agent_id: format!("worker-{tid}"),
+                task_id: Some(tid),
+                model: "m1".into(),
+                bucket_key: "b1".into(),
+                http_attempts: 1,
+                completed_turns: 1,
+                input_uncached: Some(50_000),
+                cache_read: Some(0),
+                ..Default::default()
+            },
+        );
+    }
+
+    let report = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            min_samples: 1,
+            min_task_samples: 2,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let p50 = report
+        .metrics
+        .iter()
+        .find(|m| m.id == "landing_time_p50_mins")
+        .unwrap()
+        .value;
+    assert!((p50 - 10.0).abs() < 0.01, "expected 10m p50, got {p50}");
+    let tok_per_cl = report
+        .metrics
+        .iter()
+        .find(|m| m.id == "uncached_tokens_per_landed_cl")
+        .unwrap();
+    assert!((tok_per_cl.value - 1_000.0).abs() < 0.01, "expected 1000 tok/CL, got {}", tok_per_cl.value);
+    assert!(
+        report.description.as_deref().is_some_and(|d| d.contains("trailing 24h")),
+        "expected suite description to state its own 24h window: {:?}",
+        report.description
+    );
+    assert!(
+        tok_per_cl.description.as_deref().is_some_and(|d| d.contains("this suite's own audit window")),
+        "expected metric description to distinguish suite audit window: {:?}",
+        tok_per_cl.description
+    );
+}
+
+#[test]
+fn eff_prov_01_keys_by_provider_and_bare_model_never_exceeds_100_and_eff_land_cites_slowest() {
+    let (store, caller) = mem_store();
+    let now = current_now_ms() + 1_000;
+    let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+
+    // Provider-prefixed self row plus one healthy idle sibling on `alpha`, and two models on `beta`.
+    insert_model(
+        &store,
+        &caller,
+        TestModelRow {
+            id: "alpha:shared-high".into(),
+            provider: "alpha".into(),
+            tier: "frontier".into(),
+            available: true,
+            no_limit: true,
+            ..Default::default()
+        },
+    );
+    insert_model(
+        &store,
+        &caller,
+        TestModelRow {
+            id: "alpha:idle-sib".into(),
+            provider: "alpha".into(),
+            tier: "medium".into(),
+            available: true,
+            no_limit: true,
+            ..Default::default()
+        },
+    );
+    insert_model(
+        &store,
+        &caller,
+        TestModelRow {
+            id: "shared-high".into(),
+            provider: "beta".into(),
+            tier: "frontier".into(),
+            available: true,
+            no_limit: true,
+            ..Default::default()
+        },
+    );
+    insert_model(
+        &store,
+        &caller,
+        TestModelRow {
+            id: "beta:shared-high".into(),
+            provider: "beta".into(),
+            tier: "frontier".into(),
+            available: true,
+            no_limit: true,
+            ..Default::default()
+        },
+    );
+    insert_model(
+        &store,
+        &caller,
+        TestModelRow {
+            id: "beta:peer-idle".into(),
+            provider: "beta".into(),
+            tier: "medium".into(),
+            available: true,
+            no_limit: true,
+            ..Default::default()
+        },
+    );
+
+    // First-seen sample is on `alpha` (small total = 100k), followed by `beta` (large total = 400k)
+    // for the SAME model name `shared-high`, plus 50k on `beta` `other-model`.
+    // Previously `by_model` summed 500k against `alpha`'s 100k -> 500.0%!
+    for i in 0..2 {
+        put_usage(
+            &tel,
+            &caller,
+            TestUsageRow {
+                event_id: format!("ua-{i}"),
+                ts_ms: now - 300_000 + i * 1_000,
+                agent_id: "worker-a".into(),
+                provider: "alpha".into(),
+                bucket_key: "alpha:b1".into(),
+                model: "shared-high".into(),
+                http_attempts: 1,
+                completed_turns: 1,
+                input_uncached: Some(50_000),
+                cache_read: Some(0),
+                ..Default::default()
+            },
+        );
+    }
+    for i in 0..4 {
+        put_usage(
+            &tel,
+            &caller,
+            TestUsageRow {
+                event_id: format!("ub-{i}"),
+                ts_ms: now - 200_000 + i * 1_000,
+                agent_id: "worker-b".into(),
+                provider: "beta".into(),
+                bucket_key: "beta:b1".into(),
+                model: "shared-high".into(),
+                http_attempts: 1,
+                completed_turns: 1,
+                input_uncached: Some(100_000),
+                cache_read: Some(0),
+                ..Default::default()
+            },
+        );
+    }
+    put_usage(
+        &tel,
+        &caller,
+        TestUsageRow {
+            event_id: "ub-other".into(),
+            ts_ms: now - 100_000,
+            agent_id: "worker-b".into(),
+            provider: "beta".into(),
+            bucket_key: "beta:b2".into(),
+            model: "other-model".into(),
+            http_attempts: 1,
+            completed_turns: 1,
+            input_uncached: Some(50_000),
+            cache_read: Some(0),
+            ..Default::default()
+        },
+    );
+
+    // 5 tasks with slow promote stage so EFF-LAND-01 reports window + top-3 slowest task IDs.
+    for (idx, mins) in [(1, 20_i64), (2, 120), (3, 300), (4, 180), (5, 240)] {
+        let approved = now - (mins + 5) * 60_000;
+        let submitted = approved + mins * 60_000;
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(format!("task-slow-{idx}")),
+                    tags: vec!["task".into()],
+                    body: json!({
+                        "title": format!("Slow {idx}"),
+                        "status": "done",
+                        "created_ms": approved - 10 * 60_000,
+                        "dispatched_at_ms": approved - 9 * 60_000,
+                        "approved_at_ms": approved,
+                        "submitted_at_ms": submitted,
+                        "submitted_cl": 5000 + idx,
+                        "updated_at_ms": submitted,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let rep = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_samples: 5,
+            min_task_samples: 5,
+            now_ms: Some(now),
+        },
+    )
+    .unwrap();
+
+    let conc = rep
+        .metrics
+        .iter()
+        .find(|m| m.id == "provider_concentration_pct")
+        .expect("provider_concentration_pct metric")
+        .value;
+    assert!(
+        conc <= 100.0 && (conc - (400.0 / 450.0 * 100.0)).abs() < 0.1,
+        "expected ~88.9% on beta (<= 100%), got {conc}"
+    );
+    let prov01 = rep
+        .violations
+        .iter()
+        .find(|v| v.gate_id == "EFF-PROV-01")
+        .expect("EFF-PROV-01 should fire on beta");
+    assert!(prov01.summary.contains("of beta input"), "summary={}", prov01.summary);
+    assert!(prov01.detail.contains("window=24h"), "detail={}", prov01.detail);
+    assert!(prov01.detail.contains("beta:peer-idle"), "detail={}", prov01.detail);
+    assert!(
+        !prov01.detail.contains("beta:shared-high") && !prov01.detail.contains("alpha:shared-high"),
+        "prefixed self row must not be listed as idle sibling: {}",
+        prov01.detail
+    );
+
+    let land01 = rep
+        .violations
+        .iter()
+        .find(|v| v.gate_id == "EFF-LAND-01" && v.fingerprint.ends_with(":promote"))
+        .expect("EFF-LAND-01 promote bottleneck");
+    assert!(land01.detail.contains("window=24h"), "detail={}", land01.detail);
+    assert!(
+        land01.detail.contains("task-slow-3")
+            && land01.detail.contains("task-slow-5")
+            && land01.detail.contains("task-slow-4"),
+        "expected top-3 slowest task IDs in detail: {}",
+        land01.detail
+    );
+    assert!(!land01.detail.contains("task-slow-1"), "detail={}", land01.detail);
+}

@@ -461,7 +461,7 @@ export function computeFeedThreadUnread(
   const add = (rootId: string, replies: readonly ThreadReadMessage[], sum?: ReplySummary): void => {
     const cur = store.cursorFor(rootId, seedWm, channelId);
     const n = countThreadUnread(replies, cur, selfId, sum, graph.messagesById.get(rootId)?.seq);
-    if (n > 0) addUnreadReplies(next ??= new Map(), rootId, n, replies, cur, selfId);
+    if (n > 0) addUnreadReplies(next ??= new Map(), rootId, n, replies, cur, selfId, sum);
   };
   for (const [rootId, raw] of graph.repliesByRoot) {
     const sum = sums?.get(rootId);

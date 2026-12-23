@@ -22,21 +22,18 @@ import { MAIN_CHANNEL, bindFeedFilterEscape } from './channels.js';
 import { attachFeedChannelRead, canProbeReadHead, countFeedChannelMentions, countFeedChannelUnread, probeChannelReadHead, syncMarkReadControl } from './feed_read.js';
 import { canRecordOptimisticWake, filterLiveOptimisticWakes } from './outbox.js';
 import {
-  DEFAULT_HISTORY_PAGE_SIZE,
   type HistoryScope,
   type SwarmHistoryApiClient,
   createHistoryPager,
   mergeHistoryEdges,
   mergeHistoryNodes,
-  resolveHistoryHasMore,
+  resolveFeedHydration,
   resolveHistoryStoreId,
   scopedHistory,
   selectHistoryData,
   createOfflineOlderNote,
   loadOlderHistory,
   scheduleHistoryBackfill,
-  shouldAutoFetchHistory,
-  shouldAutoReadCachedHistory,
 } from './history.js';
 import {
   type AgentState,
@@ -64,6 +61,7 @@ import {
   type FrameChordDetail,
   type MessageRenderHooks,
   type RestoreDraftHandler,
+  SWARM_CHAT_WRITES,
   acquireSwarmBus,
   applyFeedItemsPreservingFocus,
   attachControlTooltip,
@@ -82,8 +80,8 @@ import {
   observeParams,
   queryNodes,
   readRouteParam,
+  createMessageOutboxHooks,
   renderStreamRow,
-  restoreFailedDraft,
   retrySwarmSend,
 } from './message_body.js';
 import {
@@ -136,7 +134,7 @@ export const SWARM_FEED_MANIFEST: WidgetManifest = Object.freeze({
       'ui.read', 'ui.navigate', 'ui.select', 'ui.clipboard', 'state.read', 'state.write',
     ]),
     reads: Object.freeze(['*']),
-    writes: Object.freeze(['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions']),
+    writes: SWARM_CHAT_WRITES,
   }),
 });
 
@@ -465,20 +463,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       ...agentLinks,
       onFilter: (q) => setFilter(q),
       onToggleAudit: toggleAudit,
-      onRetry: (m) => { if (m.clientOpId) void retrySwarmSend(ctx.state, bus, m.clientOpId, m); },
-      onRestoreDraft: (m) => {
-        void restoreFailedDraft(ctx.state, bus, m, {
-          dispatch: ctx.dispatch,
-          ...(mountOpts.onRestoreDraft ? { onRestoreDraft: mountOpts.onRestoreDraft } : {}),
-        }).then(({ restored }) => {
-          showToast({
-            message: restored ? 'Draft restored' : 'Omnibox unavailable — failed message kept',
-            tone: restored ? 'neutral' : 'warn',
-            durationMs: 2_500,
-            document: doc,
-          });
-        });
-      },
+      ...createMessageOutboxHooks(doc, ctx.state, bus, ctx.dispatch, mountOpts.onRestoreDraft),
       onOpenAux: (ref, el) => overlays.openAux(ref, el),
       onHoverAux: (ref, el, entering) => overlays.hoverAux(ref, el, entering),
       onZoomImage: (att, el) => overlays.zoomImage(att, el),
@@ -727,10 +712,11 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       };
     });
 
+    const syncPhaseSig = computed(() => ctx.state.sync?.value.phase ?? 'live');
     effect(() => {
       const vm = rowsModel.value;
       const focusId = focusSig.value;
-      const syncPhase = ctx.state.sync?.value.phase ?? 'live';
+      const syncPhase = syncPhaseSig.value;
       latestKnowledge = vm.graph.knowledgeById;
       latestGraph = vm.graph;
       latestComplete = vm.completeness === 'complete';
@@ -738,32 +724,26 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       latestMessagesById = vm.graph.messagesById;
 
       const hasFilter = vm.hasFilter;
-
-      const total = vm.graph.omniMessages.length;
-      const count = vm.built.rows.length;
-      const hs = scopedHistory(history.state.value, historyScopeSig.value);
-      const isOffline = syncPhase === 'offline' || vm.completeness === 'stale-offline';
-      const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
-      const resolvingChannel = ch.resolving.value && !stalled;
-      const wantBackfill = !resolvingChannel && !hasFilter && vm.channelMessages.length < DEFAULT_HISTORY_PAGE_SIZE
-        && (shouldAutoFetchHistory(hs, vm.queryHasMore, vm.queryNextCursor, vm.completeness === 'complete', isOffline)
-          || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache));
-      if (wantBackfill) scheduleHistoryBackfill(history, historyScopeSig.peek(), isOffline, sig);
-      const hasHist = Boolean(hs?.fetched || hs?.nodes.length);
       const freshCh = lastRenderedChannel !== vm.activeChannel;
-      const pagingInit = !hasFilter && !stalled && ((!hasHist && freshCh) || vm.channelMessages.length === 0) && (wantBackfill || Boolean(hs?.loading));
-      const knownEmptyScope = Boolean(hs?.fetched && hs.hasMore === false && vm.channelMessages.length === 0);
-      const pendingQuery = !stalled && !knownEmptyScope && !hasHist && vm.completeness !== 'complete'
-        && (total === 0 || (!hasFilter && freshCh && vm.channelMessages.length < DEFAULT_HISTORY_PAGE_SIZE));
-      const isHydrating = resolvingChannel || pendingQuery || pagingInit;
-      const retainRendered = isHydrating && !resolvingChannel && !hasFilter && !freshCh && lastRowsRef !== null && lastRowsRef.length > 0;
-      const isOfflineEmpty = !isHydrating && !hasFilter && vm.channelMessages.length === 0 && !knownEmptyScope && isOffline;
-      const isEmpty = !isHydrating && !isOfflineEmpty && count === 0;
-      const showLoader = isHydrating && !retainRendered;
-      const showFeed = !hasFilter && !showLoader && !isOfflineEmpty && !isEmpty;
-      const offOld = showFeed && isOffline && Boolean(hs?.offlineUncached);
-      offlineOlderEl.hidden = !offOld;
-      feed.hasMore = showFeed && !offOld && resolveHistoryHasMore(hs, vm.queryHasMore, vm.queryNextCursor);
+      const hyd = resolveFeedHydration({
+        snap: scopedHistory(history.state.value, historyScopeSig.value),
+        syncPhase,
+        completeness: vm.completeness,
+        channelResolving: ch.resolving.value,
+        hasFilter,
+        freshChannel: freshCh,
+        totalCount: vm.graph.omniMessages.length,
+        channelCount: vm.channelMessages.length,
+        rowCount: vm.built.rows.length,
+        hasRenderedRows: lastRowsRef !== null && lastRowsRef.length > 0,
+        queryHasMore: vm.queryHasMore,
+        queryNextCursor: vm.queryNextCursor,
+        hasCache: history.hasCache,
+      });
+      const { isHydrating, isOfflineEmpty, isEmpty, showLoader } = hyd;
+      if (hyd.wantBackfill) scheduleHistoryBackfill(history, historyScopeSig.peek(), hyd.isOffline, sig);
+      offlineOlderEl.hidden = !hyd.offlineOlder;
+      feed.hasMore = hyd.hasMore;
 
       stateCard.hidden = !isOfflineEmpty && !isEmpty;
       feed.hidden = showLoader || isOfflineEmpty || isEmpty;

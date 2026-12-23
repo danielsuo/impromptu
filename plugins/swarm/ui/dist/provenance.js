@@ -5,6 +5,8 @@ import { computed, effect, signal } from '@imp/core/reactive.js';
 import { DIRECT_EDGE_SCAN_LIMIT, hasFullEdges, navigateSwarm, queryNodes, } from './bus.js';
 import { EDGE_DERIVED_FROM, RAW_INTERNAL_ID_RE, bindButtonRole, normalizePrincipal, resolveWorkAssignee, setMentionText, } from './graph.js';
 import { bindFeedWaiting, bindThreadWaiting, parseWaitingOn, readNodeWaiting, } from './waiting.js';
+import { NO_BLOCKER_REASON, cleanStr, clipText, countProvBuckets, formatBlockedPreviewNote, indexUnresolvedDeps, isRec, mergeSeededWorkRef, reconcileDomChildren, resolveProvWorkBlocker, stripInlineMd, stripNodeRef, } from './task_blocker.js';
+import { DAG_EDGE_KINDS, createWorkDetailView, formatWorkMeta, loadWorkReadSnapshot, makeBadge, makeIcon, mkEl, safeHumanTitle, safeSnippet, setAttr, setData, setFormattedTitle, setHidden, setText, } from './provenance_detail.js';
 const freeze = Object.freeze;
 const BUCKET_ORDER = freeze([
     'needs_decision',
@@ -31,7 +33,6 @@ const BUCKET_TONE = freeze({
     done: 'ok',
 });
 const MAX_DETAIL_CHARS = 56;
-const MAX_SNIPPET_CHARS = 96;
 const MAX_INLINE_ORIGIN_CHARS = 48;
 const EDGE_STEP_OF = 'step_of';
 const TAG_SUPERSEDED = 'superseded';
@@ -45,121 +46,7 @@ export const EMPTY_PROVENANCE = freeze({
 });
 const pillRollups = new WeakMap();
 const pillHandlers = new WeakMap();
-function isRec(v) {
-    return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-function cleanStr(v) {
-    return typeof v === 'string' ? v.trim() : '';
-}
-function stripNodeRef(v) {
-    const s = cleanStr(v);
-    return s.startsWith('node:') ? s.slice(5).trim() : s;
-}
-function clipText(raw, max) {
-    const collapsed = raw.replace(/\s+/g, ' ').trim();
-    if (collapsed.length <= max)
-        return collapsed;
-    return `${collapsed.slice(0, max).trimEnd()}\u2026`;
-}
-function escapeAttr(raw) {
-    return raw.replace(/["\\]/g, '\\$&');
-}
-function stripInlineMd(raw) {
-    return raw.replace(/`([^`]+)`/g, '$1').replace(/\*\*|__|~~/g, '');
-}
-function safeHumanTitle(raw, kind) {
-    const t = raw.replace(/\s+/g, ' ').trim();
-    if (!t || RAW_INTERNAL_ID_RE.test(t))
-        return kind === 'goal' ? 'Goal' : 'Task';
-    return t;
-}
-function safeSnippet(raw, max = MAX_SNIPPET_CHARS) {
-    const trimmed = stripInlineMd(raw?.trim() ?? '');
-    if (!trimmed || RAW_INTERNAL_ID_RE.test(trimmed))
-        return '';
-    return clipText(trimmed, max);
-}
-function setText(el, next) {
-    if (el.textContent === next)
-        return false;
-    el.textContent = next;
-    return true;
-}
-function setAttr(el, name, next) {
-    const cur = el.getAttribute(name) ?? '';
-    if (cur === next)
-        return false;
-    if (next)
-        el.setAttribute(name, next);
-    else
-        el.removeAttribute(name);
-    return true;
-}
-function setData(el, key, next) {
-    const cur = el.dataset[key] ?? '';
-    if (cur === next)
-        return false;
-    if (next)
-        el.dataset[key] = next;
-    else
-        delete el.dataset[key];
-    return true;
-}
-function setHidden(el, next) {
-    if (el.hidden === next)
-        return false;
-    el.hidden = next;
-    return true;
-}
-function clearChildren(el) {
-    while (el.firstChild)
-        el.removeChild(el.firstChild);
-}
-function mkEl(doc, tag, cls = '') {
-    const el = doc.createElement(tag);
-    if (cls)
-        el.className = cls;
-    return el;
-}
-function setFormattedTitle(el, text, linkOpts) {
-    if (el.dataset['raw'] === text)
-        return;
-    el.dataset['raw'] = text;
-    clearChildren(el);
-    el.textContent = '';
-    const parts = text.split(/`([^`]+)`/);
-    if (parts.length === 1) {
-        setMentionText(el, parts[0].replace(/\*\*|__|~~/g, ''), linkOpts);
-        return;
-    }
-    for (let i = 0; i < parts.length; i++) {
-        const v = i % 2 ? parts[i] : parts[i].replace(/\*\*|__|~~/g, '');
-        if (!v)
-            continue;
-        const s = mkEl(el.ownerDocument, i % 2 ? 'code' : 'span');
-        if (i % 2)
-            s.textContent = v;
-        else
-            setMentionText(s, v, linkOpts);
-        el.appendChild(s);
-    }
-}
-function makeIcon(doc, name) {
-    const ic = doc.createElement('imp-icon');
-    ic.setAttribute('name', name);
-    ic.setAttribute('size', 'sm');
-    ic.setAttribute('aria-hidden', 'true');
-    return ic;
-}
-function makeBadge(doc, label, tone) {
-    const b = doc.createElement('imp-badge');
-    b.setAttribute('variant', 'soft');
-    b.setAttribute('size', 'sm');
-    b.setAttribute('dot', '');
-    b.setAttribute('tone', tone);
-    b.textContent = label;
-    return b;
-}
+const escapeAttr = (raw) => raw.replace(/["\\]/g, '\\$&');
 const tagVal = (tags, p) => tags.find((t) => t.startsWith(p))?.slice(p.length).trim() ?? '';
 const STATUS_META = (bucket, label, tone = BUCKET_TONE[bucket], active = bucket !== 'done') => ({ bucket, label, tone, pulse: bucket === 'working', active });
 const M_DEC = STATUS_META('needs_decision', 'Needs decision');
@@ -213,7 +100,7 @@ export function collectActiveDerivedIds(byKey) {
             out.add(id);
     return out;
 }
-function buildWorkRef(id, kind, rawStatus, b, fallbackChannel, upd, rawWaiting) {
+function buildWorkRef(id, kind, rawStatus, b, fallbackChannel, upd, rawWaiting, tags, deps) {
     const status = (rawStatus || (kind === 'task' ? 'todo' : 'active')).toLowerCase();
     if (status === TAG_SUPERSEDED)
         return null;
@@ -222,10 +109,8 @@ function buildWorkRef(id, kind, rawStatus, b, fallbackChannel, upd, rawWaiting) 
     const channel = cleanStr(b['channel']) || fallbackChannel;
     const activeForm = cleanStr(b['active_form'] ?? b['activeForm']);
     const bucket = formatDerivedStatus(status).bucket;
-    const blocker = bucket === 'blocked' || bucket === 'needs_decision'
-        ? cleanStr(b['blocked_reason']) || cleanStr(b['blocker']) || cleanStr(b['parked_reason']) || cleanStr(b['waiting_on'])
-        : '';
-    const summary = blocker || cleanStr(b['summary']);
+    const waitingOn = parseWaitingOn(rawWaiting);
+    const { summary, blocker } = resolveProvWorkBlocker(status, bucket, b, waitingOn, tags, deps);
     const rawWho = resolveWorkAssignee(b, status);
     const who = rawWho ? normalizePrincipal(rawWho).id : '';
     const assignee = who && !RAW_INTERNAL_ID_RE.test(who) ? who : '';
@@ -233,14 +118,14 @@ function buildWorkRef(id, kind, rawStatus, b, fallbackChannel, upd, rawWaiting) 
     const originTaskId = stripNodeRef(b['origin_task_id'] ?? b['originTaskId']);
     const originMessageId = stripNodeRef(b['origin_message_id'] ?? b['originMessageId']);
     const originThreadId = stripNodeRef(b['origin_thread_id'] ?? b['originThreadId']);
-    const waitingOn = parseWaitingOn(rawWaiting);
-    return Object.freeze({
+    return freeze({
         id,
         kind,
         title: safeHumanTitle(cleanStr(b['title']) || id, kind),
         status,
         ...(activeForm ? { activeForm } : {}),
         ...(summary ? { summary } : {}),
+        ...(blocker ? { blocker } : {}),
         ...(assignee ? { assignee } : {}),
         ...(threadId ? { threadId } : {}),
         ...(channel ? { channel } : {}),
@@ -252,7 +137,7 @@ function buildWorkRef(id, kind, rawStatus, b, fallbackChannel, upd, rawWaiting) 
         updatedAt: typeof upd === 'number' && Number.isFinite(upd) ? upd : 0,
     });
 }
-export function summarizeWorkNode(node) {
+export function summarizeWorkNode(node, deps) {
     if (node.deleted || node.tags.includes(TAG_SUPERSEDED))
         return null;
     const isTask = node.tags.includes('task');
@@ -261,7 +146,7 @@ export function summarizeWorkNode(node) {
     const b = isRec(node.body) ? node.body : {};
     if (cleanStr(b['superseded_by']))
         return null;
-    return buildWorkRef(node.id, isTask ? 'task' : 'goal', tagVal(node.tags, 'status:') || cleanStr(b['status']), b, tagVal(node.tags, 'channel:'), node.updated_at, readNodeWaiting(node));
+    return buildWorkRef(node.id, isTask ? 'task' : 'goal', tagVal(node.tags, 'status:') || cleanStr(b['status']), b, tagVal(node.tags, 'channel:'), node.updated_at, readNodeWaiting(node), node.tags, deps);
 }
 function parseDerivedWorkItem(raw) {
     if (!isRec(raw))
@@ -321,7 +206,7 @@ export function collectDerivedEdges(state, messageNodes, focusWorkIds = [], getF
     const seen = new Set();
     const push = (list) => {
         for (const e of list) {
-            if (e.kind !== EDGE_DERIVED_FROM && e.kind !== EDGE_STEP_OF)
+            if (e.kind !== EDGE_DERIVED_FROM && e.kind !== EDGE_STEP_OF && e.kind !== 'depends_on')
                 continue;
             const k = `${e.src}\0${e.kind}\0${e.dst}`;
             if (!seen.has(k)) {
@@ -385,8 +270,9 @@ export function projectDerivedWork(input) {
             set.add(mid);
         }
     }
+    const depsById = indexUnresolvedDeps(input.workNodes, input.edges);
     for (const node of input.workNodes) {
-        const summary = summarizeWorkNode(node);
+        const summary = summarizeWorkNode(node, depsById.get(node.id));
         if (!summary) {
             if (node.deleted || node.tags.includes('task') || node.tags.includes('goal'))
                 deadIds.add(node.id);
@@ -414,11 +300,7 @@ export function projectDerivedWork(input) {
                         && (seeded.originMessageId === mid || (edgesHydrated && input.scannedMessageIds?.has(mid)))) {
                         continue;
                     }
-                    const keepW = !live.waitingOn && seeded.waitingOn && live.updatedAt <= seeded.updatedAt;
-                    const keepG = !live.goalId && seeded.goalId;
-                    const merged = keepG || keepW
-                        ? freeze({ ...live, ...(keepG ? { goalId: seeded.goalId } : {}), ...(keepW ? { waitingOn: seeded.waitingOn } : {}) })
-                        : live;
+                    const merged = mergeSeededWorkRef(live, seeded);
                     if (merged !== live)
                         workById.set(seeded.id, merged);
                     addToMsg(mid, merged);
@@ -559,24 +441,7 @@ export function resolveThreadOrigins(input) {
     }
     return freeze(out);
 }
-function countBuckets(items) {
-    const counts = {
-        needs_decision: 0, blocked: 0, working: 0, in_review: 0, queued: 0, done: 0,
-    };
-    for (const it of items)
-        counts[formatDerivedStatus(it.status).bucket] += 1;
-    const parts = [];
-    let top = 'done';
-    for (const b of BUCKET_ORDER) {
-        const n = counts[b];
-        if (n <= 0)
-            continue;
-        if (parts.length === 0)
-            top = b;
-        parts.push(`${n} ${BUCKET_PHRASE[b]}`);
-    }
-    return { counts, top, label: parts.join(' \u00b7 ') };
-}
+const countBuckets = (items) => countProvBuckets(items.map((it) => formatDerivedStatus(it.status).bucket), BUCKET_ORDER, BUCKET_PHRASE, 'done');
 export function formatProvenanceRollup(rawItems) {
     if (!rawItems?.length)
         return null;
@@ -590,8 +455,11 @@ export function formatProvenanceRollup(rawItems) {
     if (items.length === 1) {
         const meta = formatDerivedStatus(primary.status);
         const title = stripInlineMd(safeHumanTitle(primary.title, primary.kind));
-        const step = meta.bucket === 'working' && primary.activeForm ? safeSnippet(primary.activeForm, MAX_DETAIL_CHARS) : '';
-        const full = `${meta.label}: ${title}${step ? ` \u2014 ${safeSnippet(primary.activeForm, 160)}` : ''}`;
+        const rawStep = meta.bucket === 'working'
+            ? primary.activeForm
+            : (meta.bucket === 'blocked' && primary.blocker && primary.blocker.summary !== NO_BLOCKER_REASON ? primary.blocker.summary : '');
+        const step = rawStep ? safeSnippet(rawStep, MAX_DETAIL_CHARS) : '';
+        const full = `${meta.label}: ${title}${step ? ` \u2014 ${safeSnippet(rawStep, 160)}` : ''}`;
         return freeze({ ...meta, detail: step || clipText(title, MAX_DETAIL_CHARS), ariaLabel: full, tooltip: full, ...base });
     }
     const summary = `Linked work: ${label}`;
@@ -703,26 +571,6 @@ export function syncMountedProvenance(container, prev, next, onActivate, linkOpt
             visit(id, null);
     return changed;
 }
-const HUMAN_WORK_ID_RE = /^(?:task|goal)-\d+$/i;
-function reconcileChildren(parent, desired) {
-    const keep = new Set(desired);
-    for (const c of Array.from(parent.children))
-        if (!keep.has(c))
-            c.remove();
-    const active = parent.ownerDocument.activeElement;
-    for (let i = 0; i < desired.length; i++) {
-        const n = desired[i];
-        const cur = parent.children[i];
-        if (cur === n)
-            continue;
-        if (parent.insertBefore)
-            parent.insertBefore(n, cur ?? null);
-        else
-            parent.appendChild(n);
-        if (active === n)
-            n.focus?.({ preventScroll: true });
-    }
-}
 export function createProvenanceController(opts) {
     const doc = opts.host.ownerDocument;
     let latest = EMPTY_MAP;
@@ -733,12 +581,15 @@ export function createProvenanceController(opts) {
     let originNodes = [];
     let openAnchor = null;
     let isWork = false;
+    let lastItems = EMPTY_WORK;
     const slots = new Map();
     const clearAnchor = () => {
         if (openAnchor?.getAttribute('aria-haspopup'))
             openAnchor.setAttribute('aria-expanded', 'false');
         openAnchor = null;
         isWork = false;
+        lastItems = EMPTY_WORK;
+        ui?.detail.reset();
     };
     const close = () => {
         const was = Boolean(ui?.pop.open);
@@ -767,18 +618,50 @@ export function createProvenanceController(opts) {
         x.setAttribute('aria-label', 'Close');
         x.appendChild(makeIcon(doc, 'x'));
         x.addEventListener('click', () => { close(); });
-        bar.append(box, x);
+        const note = mkEl(doc, 'div', 'swarm-prov-pop-note');
+        note.dataset['part'] = 'blocked-note';
+        note.dataset['tone'] = 'danger';
+        note.hidden = true;
         const body = mkEl(doc, 'div', 'swarm-prov-pop-body');
-        pop.append(bar, body);
+        const detail = createWorkDetailView({
+            doc,
+            linkOpts,
+            formatStatus: formatDerivedStatus,
+            statusRank,
+            summarizeNode: (n) => summarizeWorkNode(n),
+            getBody: () => body,
+            getListRow: (id) => slots.get(id)?.row,
+            getCloseBtn: () => x,
+            onRender: () => { if (isWork)
+                patchWork(lastItems); },
+            onOpenThread: (it) => {
+                if (!it.threadId)
+                    return;
+                close();
+                opts.onNavigate({ threadId: it.threadId, channel: it.channel ?? '' });
+            },
+            onOpenTask: opts.onOpenTask ? (id) => { close(); opts.onOpenTask(id); } : undefined,
+            canOpenTask: opts.canOpenTask,
+            getWorkById: opts.getWorkById,
+            getWorkNode: opts.getWorkNode,
+            getWorkEdges: opts.getWorkEdges,
+            loadWorkSnapshot: opts.loadWorkSnapshot,
+            now: opts.now,
+        });
+        detail.bindEscape(pop, opts.signal);
+        bar.append(detail.back, box, x);
+        pop.append(bar, note, body, detail.foot);
         pop.addEventListener('imp-close', clearAnchor);
         opts.host.appendChild(pop);
-        return (ui = { pop, head, sum, body });
+        return (ui = { pop, head, sum, note, body, detail });
     };
-    const setHead = (title, sub = '') => {
-        const { pop, head, sum } = ensure();
+    const setHead = (title, sub = '', noteText = '') => {
+        const { pop, head, sum, note } = ensure();
         setText(head, title);
         setText(sum, sub);
         setHidden(sum, !sub);
+        setText(note, noteText);
+        setHidden(note, !noteText);
         setAttr(pop, 'aria-label', sub ? `${title}: ${sub}` : title);
     };
     const show = (anchor, work) => {
@@ -806,7 +689,7 @@ export function createProvenanceController(opts) {
     const makeOriginRow = (o) => {
         const fmt = formatOriginLabel(o);
         if (o.deleted) {
-            const n = mkEl(doc, 'div', 'swarm-prov-pop-muted');
+            const n = mkEl(doc, 'div', 'swarm-prov-pop-sub');
             n.textContent = fmt.label;
             return n;
         }
@@ -826,69 +709,71 @@ export function createProvenanceController(opts) {
         bindButtonRole(row, () => openOrigin(o));
         return row;
     };
-    const syncRow = (item, curThread, seen) => {
+    const syncRow = (item, seen) => {
         const st = formatDerivedStatus(item.status);
-        const jump = Boolean(item.threadId && item.threadId !== curThread);
-        const key = `${item.id}:${jump ? 1 : 0}`;
-        seen.add(key);
-        let s = slots.get(key);
+        seen.add(item.id);
+        let s = slots.get(item.id);
         if (!s) {
-            const row = mkEl(doc, 'div', 'swarm-prov-pop-item');
+            const row = mkEl(doc, 'div', 'swarm-prov-pop-item imp-control');
             const top = mkEl(doc, 'span', 'swarm-prov-pop-row');
             const badge = makeBadge(doc, st.label, st.tone);
             const meta = mkEl(doc, 'span', 'swarm-prov-pop-meta');
-            top.append(badge, meta);
+            top.append(badge, meta, makeIcon(doc, 'chevron-right'));
             const title = mkEl(doc, 'span', 'swarm-prov-pop-title');
             const sub = mkEl(doc, 'span', 'swarm-prov-pop-sub');
             row.append(top, title, sub);
             const c = { row, badge, meta, title, sub, item };
-            if (jump) {
-                row.className = 'swarm-prov-pop-item imp-control';
-                top.appendChild(makeIcon(doc, 'chevron-right'));
-                bindButtonRole(row, () => {
-                    if (!c.item.threadId)
-                        return;
-                    close();
-                    opts.onNavigate({ threadId: c.item.threadId, channel: c.item.channel ?? '' });
-                });
-            }
-            slots.set(key, (s = c));
+            bindButtonRole(row, () => { ui?.detail.open(c.item.id, true); });
+            slots.set(item.id, (s = c));
         }
         s.item = item;
         setData(s.row, 'workId', item.id);
         setData(s.row, 'kind', item.kind);
         setAttr(s.badge, 'tone', st.tone);
         setText(s.badge, st.label);
-        const id = HUMAN_WORK_ID_RE.test(item.id) ? item.id : (item.kind === 'goal' ? 'Goal' : '');
-        const mt = [id, item.assignee ? `@${item.assignee}` : ''].filter(Boolean).join(' \u00b7 ');
+        const blk = item.blocker;
+        setData(s.row, 'blockerCategory', blk?.category ?? '');
+        const mt = formatWorkMeta(item, blk);
         setMentionText(s.meta, mt, linkOpts);
         setHidden(s.meta, !mt);
         const raw = safeHumanTitle(item.title, item.kind);
         setFormattedTitle(s.title, raw, linkOpts);
-        const sub = safeSnippet(st.bucket === 'working' && item.activeForm ? item.activeForm : item.summary, 400);
+        const sub = safeSnippet(blk ? blk.summary : (st.bucket === 'working' && item.activeForm ? item.activeForm : item.summary), 400);
         setMentionText(s.sub, sub, linkOpts);
         setHidden(s.sub, !sub);
         const full = [st.label, mt, stripInlineMd(raw), sub].filter(Boolean).join(' \u2014 ');
         setAttr(s.row, 'title', full);
-        if (jump)
-            setAttr(s.row, 'aria-label', full);
+        setAttr(s.row, 'aria-label', full);
         return s.row;
     };
     const patchWork = (items) => {
-        const { body } = ensure();
+        lastItems = items;
+        const { pop, body, detail } = ensure();
         const cur = opts.getCurrentThreadId?.() ?? '';
         const only = items.length === 1 ? items[0] : null;
-        setHead(only ? (only.kind === 'goal' ? 'Linked goal' : 'Linked task') : `Linked work (${items.length})`, only ? '' : countBuckets(items).label);
-        const seen = new Set();
-        const out = items.map((it) => syncRow(it, cur, seen));
+        const listTitle = only ? (only.kind === 'goal' ? 'Linked goal' : 'Linked task') : `Linked work (${items.length})`;
         const all = only?.kind === 'goal' ? opts.getWorkById?.() : undefined;
-        if (only && all) {
-            const steps = Array.from(all.values()).filter((w) => w.kind === 'task' && w.goalId === only.id);
-            if (steps.length) {
-                setText((stepsHead ??= mkEl(doc, 'div', 'swarm-prov-pop-head')), `Steps (${steps.length})`);
-                out.push(stepsHead, ...sortWork(steps).map((w) => syncRow(w, cur, seen)));
+        const steps = only && all ? Array.from(all.values()).filter((w) => w.kind === 'task' && w.goalId === only.id) : [];
+        const combined = steps.length ? [...items, ...steps] : items;
+        const wasDetail = detail.isActive();
+        if (wasDetail) {
+            const dv = detail.render(combined, listTitle, cur);
+            if (dv) {
+                setData(pop, 'view', 'detail');
+                setHead(dv.title, dv.sub);
+                reconcileDomChildren(body, dv.nodes);
+                return;
             }
         }
+        detail.hideChrome();
+        setData(pop, 'view', 'list');
+        const seen = new Set();
+        const out = items.map((it) => syncRow(it, seen));
+        if (steps.length) {
+            setText((stepsHead ??= mkEl(doc, 'div', 'swarm-prov-pop-head')), `Steps (${steps.length})`);
+            out.push(stepsHead, ...sortWork(steps).map((w) => syncRow(w, seen)));
+        }
+        setHead(listTitle, only ? '' : countBuckets(items).label, formatBlockedPreviewNote(combined));
         const origins = only ? (opts.getOriginsForWork?.(only.id) ?? EMPTY_ORIGINS) : EMPTY_ORIGINS;
         if (origins.length) {
             setText((originsHead ??= mkEl(doc, 'div', 'swarm-prov-pop-head')), origins.length === 1 ? 'Provenance' : `Origin messages (${origins.length})`);
@@ -906,7 +791,9 @@ export function createProvenanceController(opts) {
         for (const k of slots.keys())
             if (!seen.has(k))
                 slots.delete(k);
-        reconcileChildren(body, out);
+        reconcileDomChildren(body, out);
+        if (wasDetail)
+            body.scrollTop = detail.getListScroll();
     };
     const refresh = () => {
         if (!ui?.pop.open || !isWork || !openAnchor)
@@ -923,8 +810,10 @@ export function createProvenanceController(opts) {
             close();
             return;
         }
+        ui?.detail.reset();
         patchWork(items);
         show(anchor, true);
+        lastItems = items;
     };
     const openOrigins = (origins, anchor) => {
         if (!origins.length)
@@ -933,11 +822,14 @@ export function createProvenanceController(opts) {
             close();
             return;
         }
+        const { pop, body, detail } = ensure();
+        detail.reset();
+        setData(pop, 'view', 'origins');
         slots.clear();
         originKey = '';
         originNodes = [];
         setHead(`Linked from (${origins.length})`);
-        reconcileChildren(ensure().body, origins.map(makeOriginRow));
+        reconcileDomChildren(body, origins.map(makeOriginRow));
         show(anchor, false);
     };
     opts.signal.addEventListener('abort', () => {
@@ -1045,17 +937,46 @@ export function createThreadProvenanceBar(doc, ctrl) {
 function mergeWork(tasks, goals) {
     return goals.length === 0 ? tasks : (tasks.length === 0 ? goals : [...tasks, ...goals]);
 }
+function collectWorkEdges(state, id, fb) {
+    const out = [];
+    const add = (xs) => { for (const e of xs)
+        if (DAG_EDGE_KINDS.has(e.kind))
+            out.push(e); };
+    if (fb)
+        add(fb());
+    if (hasFullEdges(state)) {
+        add(state.edges(id, 'out').value);
+        add(state.edges(id, 'in').value);
+    }
+    return out;
+}
 function makePaneProvenance(opts) {
     const { doc, host, ctx, bus } = opts;
     const sig = ctx.signal;
     const goalQuery = queryNodes(ctx.state, undefined, sig, ['goal']);
     let taskQuery = null;
     let latest = EMPTY_PROVENANCE;
+    const getWorkNode = (id) => ctx.state.node?.(id).peek()
+        ?? mergeWork(taskQuery?.peek().items ?? [], goalQuery.peek().items).find((n) => n.id === id);
     const ctrl = createProvenanceController({
         host,
         signal: sig,
         getCurrentThreadId: opts.getThread,
         getWorkById: () => latest.workById,
+        getWorkNode,
+        getWorkEdges: (id) => collectWorkEdges(ctx.state, id, opts.getEdges),
+        loadWorkSnapshot: opts.client ? (id, signal) => {
+            const s = ctx.state.sync?.peek();
+            if (s?.phase === 'offline' || s?.authRequired)
+                return null;
+            const storeId = opts.getStoreId?.() || ctx.state.sync?.peek().storeId || '';
+            return loadWorkReadSnapshot(opts.client, id, { storeId, signal, hasNode: (nid) => Boolean(getWorkNode(nid)) });
+        } : undefined,
+        canOpenTask: () => Boolean(doc.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])')),
+        onOpenTask: (taskId) => {
+            opts.beforeNav?.();
+            void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task: taskId })).catch(() => { });
+        },
         getOriginsForWork: (workId) => resolveThreadOrigins({
             rootId: workId,
             workNodes: mergeWork(taskQuery?.peek().items ?? [], goalQuery.peek().items),

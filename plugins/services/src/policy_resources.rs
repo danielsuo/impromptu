@@ -4,8 +4,11 @@
 use impromptu_core::config::fold_lex_path;
 use impromptu_shell::path_guard::{extract_shell_clauses, tokenize_clause, unquote_word};
 use impromptu_turn::ToolCall;
+use reqwest::Url;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -163,7 +166,9 @@ impl ResourceScopeRule {
                     command_any_clause_matches_prefix(&access.raw_target, prefix)
                 }
             }
-            ResourceTarget::Domain { pattern } => domain_matches(pattern, &access.raw_target),
+            ResourceTarget::Domain { pattern } => {
+                domain_matches(pattern, &access.raw_target, allow_mode)
+            }
         }
     }
 }
@@ -382,37 +387,552 @@ fn command_any_clause_matches_prefix(raw_cmd: &str, prefix: &str) -> bool {
     check_cmd_any_clause(raw_cmd, prefix, 8)
 }
 
-fn extract_host(raw: &str) -> Option<String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return None;
-    }
-    let after_scheme = s.split_once("://").map_or(s.as_str(), |(_, r)| r);
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    let clean = host.trim_end_matches('.');
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
-    }
+const MAX_DNS_HOST_LEN: usize = 253;
+const MAX_DNS_LABEL_LEN: usize = 63;
+const MAX_SHELL_HOST_DEPTH: usize = 8;
+
+fn is_strict_subdomain(host: &str, suffix: &str) -> bool {
+    !suffix.is_empty()
+        && host.len() > suffix.len() + 1
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
-fn domain_matches(pattern: &str, raw_target: &str) -> bool {
-    let Some(host) = extract_host(raw_target) else {
+fn validate_ascii_dns_host(raw: &str, is_wildcard: bool, original: &str) -> Result<String, String> {
+    let host = raw.strip_suffix('.').unwrap_or(raw);
+    let max_len = if is_wildcard {
+        MAX_DNS_HOST_LEN - 2
+    } else {
+        MAX_DNS_HOST_LEN
+    };
+    if host.is_empty() {
+        return Err(format!("invalid net target '{original}': host cannot be empty"));
+    }
+    if host.len() > max_len {
+        return Err(format!(
+            "invalid net target '{original}': host exceeds {MAX_DNS_HOST_LEN} bytes"
+        ));
+    }
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() {
+            return Err(format!(
+                "invalid net target '{original}': host contains an empty label"
+            ));
+        }
+        if label.len() > MAX_DNS_LABEL_LEN {
+            return Err(format!(
+                "invalid net target '{original}': label exceeds {MAX_DNS_LABEL_LEN} bytes"
+            ));
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(format!(
+                "invalid net target '{original}': label cannot start or end with '-'"
+            ));
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return Err(format!(
+                "invalid net target '{original}': host contains invalid characters"
+            ));
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid net target '{original}': top-level label cannot be all-numeric"
+        ));
+    }
+    if is_wildcard && label_count < 2 {
+        return Err(format!(
+            "invalid net target '{original}': wildcard suffix must have at least two labels"
+        ));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+fn normalize_dns_host_via_url(
+    raw_host: &str,
+    is_wildcard: bool,
+    original: &str,
+) -> Result<String, String> {
+    let stripped = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if stripped.is_empty() || stripped.starts_with('.') || stripped.ends_with('.') {
+        return Err(format!(
+            "invalid net target '{original}': malformed or empty host label"
+        ));
+    }
+    let url = Url::parse(&format!("http://{stripped}"))
+        .map_err(|_| format!("invalid net target '{original}': malformed host"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!("invalid net target '{original}': malformed host"));
+    }
+    let host_str = url
+        .host_str()
+        .ok_or_else(|| format!("invalid net target '{original}': missing host"))?;
+    if host_str.starts_with('[') || host_str.parse::<IpAddr>().is_ok() {
+        return Err(format!(
+            "invalid net target '{original}': malformed host or non-canonical IP literal"
+        ));
+    }
+    validate_ascii_dns_host(host_str, is_wildcard, original)
+}
+
+fn normalize_http_url_host(trimmed: &str, original: &str) -> Result<String, String> {
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| format!("invalid net target '{original}': malformed URL"))?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "invalid net target '{original}': only http:// and https:// URLs are accepted"
+        ));
+    }
+    if let Some(bs_idx) = rest.find('\\') {
+        let first_delim = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if bs_idx < first_delim {
+            return Err(format!(
+                "invalid net target '{original}': backslash is not allowed in URL authority"
+            ));
+        }
+    }
+    let raw_auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_auth.is_empty() {
+        return Err(format!("invalid net target '{original}': missing URL host"));
+    }
+    if raw_auth.contains('@') {
+        return Err(format!(
+            "invalid net target '{}': URL userinfo is not allowed",
+            scrub_url_userinfo(original)
+        ));
+    }
+    if raw_auth.contains(['*', '?', '%']) {
+        return Err(format!(
+            "invalid net target '{original}': wildcards and percent-encoding are not allowed in URL host"
+        ));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|_| format!("invalid net target '{original}': malformed URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid net target '{original}': only http:// and https:// URLs are accepted"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "invalid net target '{}': URL userinfo is not allowed",
+            scrub_url_userinfo(original)
+        ));
+    }
+    let host_str = url
+        .host_str()
+        .ok_or_else(|| format!("invalid net target '{original}': missing URL host"))?;
+    if let Some(inner) = host_str.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ip = inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("invalid net target '{original}': malformed IPv6 host"))?;
+        return Ok(ip.to_string());
+    }
+    if let Ok(ip) = host_str.parse::<Ipv4Addr>() {
+        let raw_host = raw_auth.split(':').next().unwrap_or("");
+        if raw_host.parse::<Ipv4Addr>().is_err() {
+            return Err(format!(
+                "invalid net target '{original}': non-canonical IPv4 literal"
+            ));
+        }
+        return Ok(ip.to_string());
+    }
+    validate_ascii_dns_host(host_str, false, original)
+}
+
+/// Validates and normalizes an `action = "net"` grant target into a canonical lowercase host,
+/// bracket-free IP literal, or multi-label `*.<suffix>` wildcard.
+///
+/// Accepts exact DNS hosts (IDNA-normalized, single trailing dot stripped), multi-label
+/// `*.<suffix>` wildcards (`>= 2` labels), exact bracket-free IPv4/IPv6 literals (without
+/// wildcards), or `http://`/`https://` URLs with no userinfo (extracting only the host).
+/// Rejects empty strings, bare `*`, single-label `*.tld`, mid-label/multi wildcards, `?`/`[`
+/// glob characters, userinfo, bare `host/path` without scheme, non-`http(s)` schemes,
+/// whitespace/control characters, and malformed or overlong DNS labels/hosts.
+pub fn normalize_net_grant_target(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("invalid net target: whitespace and control characters are not allowed".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid net target: target cannot be empty".into());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("invalid net target: whitespace and control characters are not allowed".into());
+    }
+    if trimmed.contains("://") {
+        return normalize_http_url_host(trimmed, trimmed);
+    }
+    if trimmed.contains('@') {
+        return Err("invalid net target: userinfo is not allowed".into());
+    }
+    if trimmed.contains(['/', '\\', '#']) {
+        return Err(format!(
+            "invalid net target '{trimmed}': bare host cannot include a path or fragment"
+        ));
+    }
+    if trimmed.contains(['?', '[', ']', '%']) {
+        return Err(format!(
+            "invalid net target '{trimmed}': glob characters, brackets, and percent-encoding are not allowed"
+        ));
+    }
+    if trimmed == "*" {
+        return Err("invalid net target '*': bare wildcard is not allowed".into());
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        if suffix.contains('*') {
+            return Err(format!(
+                "invalid net target '{trimmed}': only a single leading '*.' wildcard is allowed"
+            ));
+        }
+        if suffix.contains(':') || suffix.parse::<IpAddr>().is_ok() {
+            return Err(format!(
+                "invalid net target '{trimmed}': wildcard cannot target an IP literal or port"
+            ));
+        }
+        let norm_suffix = normalize_dns_host_via_url(suffix, true, trimmed)?;
+        return Ok(format!("*.{norm_suffix}"));
+    }
+    if trimmed.contains('*') {
+        return Err(format!(
+            "invalid net target '{trimmed}': only a leading '*.<suffix>' wildcard is allowed"
+        ));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    if trimmed.contains(':') {
+        return Err(format!(
+            "invalid net target '{trimmed}': unexpected ':' (use a bare host, IP literal, or http(s):// URL)"
+        ));
+    }
+    normalize_dns_host_via_url(trimmed, false, trimmed)
+}
+
+fn strip_valid_host_port(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return Some(ip);
+        }
+        let port = after.strip_prefix(':')?;
+        return port.parse::<u16>().ok().filter(|&p| p > 0).map(|_| ip);
+    }
+    let (host, port) = raw.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&p| p > 0).map(|_| host)
+}
+
+fn extract_access_host_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("*.") {
+        return None;
+    }
+    if let Ok(norm) = normalize_net_grant_target(trimmed) {
+        return (!norm.starts_with("*.")).then_some(norm);
+    }
+    if !trimmed.contains("://") && !trimmed.contains(['@', '/', '\\', '?', '#']) {
+        if let Some(host_only) = strip_valid_host_port(trimmed) {
+            if let Ok(norm) = normalize_net_grant_target(host_only) {
+                return (!norm.starts_with("*.")).then_some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn clean_url_host(url: &Url) -> Option<String> {
+    let host_str = url.host_str()?;
+    if let Some(inner) = host_str.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().ok().map(|ip| ip.to_string());
+    }
+    let clean = host_str.trim_end_matches('.').to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn extract_host_for_deny(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if !trimmed.contains("://")
+        && trimmed.starts_with("*.")
+        && !trimmed.contains(['@', '/', '\\', '?', '#'])
+    {
+        if let Ok(norm) = normalize_net_grant_target(trimmed) {
+            return Some(norm);
+        }
+        let clean = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        return (clean.len() > 2).then_some(clean);
+    }
+    if trimmed.contains("://") {
+        let url = Url::parse(trimmed).ok()?;
+        return clean_url_host(&url);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let url = Url::parse(&format!("http://{trimmed}")).ok()?;
+    clean_url_host(&url)
+}
+
+/// Returns `true` when an active `net:` allow grant `grant_pattern` strictly covers `target`
+/// (either a concrete host/URL or a normalized `*.<suffix>` wildcard target).
+///
+/// `*.example.com` matches strict subdomains (`a.example.com`, `a.b.example.com`,
+/// `*.sub.example.com`, and `*.example.com`), never the apex `example.com`.
+pub fn net_grant_covers_target(grant_pattern: &str, target: &str) -> bool {
+    let Ok(pat) = normalize_net_grant_target(grant_pattern) else {
         return false;
     };
-    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Ok(tgt) = normalize_net_grant_target(target) else {
+        return false;
+    };
+    if pat == tgt {
+        return true;
+    }
+    let Some(pat_suffix) = pat.strip_prefix("*.") else {
+        return false;
+    };
+    if let Some(tgt_suffix) = tgt.strip_prefix("*.") {
+        return tgt_suffix == pat_suffix || is_strict_subdomain(tgt_suffix, pat_suffix);
+    }
+    tgt.parse::<IpAddr>().is_err() && is_strict_subdomain(&tgt, pat_suffix)
+}
+
+/// Returns `true` when a `net:` deny pattern (supporting broad operator rules such as `*` and
+/// `*.tld`) matches or overlaps `raw_target`. Fails closed (`true`) on unparseable targets.
+pub fn net_deny_matches_target(pattern: &str, raw_target: &str) -> bool {
+    let pat = match normalize_net_grant_target(pattern) {
+        Ok(norm) => norm,
+        Err(_) => pattern.trim().trim_end_matches('.').to_ascii_lowercase(),
+    };
     if pat.is_empty() {
         return false;
     }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        return host.ends_with(&format!(".{suffix}"));
+    let Some(host) = extract_host_for_deny(raw_target) else {
+        return true;
+    };
+    if let Some(pat_suffix) = pat
+        .strip_prefix("*.")
+        .filter(|s| !s.contains(['*', '?', '[']))
+    {
+        if let Some(tgt_suffix) = host.strip_prefix("*.") {
+            return tgt_suffix == pat_suffix
+                || is_strict_subdomain(tgt_suffix, pat_suffix)
+                || is_strict_subdomain(pat_suffix, tgt_suffix);
+        }
+        return is_strict_subdomain(&host, pat_suffix);
+    }
+    if let Some(tgt_suffix) = host.strip_prefix("*.") {
+        if is_strict_subdomain(&pat, tgt_suffix) {
+            return true;
+        }
     }
     impromptu_turn::glob_match(&pat, &host)
+}
+
+fn domain_matches(pattern: &str, raw_target: &str, allow_mode: bool) -> bool {
+    if !allow_mode {
+        return net_deny_matches_target(pattern, raw_target);
+    }
+    let Some(host) = extract_access_host_strict(raw_target) else {
+        return false;
+    };
+    net_grant_covers_target(pattern, &host)
+}
+
+fn is_url_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_url_authority_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '?' | '#' | '\\' | '\'' | '"' | '`' | ';' | '|' | '&' | ')' | '>' | '<' | ','
+        )
+}
+
+fn has_preceding_scheme(s: &str, sep_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut start = sep_idx;
+    while start > 0 && is_url_scheme_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    (start < sep_idx && bytes[start].is_ascii_alphabetic()).then_some(start)
+}
+
+/// Strips `userinfo@` prefixes from any `scheme://userinfo@host` URL authority in `raw`.
+pub fn scrub_url_userinfo(raw: &str) -> String {
+    if !raw.contains("://") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = raw[cursor..].find("://") {
+        let sep_idx = cursor + rel;
+        let auth_start = sep_idx + 3;
+        out.push_str(&raw[cursor..auth_start]);
+        if has_preceding_scheme(raw, sep_idx).is_none() {
+            cursor = auth_start;
+            continue;
+        }
+        let rest = &raw[auth_start..];
+        let auth_len = rest.find(is_url_authority_delim).unwrap_or(rest.len());
+        let auth = &rest[..auth_len];
+        if let Some(at_idx) = auth.rfind('@') {
+            out.push_str(&auth[at_idx + 1..]);
+        } else {
+            out.push_str(auth);
+        }
+        cursor = auth_start + auth_len;
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
+fn collect_url_hosts_in_text(text: &str, out: &mut BTreeSet<String>) {
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("://") {
+        let sep_idx = cursor + rel;
+        let auth_start = sep_idx + 3;
+        let Some(scheme_start) = has_preceding_scheme(text, sep_idx) else {
+            cursor = auth_start;
+            continue;
+        };
+        let rest = &text[auth_start..];
+        let url_len = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '\'' | '"' | '`' | ';' | '|' | '&' | ')' | '>' | '<' | ',')
+            })
+            .unwrap_or(rest.len());
+        let candidate = &text[scheme_start..auth_start + url_len];
+        if let Ok(url) = Url::parse(candidate) {
+            if let Some(host) = clean_url_host(&url) {
+                if let Ok(norm) = normalize_net_grant_target(&host) {
+                    if !norm.starts_with("*.") {
+                        out.insert(norm);
+                    }
+                }
+            }
+        }
+        cursor = auth_start + url_len;
+    }
+}
+
+fn try_insert_bare_host_candidate(raw: &str, out: &mut BTreeSet<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('.') {
+        return;
+    }
+    let before_path = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let after_at = before_path.rsplit('@').next().unwrap_or(before_path);
+    let host_part = strip_valid_host_port(after_at)
+        .or_else(|| {
+            // Handle `git@host:org/repo` / `scp host:path` when not an IPv6 literal.
+            if after_at.parse::<IpAddr>().is_ok() {
+                None
+            } else {
+                after_at.split_once(':').map(|(h, _)| h)
+            }
+        })
+        .unwrap_or(after_at);
+    let Ok(norm) = normalize_net_grant_target(host_part) else {
+        return;
+    };
+    if norm.starts_with("*.") {
+        return;
+    }
+    if norm.parse::<IpAddr>().is_ok() || norm.contains('.') || norm == "localhost" {
+        out.insert(norm);
+    }
+}
+
+fn is_network_cli_name(name: &str) -> bool {
+    matches!(
+        name,
+        "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "rsync"
+            | "telnet"
+            | "ftp"
+            | "git"
+            | "gh"
+            | "ping"
+            | "dig"
+            | "host"
+            | "nslookup"
+            | "openssl"
+            | "cargo"
+            | "npm"
+            | "pip"
+            | "pip3"
+    )
+}
+
+fn collect_shell_command_hosts_inner(cmd: &str, depth: usize, out: &mut BTreeSet<String>) {
+    if depth == 0 {
+        return;
+    }
+    let (clauses, nested) = extract_shell_clauses(cmd);
+    for clause in clauses {
+        let toks = normalize_shell_tokens(clause, true);
+        let is_net_cli = toks
+            .first()
+            .is_some_and(|first| is_network_cli_name(&first.to_ascii_lowercase()));
+        for tok in toks.iter().skip(1) {
+            if tok.contains("://") {
+                collect_url_hosts_in_text(tok, out);
+                continue;
+            }
+            let val = if tok.starts_with("--") {
+                match tok.split_once('=') {
+                    Some((_, v)) => v,
+                    None => continue,
+                }
+            } else if tok.starts_with('-') {
+                continue;
+            } else {
+                tok.as_str()
+            };
+            if val.contains('@') || is_net_cli {
+                try_insert_bare_host_candidate(val, out);
+            }
+        }
+    }
+    for sub in nested {
+        collect_shell_command_hosts_inner(sub, depth - 1, out);
+    }
+}
+
+/// Best-effort extraction of normalized concrete hostnames/IPs referenced by a shell command.
+/// Used by the `request_tool_access` preflight observer to treat executed `one_shot` `net:` grants
+/// as spent-for-preflight (never to grant access).
+pub(crate) fn extract_shell_command_hosts(cmd: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_shell_command_hosts_inner(cmd, MAX_SHELL_HOST_DEPTH, &mut out);
+    out
 }

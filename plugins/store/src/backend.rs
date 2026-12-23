@@ -1842,6 +1842,16 @@ pub trait StoreBackend: Send + Sync {
         Err("prune_events_through is not supported by this backend".into())
     }
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String>;
+    /// Keyset-paginated read of all active (`deleted == false`) nodes ordered by `id ASC` with
+    /// `id > after_id`, capped to `limit` (clamped to `1..=5000`). Used by full-graph audits and
+    /// migrations so stores with `> 500` or zero-tag nodes are scanned completely in bounded pages.
+    fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        default_active_nodes_page(self, after_id, limit)
+    }
     /// Cursor-paginated, index-driven read over `node_tag_index` for a single primary tag,
     /// ordered by `(created_at DESC, node_id DESC)` with optional tag/outgoing-edge filters and
     /// page-scoped edge, tag-entry, and incoming-subtree summary hydration.
@@ -2464,6 +2474,108 @@ fn collect_incoming_tree_default<B: StoreBackend + ?Sized>(
 
 /// Backend-agnostic fallback for [`StoreBackend::query_tagged_page`] using batched
 /// [`StoreRead::Snapshot`] calls.
+pub fn default_active_nodes_page<B: StoreBackend + ?Sized>(
+    backend: &B,
+    after_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Node>, String> {
+    let cap = limit.clamp(1, 5000);
+    let StoreReadResult::Nodes(mut first) = backend.read(StoreRead::Nodes {
+        owner: None,
+        tags: Vec::new(),
+        any_tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        limit: Some(500),
+    })?
+    else {
+        return Err("unexpected StoreReadResult for Nodes".into());
+    };
+    if first.len() < 500 {
+        first.retain(|n| !n.deleted && after_id.is_none_or(|c| n.id.as_str() > c));
+        first.sort_by(|a, b| a.id.cmp(&b.id));
+        first.truncate(cap);
+        return Ok(first);
+    }
+    let mut ids: BTreeSet<String> = first
+        .iter()
+        .filter(|n| !n.deleted && after_id.is_none_or(|c| n.id.as_str() > c))
+        .map(|n| n.id.clone())
+        .collect();
+    let mut preloaded: BTreeMap<String, Node> =
+        first.into_iter().map(|n| (n.id.clone(), n)).collect();
+    if let StoreReadResult::TagCounts(counts) =
+        backend.read(StoreRead::TagCounts { prefix: None })?
+    {
+        for tc in counts {
+            let mut before_ts = None;
+            let mut before_id = None;
+            loop {
+                let StoreReadResult::NodeTagEntries(entries) =
+                    backend.read(StoreRead::NodeTagEntries {
+                        id: None,
+                        tag: Some(tc.tag.clone()),
+                        before_ts,
+                        before_id: before_id.clone(),
+                        limit: Some(5000),
+                    })?
+                else {
+                    break;
+                };
+                let done = entries.len() < 5000;
+                if let Some(last) = entries.last() {
+                    before_ts = Some(last.created_at);
+                    before_id = Some(last.node_id.clone());
+                }
+                for e in entries {
+                    if after_id.is_none_or(|c| e.node_id.as_str() > c) {
+                        ids.insert(e.node_id);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+    let mut since = 0u64;
+    loop {
+        let StoreReadResult::Events(evs) =
+            backend.read(StoreRead::EventsSince { since_seq: since, limit: Some(1000) })?
+        else {
+            break;
+        };
+        let done = evs.len() < 1000;
+        if let Some(last) = evs.last() {
+            since = last.seq;
+        }
+        for ev in evs {
+            if ev.kind == "node.put" && after_id.is_none_or(|c| ev.target.as_str() > c) {
+                ids.insert(ev.target);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len().min(cap));
+    for id in ids {
+        if out.len() >= cap {
+            break;
+        }
+        let node = match preloaded.remove(&id) {
+            Some(n) => Some(n),
+            None => match backend.read(StoreRead::Node { id })? {
+                StoreReadResult::Node(n) => n,
+                _ => None,
+            },
+        };
+        if let Some(n) = node.filter(|n| !n.deleted) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
 pub fn default_query_tagged_page<B: StoreBackend + ?Sized>(
     backend: &B,
     req: &TaggedPageQuery,

@@ -317,18 +317,25 @@ ${swCss}
       let failNextSend = null;
       const committedLog = [];
 
+      const syncSeqSig = reactive.signal(0);
+      const syncAuthSig = reactive.signal(false);
+      const syncLastAtSig = reactive.signal(null);
       const syncSig = reactive.computed(() => {
         const ob = outboxSig.value;
         const conn = connSig.value;
         const loading = loadingSig.value;
+        const seqBump = syncSeqSig.value;
+        const lastSyncedAt = syncLastAtSig.value;
         return {
           storeId: storeIdSig.value,
           phase: loading ? 'hydrating' : (conn === 'offline' ? 'offline' : 'live'),
-          lastSeq: nextServerSeq - 1,
+          lastSeq: nextServerSeq - 1 + seqBump,
           pendingCount: ob.filter((e) => e.status === 'queued' || e.status === 'inflight').length,
           conflictCount: ob.filter((e) => e.status === 'conflict').length,
           unknownCount: ob.filter((e) => e.status === 'unknown').length,
           uiUpdateAvailable: null,
+          authRequired: syncAuthSig.value,
+          ...(lastSyncedAt !== null ? { lastSyncedAt } : {}),
         };
       });
 
@@ -524,6 +531,9 @@ ${swCss}
           outboxSig.value = outboxSig.peek().filter((e) => e.status === 'failed');
         },
         setOffline(flag) { offlineMode = Boolean(flag); connSig.value = offlineMode ? 'offline' : 'online'; },
+        bumpSyncSeq(n = 1) { syncSeqSig.value = syncSeqSig.peek() + n; },
+        setAuthRequired(flag) { syncAuthSig.value = Boolean(flag); },
+        setLastSyncedAt(ms) { syncLastAtSig.value = ms; },
         failNext(reason) { failNextSend = reason; },
         setLoading(flag) { loadingSig.value = Boolean(flag); },
         setNodes(ns) { nodesSig.value = ns; },
@@ -2663,6 +2673,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       await frames();
+      for (let i = 0; i < 40 && !host.querySelector('.swarm-agent-row[data-agent-id="worker1"]'); i++) {
+        await wait(25);
+      }
 
       // 1. Single-tap @worker1 row on mobile -> /?view=agents&status=working&agent=worker1
       const w1Row = host.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
@@ -7571,6 +7584,1442 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         html.dataset.scheme = S.prevScheme ?? 'light';
         S.fm.unmount(); S.h.destroy(); S.stage.replaceChildren();
         delete window.__t150;
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('ignores unrelated state.sync lastSeq bumps across agents_pet/agents/feed/thread and defers closed pet popover list rebuilds', async () => {
+    await setViewport(cdp!, 1280, 800);
+    const res = await cdp!.eval<{
+      closedRows: number;
+      edgeReadsOnSeq: number;
+      mutationsOnSeq: number;
+      clientHeightReadsOnSeq: number;
+      openRows: number;
+      staleMoodAfterOfflineClock: string;
+      authDisabledChanged: boolean;
+    }>(`(async () => {
+      const { createHarness } = window.__w4;
+      const stage = document.getElementById('stage');
+      const petSlot = document.getElementById('pet-slot');
+      stage.replaceChildren();
+      petSlot.replaceChildren();
+      window.history.replaceState({}, '', '/?view=chat&thread=msg-r1');
+      const now = 20_000_000;
+      const h = createHarness({
+        now: () => now,
+        tickMs: 0,
+        nodes: [
+          { id: 'msg-r1', version: 1, updated_at: now - 5000, owner: 'human:alice', deleted: false, tags: ['message'], body: { seq: 1, author: 'human:alice', body: 'Root message', created_at: now - 5000 } },
+          { id: 'msg-r2', version: 1, updated_at: now - 2000, owner: 'agent:w1', deleted: false, tags: ['message'], body: { seq: 2, author: 'agent:w1', body: 'Reply message', thread_id: 'msg-r1', created_at: now - 2000 } },
+          { id: 'agent:w1', version: 1, updated_at: now, owner: 'agent:w1', deleted: false, tags: ['agent', 'actor'], body: { role: 'worker', status: 'working', active_form: 'Running', heartbeat_ms: now - 500 } },
+          { id: 'agent:w2', version: 1, updated_at: now, owner: 'agent:w2', deleted: false, tags: ['agent', 'actor'], body: { role: 'reviewer', status: 'idle', heartbeat_ms: now - 500 } },
+        ],
+        edges: [{ src: 'msg-r2', kind: 'replies_to', dst: 'node:msg-r1', created_at: now - 2000 }],
+      });
+      const mkHost = () => { const d = document.createElement('div'); d.style.cssText = 'flex:1;min-inline-size:0;block-size:400px;display:flex;'; stage.append(d); return d; };
+      const petM = await h.mountWidget('swarm.agents_pet', petSlot, {});
+      const feedM = await h.mountWidget('swarm.feed', mkHost(), {});
+      const threadM = await h.mountWidget('swarm.thread', mkHost(), { thread: 'msg-r1' });
+      const agentsM = await h.mountWidget('swarm.agents', mkHost(), {});
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await frames();
+
+      const petPop = petSlot.querySelector('.swarm-agents-pet-popover');
+      const closedRows = petPop ? petPop.querySelectorAll('imp-list imp-row').length : -1;
+
+      const oEdges = h.state.edges;
+      let edgeReadsOnSeq = 0;
+      h.state.edges = (...a) => { edgeReadsOnSeq++; return oEdges.apply(h.state, a); };
+      const chDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+      let clientHeightReadsOnSeq = 0;
+      Object.defineProperty(Element.prototype, 'clientHeight', {
+        ...chDesc,
+        get() { clientHeightReadsOnSeq++; return chDesc.get.call(this); },
+      });
+      let mutationsOnSeq = 0;
+      const mo = new MutationObserver((ms) => { mutationsOnSeq += ms.length; });
+      mo.observe(petSlot, { subtree: true, childList: true, attributes: true, characterData: true });
+      mo.observe(stage, { subtree: true, childList: true, attributes: true, characterData: true });
+      try {
+        for (let i = 0; i < 5; i++) {
+          h.state.bumpSyncSeq(1);
+          h.state.setLastSyncedAt(now + i * 100);
+        }
+        await Promise.resolve();
+        mutationsOnSeq += mo.takeRecords().length;
+      } finally {
+        mo.disconnect();
+        h.state.edges = oEdges;
+        Object.defineProperty(Element.prototype, 'clientHeight', chDesc);
+      }
+
+      // Opening the pet popover populates its priority list immediately.
+      const petBtn = petSlot.querySelector('.swarm-pet-btn, button');
+      petBtn.focus();
+      petBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      await frames();
+      const openRows = petPop ? petPop.querySelectorAll('imp-list imp-row').length : -1;
+
+      // Offline snapshot clock still updates mood when phase === 'offline'.
+      h.state.setLastSyncedAt(now + 600_000);
+      h.state.setOffline(true);
+      await frames();
+      const staleMoodAfterOfflineClock = petBtn.dataset.mood || '';
+
+      // authRequired transition while live still updates agents offline controls.
+      h.state.setOffline(false);
+      await frames();
+      const addBtn = stage.querySelector('.swarm-agents [data-action="add-agent"]');
+      const beforeAuth = addBtn ? Boolean(addBtn.disabled || addBtn.getAttribute('aria-disabled') === 'true') : true;
+      h.state.setAuthRequired(true);
+      await frames();
+      const afterAuth = addBtn ? Boolean(addBtn.disabled || addBtn.getAttribute('aria-disabled') === 'true') : false;
+
+      petM.unmount(); feedM.unmount(); threadM.unmount(); agentsM.unmount();
+      h.destroy();
+      stage.replaceChildren();
+      petSlot.replaceChildren();
+      return { closedRows, edgeReadsOnSeq, mutationsOnSeq, clientHeightReadsOnSeq, openRows, staleMoodAfterOfflineClock, authDisabledChanged: !beforeAuth && afterAuth };
+    })()`);
+    assert.equal(res.closedRows, 0, 'closed agents_pet popover must not populate imp-list rows');
+    assert.equal(res.edgeReadsOnSeq, 0, 'unrelated lastSeq bumps must not re-collect/re-project graph edges');
+    assert.equal(res.mutationsOnSeq, 0, 'unrelated lastSeq bumps must not mutate swarm widget DOM');
+    assert.equal(res.clientHeightReadsOnSeq, 0, 'unrelated lastSeq bumps must not force clientHeight reads');
+    assert.ok(res.openRows >= 1, `opening pet popover must populate priority rows (got ${res.openRows})`);
+    assert.notEqual(res.staleMoodAfterOfflineClock, 'working', 'offline lastSyncedAt must still advance staleness');
+    assert.equal(res.authDisabledChanged, true, 'authRequired transition must still disable agents create control');
+  });
+
+  it('task-fw-bac7db91: Linked Work popover expands nodes in-modal with full blocker, DAG links, Back/Escape unwind & explicit Open CTAs (375/443/1440)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_PROV_EXPAND_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+
+    try {
+      await setViewport(session, 443, 862, true);
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+      const init = await session.eval<{
+        open: boolean; view: string; bannerText: string; bannerHidden: boolean;
+        url: string; listScroll: number;
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const html = document.documentElement;
+        const prevTheme = html.dataset.theme;
+        const prevScheme = html.dataset.scheme;
+        html.dataset.theme = 'terminal-one-dark';
+        html.dataset.scheme = 'dark';
+        html.style.setProperty('--imp-reserve-top', '48px');
+        html.style.setProperty('--imp-reserve-bottom', '104px');
+
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?thread=pe-root&filter=unread');
+        const base = Date.now();
+        const settle = async (ms = 80) => {
+          await new Promise((r) => setTimeout(r, ms));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+
+        const msgs = [
+          {
+            id: 'pe-root', tags: ['message'], owner: 'human:jdoe',
+            body: { body: 'Plugins should own their UI pages cleanly.', author: 'human:jdoe', created_at: base - 600_000, seq: 1 },
+            version: 1, created_at: base - 600_000, updated_at: base - 600_000, deleted: false,
+          },
+          {
+            id: 'pe-reply', tags: ['message'], owner: 'human:jdoe',
+            body: { body: 'If a plugin is absent we should omit its page.', author: 'human:jdoe', thread_id: 'pe-root', created_at: base - 500_000, seq: 2 },
+            version: 1, created_at: base - 500_000, updated_at: base - 500_000, deleted: false,
+          },
+        ];
+        const mkW = (id, kind, status, body) => ({
+          id, tags: [kind, 'status:' + status, 'channel:imp::flywheel'], owner: 'agent:lead',
+          body: { status, channel: 'imp::flywheel', ...body },
+          version: 1, created_at: base - 400_000, updated_at: base - 120_000, deleted: false,
+        });
+        const longReason = 'Sequenced immediately after task-240 (Workbench + first-party plugin UI dynamic page cutover) lands at HEAD; unpark to status:todo as soon as task-240 ships cleanly.';
+        const work = [
+          mkW('task-235', 'goal', 'active', {
+            title: 'Plugin-owned Workbench UI pages (omit pages cleanly when plugins are absent)',
+            summary: 'Specify and implement declarative plugin-owned UI page registration across manifests, shell chrome, and first-party plugins.',
+            owner: 'agent:pm-task-235',
+            origin_message_id: 'pe-root',
+          }),
+          mkW('task-239', 'task', 'blocked', {
+            title: 'Enforce plugin-owned \`[[ui.pages]]\` in G8/\`doctor.sh\`, ratchet \`ui_manifest_drift\` down, and add \`create-plugin\` page scaffolding',
+            priority: 1,
+            goal_id: 'task-235',
+            thread_id: 'pe-th-239',
+            active_form: 'Awaiting 1/1 review on stale draft',
+            parked_reason: longReason,
+            steps: ['[x] Audit manifest gates', '[~] Add scaffold template', '[ ] Run verifier checks'],
+            description: 'Slice 4 of 4 locking the plugin-owned page boundary in permanently via deterministic checks.\\n\\n### Non-Goals\\n- Extra section omitted.',
+            origin_message_id: 'pe-root',
+          }),
+          mkW('task-240', 'task', 'in_progress', {
+            title: 'Cut over \`plugins/workbench/ui/\` and first-party plugin UIs to dynamic plugin-owned pages',
+            priority: 1,
+            goal_id: 'task-235',
+            dispatched_worker: 'worker-task-240',
+            active_form: 'Wiring dynamic page registry and nav slots',
+            pending_change: '1051990',
+            thread_id: 'pe-th-240',
+            origin_message_id: 'pe-root',
+          }),
+          mkW('task-238', 'task', 'done', {
+            title: 'Publish declarative \`[[ui.pages]]\` in plugin manifests',
+            goal_id: 'task-235',
+            submitted_change: 1051500,
+            thread_id: 'pe-th-238',
+            origin_message_id: 'pe-root',
+          }),
+          mkW('task-241', 'task', 'blocked', {
+            title: 'Validate end-to-end plugin page omission and scaffold docs',
+            goal_id: 'task-235',
+            thread_id: 'pe-th-241',
+            parked_reason: 'Also mentions task-238 for reference once task-239 finishes.',
+            origin_message_id: 'pe-root',
+          }),
+          mkW('task-299', 'task', 'todo', {
+            title: 'External queued prerequisite with retry failure',
+            parked_stage: 'dispatch',
+            circuit_open: true,
+            last_dispatch_error: "worker 'worker-task-299' exited: [turn step cap reached: step 101 exceeds max_steps_per_turn 100]",
+            thread_id: 'pe-th-299',
+          }),
+        ];
+        const edges = [
+          { src: 'pe-reply', dst: 'node:pe-root', kind: 'replies_to', created_at: base - 500_000 },
+          { src: 'task-239', dst: 'node:task-240', kind: 'depends_on', created_at: base - 300_000 },
+          { src: 'task-239', dst: 'node:task-238', kind: 'depends_on', created_at: base - 300_000 },
+          { src: 'task-241', dst: 'node:task-239', kind: 'depends_on', created_at: base - 300_000 },
+          { src: 'task-240', dst: 'node:task-299', kind: 'depends_on', created_at: base - 300_000 },
+        ];
+
+        const tasksSlot = document.createElement('button');
+        tasksSlot.type = 'button';
+        tasksSlot.dataset.slotId = 'tasks';
+        tasksSlot.textContent = 'Tasks';
+        document.getElementById('topbar').appendChild(tasksSlot);
+
+        const h = createHarness({ nodes: [...msgs, ...work], edges, now: () => base, tickMs: 0 });
+        const slot = document.createElement('div');
+        slot.style.cssText = 'inline-size:100%;block-size:100%;min-block-size:0;';
+        stage.append(slot);
+        const tm = await h.mountWidget('swarm.thread', slot, { view: 'chat', thread: 'pe-root', selfId: 'jdoe' });
+        await settle(120);
+
+        const pill = slot.querySelector('.swarm-thread-provenance .swarm-prov-pill');
+        pill.click();
+        await settle(120);
+        const pop = slot.querySelector('.swarm-prov-popover');
+        const body = pop.querySelector('.swarm-prov-pop-body');
+        const note = pop.querySelector('[data-part="blocked-note"]');
+        body.scrollTop = Math.min(80, Math.max(0, body.scrollHeight - body.clientHeight));
+        await settle(40);
+        window.__pe = { h, tm, stage, slot, pill, pop, body, note, tasksSlot, settle, prevTheme, prevScheme };
+        return {
+          open: pop.open,
+          view: pop.dataset.view ?? '',
+          bannerText: note.textContent ?? '',
+          bannerHidden: note.hidden,
+          url: location.search,
+          listScroll: body.scrollTop,
+        };
+      })()`);
+
+      assert.equal(init.open, true);
+      assert.equal(init.view, 'list');
+      assert.equal(init.bannerHidden, false);
+      assert.match(init.bannerText, /^2 tasks are in Blocked status/);
+      assert.ok(init.listScroll >= 40, `expected scrolled list, got ${init.listScroll}`);
+      await saveShot('pe_list_443x862');
+
+      const detail = await session.eval<{
+        open: boolean; view: string; url: string; navCount: number; workId: string;
+        blockerText: string; hasStale: boolean; blockedBy: string[]; doneDeps: string[]; unblocks: string[];
+        titleClamped: string; docOverflow: number; bodyOverflow: number;
+        backH: number; closeH: number; depH: number; openThreadH: number; openTaskH: number;
+        openTaskHidden: boolean; openThreadHidden: boolean; footerInView: boolean;
+      }>(`(async () => {
+        const S = window.__pe;
+        const row = S.body.querySelector('.swarm-prov-pop-item[data-work-id="task-239"]');
+        row.click();
+        await S.settle(120);
+        const card = S.body.querySelector('[data-part="work-detail"]');
+        const title = card?.querySelector('.swarm-prov-pop-title');
+        const blk = S.body.querySelector('[data-part="work-blocker"]');
+        const back = S.pop.querySelector('[data-action="back-popover"]');
+        const close = S.pop.querySelector('[data-action="close-popover"]');
+        const dep = S.body.querySelector('[data-rel="blocked_by"]');
+        const ot = S.pop.querySelector('[data-action="open-thread"]');
+        const ok = S.pop.querySelector('[data-action="open-task"]');
+        const foot = S.pop.querySelector('[data-slot="footer"]');
+        const fr = foot?.getBoundingClientRect();
+        return {
+          open: S.pop.open,
+          view: S.pop.dataset.view ?? '',
+          url: location.search,
+          navCount: S.h.navLog.length,
+          workId: card?.dataset.workId ?? '',
+          blockerText: blk?.textContent ?? '',
+          hasStale: (S.pop.textContent ?? '').includes('stale draft'),
+          blockedBy: [...S.body.querySelectorAll('[data-rel="blocked_by"]')].map((e) => e.dataset.workId),
+          doneDeps: [...S.body.querySelectorAll('[data-rel="done_deps"]')].map((e) => e.dataset.workId),
+          unblocks: [...S.body.querySelectorAll('[data-rel="unblocks"]')].map((e) => e.dataset.workId),
+          titleClamped: title ? getComputedStyle(title).webkitLineClamp : '',
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          bodyOverflow: S.body.scrollWidth - S.body.clientWidth,
+          backH: back ? back.getBoundingClientRect().height : 0,
+          closeH: close ? close.getBoundingClientRect().height : 0,
+          depH: dep ? dep.getBoundingClientRect().height : 0,
+          openThreadH: ot ? ot.getBoundingClientRect().height : 0,
+          openTaskH: ok ? ok.getBoundingClientRect().height : 0,
+          openTaskHidden: ok ? ok.hidden : true,
+          openThreadHidden: ot ? ot.hidden : true,
+          footerInView: Boolean(fr && fr.height > 0 && fr.bottom <= window.innerHeight - 100),
+        };
+      })()`);
+
+      assert.equal(detail.open, true);
+      assert.equal(detail.view, 'detail');
+      assert.equal(detail.url, '/?thread=pe-root&filter=unread'.slice(1));
+      assert.equal(detail.navCount, 0);
+      assert.equal(detail.workId, 'task-239');
+      assert.match(detail.blockerText, /ships cleanly\./);
+      assert.equal(detail.hasStale, false);
+      assert.deepEqual(detail.blockedBy, ['task-240']);
+      assert.deepEqual(detail.doneDeps, ['task-238']);
+      assert.deepEqual(detail.unblocks, ['task-241']);
+      assert.equal(detail.titleClamped, 'none', 'expanded title must be unclamped');
+      assert.ok(detail.docOverflow <= 0, `443 docOverflow=${detail.docOverflow}`);
+      assert.ok(detail.bodyOverflow <= 0, `443 bodyOverflow=${detail.bodyOverflow}`);
+      assert.ok(detail.backH >= 44 && detail.closeH >= 44 && detail.depH >= 44 && detail.openThreadH >= 44 && detail.openTaskH >= 44,
+        `expected >=44px coarse touch targets, got ${JSON.stringify({ back: detail.backH, close: detail.closeH, dep: detail.depH, ot: detail.openThreadH, ok: detail.openTaskH })}`);
+      assert.equal(detail.openTaskHidden, false);
+      assert.equal(detail.openThreadHidden, false);
+      assert.equal(detail.footerInView, true);
+      await saveShot('pe_detail_443x862');
+      await session.eval(`window.__pe.body.scrollTop = window.__pe.body.scrollHeight; window.__pe.settle(60);`);
+      await saveShot('pe_detail_443x862_bottom');
+      await session.eval(`window.__pe.body.scrollTop = 0; window.__pe.settle(40);`);
+
+      // Hop task-239 -> task-240 -> external task-299, then Escape 3x -> list (scrollTop & focus restored), Escape 4th -> closed.
+      const hopped = await session.eval<string>(`(async () => {
+        const S = window.__pe;
+        S.body.querySelector('[data-rel="blocked_by"]').click();
+        await S.settle(80);
+        S.body.querySelector('[data-rel="blocked_by"]').click();
+        await S.settle(80);
+        return S.body.querySelector('[data-part="work-detail"]')?.dataset.workId ?? '';
+      })()`);
+      assert.equal(hopped, 'task-299');
+      await saveShot('pe_detail_queued_err_443x862');
+
+      await sendKey(session, 'Escape', 'Escape', 27);
+      assert.equal(await session.eval<string>(`window.__pe.settle(60).then(() => window.__pe.body.querySelector('[data-part="work-detail"]')?.dataset.workId ?? '')`), 'task-240');
+      await sendKey(session, 'Escape', 'Escape', 27);
+      assert.equal(await session.eval<string>(`window.__pe.settle(60).then(() => window.__pe.body.querySelector('[data-part="work-detail"]')?.dataset.workId ?? '')`), 'task-239');
+      await sendKey(session, 'Escape', 'Escape', 27);
+      const backToList = await session.eval<{ open: boolean; view: string; scrollTop: number; focusedId: string; bannerHidden: boolean }>(`(async () => {
+        const S = window.__pe;
+        await S.settle(80);
+        return {
+          open: S.pop.open,
+          view: S.pop.dataset.view ?? '',
+          scrollTop: S.body.scrollTop,
+          focusedId: document.activeElement?.dataset?.workId ?? '',
+          bannerHidden: S.note.hidden,
+        };
+      })()`);
+      assert.equal(backToList.open, true);
+      assert.equal(backToList.view, 'list');
+      assert.equal(backToList.bannerHidden, false);
+      assert.ok(Math.abs(backToList.scrollTop - init.listScroll) <= 2, `scrollTop ${init.listScroll} -> ${backToList.scrollTop}`);
+      assert.equal(backToList.focusedId, 'task-239');
+
+      await sendKey(session, 'Escape', 'Escape', 27);
+      const closed = await session.eval<{ open: boolean; focusOnPill: boolean }>(`(async () => {
+        const S = window.__pe;
+        await S.settle(80);
+        return { open: S.pop.open, focusOnPill: document.activeElement === S.pill };
+      })()`);
+      assert.deepEqual(closed, { open: false, focusOnPill: true });
+
+      // 375x812 overflow + tasks-disabled hides Open task.
+      await setViewport(session, 375, 812, true);
+      const narrow = await session.eval<{ docOverflow: number; bodyOverflow: number; openTaskHidden: boolean }>(`(async () => {
+        const S = window.__pe;
+        S.tasksSlot.hidden = true;
+        S.pill.click();
+        await S.settle(80);
+        S.body.querySelector('.swarm-prov-pop-item[data-work-id="task-239"]').click();
+        await S.settle(100);
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          bodyOverflow: S.body.scrollWidth - S.body.clientWidth,
+          openTaskHidden: S.pop.querySelector('[data-action="open-task"]').hidden,
+        };
+      })()`);
+      assert.ok(narrow.docOverflow <= 0 && narrow.bodyOverflow <= 0, `375 overflow: ${JSON.stringify(narrow)}`);
+      assert.equal(narrow.openTaskHidden, true);
+      await saveShot('pe_detail_375x812');
+
+      // 1440x900 desktop overflow + explicit Open task & Open thread dispatch (keyboard Enter on Open thread).
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await setViewport(session, 1440, 900, false);
+      const desk = await session.eval<{ docOverflow: number; bodyOverflow: number }>(`(async () => {
+        const S = window.__pe;
+        S.tasksSlot.hidden = false;
+        S.pop.querySelector('[data-action="back-popover"]').click();
+        await S.settle(60);
+        S.body.querySelector('.swarm-prov-pop-item[data-work-id="task-239"]').click();
+        await S.settle(100);
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          bodyOverflow: S.body.scrollWidth - S.body.clientWidth,
+        };
+      })()`);
+      assert.ok(desk.docOverflow <= 0 && desk.bodyOverflow <= 0, `1440 overflow: ${JSON.stringify(desk)}`);
+      await saveShot('pe_detail_1440x900');
+
+      await session.eval(`window.__pe.pop.querySelector('[data-action="open-task"]').click()`);
+      const afterTask = await session.eval<{ open: boolean; last: unknown }>(`(async () => {
+        const S = window.__pe;
+        await S.settle(80);
+        return { open: S.pop.open, last: S.h.navLog[S.h.navLog.length - 1] };
+      })()`);
+      assert.equal(afterTask.open, false);
+      assert.deepEqual(afterTask.last, { view: 'tasks', task: 'task-239' });
+
+      await session.eval(`(async () => {
+        const S = window.__pe;
+        S.pill.click();
+        await S.settle(60);
+        S.body.querySelector('.swarm-prov-pop-item[data-work-id="task-239"]').click();
+        await S.settle(60);
+        S.pop.querySelector('[data-action="open-thread"]').focus();
+      })()`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      const afterThread = await session.eval<{ open: boolean; last: unknown; errors: string[] }>(`(async () => {
+        const S = window.__pe;
+        await S.settle(80);
+        return { open: S.pop.open, last: S.h.navLog[S.h.navLog.length - 1], errors: [...window.__w4Errors] };
+      })()`);
+      assert.equal(afterThread.open, false);
+      assert.deepEqual(afterThread.last, { view: 'chat', channel: 'imp::flywheel', thread: 'pe-th-239' });
+      assert.deepEqual(afterThread.errors, []);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`(() => {
+        const S = window.__pe;
+        const html = document.documentElement;
+        html.style.removeProperty('--imp-reserve-top');
+        html.style.removeProperty('--imp-reserve-bottom');
+        if (!S) return;
+        S.tasksSlot.remove();
+        html.dataset.theme = S.prevTheme ?? 'default';
+        html.dataset.scheme = S.prevScheme ?? 'light';
+        S.tm.unmount(); S.h.destroy(); S.stage.replaceChildren();
+        delete window.__pe;
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-fw-ff42bb3c: Agent Detail incremental-disclosure rows expand/collapse, preserve SSE state/focus/scroll, navigate cleanly, and fit 375/443/1440', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_AD_DISC_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+
+    try {
+      await setViewport(session, 443, 862, true);
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+      const setup = await session.eval<{
+        goalTitle: string;
+        goalHref: string | null;
+        liveHref: string | null;
+        nestedInteractive: number;
+        toggleRect: { x: number; y: number; r: number; w: number; h: number };
+        openRect: { x: number; y: number; r: number; w: number; h: number };
+        sparseHasToggle: boolean;
+        sparseHasPanel: boolean;
+        sparseHref: string | null;
+        navBefore: number;
+        expandedAfterToggle: string | null;
+        panelHiddenAfterToggle: boolean;
+        panelRole: string | null;
+        ariaControlsMatch: boolean;
+        navAfterToggle: number;
+        rollupText: string;
+        subtaskCount: number;
+        actionMinH: number;
+        minLeadingSvgW: number;
+        kvCenterDelta: number;
+        proseHasTail: boolean;
+        navAfterSelectClick: number;
+        navAfterPanelClick: number;
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const html = document.documentElement;
+        const prevTheme = html.dataset.theme;
+        const prevScheme = html.dataset.scheme;
+        html.dataset.theme = 'terminal-one-dark';
+        html.dataset.scheme = 'dark';
+
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        const nav = document.createElement('nav');
+        nav.dataset.widget = 'workbench.nav';
+        nav.style.cssText = 'position:fixed;inset-block-start:0;inset-inline-start:0;inline-size:1px;block-size:1px;overflow:hidden;opacity:0;pointer-events:none;';
+        const mkSlot = (id) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.dataset.slotId = id;
+          nav.appendChild(b);
+          return b;
+        };
+        mkSlot('chat');
+        const tasksSlot = mkSlot('tasks');
+        mkSlot('swarm.agents_pet');
+        document.body.appendChild(nav);
+
+        const base = Date.now();
+        const settle = async (ms = 80) => {
+          await new Promise((r) => setTimeout(r, ms));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+        const mk = (id, tags, owner, body, updatedAt = base - 10_000) => ({
+          id, tags, owner, body, version: 1, created_at: updatedAt, updated_at: updatedAt, deleted: false,
+        });
+        const longBody = 'Completed full verification across all disclosure rows and checked every edge case including ' +
+          'very-long-unbroken-identifier-token-0123456789abcdefghijklmnopqrstuvwxyz0123456789 and @lead review signoff. TAIL_OK';
+        const filler = Array.from({ length: 14 }, (_, i) => mk('msg-f-' + i, ['message'], 'agent:pm-task-247', {
+          seq: 10 + i, author: 'agent:pm-task-247', body: 'Status note ' + i, created_at: base - (200_000 + i * 5_000),
+        }, base - (200_000 + i * 5_000)));
+        const nodes = [
+          mk('agent:pm-task-247', ['actor', 'agent', 'channel:main', 'ephemeral', 'ephemeral_for:task-247', 'role:pm'], 'agent:pm-task-247', {
+            spec: { role: 'pm', model: 'model-pro' },
+            meta: {
+              parent_agent_id: 'lead', channel: 'main', scope_kind: 'goal', scope_id: 'task-247',
+              goal_id: 'task-247', ephemeral_for: 'task-247', origin_thread_id: 'msg-orig-247',
+              last_turn_ms: base - 3_600_000, last_turn_status: 'completed',
+              last_turn_summary: 'Re-queued task-256 and task-300 after checking slice readiness with @lead.',
+            },
+            heartbeat_ms: base - 25_000,
+          }, base - 25_000),
+          mk('agent:worker1', ['actor', 'agent', 'role:worker'], 'agent:worker1', {
+            spec: { role: 'worker', model: 'model-fast' },
+            meta: {
+              active_turn: true, active_phase: 'working', active_tool: 'grep',
+              active_form: 'Scanning callers', active_turn_started_ms: base - 125_000,
+              active_thread: 'th-256', task_id: 'task-256', channel: 'ops', last_turn_ms: base - 125_000,
+            },
+            heartbeat_ms: base - 5_000,
+          }, base - 5_000),
+          mk('agent:bare', ['actor', 'agent', 'role:worker'], 'agent:bare', {
+            status: 'working', active_turn: true, heartbeat_ms: base - 2_000,
+          }, base - 2_000),
+          mk('task-247', ['goal', 'status:active', 'channel:main'], 'agent:lead', {
+            title: 'Build Diff Mode and showcase the prototype live',
+            status: 'active', owner: 'agent:pm-task-247', channel: 'main',
+            summary: 'Deliver physical file/hunk view, conceptual tour, and patch/git provider in small verifiable slices.',
+            origin_message_id: 'msg-orig-247', origin_thread_id: 'msg-orig-247',
+          }, base - 60_000),
+          mk('task-256', ['task', 'status:in_progress', 'priority:1', 'channel:ops'], 'agent:pm-task-247', {
+            title: 'Align provider wire contract', status: 'in_progress', priority: 1, owner: 'agent:worker1',
+            goal_id: 'task-247', thread_id: 'th-256', channel: 'ops', active_form: 'Scanning callers',
+            pending_change: 'rev-101', steps: ['[x] Audit types', '[~] Wire adapter', '[ ] Run tests'],
+          }, base - 20_000),
+          mk('task-300', ['task', 'status:blocked', 'channel:ops'], 'agent:pm-task-247', {
+            title: 'Wire viewer pane', status: 'blocked', owner: 'agent:worker1',
+            goal_id: 'task-247', thread_id: 'th-300', channel: 'ops', blocked_reason: 'Waiting on task-256 contract',
+          }, base - 30_000),
+          mk('task-250', ['task', 'status:done'], 'agent:pm-task-247', {
+            title: 'Land schema spec', status: 'done', goal_id: 'task-247', thread_id: 'th-250', submitted_change: 'rev-90',
+          }, base - 50_000),
+          mk('task-sparse', ['task', 'status:todo'], 'agent:lead', {
+            title: 'Sparse follow-up', status: 'todo', owner: 'agent:pm-task-247',
+          }, base - 70_000),
+          mk('msg-long', ['message', 'channel:ops'], 'agent:pm-task-247', {
+            seq: 2, author: 'agent:pm-task-247', body: longBody, channel: 'ops', parent_id: 'th-256', created_at: base - 15_000,
+          }, base - 15_000),
+          mk('msg-human', ['message', 'channel:ops'], 'human:alex', {
+            seq: 3, author: 'human:alex', body: 'Looks great — can we inspect task-256 next?', channel: 'ops', created_at: base - 12_000,
+          }, base - 12_000),
+          ...filler,
+        ];
+        const edges = [
+          { src: 'agent:pm-task-247', kind: 'working_on', dst: 'node:task-247', created_at: base - 60_000 },
+          { src: 'task-300', kind: 'depends_on', dst: 'node:task-256', created_at: base - 30_000 },
+        ];
+        window.history.replaceState({}, '', '/?view=agents&agent=pm-task-247');
+        const h = createHarness({ nodes, edges, now: () => base, tickMs: 0 });
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;';
+        stage.appendChild(host);
+        const m = await h.mountWidget('swarm.agents', host, {});
+        await settle(100);
+
+        const detail = host.querySelector('.swarm-agent-detail');
+        const goalRow = detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"]');
+        const sparseRow = detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-sparse"]');
+        const liveRow = detail.querySelector('[data-part="activity-list"] > imp-row[data-key="live"]');
+        const msgRow = detail.querySelector('[data-part="activity-list"] > imp-row[data-key="msg:msg-long"]');
+        const toggle = goalRow.querySelector('[data-part="disclosure-toggle"]');
+        const openLink = goalRow.querySelector('[data-part="disclosure-open"]');
+        const panel = goalRow.querySelector('[data-part="disclosure-panel"]');
+        const tr = toggle.getBoundingClientRect();
+        const or = openLink.getBoundingClientRect();
+        const navBefore = h.navLog.length;
+
+        toggle.click();
+        liveRow.querySelector('[data-part="disclosure-toggle"]').click();
+        msgRow.querySelector('[data-part="disclosure-toggle"]').click();
+        await settle(120);
+
+        const interSel = 'a[href],button,[role="button"],[role="link"],input,select,textarea,summary';
+        let nestedInteractive = 0;
+        for (const el of detail.querySelectorAll('.swarm-agent-panel ' + interSel.split(',').join(', .swarm-agent-panel '))) {
+          if (el.parentElement && el.parentElement.closest(interSel)) nestedInteractive++;
+        }
+        const actHeights = Array.from(goalRow.querySelectorAll('[data-part="disclosure-link"]'))
+          .map((a) => a.getBoundingClientRect().height);
+        const leadingSvgWidths = Array.from(detail.querySelectorAll('.swarm-agent-panel > imp-row > [data-slot="leading"] svg'))
+          .map((s) => s.getBoundingClientRect().width);
+        const firstDt = goalRow.querySelector('[data-part="disclosure-kv"] > dt');
+        const firstLink = goalRow.querySelector('[data-part="disclosure-kv"] > dd > [data-part="disclosure-item-link"]');
+        const dtR = firstDt?.getBoundingClientRect();
+        const lkR = firstLink?.getBoundingClientRect();
+        const kvCenterDelta = dtR && lkR ? Math.abs((dtR.top + dtR.height / 2) - (lkR.top + lkR.height / 2)) : 999;
+
+        // Text selection on title preserves selection and suppresses navigation.
+        const titleSpan = goalRow.querySelector('[data-part="title"]');
+        const range = document.createRange();
+        range.selectNodeContents(titleSpan);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        titleSpan.click();
+        const navAfterSelectClick = h.navLog.length;
+        sel.removeAllRanges();
+
+        // Clicking expanded prose does not navigate.
+        goalRow.querySelector('[data-part="disclosure-prose"]').click();
+        const navAfterPanelClick = h.navLog.length;
+
+        const go = async (url) => {
+          window.history.pushState({}, '', url);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+          await settle(80);
+        };
+        window.__adDisc = { h, m, host, stage, nav, tasksSlot, detail, base, settle, go, prevTheme, prevScheme };
+        return {
+          goalTitle: goalRow.title,
+          goalHref: openLink.getAttribute('href'),
+          liveHref: liveRow.querySelector('[data-part="disclosure-open"]')?.getAttribute('href') ?? null,
+          nestedInteractive,
+          toggleRect: { x: tr.left, y: tr.top, r: tr.right, w: tr.width, h: tr.height },
+          openRect: { x: or.left, y: or.top, r: or.right, w: or.width, h: or.height },
+          sparseHasToggle: Boolean(sparseRow.querySelector('[data-part="disclosure-toggle"]')),
+          sparseHasPanel: Boolean(sparseRow.querySelector('[data-part="disclosure-panel"]')),
+          sparseHref: sparseRow.querySelector('[data-part="disclosure-open"]')?.getAttribute('href') ?? null,
+          navBefore,
+          expandedAfterToggle: toggle.getAttribute('aria-expanded'),
+          panelHiddenAfterToggle: panel.hidden,
+          panelRole: panel.getAttribute('role'),
+          ariaControlsMatch: toggle.getAttribute('aria-controls') === panel.id && panel.getAttribute('aria-labelledby') === toggle.id,
+          navAfterToggle: h.navLog.length,
+          rollupText: goalRow.querySelector('[data-field="rollup"]')?.textContent ?? '',
+          subtaskCount: goalRow.querySelectorAll('[data-part="disclosure-list"] > li').length,
+          actionMinH: actHeights.length ? Math.min(...actHeights) : 0,
+          minLeadingSvgW: leadingSvgWidths.length ? Math.min(...leadingSvgWidths) : 0,
+          kvCenterDelta,
+          proseHasTail: (msgRow.querySelector('[data-part="disclosure-prose"]')?.textContent ?? '').includes('TAIL_OK'),
+          navAfterSelectClick,
+          navAfterPanelClick,
+        };
+      })()`);
+
+      assert.equal(setup.goalTitle, 'Build Diff Mode and showcase the prototype live');
+      assert.equal(setup.goalHref, '/?view=tasks&task=task-247');
+      assert.equal(setup.liveHref, '/?view=tasks&task=task-247');
+      assert.equal(setup.nestedInteractive, 0, 'zero nested interactive controls');
+      assert.ok(setup.toggleRect.w >= 44 && setup.toggleRect.h >= 44, `coarse toggle >=44px: ${JSON.stringify(setup.toggleRect)}`);
+      assert.ok(setup.openRect.w >= 44 && setup.openRect.h >= 44, `coarse open >=44px: ${JSON.stringify(setup.openRect)}`);
+      assert.ok(setup.toggleRect.r <= setup.openRect.x + 0.5, `toggle and open must not overlap: ${JSON.stringify([setup.toggleRect, setup.openRect])}`);
+      assert.equal(setup.sparseHasToggle, false);
+      assert.equal(setup.sparseHasPanel, false);
+      assert.equal(setup.sparseHref, '/?view=tasks&task=task-sparse');
+      assert.equal(setup.expandedAfterToggle, 'true');
+      assert.equal(setup.panelHiddenAfterToggle, false);
+      assert.equal(setup.panelRole, 'region');
+      assert.equal(setup.ariaControlsMatch, true);
+      assert.equal(setup.navAfterToggle, setup.navBefore);
+      assert.equal(setup.rollupText, '1/3 done · 1 in progress · 1 task blocked');
+      assert.equal(setup.subtaskCount, 3);
+      assert.ok(setup.actionMinH >= 44, `coarse action link >=44px, got ${setup.actionMinH}`);
+      assert.ok(setup.minLeadingSvgW >= 12, `leading icon SVG must not be squished, got ${setup.minLeadingSvgW}px`);
+      assert.ok(setup.kvCenterDelta <= 4, `coarse KV dt/link must align vertically, delta=${setup.kvCenterDelta}px`);
+      assert.equal(setup.proseHasTail, true);
+      assert.equal(setup.navAfterSelectClick, setup.navBefore);
+      assert.equal(setup.navAfterPanelClick, setup.navBefore);
+
+      // Keyboard Space/Enter toggles without navigating.
+      await session.eval(`window.__adDisc.detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"] [data-part="disclosure-toggle"]').focus()`);
+      await sendKey(session, ' ', 'Space', 32);
+      const afterSpace = await session.eval<{ exp: string | null; nav: number }>(`(async () => {
+        await window.__adDisc.settle(60);
+        const t = window.__adDisc.detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"] [data-part="disclosure-toggle"]');
+        return { exp: t.getAttribute('aria-expanded'), nav: window.__adDisc.h.navLog.length };
+      })()`);
+      assert.equal(afterSpace.exp, 'false');
+      assert.equal(afterSpace.nav, setup.navBefore);
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r',
+        windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      const afterEnter = await session.eval<string | null>(`(async () => {
+        await window.__adDisc.settle(60);
+        return window.__adDisc.detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"] [data-part="disclosure-toggle"]').getAttribute('aria-expanded');
+      })()`);
+      assert.equal(afterEnter, 'true');
+
+      // SSE live update retains expanded state, DOM identity, focus, and scrollTop; disabling tasks slot updates targets live.
+      const sse = await session.eval<{
+        sameRow: boolean; samePanel: boolean; stillOpen: boolean; keptFocus: boolean;
+        scrollBefore: number; scrollAfter: number; updatedRollup: string;
+        goalHrefNoTasks: string | null; sparseOpenNoTasks: boolean; taskCtaNoTasks: boolean;
+        goalHrefRestored: string | null;
+      }>(`(async () => {
+        const S = window.__adDisc;
+        const goalRow = S.detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"]');
+        const panel = goalRow.querySelector('[data-part="disclosure-panel"]');
+        const toggle = goalRow.querySelector('[data-part="disclosure-toggle"]');
+        toggle.focus({ preventScroll: true });
+        S.detail.scrollTop = 140;
+        await S.settle(40);
+        const scrollBefore = S.detail.scrollTop;
+        S.h.state.patchNodeBody('task-256', { status: 'done' });
+        S.h.state.appendNode({
+          id: 'msg-sse-1', tags: ['message', 'channel:ops'], owner: 'agent:pm-task-247',
+          body: { seq: 99, author: 'agent:pm-task-247', body: 'Live SSE note', channel: 'ops', created_at: S.base - 500 },
+          version: 1, created_at: S.base - 500, updated_at: S.base - 500, deleted: false,
+        });
+        await S.settle(80);
+        const sameRow = S.detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-247"]') === goalRow;
+        const samePanel = goalRow.querySelector('[data-part="disclosure-panel"]') === panel;
+        const stillOpen = toggle.getAttribute('aria-expanded') === 'true';
+        const keptFocus = document.activeElement === toggle;
+        const scrollAfter = S.detail.scrollTop;
+        const updatedRollup = goalRow.querySelector('[data-field="rollup"]')?.textContent ?? '';
+
+        S.tasksSlot.hidden = true;
+        await S.settle(60);
+        const goalHrefNoTasks = goalRow.querySelector('[data-part="disclosure-open"]')?.getAttribute('href') ?? null;
+        const sparseOpenNoTasks = Boolean(S.detail.querySelector('[data-task-id="task-sparse"] [data-part="disclosure-open"]'));
+        const taskCtaNoTasks = Boolean(goalRow.querySelector('[data-action="detail-task"]'));
+
+        S.tasksSlot.hidden = false;
+        await S.settle(60);
+        const goalHrefRestored = goalRow.querySelector('[data-part="disclosure-open"]')?.getAttribute('href') ?? null;
+        S.detail.scrollTop = 0;
+        await S.settle(40);
+        return {
+          sameRow, samePanel, stillOpen, keptFocus, scrollBefore, scrollAfter, updatedRollup,
+          goalHrefNoTasks, sparseOpenNoTasks, taskCtaNoTasks, goalHrefRestored,
+        };
+      })()`);
+      assert.equal(sse.sameRow, true);
+      assert.equal(sse.samePanel, true);
+      assert.equal(sse.stillOpen, true);
+      assert.equal(sse.keptFocus, true);
+      assert.ok(sse.scrollBefore > 0);
+      assert.equal(sse.scrollAfter, sse.scrollBefore);
+      assert.equal(sse.updatedRollup, '2/3 done · 1 task blocked');
+      assert.equal(sse.goalHrefNoTasks, '/?thread=msg-orig-247');
+      assert.equal(sse.sparseOpenNoTasks, false);
+      assert.equal(sse.taskCtaNoTasks, false);
+      assert.equal(sse.goalHrefRestored, '/?view=tasks&task=task-247');
+
+      // 0px horizontal overflow across 375x812, 443x862, and 1440x900 (plus 420px split-pane width).
+      for (const [w, h, mobile] of [[443, 862, true], [375, 812, true], [1440, 900, false]] as const) {
+        await setViewport(session, w, h, mobile);
+        await session.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        const ov = await session.eval<string[]>(`(async () => {
+          const S = window.__adDisc;
+          await S.settle(60);
+          const bad = [];
+          const check = (tag) => {
+            const inner = S.detail.querySelector('.swarm-agent-detail-inner');
+            for (const [lbl, el] of [['doc', document.documentElement], ['detail', S.detail], ['inner', inner]]) {
+              if (el && el.scrollWidth > el.clientWidth) bad.push(tag + ':' + lbl + ':' + el.scrollWidth + '>' + el.clientWidth);
+            }
+            for (const row of S.detail.querySelectorAll('.swarm-agent-panel > imp-row')) {
+              if (row.scrollWidth > row.clientWidth) bad.push(tag + ':row:' + row.dataset.key + ':' + row.scrollWidth + '>' + row.clientWidth);
+              const svg = row.querySelector(':scope > [data-slot="leading"] svg');
+              if (svg && svg.getBoundingClientRect().width < 12) bad.push(tag + ':icon:' + row.dataset.key + ':' + svg.getBoundingClientRect().width);
+            }
+          };
+          check('full');
+          if (${w} === 1440) {
+            S.host.style.maxInlineSize = '420px';
+            await S.settle(40);
+            check('split420');
+            S.host.style.maxInlineSize = '';
+            await S.settle(40);
+          }
+          return bad;
+        })()`);
+        assert.deepEqual(ov, [], `0px overflow at ${w}x${h}`);
+        await saveShot(`ad_disc_${w}x${h}`);
+      }
+
+      // Click-through navigation (task, thread, channel, agent) + reduced-motion + bare unlinked + human + reset on switch.
+      const navRes = await session.eval<{
+        taskNav: unknown;
+        threadNav: unknown;
+        channelNav: unknown;
+        agentNav: unknown;
+        reducedDur: string;
+        bareHasToggle: boolean;
+        bareHasOpen: boolean;
+        workerElapsed: string;
+        workerSteps: number;
+        humanHasToggle: boolean;
+        resetOnReturn: string | null;
+        errors: string[];
+      }>(`(async () => {
+        const S = window.__adDisc;
+        const html = document.documentElement;
+        const prevMotion = html.dataset.motion;
+        html.dataset.motion = 'reduce';
+        await S.settle(20);
+        const panel = S.detail.querySelector('[data-task-id="task-247"] [data-part="disclosure-panel"]');
+        const reducedDur = getComputedStyle(panel).transitionDuration;
+        html.dataset.motion = prevMotion ?? 'full';
+
+        // Click task row open target -> tasks view.
+        S.detail.querySelector('[data-task-id="task-247"] [data-part="disclosure-open"]').click();
+        await S.settle(50);
+        const taskNav = S.h.navLog[S.h.navLog.length - 1];
+
+        // Return, expand message & live rows, click thread, channel, and parent agent links.
+        await S.go('/?view=agents&agent=pm-task-247');
+        const msgRow = S.detail.querySelector('[data-key="msg:msg-long"]');
+        msgRow.querySelector('[data-part="disclosure-toggle"]').click();
+        await S.settle(40);
+        msgRow.querySelector('[data-action="detail-thread"]').click();
+        await S.settle(50);
+        const threadNav = S.h.navLog[S.h.navLog.length - 1];
+
+        await S.go('/?view=agents&agent=pm-task-247');
+        const msgRow2 = S.detail.querySelector('[data-key="msg:msg-long"]');
+        msgRow2.querySelector('[data-part="disclosure-toggle"]').click();
+        await S.settle(40);
+        msgRow2.querySelector('[data-action="detail-ch"]').click();
+        await S.settle(50);
+        const channelNav = S.h.navLog[S.h.navLog.length - 1];
+
+        await S.go('/?view=agents&agent=pm-task-247');
+        const liveRow = S.detail.querySelector('[data-key="live"]');
+        liveRow.querySelector('[data-part="disclosure-toggle"]').click();
+        await S.settle(40);
+        liveRow.querySelector('[data-action="detail-parent"]').click();
+        await S.settle(50);
+        const agentNav = S.h.navLog[S.h.navLog.length - 1];
+
+        // Bare unlinked working agent: zero toggle, zero open link.
+        await S.go('/?view=agents&agent=bare');
+        const bareRow = S.detail.querySelector('[data-key="live"]');
+        const bareHasToggle = Boolean(bareRow.querySelector('[data-part="disclosure-toggle"]'));
+        const bareHasOpen = Boolean(bareRow.querySelector('[data-part="disclosure-open"]'));
+
+        // Worker live elapsed + completed task checklist.
+        await S.go('/?view=agents&agent=worker1');
+        const wLive = S.detail.querySelector('[data-key="live"]');
+        wLive.querySelector('[data-part="disclosure-toggle"]').click();
+        const wDone = S.detail.querySelector('[data-key="done:task-256"]');
+        wDone.querySelector('[data-part="disclosure-toggle"]').click();
+        await S.settle(40);
+        const workerElapsed = wLive.querySelector('[data-field="elapsed"]')?.textContent ?? '';
+        const workerSteps = wDone.querySelectorAll('[data-part="disclosure-list"] > li').length;
+
+        // Human profile message disclosure.
+        await S.go('/?view=agents&human=alex');
+        const humanHasToggle = Boolean(S.detail.querySelector('[data-key="msg:msg-human"] [data-part="disclosure-toggle"]'));
+
+        // Switching back to pm-task-247 starts collapsed.
+        await S.go('/?view=agents&agent=pm-task-247');
+        const resetOnReturn = S.detail.querySelector('[data-task-id="task-247"] [data-part="disclosure-toggle"]')?.getAttribute('aria-expanded') ?? null;
+
+        return {
+          taskNav, threadNav, channelNav, agentNav, reducedDur,
+          bareHasToggle, bareHasOpen, workerElapsed, workerSteps, humanHasToggle, resetOnReturn,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+
+      assert.deepEqual(navRes.taskNav, { view: 'tasks', task: 'task-247', agent: '', human: '', focus: '' });
+      assert.deepEqual(navRes.threadNav, { view: 'chat', channel: 'ops', thread: 'th-256', focus: 'msg-long', agent: '', human: '', q: '' });
+      assert.deepEqual(navRes.channelNav, { view: 'chat', channel: 'ops', thread: '', focus: '', agent: '', human: '', q: '' });
+      assert.deepEqual(navRes.agentNav, { view: 'agents', agent: 'lead', human: '', focus: '' });
+      assert.equal(navRes.reducedDur, '0s');
+      assert.equal(navRes.bareHasToggle, false);
+      assert.equal(navRes.bareHasOpen, false);
+      assert.equal(navRes.workerElapsed, '2m 5s');
+      assert.equal(navRes.workerSteps, 3);
+      assert.equal(navRes.humanHasToggle, true);
+      assert.equal(navRes.resetOnReturn, 'false');
+      assert.deepEqual(navRes.errors, []);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`(() => {
+        const S = window.__adDisc;
+        if (!S) return;
+        S.nav.remove();
+        document.documentElement.dataset.theme = S.prevTheme ?? 'default';
+        document.documentElement.dataset.scheme = S.prevScheme ?? 'light';
+        S.m.unmount(); S.h.destroy(); S.stage.replaceChildren();
+        delete window.__adDisc;
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-fw-1439e9ad: combines Thread header and provenance pill on one desktop line (900/1024/1440/1680) and preserves mobile stack (375/443)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_THREAD_PROV_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+
+    type Geom = {
+      layout: string;
+      inShell: string;
+      hdrHidden: boolean;
+      hdrH: number;
+      hdrBorderB: number;
+      hdrOv: number;
+      wrapOv: number;
+      docOv: number;
+      barInHeader: boolean;
+      barHidden: boolean;
+      barDisplay: string;
+      barH: number;
+      barBorderB: number;
+      barPadL: number;
+      barPadR: number;
+      barOv: number;
+      pillText: string;
+      pillW: number;
+      pillH: number;
+      pillHitH: number;
+      pillHitW: number;
+      pillFontWeight: string;
+      pillInsideBar: boolean;
+      labelClipped: boolean;
+      labelEllipsis: string;
+      detailHidden: boolean;
+      detailClipped: boolean;
+      detailEllipsis: string;
+      titleText: string;
+      titleW: number;
+      titleClipped: boolean;
+      countHidden: boolean;
+      countClipped: boolean;
+      unreadHidden: boolean;
+      unreadClipped: boolean;
+      closeW: number;
+      closeH: number;
+      closeInsideHdr: boolean;
+      sameRow: boolean;
+      ordered: boolean;
+      streamGapFromHdr: number;
+      streamGapFromBar: number;
+      hasSearchBtn: boolean;
+      sameBarNode: boolean;
+      samePillNode: boolean;
+      titleToCountGap: number;
+      hdrGap: number;
+    };
+
+    try {
+      await setViewport(session, 1680, 1822, false);
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+
+      await session.eval(`(async () => {
+        window.__w4Errors.length = 0;
+        const html = document.documentElement;
+        const prevTheme = html.dataset.theme;
+        const prevScheme = html.dataset.scheme;
+        html.dataset.theme = 'terminal-one-dark';
+        html.dataset.scheme = 'dark';
+
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        const settle = async (ms = 80) => {
+          await new Promise((r) => setTimeout(r, ms));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        };
+
+        const base = Date.now();
+        const mkMsg = (id, seq, body, extra = {}) => ({
+          id, tags: ['message'], owner: 'human:alice',
+          body: { seq, author: 'human:alice', body, created_at: base - (100 - seq) * 1000, ...extra },
+          version: 1, created_at: base - (100 - seq) * 1000, updated_at: base - (100 - seq) * 1000, deleted: false,
+        });
+        const msgs = [
+          mkMsg('tp-root', 1, 'Loading items, views, and reloading should feel instant on desktop and mobile.'),
+          ...Array.from({ length: 5 }, (_, i) => mkMsg('tp-r' + (i + 1), i + 2, 'Reply ' + (i + 1) + ': ' + 'Detailed architecture notes for instant local navigation. '.repeat(8), { thread_id: 'tp-root' })),
+        ];
+        const edges = msgs.slice(1).map((m) => ({ src: m.id, dst: 'node:tp-root', kind: 'replies_to', created_at: m.created_at }));
+        const mkTask = (id, status, title, extra = {}, version = 1) => ({
+          id, tags: ['task', 'status:' + status, 'channel:imp::flywheel'], owner: 'agent:lead',
+          body: { status, title, channel: 'imp::flywheel', origin_message_id: 'tp-root', thread_id: 'tp-th-' + id, ...extra },
+          version, created_at: base - 50_000, updated_at: base - 10_000 + version, deleted: false,
+        });
+        const fiveTasks = [
+          mkTask('task-1', 'in_progress', 'SQLite WAL read pool and tuned PRAGMAs', { active_form: 'Running concurrent reader tests' }),
+          mkTask('task-2', 'in_progress', 'Inline small node.put deltas and Snapshot batching', { active_form: 'Checking 16 KiB boundary' }),
+          mkTask('task-3', 'in_progress', 'Sync L1 page mirror and incremental IDB checkpoints', { active_form: 'Indexing byTag and byTable' }),
+          mkTask('task-4', 'in_progress', 'Coarse hashed ESM chunks and atomic service worker', { active_form: 'Wiring version pinning' }),
+          mkTask('task-5', 'done', 'Cache and coalesce task list projections', { summary: 'Landed with ETag/304 support' }),
+        ];
+        const longSingle = [
+          mkTask('task-long', 'in_progress', 'Upgrade iOS CI and TestFlight archive toolchain with extraordinarily long descriptive summary text', {
+            active_form: 'Verifying extraordinarily long single-task provenance pill truncation across narrow split panes',
+          }),
+        ];
+        const multiSeg = [
+          mkTask('task-m1', 'blocked', 'Blocked item one', { parked_reason: 'Waiting on prerequisite rollout to finish' }),
+          mkTask('task-m2', 'blocked', 'Blocked item two', { parked_reason: 'Waiting on schema verification' }),
+          mkTask('task-m3', 'needs_decision', 'Decision item', { summary: 'Pick default cache cap' }),
+          mkTask('task-m4', 'in_progress', 'Working item one', { active_form: 'Building slice' }),
+          mkTask('task-m5', 'in_progress', 'Working item two', { active_form: 'Testing slice' }),
+          mkTask('task-m6', 'in_review', 'Review item', { summary: 'Awaiting 1/1 review' }),
+          mkTask('task-m7', 'todo', 'Queued item one', { summary: 'Queued behind wave 1' }),
+          mkTask('task-m8', 'todo', 'Queued item two', { summary: 'Queued behind wave 1' }),
+          mkTask('task-m9', 'done', 'Done item one', { summary: 'Shipped cleanly' }),
+          mkTask('task-m10', 'done', 'Done item two', { summary: 'Shipped cleanly' }),
+        ];
+
+        const shell = document.createElement('div');
+        shell.dataset.widget = 'workbench.shell';
+        shell.style.cssText = 'display:flex;justify-content:flex-end;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;background:var(--imp-surface-2);';
+        const slot = document.createElement('div');
+        slot.style.cssText = 'inline-size:1000px;max-inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+        shell.appendChild(slot);
+        stage.appendChild(shell);
+
+        const h = createHarness({ nodes: [...msgs, ...fiveTasks], edges, now: () => base, tickMs: 0 });
+        const tm = await h.mountWidget('swarm.thread', slot, { view: 'chat', thread: 'tp-root', selfId: 'alice' });
+        const wrap = slot.querySelector('.swarm-thread');
+        wrap.style.inlineSize = '100%';
+        await settle(120);
+
+        const initBar = slot.querySelector('.swarm-thread-provenance');
+        const initPill = initBar.querySelector('.swarm-prov-pill');
+        const setPaneWidth = async (css) => { slot.style.inlineSize = css; await settle(60); };
+        const measure = (targetSlot = slot, refBar = initBar, refPill = initPill) => {
+          const w = targetSlot.querySelector('.swarm-thread');
+          const hdr = w.querySelector('.swarm-thread-header');
+          const title = hdr.querySelector('.swarm-thread-title');
+          const count = hdr.querySelector('.swarm-thread-count');
+          const unread = hdr.querySelector('.swarm-thread-unread');
+          const close = hdr.querySelector('.swarm-thread-close');
+          const bar = w.querySelector('.swarm-thread-provenance');
+          const pill = bar.querySelector('.swarm-prov-pill');
+          const label = pill.querySelector('.swarm-prov-label');
+          const detail = pill.querySelector('.swarm-prov-detail');
+          const stream = w.querySelector('.swarm-thread-stream');
+          const hs = getComputedStyle(hdr);
+          const bs = getComputedStyle(bar);
+          const ps = getComputedStyle(pill);
+          const before = getComputedStyle(pill, '::before');
+          const hr = hdr.getBoundingClientRect();
+          const tr = title.getBoundingClientRect();
+          const br = bar.getBoundingClientRect();
+          const pr = pill.getBoundingClientRect();
+          const cr = count.getBoundingClientRect();
+          const ur = unread.getBoundingClientRect();
+          const xr = close.getBoundingClientRect();
+          const sr = stream.getBoundingClientRect();
+          const vis = [
+            tr,
+            ...(!bar.hidden && !pill.hidden && bar.parentElement === hdr ? [pr] : []),
+            ...(!count.hidden ? [cr] : []),
+            ...(!unread.hidden ? [ur] : []),
+            xr,
+          ];
+          const mid = (r) => r.top + r.height / 2;
+          const sameRow = !hdr.hidden && vis.every((r) => Math.abs(mid(r) - mid(hr)) <= 2.5 && r.top >= hr.top - 0.5 && r.bottom <= hr.bottom + 0.5);
+          const ordered = !hdr.hidden && vis.every((r, i) => i === 0 || vis[i - 1].right <= r.left + 0.5);
+          const beforeH = before.content && before.content !== 'none' ? parseFloat(before.height) || 0 : 0;
+          const beforeW = before.content && before.content !== 'none' ? parseFloat(before.width) || 0 : 0;
+          return {
+            layout: w.dataset.layout ?? '',
+            inShell: w.dataset.inShell ?? '',
+            hdrHidden: hdr.hidden || hs.display === 'none',
+            hdrH: hr.height,
+            hdrBorderB: parseFloat(hs.borderBottomWidth) || 0,
+            hdrOv: hdr.scrollWidth - hdr.clientWidth,
+            wrapOv: w.scrollWidth - w.clientWidth,
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            barInHeader: bar.parentElement === hdr,
+            barHidden: bar.hidden,
+            barDisplay: bs.display,
+            barH: br.height,
+            barBorderB: parseFloat(bs.borderBottomWidth) || 0,
+            barPadL: parseFloat(bs.paddingLeft) || 0,
+            barPadR: parseFloat(bs.paddingRight) || 0,
+            barOv: bar.scrollWidth - bar.clientWidth,
+            pillText: (pill.textContent ?? '').trim(),
+            pillW: pr.width,
+            pillH: pr.height,
+            pillHitH: Math.max(pr.height, beforeH),
+            pillHitW: Math.max(pr.width, beforeW),
+            pillFontWeight: ps.fontWeight,
+            pillInsideBar: pr.left >= br.left - 0.5 && pr.right <= br.right + 0.5,
+            labelClipped: label.scrollWidth > label.clientWidth,
+            labelEllipsis: getComputedStyle(label).textOverflow,
+            detailHidden: detail.hidden,
+            detailClipped: !detail.hidden && detail.scrollWidth > detail.clientWidth,
+            detailEllipsis: getComputedStyle(detail).textOverflow,
+            titleText: title.textContent ?? '',
+            titleW: tr.width,
+            titleClipped: title.scrollWidth > title.clientWidth,
+            countHidden: count.hidden,
+            countClipped: !count.hidden && count.scrollWidth > count.clientWidth,
+            unreadHidden: unread.hidden,
+            unreadClipped: !unread.hidden && unread.scrollWidth > unread.clientWidth,
+            closeW: xr.width,
+            closeH: xr.height,
+            closeInsideHdr: xr.right <= hr.right + 0.5 && xr.left >= hr.left - 0.5,
+            sameRow,
+            ordered,
+            streamGapFromHdr: sr.top - hr.bottom,
+            streamGapFromBar: sr.top - br.bottom,
+            hasSearchBtn: Boolean(hdr.querySelector('[data-action="search-thread"], .swarm-thread-search')),
+            sameBarNode: bar === refBar,
+            samePillNode: pill === refPill,
+            titleToCountGap: cr.left - tr.right,
+            hdrGap: parseFloat(hs.columnGap) || 0,
+          };
+        };
+        window.__tp = { h, tm, stage, shell, slot, wrap, msgs, edges, mkMsg, mkTask, fiveTasks, longSingle, multiSeg, settle, setPaneWidth, measure, initBar, initPill, prevTheme, prevScheme };
+      })()`);
+
+      const assertInline = (g: Geom, label: string, expectedLayout: string) => {
+        assert.equal(g.layout, expectedLayout, `${label}: layout`);
+        assert.equal(g.hdrHidden, false, `${label}: header visible`);
+        assert.equal(g.barInHeader, true, `${label}: provenance bar must sit inside .swarm-thread-header`);
+        assert.equal(g.barHidden, false, `${label}: provenance bar visible`);
+        assert.ok(g.hdrBorderB >= 1, `${label}: header keeps single bottom border (${g.hdrBorderB})`);
+        assert.equal(g.barBorderB, 0, `${label}: inline provenance bar must drop second bottom border`);
+        assert.ok(g.hdrH >= 32 && g.hdrH <= 44, `${label}: compact single-row header height (${g.hdrH})`);
+        assert.ok(Math.abs(g.streamGapFromHdr) <= 1, `${label}: zero second-row strip between header and stream (${g.streamGapFromHdr})`);
+        assert.equal(g.sameRow, true, `${label}: all header items vertically aligned on one row`);
+        assert.equal(g.ordered, true, `${label}: header items ordered start-to-end without overlap`);
+        assert.equal(g.pillInsideBar, true, `${label}: pill stays inside provenance slot`);
+        assert.ok(g.hdrOv <= 0 && g.wrapOv <= 0 && g.docOv <= 0, `${label}: 0px overflow (${JSON.stringify({ hdr: g.hdrOv, wrap: g.wrapOv, doc: g.docOv })})`);
+        assert.equal(g.countClipped, false, `${label}: count unclipped`);
+        assert.equal(g.unreadClipped, false, `${label}: unread badge unclipped`);
+        assert.ok(g.closeW >= 24 && g.closeInsideHdr, `${label}: close button unclipped (${g.closeW})`);
+        assert.equal(g.hasSearchBtn, false, `${label}: must not reintroduce search-thread button`);
+        assert.equal(g.sameBarNode, true, `${label}: bar DOM identity preserved`);
+        assert.equal(g.samePillNode, true, `${label}: pill DOM identity preserved`);
+        assert.equal(g.pillFontWeight, '500', `${label}: pill retains medium font-weight`);
+      };
+
+      // 1. Desktop single-line geometry across 1680x1822, 1440x900, and 1024x768.
+      const g1680 = await session.eval<Geom>('window.__tp.measure()');
+      assertInline(g1680, '1680x1822', 'split');
+      assert.equal(g1680.titleClipped, false);
+      assert.equal(g1680.labelClipped, false);
+      assert.match(g1680.pillText, /4 working.*1 done/);
+      assert.ok(g1680.barPadL >= 3 && g1680.barPadR >= 3, `focus-ring clearance inside inline bar (${g1680.barPadL}/${g1680.barPadR})`);
+      await saveShot('tp_1680x1822');
+
+      // Zero linked tasks: hidden with zero stray gap and identical header height.
+      const gEmpty = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        S.h.state.setNodes([...S.msgs]);
+        await S.settle(60);
+        return S.measure();
+      })()`);
+      assert.equal(gEmpty.barHidden, true);
+      assert.equal(gEmpty.barDisplay, 'none');
+      assert.equal(gEmpty.barH, 0);
+      assert.ok(Math.abs(gEmpty.hdrH - g1680.hdrH) <= 1, `header height unchanged with 0 tasks (${gEmpty.hdrH} vs ${g1680.hdrH})`);
+      assert.ok(Math.abs(gEmpty.titleToCountGap - gEmpty.hdrGap) <= 1, `zero stray gap when empty (${gEmpty.titleToCountGap} vs ${gEmpty.hdrGap})`);
+      assert.ok(Math.abs(gEmpty.streamGapFromHdr) <= 1);
+      await saveShot('tp_1680x1822_empty');
+
+      // Restore 5 tasks at 1440x900 (518px split pane), and also verify 0-reply + long custom title.
+      await setViewport(session, 1440, 900, false);
+      const g1440 = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        S.h.state.setNodes([...S.msgs, ...S.fiveTasks]);
+        await S.setPaneWidth('518px');
+        return S.measure();
+      })()`);
+      assertInline(g1440, '1440x900', 'split');
+      assert.equal(g1440.titleClipped, false);
+      await saveShot('tp_1440x900');
+
+      const gLongTitle = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        const root = S.mkMsg('tp-root', 1, 'Body', { title: 'Extremely long custom thread subject explaining the entire rollout architecture in one heading' });
+        S.h.state.setNodes([root, ...S.fiveTasks]);
+        await S.settle(60);
+        return S.measure();
+      })()`);
+      assertInline(gLongTitle, '1440x900 long title 0 replies', 'split');
+      assert.equal(gLongTitle.countHidden, true);
+      assert.equal(gLongTitle.titleClipped, true);
+      assert.ok(gLongTitle.pillW >= 80, `long custom title leaves room for pill (${gLongTitle.pillW})`);
+
+      // 2. Narrow desktop split/drawer (1024x768 @ 380px & 300px, 900x768 @ 380px) with long single-task & multi-segment pills + unread badge.
+      await setViewport(session, 1024, 768, false);
+      const g1024Single = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        S.h.state.setNodes([...S.msgs, ...S.longSingle]);
+        await S.setPaneWidth('380px');
+        const u = S.wrap.querySelector('.swarm-thread-unread');
+        u.textContent = '3 new';
+        u.hidden = false;
+        await S.settle(40);
+        return S.measure();
+      })()`);
+      assertInline(g1024Single, '1024x768 380px long single', 'split');
+      assert.equal(g1024Single.titleClipped, false, 'Thread title must not clip at 1024x768');
+      assert.equal(g1024Single.unreadHidden, false);
+      assert.equal(g1024Single.labelClipped, false, 'status label stays intact while detail truncates first');
+      assert.equal(g1024Single.detailClipped, true, 'long single-task detail truncates');
+      assert.equal(g1024Single.detailEllipsis, 'ellipsis');
+      await saveShot('tp_1024x768_long_single');
+
+      const g1024Min = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        S.h.state.setNodes([...S.msgs, ...S.multiSeg]);
+        await S.setPaneWidth('300px');
+        const u = S.wrap.querySelector('.swarm-thread-unread');
+        u.textContent = '3 new';
+        u.hidden = false;
+        await S.settle(40);
+        return S.measure();
+      })()`);
+      assertInline(g1024Min, '1024x768 300px multi-seg', 'split');
+      assert.equal(g1024Min.titleClipped, false, 'Thread title must not clip at 300px min split');
+      assert.equal(g1024Min.labelClipped, true, 'multi-segment pill truncates at 300px');
+      assert.equal(g1024Min.labelEllipsis, 'ellipsis');
+      await saveShot('tp_1024x768_300px_multi');
+
+      await setViewport(session, 900, 768, false);
+      const g900 = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        await S.setPaneWidth('380px');
+        return S.measure();
+      })()`);
+      assertInline(g900, '900x768 380px multi-seg', 'drawer');
+      assert.equal(g900.titleClipped, false, 'Thread title must not clip at 900x768');
+      assert.equal(g900.labelClipped, true);
+      assert.equal(g900.labelEllipsis, 'ellipsis');
+
+      // 3. Keyboard open/focus/anchoring + live SSE task update preserving open popover & both scroll positions.
+      await setViewport(session, 1440, 900, false);
+      await session.eval(`(async () => {
+        const S = window.__tp;
+        S.wrap.querySelector('.swarm-thread-unread').hidden = true;
+        await S.setPaneWidth('518px');
+        const sc = S.wrap.querySelector('imp-feed').scrollerElement;
+        if (sc && sc.scrollHeight > sc.clientHeight) sc.scrollTop = 40;
+        S.initPill.focus();
+        await S.settle(40);
+      })()`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      const popCheck = await session.eval<{
+        open: boolean; expanded: string | null; anchoredBelow: boolean; inViewport: boolean;
+        popScrollBefore: number; popScrollAfter: number; feedScrollBefore: number; feedScrollAfter: number;
+        openAfterSse: boolean; sameRow: boolean; updatedText: boolean;
+      }>(`(async () => {
+        const S = window.__tp;
+        await S.settle(120);
+        const pop = S.wrap.querySelector('.swarm-prov-popover');
+        const body = pop.querySelector('.swarm-prov-pop-body');
+        const pr = S.initPill.getBoundingClientRect();
+        const or = pop.getBoundingClientRect();
+        const sc = S.wrap.querySelector('imp-feed').scrollerElement;
+        body.scrollTop = Math.min(90, Math.max(0, body.scrollHeight - body.clientHeight));
+        await S.settle(40);
+        const popScrollBefore = body.scrollTop;
+        const feedScrollBefore = sc ? sc.scrollTop : 0;
+        const row4 = body.querySelector('.swarm-prov-pop-item[data-work-id="task-m4"]');
+        const nextTasks = S.multiSeg.map((t) => t.id === 'task-m4'
+          ? S.mkTask('task-m4', 'in_progress', 'Working item one', { active_form: 'Live SSE verified' }, 2)
+          : t);
+        S.h.state.setNodes([...S.msgs, ...nextTasks]);
+        await S.settle(80);
+        return {
+          open: pop.open,
+          expanded: S.initPill.getAttribute('aria-expanded'),
+          anchoredBelow: or.top >= pr.bottom && or.top - pr.bottom <= 16,
+          inViewport: or.left >= 0 && or.right <= window.innerWidth && or.bottom <= window.innerHeight,
+          popScrollBefore,
+          popScrollAfter: body.scrollTop,
+          feedScrollBefore,
+          feedScrollAfter: sc ? sc.scrollTop : 0,
+          openAfterSse: pop.open,
+          sameRow: body.querySelector('.swarm-prov-pop-item[data-work-id="task-m4"]') === row4,
+          updatedText: (row4?.textContent ?? '').includes('Live SSE verified'),
+        };
+      })()`);
+      assert.equal(popCheck.open, true, 'Enter opens inline provenance popover');
+      assert.equal(popCheck.expanded, 'true');
+      assert.equal(popCheck.anchoredBelow, true, 'popover anchored directly below inline pill');
+      assert.equal(popCheck.inViewport, true, 'popover stays within desktop viewport');
+      assert.ok(popCheck.popScrollBefore >= 40, `expected scrollable popover (${popCheck.popScrollBefore})`);
+      assert.equal(popCheck.openAfterSse, true, 'popover stays open across live SSE task update');
+      assert.equal(popCheck.sameRow, true, 'popover row DOM preserved across live SSE');
+      assert.equal(popCheck.updatedText, true, 'popover reflects live SSE update');
+      assert.ok(Math.abs(popCheck.popScrollAfter - popCheck.popScrollBefore) <= 2, `popover scroll preserved (${popCheck.popScrollBefore} -> ${popCheck.popScrollAfter})`);
+      assert.ok(Math.abs(popCheck.feedScrollAfter - popCheck.feedScrollBefore) <= 1, `thread scroll preserved (${popCheck.feedScrollBefore} -> ${popCheck.feedScrollAfter})`);
+      await saveShot('tp_1440x900_popover');
+
+      await sendKey(session, 'Escape', 'Escape', 27);
+      const afterEsc = await session.eval<{ open: boolean; focusOnPill: boolean; expanded: string | null }>(`(async () => {
+        const S = window.__tp;
+        await S.settle(60);
+        return {
+          open: Boolean(S.wrap.querySelector('.swarm-prov-popover')?.open),
+          focusOnPill: document.activeElement === S.initPill,
+          expanded: S.initPill.getAttribute('aria-expanded'),
+        };
+      })()`);
+      assert.deepEqual(afterEsc, { open: false, focusOnPill: true, expanded: 'false' });
+
+      // 4. Mobile in-shell stack (443x862 & 375x812) with focus retained across resize, >= 44px touch target, then back to desktop.
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      for (const [w, h] of [[443, 862], [375, 812]] as const) {
+        await setViewport(session, w, h, true);
+        const mob = await session.eval<Geom & { focusOnPill: boolean }>(`(async () => {
+          const S = window.__tp;
+          S.h.state.setNodes([...S.msgs, ...S.fiveTasks]);
+          await S.setPaneWidth('100%');
+          return { ...S.measure(), focusOnPill: document.activeElement === S.initPill };
+        })()`);
+        assert.equal(mob.layout, 'stack', `${w}x${h}: stack layout`);
+        assert.equal(mob.hdrHidden, true, `${w}x${h}: in-shell header hidden`);
+        assert.equal(mob.hdrH, 0, `${w}x${h}: in-shell header height 0`);
+        assert.equal(mob.barInHeader, false, `${w}x${h}: provenance bar outside hidden header`);
+        assert.equal(mob.barHidden, false, `${w}x${h}: provenance bar visible`);
+        assert.ok(mob.barH >= 28 && mob.barBorderB >= 1, `${w}x${h}: mobile strip rendered with border (${mob.barH}, ${mob.barBorderB})`);
+        assert.ok(Math.abs(mob.streamGapFromBar) <= 1, `${w}x${h}: stream sits directly below provenance strip`);
+        assert.ok(mob.pillHitH >= 44 && mob.pillHitW >= 44, `${w}x${h}: >=44px touch target (${mob.pillHitW}x${mob.pillHitH})`);
+        assert.ok(mob.wrapOv <= 0 && mob.docOv <= 0, `${w}x${h}: 0px overflow`);
+        assert.equal(mob.sameBarNode && mob.samePillNode, true, `${w}x${h}: DOM identity preserved`);
+        if (w === 443) assert.equal(mob.focusOnPill, true, 'focus preserved on desktop -> mobile resize');
+        await saveShot(`tp_${w}x${h}`);
+      }
+
+      // Open popover on mobile, resize back to desktop 1440x900, verify popover stays open & re-anchors below inline pill.
+      await session.eval(`window.__tp.initPill.click(); window.__tp.settle(80);`);
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await setViewport(session, 1440, 900, false);
+      const backDesk = await session.eval<Geom & { popOpen: boolean; popAnchored: boolean }>(`(async () => {
+        const S = window.__tp;
+        await S.setPaneWidth('518px');
+        const pop = S.wrap.querySelector('.swarm-prov-popover');
+        const pr = S.initPill.getBoundingClientRect();
+        const or = pop.getBoundingClientRect();
+        return { ...S.measure(), popOpen: pop.open, popAnchored: or.top >= pr.bottom && or.top - pr.bottom <= 16 };
+      })()`);
+      assertInline(backDesk, '1440x900 after mobile resize', 'split');
+      assert.equal(backDesk.popOpen, true, 'open popover survives mobile -> desktop resize');
+      assert.equal(backDesk.popAnchored, true, 'open popover re-anchors below inline pill after resize');
+
+      // 5. Standalone non-shell swarm.thread (desktop split inline, mobile stack keeps visible header + strip below).
+      const saDesk = await session.eval<Geom>(`(async () => {
+        const S = window.__tp;
+        S.tm.unmount();
+        S.shell.remove();
+        const saSlot = document.createElement('div');
+        saSlot.style.cssText = 'block-size:100%;';
+        S.stage.appendChild(saSlot);
+        S.saTm = await S.h.mountWidget('swarm.thread', saSlot, { view: 'chat', thread: 'tp-root', selfId: 'alice' });
+        await S.settle(80);
+        S.saSlot = saSlot;
+        S.saBar = saSlot.querySelector('.swarm-thread-provenance');
+        S.saPill = S.saBar.querySelector('.swarm-prov-pill');
+        return S.measure(saSlot, S.saBar, S.saPill);
+      })()`);
+      assert.equal(saDesk.inShell, 'false');
+      assertInline(saDesk, 'standalone 1440x900', 'split');
+
+      await setViewport(session, 375, 812, true);
+      const saMob = await session.eval<Geom & { errors: string[] }>(`(async () => {
+        const S = window.__tp;
+        S.saSlot.style.inlineSize = '100%';
+        await S.settle(60);
+        return { ...S.measure(S.saSlot, S.saBar, S.saPill), errors: [...window.__w4Errors] };
+      })()`);
+      assert.equal(saMob.inShell, 'false');
+      assert.equal(saMob.layout, 'stack');
+      assert.equal(saMob.hdrHidden, false, 'standalone mobile keeps header visible');
+      assert.equal(saMob.barInHeader, false, 'standalone mobile keeps provenance strip below header');
+      assert.equal(saMob.barHidden, false);
+      assert.ok(saMob.barH >= 28 && saMob.barBorderB >= 1);
+      assert.ok(saMob.wrapOv <= 0 && saMob.docOv <= 0);
+      assert.deepEqual(saMob.errors, []);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`(() => {
+        const S = window.__tp;
+        if (!S) return;
+        document.documentElement.dataset.theme = S.prevTheme ?? 'default';
+        document.documentElement.dataset.scheme = S.prevScheme ?? 'light';
+        if (S.saTm) S.saTm.unmount(); else S.tm.unmount();
+        S.h.destroy(); S.stage.replaceChildren();
+        delete window.__tp;
       })()`).catch(() => undefined);
       await setViewport(session, 1280, 800, false);
     }

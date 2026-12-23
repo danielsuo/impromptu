@@ -186,7 +186,9 @@ class FakeNode extends FakeBus {
 class FakeWin extends FakeBus {
   innerWidth = 443;
   innerHeight = 862;
+  gcsCalls = 0;
   getComputedStyle(el: FakeNode, pseudo?: string): Record<string, string> {
+    this.gcsCalls++;
     return pseudo === '::backdrop' ? el.backdropStyle : el.styleMap;
   }
 }
@@ -251,7 +253,9 @@ describe('feedback overlay preservation (task-187)', () => {
     doc.surfaces = [startDrawer];
     doc.hitStack = [scrim, doc.body, doc.documentElement];
     assert.equal(isFeedbackTriggerHit(asBtn, scrim as unknown as EventTarget, 413, 26), true, 'generic translucent scrim');
+    doc.defaultView.gcsCalls = 0;
     assert.equal(isFeedbackTriggerHit(asBtn, scrim as unknown as EventTarget, 300, 200), false, 'outside button rect');
+    assert.equal(doc.defaultView.gcsCalls, 0, 'outside-rect pointer hit must not walk ancestor getComputedStyle');
 
     // Opaque scrim or scrim with content is not treated as pass-through.
     scrim.styleMap['backgroundColor'] = 'rgb(10, 10, 10)';

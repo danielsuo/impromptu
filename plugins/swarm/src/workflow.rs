@@ -6,14 +6,14 @@ use super::{EDGE_KIND_DERIVED_FROM, EDGE_KIND_SUBSCRIBES, EVENT_KIND_MESSAGE};
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN};
 use crate::channel_policy::{TAG_CHANNEL, TAG_CHANNEL_PREFIX};
 use crate::conversation::{
-    is_excluded_chat_post_node, is_valid_thread_parent, walk_to_thread_root, BRANCH_TAG,
-    MESSAGE_TAG,
+    is_diff_review_entity_node, is_excluded_chat_post_node, is_valid_thread_parent,
+    walk_to_thread_root, BRANCH_TAG, DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, MESSAGE_TAG,
 };
 use crate::dedup::TAG_SUPERSEDED;
 use crate::edges::{
     is_non_post_node, EDGE_KIND_ABOUT, EDGE_KIND_REPLIES_TO, EDGE_KIND_SUBTASK_OF,
 };
-use crate::goal_sync::{EDGE_KIND_STEP_OF, TAG_GOAL};
+use crate::edges::{EDGE_KIND_STEP_OF, TAG_GOAL};
 use impromptu_store::backend::{
     canonical_caller_principal, is_human_principal, normalize_tag, normalize_tags, opt_trimmed, validate_id, DEFAULT_HUMAN_PRINCIPAL,
     STORE_PRINCIPAL,
@@ -128,35 +128,6 @@ pub(crate) fn workflow_caller(c: &Caller) -> Result<String, CommitError> {
         ));
     }
     Ok(actor)
-}
-
-pub(crate) fn parse_actor(field: &str, raw: &str) -> Result<String, CommitError> {
-    let stripped = raw.trim().trim_start_matches('@').trim();
-    if stripped.is_empty() {
-        return Err(CommitError::Validation(format!("{field} must not be empty")));
-    }
-    canonical_actor_id(stripped)
-        .map_err(|e| CommitError::Validation(format!("invalid {field} '{raw}': {e}")))
-}
-
-pub(crate) fn clean_multiline(field: &str, raw: &str) -> Result<String, CommitError> {
-    let t = raw.trim();
-    if t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
-        return Err(CommitError::Validation(format!(
-            "{field} must not contain control characters"
-        )));
-    }
-    Ok(t.to_string())
-}
-
-pub(crate) fn clean_single_line(field: &str, raw: &str) -> Result<String, CommitError> {
-    let t = raw.trim();
-    if t.chars().any(char::is_control) {
-        return Err(CommitError::Validation(format!(
-            "{field} must be a single line without control characters"
-        )));
-    }
-    Ok(t.to_string())
 }
 
 /// Returns `true` when `name` is a single lowercase `[a-z0-9_-]+` channel identifier segment.
@@ -654,13 +625,6 @@ pub fn canonical_channel_for_store(
     Ok(MAIN_CHANNEL.to_string())
 }
 
-pub(crate) fn canonical_main_channel(raw: Option<&str>) -> Result<String, CommitError> {
-    if let Some(ch) = opt_trimmed(raw) {
-        let _ = parse_channel_name(&ch)?;
-    }
-    Ok(MAIN_CHANNEL.to_string())
-}
-
 const MAX_ORIGIN_SNIPPET_CHARS: usize = 96;
 
 /// Kind of work node linked to an originating message via [`EDGE_KIND_DERIVED_FROM`].
@@ -716,50 +680,6 @@ pub struct OriginMessageRef {
     pub deleted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedOrigin {
-    pub(crate) message_id: String,
-    pub(crate) thread_id: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct OriginMutationPlan {
-    pub(crate) to_add: Vec<String>,
-    pub(crate) to_remove: Vec<String>,
-    pub(crate) primary_message_id: Option<String>,
-    pub(crate) primary_thread_id: Option<String>,
-    pub(crate) final_origins: Vec<String>,
-    pub(crate) changed: bool,
-}
-
-fn parse_origin_id(field: &str, raw: &str) -> Result<String, CommitError> {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix("node:").unwrap_or(trimmed).trim();
-    validate_id(field, stripped).map(str::to_string).map_err(CommitError::Validation)
-}
-
-fn resolve_origin_message(
-    store: &Store,
-    field: &str,
-    raw: &str,
-) -> Result<ResolvedOrigin, CommitError> {
-    let id = parse_origin_id(field, raw)?;
-    let node = store
-        .node_get(&id)
-        .map_err(CommitError::Backend)?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| {
-            CommitError::Validation(format!("{field} message '{id}' does not exist or is deleted"))
-        })?;
-    if !is_valid_thread_parent(&node) {
-        return Err(CommitError::Validation(format!(
-            "{field} node '{id}' is not a message or thread node"
-        )));
-    }
-    let thread_id = walk_to_thread_root(store, node).map(|r| r.id).unwrap_or_else(|| id.clone());
-    Ok(ResolvedOrigin { message_id: id, thread_id })
-}
-
 fn body_origin_ref(body: &Map<String, Value>, key: &str) -> Option<String> {
     body.get(key)
         .and_then(Value::as_str)
@@ -769,201 +689,43 @@ fn body_origin_ref(body: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Validates and computes an atomic, idempotent `derived_from` provenance patch for a `task` or
-/// `goal`, keeping an existing primary `origin_message_id` / `origin_thread_id` pinned unless it is
-/// explicitly listed in `remove_origins`.
-pub(crate) fn plan_origin_mutation(
-    store: &Store,
-    existing_id: Option<&str>,
-    existing_body: Option<&Map<String, Value>>,
-    origin_message_id: Option<&str>,
-    add_origins: &[String],
-    remove_origins: &[String],
-) -> Result<OriginMutationPlan, CommitError> {
-    let mut requested_add: Vec<ResolvedOrigin> = Vec::new();
-    let mut requested_add_ids: BTreeSet<String> = BTreeSet::new();
-    if let Some(raw) = opt_trimmed(origin_message_id) {
-        let resolved = resolve_origin_message(store, "origin_message_id", &raw)?;
-        if existing_id == Some(resolved.message_id.as_str()) {
-            return Err(CommitError::Validation("origin_message_id cannot reference self".into()));
-        }
-        if requested_add_ids.insert(resolved.message_id.clone()) {
-            requested_add.push(resolved);
-        }
-    }
-    for raw in add_origins {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let resolved = resolve_origin_message(store, "add_origins", raw)?;
-        if existing_id == Some(resolved.message_id.as_str()) {
-            return Err(CommitError::Validation("add_origins cannot reference self".into()));
-        }
-        if requested_add_ids.insert(resolved.message_id.clone()) {
-            requested_add.push(resolved);
-        }
-    }
-    let mut requested_remove: BTreeSet<String> = BTreeSet::new();
-    for raw in remove_origins {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        requested_remove.insert(parse_origin_id("remove_origins", raw)?);
-    }
-    if let Some(dup) = requested_add_ids.intersection(&requested_remove).next() {
+/// Returns `true` when `node` may serve as a `derived_from` provenance origin: a valid chat
+/// thread parent (`message`/`post`/`branch`) or a non-chat `diff_comment` (keeping `diff_comment`
+/// excluded from `is_chat_message_node` and `is_valid_thread_parent`).
+pub fn is_valid_origin_message(node: &Node) -> bool {
+    is_valid_thread_parent(node)
+        || (!node.deleted && node.has_tag(DIFF_COMMENT_TAG) && !node.has_tag(DIFF_REVIEW_TAG))
+}
+
+/// Resolves and validates a `derived_from` origin node ID (accepting chat thread parents and
+/// `diff_comment` nodes while rejecting missing, deleted, `diff_review`, and other non-origin
+/// nodes).
+pub fn resolve_origin_message(store: &Store, raw_origin: &str) -> Result<Node, CommitError> {
+    let trimmed = raw_origin.trim();
+    let raw_id = trimmed.strip_prefix("node:").unwrap_or(trimmed).trim();
+    let id = validate_id("origin_message_id", raw_id).map_err(CommitError::Validation)?;
+    let node = store
+        .node_get(id)
+        .map_err(CommitError::Backend)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| CommitError::Validation(format!("origin message '{id}' does not exist")))?;
+    if !is_valid_origin_message(&node) {
         return Err(CommitError::Validation(format!(
-            "origin '{dup}' cannot be both added and removed in the same call"
+            "origin message '{id}' must reference a message, post, branch, or diff_comment node"
         )));
     }
-
-    let cur_edges = match existing_id {
-        Some(id) => origin_message_ids(store, id).map_err(CommitError::Backend)?,
-        None => Vec::new(),
-    };
-    let cur_edge_set: BTreeSet<String> = cur_edges.iter().cloned().collect();
-    let cur_primary = existing_body.and_then(|b| body_origin_ref(b, "origin_message_id"));
-    let cur_thread = existing_body.and_then(|b| body_origin_ref(b, "origin_thread_id"));
-
-    if requested_add.is_empty() && requested_remove.is_empty() {
-        let mut final_origins = cur_edges;
-        if let Some(ref pm) = cur_primary {
-            if let Some(pos) = final_origins.iter().position(|id| id == pm) {
-                if pos > 0 {
-                    let item = final_origins.remove(pos);
-                    final_origins.insert(0, item);
-                }
-            } else {
-                final_origins.insert(0, pm.clone());
-            }
-        }
-        return Ok(OriginMutationPlan {
-            to_add: Vec::new(),
-            to_remove: Vec::new(),
-            primary_message_id: cur_primary,
-            primary_thread_id: cur_thread,
-            final_origins,
-            changed: false,
-        });
-    }
-
-    let mut to_add = Vec::new();
-    for r in &requested_add {
-        if !cur_edge_set.contains(&r.message_id) {
-            to_add.push(r.message_id.clone());
-        }
-    }
-    let to_remove: Vec<String> =
-        requested_remove.iter().filter(|id| cur_edge_set.contains(*id)).cloned().collect();
-
-    let mut remaining: Vec<String> =
-        cur_edges.into_iter().filter(|id| !requested_remove.contains(id)).collect();
-    for id in &to_add {
-        if !remaining.contains(id) {
-            remaining.push(id.clone());
-        }
-    }
-
-    let (primary_message_id, primary_thread_id) = match cur_primary.as_deref() {
-        Some(cp) if !requested_remove.contains(cp) => {
-            let tid = cur_thread.clone().or_else(|| {
-                requested_add
-                    .iter()
-                    .find(|r| r.message_id == cp)
-                    .map(|r| r.thread_id.clone())
-            });
-            (Some(cp.to_string()), tid)
-        }
-        _ => {
-            let next_id = remaining.first().cloned().or_else(|| {
-                requested_add.first().map(|r| r.message_id.clone())
-            });
-            let next_tid = match next_id.as_deref() {
-                None => None,
-                Some(nid) => requested_add
-                    .iter()
-                    .find(|r| r.message_id == nid)
-                    .map(|r| r.thread_id.clone())
-                    .or_else(|| {
-                        store
-                            .node_get(nid)
-                            .ok()
-                            .flatten()
-                            .filter(|n| !n.deleted)
-                            .and_then(|n| walk_to_thread_root(store, n))
-                            .map(|r| r.id)
-                    }),
-            };
-            (next_id, next_tid)
-        }
-    };
-
-    if let Some(ref pm) = primary_message_id {
-        if let Some(pos) = remaining.iter().position(|id| id == pm) {
-            if pos > 0 {
-                let item = remaining.remove(pos);
-                remaining.insert(0, item);
-            }
-        } else {
-            remaining.insert(0, pm.clone());
-        }
-    }
-
-    let changed = !to_add.is_empty()
-        || !to_remove.is_empty()
-        || primary_message_id != cur_primary
-        || primary_thread_id != cur_thread;
-
-    Ok(OriginMutationPlan {
-        to_add,
-        to_remove,
-        primary_message_id,
-        primary_thread_id,
-        final_origins: remaining,
-        changed,
-    })
+    Ok(node)
 }
 
-pub(crate) fn apply_origin_plan_to_body(obj: &mut Map<String, Value>, plan: &OriginMutationPlan) {
-    match &plan.primary_message_id {
-        Some(mid) => {
-            obj.insert("origin_message_id".into(), json!(mid));
-        }
-        None => {
-            obj.remove("origin_message_id");
-        }
-    }
-    match &plan.primary_thread_id {
-        Some(tid) => {
-            obj.insert("origin_thread_id".into(), json!(tid));
-        }
-        None => {
-            obj.remove("origin_thread_id");
-        }
-    }
-}
-
-pub(crate) fn append_origin_edge_ops(
-    ops: &mut Vec<CommitOp>,
-    actor: &str,
-    src_id: &str,
-    plan: &OriginMutationPlan,
-) {
-    for mid in &plan.to_add {
-        ops.push(CommitOp::PutEdge {
-            actor: actor.to_string(),
-            src: src_id.to_string(),
-            dst: Handle::Node(mid.clone()),
-            kind: Some(EDGE_KIND_DERIVED_FROM.into()),
-        });
-    }
-    for mid in &plan.to_remove {
-        ops.push(CommitOp::DeleteEdge {
-            actor: actor.to_string(),
-            src: src_id.to_string(),
-            dst: Handle::Node(mid.clone()),
-            kind: Some(EDGE_KIND_DERIVED_FROM.into()),
-        });
-    }
+fn origin_message_author(msg: &Node) -> String {
+    let from_body = match msg.body.get("author") {
+        Some(Value::String(s)) => opt_trimmed(Some(s)),
+        Some(Value::Object(obj)) => ["principal", "display_name", "id"]
+            .into_iter()
+            .find_map(|k| opt_trimmed(obj.get(k).and_then(Value::as_str))),
+        _ => None,
+    };
+    from_body.unwrap_or_else(|| msg.owner.clone())
 }
 
 /// Lists originating message IDs linked from `node_id` via `<node_id> --derived_from--> node:<msg>`,
@@ -1032,14 +794,7 @@ pub fn origin_messages_for(store: &Store, node: &Node) -> Result<Vec<OriginMessa
         };
         match store.node_get(mid)?.filter(|n| !n.deleted) {
             Some(msg) => {
-                let author = msg
-                    .body
-                    .get("author")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&msg.owner)
-                    .to_string();
+                let author = origin_message_author(&msg);
                 let channel = msg
                     .body
                     .get("channel")
@@ -1050,7 +805,13 @@ pub fn origin_messages_for(store: &Store, node: &Node) -> Result<Vec<OriginMessa
                     .map(str::to_string);
                 let snippet = compact_message_snippet(&msg);
                 let thread_id = stored_tid
-                    .or_else(|| walk_to_thread_root(store, msg).map(|r| r.id))
+                    .or_else(|| {
+                        if msg.has_tag(DIFF_COMMENT_TAG) {
+                            msg.body.as_object().and_then(|b| body_origin_ref(b, "parent_id"))
+                        } else {
+                            walk_to_thread_root(store, msg).map(|r| r.id)
+                        }
+                    })
                     .or_else(|| Some(mid.clone()));
                 out.push(OriginMessageRef {
                     message_id: mid.clone(),
@@ -1447,53 +1208,6 @@ pub(crate) fn read_task_actor_edges(
 /// Prunes stale `actor --working_on--> node:<other>` edges left behind when another actor closes
 /// or reassigns a task (keeping edges on `status:in_review` so implementer self-approval remains
 /// blocked, on `status:in_progress` tasks still assigned to `actor`, and on live non-task nodes).
-/// Finds the first unoccupied `<prefix><N>` (`N >= floor.max(1)`) via exponential gallop + binary
-/// search over read-only `node_get` probes (`O(log N)` reads, zero write transactions, no size cliff).
-pub(crate) fn next_free_numbered_seq(
-    store: &Store,
-    prefix: &str,
-    floor: usize,
-) -> Result<usize, CommitError> {
-    next_free_seq_with(prefix, floor, |n| {
-        store
-            .node_get(&format!("{prefix}{n}"))
-            .map(|opt| opt.is_some())
-            .map_err(CommitError::Backend)
-    })
-}
-
-fn next_free_seq_with(
-    prefix: &str,
-    floor: usize,
-    occupied: impl Fn(usize) -> Result<bool, CommitError>,
-) -> Result<usize, CommitError> {
-    let start = floor.max(1);
-    if !occupied(start)? {
-        return Ok(start);
-    }
-    let mut lo = start;
-    let mut step = 1usize;
-    let mut hi = loop {
-        let cand = lo
-            .checked_add(step)
-            .ok_or_else(|| CommitError::Backend(format!("{prefix} sequence space exhausted")))?;
-        if !occupied(cand)? {
-            break cand;
-        }
-        lo = cand;
-        step = step.saturating_mul(2);
-    };
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if occupied(mid)? {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(hi)
-}
-
 fn parse_subscription_target(
     store: &Store,
     req: &ChannelSubReq,
@@ -2475,6 +2189,10 @@ const NON_CHANNEL_ENTITY_TAGS: &[&str] = &[
 /// Returns `true` only for genuine `channel:*` metadata nodes eligible for legacy/malformed
 /// channel cleanup — never non-`channel:*` records or nodes carrying reserved entity tags that
 /// happen to use the bare `"channel"` topic tag.
+pub(crate) fn is_non_channel_entity_tags(tags: &[String]) -> bool {
+    tags.iter().any(|t| crate::edges::is_non_post_tag(t) || NON_CHANNEL_ENTITY_TAGS.contains(&t.as_str()))
+}
+
 fn is_channel_metadata_node(node: &Node) -> bool {
     node.id.starts_with(TAG_CHANNEL_PREFIX)
         && node.has_tag(TAG_CHANNEL)
@@ -2483,8 +2201,9 @@ fn is_channel_metadata_node(node: &Node) -> bool {
 }
 
 fn is_chat_post_candidate(node: &Node) -> bool {
-    node.has_tag(MESSAGE_TAG)
-        || (node.has_tag("post") && !is_non_post_node(node) && !is_excluded_chat_post_node(node))
+    !is_diff_review_entity_node(node)
+        && (node.has_tag(MESSAGE_TAG)
+            || (node.has_tag("post") && !is_non_post_node(node) && !is_excluded_chat_post_node(node)))
 }
 
 fn preserve_created_at(node: &Node, obj: &mut serde_json::Map<String, Value>) {

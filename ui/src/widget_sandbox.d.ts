@@ -1,29 +1,9 @@
 /**
  * Self-contained ambient declarations for `surface_verify.rs` bounded `tsc --strict`
- * validation of sandboxed Tier-3 `@imp/*` ESM widgets inside `/widget_frame`
- * (backed by the v2 CORS `/assets/<sha16>/ui/*` importmap from `frame.rs`).
+ * validation of sandboxed `@imp/*` ESM blocks inside `<imp-frame>` (`/api/frame/{cap}`),
+ * backed by the v2 CORS `/assets/<sha16>/ui/*` importmap and `window.impFrame` bridge
+ * from `frame.rs`.
  */
-
-declare module '@imp/sdk' {
-  export interface WidgetEnv {
-    readonly surfaceId: string;
-    readonly widgetId?: string;
-    readonly storeId?: string;
-    readonly theme: 'light' | 'dark';
-    readonly density?: 'compact' | 'default' | 'comfortable';
-    readonly capabilities: readonly string[];
-  }
-
-  export interface WidgetMountHandle {
-    update?: (data: unknown) => void;
-    destroy?: () => void;
-  }
-
-  export type WidgetMount = (
-    root: HTMLElement,
-    env: WidgetEnv,
-  ) => void | (() => void) | WidgetMountHandle | Promise<void | (() => void) | WidgetMountHandle>;
-}
 
 declare module '@imp/theme' {
   export type ColorSchemePref = 'system' | 'light' | 'dark';
@@ -254,26 +234,84 @@ declare module '@imp/components/toast.js' {
   export function showToast(msg: string, opts?: Record<string, unknown>): void;
 }
 
-interface ImpWidgetBridge {
-  readonly theme: 'light' | 'dark';
-  readonly density: string;
-  readonly surfaceId: string;
+interface ImpFrameCapabilities {
   readonly capabilities: readonly string[];
-  table(name: string): unknown[];
-  getState(): Record<string, unknown>;
-  setState(patch: Record<string, unknown>): void;
-  onTheme(cb: (theme: 'light' | 'dark', detail?: Record<string, unknown>) => void): () => void;
-  onUpdate(cb: (ev: { readonly type: string; readonly tables?: Record<string, unknown[]>; readonly event?: unknown }) => void): () => void;
-  action(cmd: string, payload?: unknown): Promise<{ readonly ok: boolean; readonly data?: unknown; readonly error?: string }>;
-  confirmOneWay(req: Record<string, unknown>): Promise<{ readonly ok: boolean; readonly data?: unknown; readonly error?: string; readonly cancelled?: boolean }>;
-  store(action?: string, params?: Record<string, unknown>): Promise<unknown> | Record<string, unknown[]>;
-  callTool(tool: string, args?: unknown, opts?: Record<string, unknown>): Promise<unknown>;
-  emit(kind: string, payload?: unknown): void;
-  select(sel: { readonly kind: string; readonly id?: string; readonly label?: string; readonly ts?: number }): void;
-  getSelection(kind?: string): Record<string, unknown> | null;
-  onSelect(cb: (sel: Record<string, unknown>) => void, filter?: string | Record<string, unknown>): () => void;
+  readonly reads?: readonly string[];
+  readonly writes?: readonly string[];
+  readonly tainted?: boolean;
+}
+
+interface ImpFrameTheme {
+  readonly id?: string;
+  readonly scheme?: 'light' | 'dark';
+  readonly colorScheme?: 'light' | 'dark';
+  readonly contrast?: 'normal' | 'more';
+  readonly density?: number;
+  readonly textScale?: number;
+  readonly motionScale?: number;
+  readonly reducedMotion?: boolean;
+  readonly forcedColors?: boolean;
+  readonly dir?: 'ltr' | 'rtl';
+  readonly tokens?: Readonly<Record<string, string>>;
+}
+
+interface ImpFrameToolDecl {
+  readonly name: string;
+  readonly title?: string;
+  readonly description: string;
+  readonly door?: 'read' | 'two-way' | 'one-way';
+  readonly capabilities?: readonly string[];
+  readonly argsSchema?: Readonly<Record<string, unknown>>;
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
+  readonly idempotent?: boolean;
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly run?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
+}
+
+type ImpFrameStateMethod = 'read' | 'commit' | 'local' | 'probeOp' | 'sub' | 'unsub';
+
+type ImpFrameEnvelope = {
+  readonly v: 1;
+  readonly type: string;
+  readonly [key: string]: unknown;
+};
+
+type ImpFrameJsonRpcMessage = {
+  readonly jsonrpc: '2.0';
+  readonly [key: string]: unknown;
+};
+
+/**
+ * Frozen `MessageChannel` guest bridge injected by `ui/src/frame.rs`.
+ * Confirmation stays strictly host-mediated (no guest-initiated confirm API).
+ */
+interface ImpFrameBridge {
+  readonly frameId: string;
+  readonly protocol: 'imp' | 'mcp-apps';
+  readonly capabilities: ImpFrameCapabilities;
+  readonly theme: ImpFrameTheme | null;
+  readonly connected: boolean;
+  readonly ready: Promise<ImpFrameBridge>;
+  send(msg: ImpFrameEnvelope | ImpFrameJsonRpcMessage): boolean;
+  notifyReady(): boolean;
+  resize(height: number): boolean;
+  escapeFocus(dir: 'prev' | 'next' | 'region'): boolean;
+  reportError(detail: unknown): boolean;
+  dispatch(command: string, args?: Record<string, unknown>): Promise<unknown>;
+  state(method: ImpFrameStateMethod, payload?: unknown): Promise<unknown>;
+  registerTools(
+    decls: readonly ImpFrameToolDecl[],
+    state?: Record<string, unknown>,
+  ): Promise<unknown>;
+  mcpRequest(method: string, params?: unknown): Promise<unknown>;
+  mcpNotify(method: string, params?: unknown): boolean;
+  onTheme(fn: (theme: ImpFrameTheme) => void): () => void;
+  onSync(fn: (event: unknown) => void): () => void;
+  onMessage(fn: (msg: ImpFrameEnvelope) => void): () => void;
+  onMcp(fn: (msg: ImpFrameJsonRpcMessage) => void): () => void;
 }
 
 interface Window {
-  readonly IMP_WIDGET?: ImpWidgetBridge;
+  readonly impFrame?: ImpFrameBridge;
 }

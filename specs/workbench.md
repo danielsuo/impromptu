@@ -2,7 +2,7 @@
 title: MVP Workbench Specification
 status: landed
 summary: Three-plugin Workbench shell, omnibox, settings, quota, and chat.
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # MVP Workbench Specification (`plugins/workbench` · `plugins/models` · `plugins/swarm`)
@@ -17,7 +17,8 @@ runtime widget work precedes `ui/` core completion. \
 (`plugins/workbench/ui/layouts/default.layout.json`), three decoupled v0 plugin
 families (`plugins/workbench`, consolidated `plugins/models`, and
 `plugins/swarm`), a 22-component flagship exemplar subset of `ui/components/`, a
-strict 2-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`), icon-only
+strict 3-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`),
+icon-only
 eyes-top / hands-bottom chrome (passive top-right Quota + animated cat pet
 indicators; active bottom `←` Back · Chat · context-targeted Omnibox · Feedback
 `!` · Settings, with 4 evenly-spaced `repeat(4, 1fr)` mobile thumb slots), a
@@ -54,7 +55,7 @@ back one plugin at a time without modifying `ui/` or adding chrome clutter.
 | **Per-pane titlebars** | `6` controls + drag grip on every pane (`18` extra buttons across 3-pane Chat, clipped titles, duplicate per-pane bug buttons) | **`0` permanent titlebars** (`chrome: "none"` on bars, `chrome: "quiet"` on content panes: `1 px` hairline resize with `12 px` grab zone, drag-to-collapse + `8 px` edge-peek, and hover/focus-reveal grab pill to split/swap/float/re-dock) |
 | **Idle thread column** | Permanent empty `No thread selected` pane consuming `170–300 px` | **`0 px` when closed**; slides open on optional reply/thread selection on a message, `Escape` or `×` closes and restores focus |
 | **Conversation & state model** | Multi-channel sidebar + tag-blacklist scan (`ui/widgets/channels/channels_index.ts`) leaking internal tags as fake `#channels` and fragmenting conversation across container silos | **Single Omni-Chat (`0` channels, `0` channel sidebar/drawer in MVP):** all messages live in the shared Store graph with typed edges; Omni-Chat is the single chronological **time view** (with optional reply thread on a message), while `Quota`, `Agents`, and future `Work` surfaces are pure **projection views** cross-linking back to exact Omni-Chat messages |
-| **Default global shortcuts** | `9` global chords (`ui/src/shortcuts.rs`) | **Exact `2`:** `Mod+Shift+f` (Feedback) and `Mod+Shift+p` (Omnibox focus), plus standard component-local keys |
+| **Default global shortcuts** | `9` global chords (`ui/src/shortcuts.rs`) | **Exact `3`:** `Mod+Shift+f` (Feedback), `Mod+Shift+p` (Omnibox `?` palette / focus), and `Mod+p` (plain Omnibox input focus without `?`), plus standard component-local keys |
 | **Settings persistence** | `POST /api/config` (`ui/src/api_config.rs` + `core/src/config.rs`) re-serializes merged defaults via `toml::to_string_pretty`, stripping comments and baking untouched defaults | **Rolled-up core + plugin schema** with per-field provenance (`default`/`user`/`role`/`env`/`cli`) and **comment-preserving sparse `toml_edit` patches** to user `config.toml` |
 | **OSS model plugins** | `2` separate crates (`plugins/models` + `plugins/gemini`) + `2` disjoint widgets (`ui/widgets/models` + `ui/widgets/usage`) | **`1` `plugins/models`** (`[[groups]]`: `models`, `gemini`, decoupled `quota_guard`) + unified `models.quota_pill` & `models.quota` (`Models` + `Slots & Pools`); downstream provider bundles plug into the same normalized Store tables |
 | **Core components needed** | `122`-component full superset | **Exact `22` flagship `ui/components/`** (+ `1` lazy Feedback-only `<imp-canvas-annotator>`), zero duplicate widget primitives |
@@ -133,7 +134,8 @@ unified `flywheel` skill (`plugins/flywheel/skills/flywheel/SKILL.md`):
         mis-taps and maximum reading space.
     -   **Minimal default keymap:** `ui/core/key.ts` ships the full 1–4 stroke
         prefix-trie engine and `WhenExpr` evaluator, while `plugins/workbench`
-        ships only `Mod+Shift+f` and `Mod+Shift+p` in the built-in default layer
+        ships only `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p` in the built-in
+        default layer
         (`<imp-which-key>` stays unmounted until a user configures a
         multi-stroke chord in `config.toml`).
     -   **Bottom-bar feedback trigger:**
@@ -455,7 +457,7 @@ pass, and `attachDrivable` WebMCP schema + CDP tests) before `W2` starts:
 | 10 | `<imp-kbd>` (`kbd`) | — | `topbar` tooltips, `omnibox` `/` list, `settings` shortcuts | Platform-aware glyphs (`⌘⇧P` / `Ctrl+Shift+P`), live-bound to `core/key.chordsFor()` |
 | 11 | `<imp-field>` (`field`) | `<imp-input>`, `<imp-textarea>`, `<imp-select>` | `settings`, `feedback`, `quota`/`agents` filter inputs, new channel | Label/hint/error ARIA linking, `type="password"` secret masking, auto-grow textarea, themed select, IME-safe `imp-input`/`imp-change` |
 | 12 | `<imp-switch>` (`switch`) | — | `settings` booleans & plugin/group toggles, `feedback` screenshot toggle | `role="switch"`, `aria-checked`, spring thumb (`0 ms` reduced-motion), `44 px` coarse-pointer hit area |
-| 13 | `<imp-omnibox>` (`omnibox`) | — | `workbench.omnibox` | Removable target chip slot, 1–6 row IME-safe prompt input, `@`/`#`/`/` provider registry, virtualized upward completion list, `AbortSignal` |
+| 13 | `<imp-omnibox>` (`omnibox`) | — | `workbench.omnibox` | Removable target chip slot, 1–6 row IME-safe prompt input, `?`/`>`/`/`/`@` provider registry (`#` reserved for tags inside search), virtualized upward completion list, `AbortSignal` |
 | 14 | `<imp-popover>` (`popover`) | `<imp-tooltip>` | `quota-pill` & `agents-pet` hover summaries, `aux://` preview, control tooltips | `core/floating.ts` top-layer flip/shift, `250 ms` open / `150 ms` close hover-intent + safe-triangle, `Esc` dismiss |
 | 15 | `<imp-dialog>` (`dialog`) | `<imp-confirm-gate>` | `workbench.feedback`, `aux://` doc reader, sparse TOML viewer, all `one-way` ops | `FocusLayer: 'modal' | 'confirm'`, refcounted `inert`, focus trap/restore, human-only `isTrusted` gate on `one-way` |
 | 16 | `<imp-drawer>` (`drawer`) | — | Compact `thread` (`end`), model/agent detail (`end` / mobile `bottom`) | `FocusLayer: 'drawer'`, spring slide, pointer/touch drag-dismiss with inner-`<imp-scroll>` arbitration, `Esc` close |
@@ -477,7 +479,7 @@ colors.
 
 --------------------------------------------------------------------------------
 
-## 2. `plugins/workbench` Widgets & Strict 2-Shortcut Keymap
+## 2. `plugins/workbench` Widgets & Strict 3-Shortcut Keymap
 
 ### 2.1 Plugin Topology & Boundary
 
@@ -641,7 +643,7 @@ with **strict total ordering** (zero channels in MVP):
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-#### Inline `@agent` & `/` Command Modes
+#### Inline `@agent`, `>` Go & `/` Command Modes
 
 1.  **`@<query>` agent & role mentions (`swarm.omnibox.mentions` provider):**
     Triggers at input start or after whitespace/punctuation
@@ -675,7 +677,64 @@ with **strict total ordering** (zero channels in MVP):
         (`Unknown command /foo — Shift+Enter for newline or leading space to
         send literally`). Exiting command mode (`Escape` or deleting `/`) leaves
         the active message target intact.
-3.  **Local-authoritative drafts:** Stored in
+3.  **`><query>` Go navigation mode (`OmniboxProvider` with
+    `triggers: ['>']`):** When at least one `>` provider is registered and input
+    starts with `>` (no leading space, no newline; optional whitespace after `>`
+    such as `>ops` or `> ops`), omnibox opens the upward Go destination picker
+    without clobbering saved composer drafts. `#` stays reserved strictly for
+    tags (never channels): Chat channels render with `>` in both the channel
+    drawer and Go results (and channel CRUD strips a single accidental leading
+    `>`), while canonical bare channel IDs (`main`, `<id>`, `imp::<plugin>`) and
+    `channel:<id>` Store tags stay unchanged.
+    -   **Plugin-owned destinations (active view first):**
+        `workbench.omnibox.go` projects enabled top-level views, layouts
+        (boosting active-view parameterized sub-views), and Settings sections;
+        `swarm.omnibox.go` contributes visible Chat channels (`main`, user, and
+        `imp::*` plugin channels — jumping to `/` or `/?channel=<id>` with
+        `thread: ''` from any view) plus Agents status filters and live agents;
+        `tasks.omnibox.go` contributes `Global`/`Explore`, status/attention
+        queues, and lazily queried top-level container workstreams. Disabling a
+        plugin omits its `>` targets cleanly with zero cross-plugin UI imports.
+    -   **Selection, frecency & blockquote safety:** Selecting an item (or
+        pressing `Enter`) navigates directly, records frecency, and clears the
+        transient `>` query (restoring any pre-command draft). Mid-line `>`
+        (`x > y`), line-2+ `>`, and multi-line pasted blockquotes never open Go
+        mode; pressing `Escape` dismisses the Go popover and keeps it closed
+        while the user finishes editing and sends a Markdown `> quote` message
+        (re-enabling line-0 `> ` blockquote auto-formatting after `>` →
+        `Escape`).
+4.  **`#<query>` view-scoped tag mode (`OmniboxProvider` with
+    `triggers: ['#']`):** When at least one `#` provider is registered and input
+    is a single-line leading `#` or `#<prefix>` (including namespaced tags such
+    as `#waiting:me` and `#area:ui`, matched via `isLeadingTagQuery`), omnibox
+    opens the upward tag picker scoped strictly to the active view or
+    active/targeted Chat thread (with `[data-part="tag-scopes"]` `[Thread]` /
+    `[Chat]` switcher chips on visible split views) without clobbering saved
+    composer drafts. Channels (`channel`, `plugin_channel`, `channel:*`) never
+    appear under `#` (they stay exclusively under `>`).
+    -   **View-owned & plugin-extensible tags:** `workbench.omnibox.tags`
+        projects the active surface's `PageSearchSource.getTags()` and live item
+        tags with live counts and active state (active first — keeping `0`-count
+        active tags toggleable — then declared facets, then live tags),
+        combining with plugin-owned `triggers: ['#']` `OmniboxProvider`s
+        (deduplicated by `tag:<token>`, guarded against `disabledPlugins`, zero
+        hardcoded view IDs or cross-plugin UI imports) across Chat, Thread,
+        Tasks, Agents, Settings, Flywheel, Quota, and dynamic `[[ui.pages]]`.
+    -   **Toggle/stack, frecency & prose safety:** Selecting a tag (or pressing
+        `Enter`) applies, stacks, or toggles off that tag through the view's
+        canonical filter state and URL params (`?q=`, `?filter=`, `?status=`,
+        also toggling off matching active `<imp-filter-box>` shortcuts and bare
+        `status:<tag>` tokens), surfaces in the one-tap-clearable
+        `[data-part="active-filters"]` strip, records per-scope frecency, and
+        clears the transient `#` input (restoring any pre-command draft, as does
+        backspacing bare `#`). Inline `?#tag` completion/filtering inside `?`
+        search stays unchanged. Markdown headings (`# Heading`), repeated `#`
+        (`##`+), spaces after a tag (`#foo bar`), multi-line drafts, and
+        mid-token/URL `#` (`a#b`, `https://example.com#anchor`) never open the
+        picker; pressing `Escape` dismisses it and keeps it closed (with
+        single-character `Backspace`) so literal `#foo` text remains editable
+        and sendable.
+5.  **Local-authoritative drafts:** Stored in
     `state.local.persisted('workbench.drafts', {})` keyed by
     `targetKey(target)`: `0 ms` signal update on keystroke, `120 ms` debounced
     IndexedDB commit, `BroadcastChannel` multi-tab sync (LWW by `updatedMs`,
@@ -684,7 +743,7 @@ with **strict total ordering** (zero channels in MVP):
     (paste or drag-drop images/files up to `9 MiB`) upload immediately as
     content-addressed Store blobs (`POST /api/blobs`) and persist by `blobId`
     reference.
-4.  **Optimistic `two-way` send & offline resilience:**
+6.  **Optimistic `two-way` send & offline resilience:**
     -   Pressing `Enter` (when `!isComposing && keyCode !== 229`, completion
         popover closed, and trimmed text or attachments non-empty) dispatches
         `swarm.message.send` (carrying optional `replyTo: threadId` for
@@ -715,16 +774,19 @@ LOC):
 
 1.  **Trigger (`workbench.feedback.open`, `Mod+Shift+f` or bottom-bar `Feedback`
     `message-square-warning` `!` icon):**
-    -   Captures the current viewport **silently before mounting the dialog
-        scrim** (`<= 120 ms` budget, zero browser screen-capture permission
-        prompt, zero flash): clones visible light-DOM + computed token styles
-        into a bounded offscreen `<canvas>` (at `min(devicePixelRatio, 2)`,
+    -   Snapshots the visible Light DOM **silently before mounting the dialog
+        scrim or blurring focused controls** (zero browser screen-capture
+        permission prompt, zero flash), opens the dialog immediately without
+        blocking on rasterization, and rasterizes the snapshot asynchronously
+        after the first paint frame (pruned CSSOM, `min(devicePixelRatio, 2)`,
         capped at `2560 px` max edge, PNG `<= 4 MiB`), masking every
         `[data-secret]` / `input[type="password"]` bounding box with solid
         `--imp-surface-3` (`[REDACTED]`) and substituting opaque `<imp-frame>`
-        regions with a clean titled frame placeholder. If rasterization fails or
-        exceeds `250 ms`, opens the dialog immediately without blocking and
-        allows paste/drop screenshot attachment.
+        regions with a clean titled frame placeholder. Submitting while capture
+        is still in flight dismisses immediately and awaits the pending PNG in
+        the background; removing or canceling aborts it; if rasterization fails
+        or times out, the dialog stays usable and allows paste/drop screenshot
+        attachment.
     -   Snapshots sanitized `FeedbackContext`: `{ url, view, thread_id,
         focused_pane, viewport: { width, height, dpr, mode }, theme: { id,
         scheme, contrast, density }, ui_version, sync: { phase, last_seq,
@@ -767,9 +829,9 @@ LOC):
         exact prior focus/scroll/omnibox state, and fires `<imp-toast>`
         (`Feedback submitted · <id>`).
 
-### 2.5 Strict v0 Default Keymap (Only `Mod+Shift+f` & `Mod+Shift+p`)
+### 2.5 Strict Default Keymap (Only `Mod+Shift+f`, `Mod+Shift+p` & `Mod+p`)
 
-#### Built-In Global Bindings (Complete Set — Exact `2`)
+#### Built-In Global Bindings (Complete Set — Exact `3`)
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -778,7 +840,8 @@ LOC):
 | Canonical Chord | Apple Display | Linux / Win / ChromeOS | Dispatched Command | `allowInEditable` | Behavior |
 |---|---|---|---|---|---|
 | `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | `true` | Captures viewport silently & opens Feedback dialog (if already open, focuses its `Summary` input) |
-| `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | `true` | Focuses `workbench.omnibox` input at saved caret (if already focused, selects input text so typing `/` or prose starts immediately) |
+| `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | `true` | Opens the `?` browse palette on an empty draft; otherwise focuses `workbench.omnibox` input at saved caret (if already focused, selects input text) |
+| `Mod+p` | `⌘P` | `Ctrl+P` | `omnibox.focus` | `true` | Focuses `workbench.omnibox` input directly without prefilling `?` (suppresses browser Print; closes open page-search/popup, clears a transient `?` page-search/browse prompt back to the saved draft, preserves non-empty drafts, non-`?` transient input, and caret, and no-ops when the omnibox is `inert` behind a modal) |
 
 <!-- mdformat on -->
 
@@ -788,7 +851,9 @@ LOC):
 
 -   `ShortcutsConfig::default()` (`ui/src/shortcuts.rs`) reduces to
     `focus_omni = "Mod+Shift+p"`, `open_feedback = "Mod+Shift+f"`, and
-    `bindings: BTreeMap<String, String> = {}` (empty). Legacy default chords
+    `bindings: BTreeMap<String, String> = {}` (empty; `Mod+p` → `omnibox.focus`
+    is rebound or unbound via `bindings["omnibox.focus"]`, e.g. `""` to restore
+    native browser Print). Legacy default chords
     `Mod+Shift+a`, `Mod+;`, `Mod+Shift+r`, `Mod+,`, `Mod+]`, `Mod+[`, `Mod+k`,
     `Mod+1..9`, `Mod+Backslash`, `?`, bare `/`, `g *`, and `Space w *` are
     **not** bound in v0 (preserving every native browser shortcut including
@@ -818,7 +883,7 @@ LOC):
     trap keyboard focus (WCAG 2.1.2).
 -   **Zero-code extensibility via user `config.toml`:** Because `ui/core/key.ts`
     runs the full 1–4 stroke prefix-trie engine underneath, users can rebind or
-    unbind (`""`) either default key or add any single-stroke or multi-stroke
+    unbind (`""`) any default key or add any single-stroke or multi-stroke
     chord later in `[ui.shortcuts]` without changing a line of code:
 
     ```toml
@@ -832,6 +897,13 @@ LOC):
     `allowInEditable` bindings, accepts legacy `toggle_omni` / `toggle_feedback`
     keys on read without forcing a rewrite, and `<imp-which-key>` lazy-loads
     automatically if `bindings` contains any `>= 2`-stroke sequence.
+
+> **Successor specification (`status: review`):** See
+> [`specs/keyboard-shortcuts.md`](./keyboard-shortcuts.md) for the full
+> keyboard-complete Workbench philosophy (small base chord set + omnibox
+> carrying the long tail), declarative plugin `[[ui.shortcuts]]` contributions,
+> plugin-modular sparse user overrides in `config.toml`, and legacy
+> `[ui.shortcuts]` subtraction/migration.
 
 --------------------------------------------------------------------------------
 
@@ -1710,7 +1782,7 @@ final stabilization.
 | # | Must-Handle Invariant | Deterministic Test Oracle |
 |---:|---|---|
 | 1 | **Icon-only eyes-top/hands-bottom chrome, mobile `repeat(4, 1fr)` & direct manipulation** | CDP asserts `<= 2` passive icon-only status controls in top-right (`quota`, `agents` cat pet, each with non-empty `aria-label` + tooltip, `0` visible label text), exact `4` icon-only controls in `pane-bottombar` (`←` Back [disabled at root, `0 px` icon shift on enable/disable], Chat [`message-circle`], Feedback [`message-square-warning` `!`], Settings [`settings` gear]), `repeat(4, 1fr)` equal-width `>= 44×44 px` mobile slots below Omnibox with `env(safe-area-inset-bottom)` (hidden/`inert` when `--imp-inset-kb > 0`), `0` channel sidebars/drawers, `0` visible per-pane titlebars at rest, `0 px` thread pane width when `param.thread === ''`, `<= 1 px` horizontal overflow at `1440`, `1280`, `1024`, `768`, `390`, and `320 px` across light & dark themes, plus working hairline resize, drag-collapse + `8 px` edge-peek, and `chrome="quiet"` grab-to-split/swap/float + `/undo` & `/layout reset` with `0` draft/scroll loss. |
-| 2 | **Strict 2-shortcut default keymap** | Unit + CDP assert `key.activeBindings('builtin')` equals `{ 'Mod+Shift+f', 'Mod+Shift+p' }` only; pressing `Mod+,`, `Mod+k`, `Mod+[`, `Mod+]`, `Mod+Shift+a`, `Mod+Shift+r`, `?`, `/`, `g c`, `Space` outside inputs triggers `0` workbench commands; adding a custom chord in `[ui.shortcuts].bindings` activates live via `config.updated`. |
+| 2 | **Strict 3-shortcut default keymap** | Unit + CDP assert `key.activeBindings('builtin')` equals `{ 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p' }` only; pressing `Mod+,`, `Mod+k`, `Mod+[`, `Mod+]`, `Mod+Shift+a`, `Mod+Shift+r`, `?`, `/`, `g c`, `Space` outside inputs triggers `0` workbench commands; `Mod+p` focuses the omnibox without `?` (calling `preventDefault()`); adding or unbinding a chord in `[ui.shortcuts].bindings` activates live via `config.updated`. |
 | 3 | **Omnibox target & draft determinism** | Unit + CDP walk Omni-Chat (type `"A"`) → open reply on `msg-42` (type `"B"`) → switch `Chat → Quota → Agents → Settings` (assert chip `Thread #42 ×` and value `"B"`) → press `×` (assert `omni` target, value `"A"`, append `"+"`) → return `Chat` & press `Esc`/`←` on thread (assert `omni`, value `"A+"`) → reopen `msg-42` (assert `"B"`) → reload `F5` (assert `"B"` restored in `<= 50 ms`) → kill server, send 2 messages, restart server (assert exact 2 committed in order, `0` duplicates). |
 | 4 | **Sparse user `config.toml` safety** | Integration + CDP start with commented `config.toml` containing unknown 3P section + secret `api_key = "sk-test-..."` + `--ui-port 7799` CLI flag: (a) edit `ui.theme = "warm-paper"` → diff shows ONLY `[ui]\ntheme = "warm-paper"` added, all comments & secret byte-identical; (b) `Reset` `ui.theme` → original file restored byte-for-byte; (c) set `swarm.count` to its default `3` → `0` diff; (d) `ui.port` shows `7799` locked `Set by --ui-port`, `PATCH` rejected `409`; (e) edit hot field → live `config/reload` with `0` restart; edit restart field → `Restart required` badge/banner clears on revert; (f) concurrent external edit triggers `409 E_CONFIG_CHANGED`; (g) `sk-test` appears `0` times in HTTP JSON, DOM, `ui.inspect()` WebMCP output, and captured Feedback PNG/context. |
 | 5 | **Quota danger signal-to-noise** | Unit + CDP verify: (a) `no_limit`, `unknown`, disabled-provider, `hidden`, and zero-agent/zero-usage/unconfigured `0%` buckets render a calm neutral icon with `0` alert overlay; (b) active `22%` pool or steep burn projecting `< 5%` at reset renders icon-only `warn` `▲` + `aria-label`/tooltip; (c) active `8%` pool, active `429` circuit-open, or tripped shared-slot guardrail renders icon-only `danger` `●` + `aria-label`/tooltip; (d) idle overloaded shared slot (`0` user reqs) keeps top-right quiet; (e) sample older than `staleAfterMs` renders `stale` `◌` (and post-reset stale `3%` does NOT show false red); (f) hysteresis prevents oscillation across `9.5% ↔ 10.5%`; (g) clicking the icon opens `view=quota`. |
@@ -1905,9 +1977,9 @@ and `frame_entry = "ui/dist/page.js"` (and optional `detail_frame_entry` when
 | `aliases` | `table[]` (`[]`, `<= 8`) | Owned route and sub-layout aliases: `{ id, params = {}, title?, description?, icon?, slash?, slash_arg_param?, omnibox = true }`. `/?view=<alias.id>` resolves to `view = <page.id>`, merges `alias.params` for keys absent in the URL, and canonicalizes the URL via `replace`. When `omnibox = true` (and `[ui.omnibox].enabled = true`), registers a `?` layout entry and `/focus <alias.id>` target; when `slash` is set, registers `/<alias.slash>`. |
 | `slash` | `string?` (`id`) | Optional `/<slash>` trigger (`^[a-z][a-z0-9_-]{0,31}$`; set `""` to disable) dispatching `workbench.view.<id>`. Never overrides shell-reserved slash verbs (§7.5). |
 | `slash_arg_param` | `string?` (`none`) | Key in `params` populated from a bare trailing argument in `/<slash> <arg>` (e.g. `/tasks task-42` -> `{ focus: "task-42" }`, `/notes auth` -> `{ q: "auth" }`). |
-| `omnibox` | `bool` (`true`) | When `true` and `[ui.omnibox].enabled = true`, projects the page into `workbench.omnibox.layouts` (`?` trigger) and exposes `workbench.view.<id>` in `/` command autocomplete. |
+| `omnibox` | `bool` (`true`) | When `true` and `[ui.omnibox].enabled = true`, projects the page into `workbench.omnibox.layouts` (`?` trigger) and `workbench.omnibox.go` (`>` Go trigger), and exposes `workbench.view.<id>` in `/` command autocomplete. |
 | `focus` | `bool` (`true`) | When `true`, registers `id` (and aliases with `omnibox = true`) in `workbench.focus.set` and `/focus ` step suggestions. |
-| `search` | `table` (`{ enabled = true }`) | Page-scoped `<imp-omnibox mode="search">` metadata: `enabled` (`true`), `label` (`title`), `placeholder` (`"Search <title>…"`), `icon` (`page.icon`), and for `layout = "split"` optional `detail_label` (`detail_title`), `detail_placeholder` (`"Search <detail_label>…"`), and `detail_action_id` (e.g. `"search-thread"`). On viewports `< stack_below_px` with an open non-hidden detail pane, topbar search automatically targets the detail scope. |
+| `search` | `table` (`{ enabled = true }`) | Page-scoped omnibox `?` search metadata (unified inside the docked `#workbench-omnibox` upward popup; Workbench strips dedicated topbar `icon: 'search'` buttons and surfaces active filters in a `0px`-when-inactive `[data-part="active-filters"]` strip above the omnibox): `enabled` (`true`), `label` (`title`), `placeholder` (`"Search <title>…"`), `icon` (`page.icon`), and for `layout = "split"` optional `detail_label` (`detail_title`), `detail_placeholder` (`"Search <detail_label>…"`), and `detail_action_id` (e.g. `"search-thread"`). With an open non-hidden detail pane, `?` search automatically targets the detail scope on viewports `< stack_below_px`, when the detail pane is focused, or when the omnibox targets it (exposing scope-switch chips on visible split/drawer layouts). |
 | `offline` | `table?` (`none`) | Declarative `BootSnapshot` ranking hints (`offline_cache.ts`): `node_tag_tiers` (`string[][]`, `<= 6` tiers of `<= 8` tags), `row_table_tiers` (`string[][]`, `<= 4` tiers of `<= 8` tables), `row_budget_pct` (`0..=90`, default `25`), and `edge_budget_pct` (`0..=50`, default `15`, with `row_budget_pct + edge_budget_pct <= 95`; remainder forms the node budget with unused-headroom cascade). |
 
 <!-- mdformat on -->
@@ -2048,7 +2120,8 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
 4.  **Dock omnibox degradation without a composer handler:** When no enabled
     plugin registers a live `composer` contribution (e.g. `plugins/swarm` is
     absent or disabled so `swarm.message.send` is unregistered),
-    `workbench.omnibox` stays mounted and focusable (`Mod+Shift+p` and pointer
+    `workbench.omnibox` stays mounted and focusable (`Mod+p`, `Mod+Shift+p`, and
+    pointer
     tap) in command-and-navigation mode (`data-composer-mode="commands"`): its
     placeholder switches to `"Type / for commands or ? to jump…"`, attachment
     controls, reply-target chips, `@` mention triggers, and the durable message
@@ -2313,7 +2386,9 @@ validated `pages` array (camelCase on the wire, omitted when empty). Inline
     errors, `0` phantom panes).
 6.  **Protected-root guarantee:** `core/` and `imp/` change by exact `0 LOC`; no
     new kernel primitives, manifest fields, or built-in policy hooks are
-    introduced.
+    introduced. Declarative plugin keyboard shortcuts follow this same
+    manifest/provenance/collision model in
+    [`specs/keyboard-shortcuts.md`](./keyboard-shortcuts.md) (§4–§5).
 
 ### 7.6 Headless `MountWorkbenchOptions` (`loadPlugins: false`) Compatibility
 

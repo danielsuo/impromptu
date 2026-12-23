@@ -43,8 +43,10 @@ Static visual craft rules synthesized from **`pbakaus/impeccable`** (`layout`,
         -> **`ui-interactions`**.
     -   Motion, easing curves, springs, `@starting-style`, GPU performance, or
         `prefers-reduced-motion` -> **`ui-animations`**.
-    -   Impromptu `.layout.json` layouts, Workbench panes, `[[widgets]]`, or
-        `Store` views -> **`create-layout`**.
+    -   Impromptu View Classes/Instances, dashboards, Store data modeling, or
+        `ViewSpec` / `UiDocument` lifecycle -> **`views`**
+        (`ui/skills/views/SKILL.md`); `.layout.json` layouts, Workbench panes,
+        or `[[widgets]]` -> **`create-layout`**.
 
 --------------------------------------------------------------------------------
 

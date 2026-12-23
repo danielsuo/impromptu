@@ -283,8 +283,88 @@ fn is_managed_actor_tag(tag: &str) -> bool {
         || tag.starts_with("status:")
 }
 
-/// Validates and normalizes user-supplied custom tags on an agent, rejecting managed/system tags.
+/// Returns `true` when `tag` is a known sibling `NodeKind` (distinct from `"actor"`) that must be
+/// namespaced as `topic:<tag>` on actor nodes under single-kind strict `GraphSchemaRegistry`
+/// enforcement. Combines the process-wide `impromptu_store::is_known_node_kind_tag` table
+/// (including any overlay kinds registered by embedding hosts) with an optional store-local check
+/// and standalone OSS fallback.
+fn is_actor_sibling_kind_tag(store: Option<&Store>, tag: &str) -> bool {
+    if tag == TAG_ACTOR {
+        return false;
+    }
+    impromptu_store::is_known_node_kind_tag(tag)
+        || store.is_some_and(|st| st.has_registered_node_kind(tag))
+        || matches!(
+            tag,
+            "task"
+                | "review"
+                | "task_proposal"
+                | "task_seq"
+                | "task_dag_epoch"
+                | "task_migration"
+                | "defect_rollup"
+                | "message"
+                | "branch"
+                | "note"
+                | "goal"
+                | "channel"
+                | "lock"
+                | "swarm_wake"
+                | "fork_receipt"
+                | "feedback_record"
+                | "flywheel_binding"
+                | "shift_left_state"
+                | "flywheel_health_snapshot"
+                | "media_cursor"
+                | "media_item"
+                | "media_cluster"
+                | "media_proposal"
+                | "media_budget"
+                | "media_calibration"
+                | "inbox"
+                | "tool"
+                | "blob_ref"
+                | "kind:policy"
+                | "kind:human"
+                | "kind:agent"
+                | "kind:rbac_policy"
+                | "kind:plugin_policy"
+                | "kind:elevation"
+                | "kind:channel_acl"
+                | "ui_construction"
+                | "onboarding_state"
+                | "artifact"
+                | "artifact_version"
+                | "idea"
+                | "decision"
+                | "cron_trigger"
+                | "github_issue"
+                | "github_comment"
+                | "github_sync_state"
+                | "github_comment_idem"
+                | "github_issue_idem"
+                | "reply"
+        )
+}
+
+fn sanitize_actor_topic_tag(store: Option<&Store>, tag: &str) -> String {
+    if is_actor_sibling_kind_tag(store, tag) {
+        format!("{}{tag}", impromptu_store::TOPIC_TAG_PREFIX)
+    } else {
+        tag.to_string()
+    }
+}
+
+/// Validates and normalizes user-supplied custom tags on an agent, rejecting managed/system tags
+/// and namespacing sibling `NodeKind` tags as `topic:<tag>`.
 pub fn validate_custom_agent_tags(raw_tags: &[String]) -> Result<Vec<String>, String> {
+    validate_custom_agent_tags_for_store(None, raw_tags)
+}
+
+fn validate_custom_agent_tags_for_store(
+    store: Option<&Store>,
+    raw_tags: &[String],
+) -> Result<Vec<String>, String> {
     if raw_tags.len() > MAX_CUSTOM_AGENT_TAGS {
         return Err(format!("too many tags: maximum is {MAX_CUSTOM_AGENT_TAGS}"));
     }
@@ -301,7 +381,7 @@ pub fn validate_custom_agent_tags(raw_tags: &[String]) -> Result<Vec<String>, St
         if is_managed_actor_tag(&norm) {
             return Err(format!("tag '{trimmed}' is reserved and managed by the system"));
         }
-        out.insert(norm);
+        out.insert(sanitize_actor_topic_tag(store, &norm));
     }
     Ok(out.into_iter().collect())
 }
@@ -1017,7 +1097,7 @@ fn actor_upsert_inner(
             }
         }
         let (mut tags, extra_handles) =
-            build_actor_tags_and_handles(&actor_id, is_human, existing.as_ref(), &req)?;
+            build_actor_tags_and_handles(store, &actor_id, is_human, existing.as_ref(), &req)?;
         if !privileged_caller {
             if let Some(ref cur) = existing {
                 let dropped_model =
@@ -1100,13 +1180,15 @@ fn privileged_model_tags(store: &Store, actor_id: &str) -> Result<BTreeSet<Strin
 }
 
 fn build_actor_tags_and_handles(
+    store: &Store,
     actor_id: &str,
     is_human: bool,
     existing: Option<&Node>,
     req: &ActorUpsertReq,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut tag_set: BTreeSet<String> =
-        existing.map(|n| n.tags.iter().cloned().collect()).unwrap_or_default();
+    let mut tag_set: BTreeSet<String> = existing
+        .map(|n| n.tags.iter().map(|t| sanitize_actor_topic_tag(Some(store), t)).collect())
+        .unwrap_or_default();
     tag_set.insert(TAG_ACTOR.into());
     tag_set.insert(if is_human { TAG_HUMAN } else { TAG_AGENT }.into());
     tag_set.remove(TAG_OFFLINE);
@@ -1118,7 +1200,7 @@ fn build_actor_tags_and_handles(
             if nt.starts_with(TAG_PREFIX_MODEL) {
                 req_model_tags.insert(nt.clone());
             }
-            tag_set.insert(nt);
+            tag_set.insert(sanitize_actor_topic_tag(Some(store), &nt));
         }
     }
     let mut extra_handles: Vec<String> = Vec::new();
@@ -1138,7 +1220,7 @@ fn build_actor_tags_and_handles(
         } else {
             let nt = normalize_tag(&clean)?;
             if nt != TAG_OFFLINE && nt != TAG_RETIRED {
-                tag_set.insert(nt);
+                tag_set.insert(sanitize_actor_topic_tag(Some(store), &nt));
             }
         }
     }
@@ -1495,7 +1577,8 @@ pub fn actor_create_agent(
     let description = validate_optional_text("description", input.description.as_deref(), 500)?;
     let cwd = validate_optional_cwd(input.cwd.as_deref())?;
     let host = validate_optional_host(input.host.as_deref())?;
-    let custom_tags = validate_custom_agent_tags(&input.tags).map_err(AgentCrudError::Invalid)?;
+    let custom_tags =
+        validate_custom_agent_tags_for_store(Some(store), &input.tags).map_err(AgentCrudError::Invalid)?;
 
     let low = id.to_ascii_lowercase();
     for existing in actor_list(store, None, None, None).map_err(AgentCrudError::Store)? {
@@ -1601,7 +1684,9 @@ pub fn actor_update_config(
         None => None,
     };
     let custom_tags = match patch.tags.as_deref() {
-        Some(ts) => Some(validate_custom_agent_tags(ts).map_err(AgentCrudError::Invalid)?),
+        Some(ts) => {
+            Some(validate_custom_agent_tags_for_store(Some(store), ts).map_err(AgentCrudError::Invalid)?)
+        }
         None => None,
     };
 

@@ -933,7 +933,10 @@ impl GitEngine {
             let mut files = parsed.files;
             let mut indexed_bytes = parsed.indexed_bytes;
             let mut trunc_reason = parsed.truncated.as_ref().map(|t| t.reason.clone());
-            let mut total_hint = parsed.truncated.as_ref().and_then(|t| t.total_files);
+            let mut total_hint = parsed
+                .truncated
+                .as_ref()
+                .and_then(|t| t.total_files.map(|n| n as u32));
             let existing: BTreeSet<String> = files.iter().map(|f| f.meta.path.clone()).collect();
 
             for (idx, rel_posix) in candidates.iter().enumerate() {
@@ -1237,10 +1240,15 @@ impl GitEngine {
                     } else {
                         subject
                     },
-                    label: label.clone(),
                     rev_id: oid.clone(),
-                    base_rev: Some(prev_oid),
+                    ordinal: (idx + 1) as u32,
                     state: ChangeState::Pending,
+                    label: Some(label.clone()),
+                    base_rev: Some(prev_oid),
+                    external_url: None,
+                    relation: None,
+                    added: 0,
+                    deleted: 0,
                 });
                 prev_label = label;
                 prev_oid = oid;
@@ -1503,10 +1511,15 @@ fn build_tracking_stack(
             } else {
                 next_br.subject.clone()
             },
-            label: next.clone(),
             rev_id: next_br.oid.clone(),
-            base_rev: Some(prev_br.oid.clone()),
+            ordinal: (i + 1) as u32,
             state: ChangeState::Pending,
+            label: Some(next.clone()),
+            base_rev: Some(prev_br.oid.clone()),
+            external_url: None,
+            relation: None,
+            added: 0,
+            deleted: 0,
         });
     }
     Some(ChangeStack {

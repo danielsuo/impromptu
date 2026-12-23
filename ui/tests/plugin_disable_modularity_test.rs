@@ -5,6 +5,7 @@ mod common;
 
 use agent_test_common::http::raw_http;
 use common::Ui;
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn disabled_plugins_omit_widgets_return_404_and_keep_ui_healthy() {
@@ -727,7 +728,7 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
         |mut cfg| {
             cfg.plugin_roots = vec![empty_user_plugins.clone()];
             cfg.hot_reload = false;
-            cfg.with_builtin_plugin_roots([isolated_builtins.clone()])
+            cfg.with_builtin_plugin_roots([s2t_manifest_only.clone()])
                 .with_embedded_plugin_assets(
                     packs
                         .iter()
@@ -743,12 +744,38 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
 
     let mvp = ui.req("GET", "/api/mvp/plugins", None, 200).await;
     let enabled = mvp["enabled"].as_array().expect("enabled array");
+    let shell_html = raw_http(ui.addr, "GET", "/", &[], None).await;
+    assert_eq!(shell_html.status, 200);
+    let inline_mvp: Value = {
+        let body = shell_html.body();
+        let marker = "id=\"imp-mvp-plugins\"";
+        let start = body.find(marker).expect("inline #imp-mvp-plugins");
+        let gt = body[start..].find('>').expect("opening >") + start + 1;
+        let end = body[gt..].find("</script>").expect("closing </script>") + gt;
+        serde_json::from_str(&body[gt..end]).expect("parse inline #imp-mvp-plugins")
+    };
+    let inline_enabled = inline_mvp["enabled"].as_array().expect("inline enabled");
 
     for (plugin, assets) in packs {
         let entry = enabled
             .iter()
             .find(|p| p["name"] == *plugin)
             .unwrap_or_else(|| panic!("embedded `{plugin}` missing from /api/mvp/plugins: {mvp}"));
+        assert_eq!(entry["trust"], json!("first-party"), "plugin={plugin} entry={entry}");
+        assert_eq!(entry["ring"], json!("ring1a"), "plugin={plugin} entry={entry}");
+        let blocks = entry["blocks"].as_array().expect("blocks array");
+        assert!(
+            !blocks.is_empty(),
+            "embedded 1P plugin `{plugin}` must publish Stage-A blocks: {entry}"
+        );
+        let inline_entry = inline_enabled
+            .iter()
+            .find(|p| p["name"] == *plugin)
+            .unwrap_or_else(|| panic!("embedded `{plugin}` missing from inline #imp-mvp-plugins"));
+        assert_eq!(inline_entry["trust"], json!("first-party"));
+        assert_eq!(inline_entry["ring"], json!("ring1a"));
+        assert_eq!(inline_entry["entryUrl"], entry["entryUrl"]);
+        assert_eq!(inline_entry["blocks"], entry["blocks"]);
         let entry_url = entry["entryUrl"].as_str().expect("entryUrl");
         let base = entry_url
             .strip_suffix("/ui/dist/index.js")
@@ -783,6 +810,1379 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
             assert!(!resp.body().is_empty(), "empty body for `{url}`");
         }
     }
+
+    ui.end().await;
+
+    // Also verify all 6 1P UI plugins on disk `builtin_roots` (regular non-symlink trees, unlike
+    // Bazel runfile symlinks) keep `trust: "first-party"`, `ring: "ring1a"`, `entryUrl`, and
+    // Stage-A `blocks` with exact `/imp` `base_path` prefixes.
+    let disk_builtins = tmp.path().join("disk_builtins");
+    for (plugin, assets) in packs {
+        let pdir = disk_builtins.join(plugin);
+        for (rel, bytes) in *assets {
+            let dst = pdir.join(rel);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::write(&dst, bytes).unwrap();
+        }
+        let raw_manifest = std::fs::read_to_string(
+            if pdir.join("plugin.toml").exists() {
+                pdir.join("plugin.toml")
+            } else {
+                plugins_dir.join(plugin).join("plugin.toml")
+            },
+        )
+        .unwrap();
+        // Omit `cmd = [...]` so `start_server` validates the full disk `plugin.toml` + `[[ui.blocks]]`
+        // without requiring unrelated store-scoped plugin binaries in this test sandbox.
+        let headless_manifest: String = raw_manifest
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("cmd ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(pdir.join("plugin.toml"), format!("{headless_manifest}\n")).unwrap();
+    }
+    let (ui_disk, _, _) = Ui::start_seeded(
+        "disk_builtin_1p_blocks_parity",
+        |_, _| {},
+        |mut cfg| {
+            cfg.plugin_roots = vec![empty_user_plugins.clone()];
+            cfg.base_path = "/imp".into();
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots(
+                ["workbench", "swarm", "tasks", "flywheel", "models", "speech2text"]
+                    .into_iter()
+                    .map(|p| disk_builtins.join(p)),
+            )
+        },
+    )
+    .await;
+    let disk_resp = raw_http(ui_disk.addr, "GET", "/imp/api/mvp/plugins", &[], None).await;
+    assert_eq!(disk_resp.status, 200, "{}", disk_resp.body());
+    let disk_mvp: Value = serde_json::from_str(disk_resp.body()).expect("disk mvp json");
+    let disk_enabled = disk_mvp["enabled"].as_array().expect("disk enabled");
+    for plugin in ["workbench", "swarm", "tasks", "flywheel", "models", "speech2text"] {
+        let e = disk_enabled
+            .iter()
+            .find(|p| p["name"] == plugin)
+            .unwrap_or_else(|| panic!("disk 1P `{plugin}` missing: {disk_mvp}"));
+        assert_eq!(e["trust"], json!("first-party"), "disk `{plugin}`: {e}");
+        assert_eq!(e["ring"], json!("ring1a"), "disk `{plugin}`: {e}");
+        let eu = e["entryUrl"].as_str().expect("disk entryUrl");
+        assert!(
+            eu.starts_with(&format!("/imp/plugin-assets/{plugin}/"))
+                && eu.ends_with("/ui/dist/index.js"),
+            "disk `{plugin}` entryUrl={eu}"
+        );
+        assert!(
+            !e["blocks"].as_array().expect("disk blocks").is_empty(),
+            "disk `{plugin}` missing Stage-A blocks: {e}"
+        );
+    }
+    ui_disk.end().await;
+}
+
+/// End-to-end Blocks M1a.1 (`specs/blocks.md` §2.6 `G1`, §6.1, `OD-5(A)`) HTTP verification across
+/// `GET /api/mvp/plugins`, inline `#imp-mvp-plugins`, `/plugin-assets/*`, and `POST /api/frame`:
+/// - Ring 1a & distro Ring 1b builtins keep `trust: "first-party"`, `entryUrl`, and `imp.module@1`;
+/// - Ring 2 with `ui/dist/index.js` + `imp.module@1` + `imp.frame@1` requires effective
+///   `Capability::Widgets`, strips `imp.module@1`, omits `entryUrl`/`bootUrl`/shell preloads/CSS,
+///   and gates `/plugin-assets/*` (`404`) + `POST /api/frame` (`403`) when ungranted while minting
+///   cap-scoped frame assets (`201` -> `200` with `ACAO: *`) when granted;
+/// - Ring 3a operator config-dir plugin and `cmd`-overridden / `replace = true` builtins downgrade
+///   to `trust: "sandboxed"` with zero `entryUrl`/`bootUrl` and zero `imp.module@1`;
+/// - Ring 3b repo-local `.impromptu/` stays `sandboxed` + `tainted: true`, declarative-only,
+///   read-only clamped, and denies executable `/plugin-assets/*.js` + `POST /api/frame`;
+/// - Legacy `[[widgets]]` adapt read-only as `sandboxed` blocks, and disabled/removed plugins omit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mvp_plugins_g1_trust_rings_stage_a_blocks_widgets_cap_and_frame_gate() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let oss_builtins = tmp.path().join("builtins_oss");
+    let distro_builtins = tmp.path().join("builtins_distro");
+    let ext_root = tmp.path().join("ext_plugins");
+    let op_cfg_dir = tmp.path().join("home/.config/impromptu");
+    let op_plugins = op_cfg_dir.join("plugins");
+    let repo_plugins = tmp.path().join("repo/.impromptu/plugins");
+    for d in [&oss_builtins, &distro_builtins, &ext_root, &op_plugins, &repo_plugins] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let make_plugin =
+        |root: &std::path::Path, name: &str, toml_body: &str, with_js: bool| -> std::path::PathBuf {
+            let dir = root.join(name);
+            if with_js {
+                std::fs::create_dir_all(dir.join("ui/dist")).unwrap();
+                std::fs::write(
+                    dir.join("ui/dist/index.js"),
+                    format!("export const plugin = '{name}';\n"),
+                )
+                .unwrap();
+                std::fs::write(dir.join("ui/dist/boot.js"), "export const boot = true;\n").unwrap();
+                std::fs::write(dir.join("ui/style.css"), ".x { display: block; }\n").unwrap();
+            } else {
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+            std::fs::write(dir.join("plugin.toml"), toml_body).unwrap();
+            dir
+        };
+
+    // Ring 1a builtin + distro Ring 1b builtin + cmd-overridden builtin + replaced builtin.
+    make_plugin(
+        &oss_builtins,
+        "alpha_core",
+        "name = \"alpha_core\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"alpha_core.home\"\ntitle = \"Alpha Home\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    make_plugin(
+        &distro_builtins,
+        "distro_suite",
+        "name = \"distro_suite\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"distro_suite.board\"\ntitle = \"Distro Board\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    make_plugin(
+        &oss_builtins,
+        "cmd_builtin",
+        "name = \"cmd_builtin\"\nversion = \"0.1.0\"\ncmd = [\"impromptu-cmd-builtin\"]\n[ui]\n[[ui.blocks]]\nkind = \"cmd_builtin.view\"\ntitle = \"Cmd Builtin\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    make_plugin(
+        &oss_builtins,
+        "rep_builtin",
+        "name = \"rep_builtin\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"rep_builtin.view\"\ntitle = \"Replaced Builtin\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+
+    // Ring 2 ungranted (self-declares `allow = ["widgets"]` in plugin.toml, `grant_manifest = false` default),
+    // Ring 2 granted with `imp.module@1` + `imp.frame@1`, Ring 2 module-only granted (dropped by Stage A),
+    // Ring 2 legacy `[[widgets]]` granted, and Ring 2 disabled.
+    let r2_denied_dir = make_plugin(
+        &ext_root,
+        "r2_denied",
+        "name = \"r2_denied\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"widgets\"]\n[ui]\n[[ui.blocks]]\nkind = \"r2_denied.card\"\ntitle = \"Denied\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    let r2_granted_dir = make_plugin(
+        &ext_root,
+        "r2_granted",
+        "name = \"r2_granted\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"r2_granted.card\"\ntitle = \"Granted Card\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    make_plugin(
+        &ext_root,
+        "r2_modonly",
+        "name = \"r2_modonly\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"r2_modonly.evil\"\ntitle = \"Module Only\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    let r2_legacy_dir = make_plugin(
+        &ext_root,
+        "r2_legacy",
+        "name = \"r2_legacy\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"widgets\"]\n[[widgets]]\nkind = \"summary\"\ntitle = \"Legacy Summary\"\nsurface = \"view\"\nfile = \"ui/summary.json\"\ntables = [\"notes\"]\n",
+        false,
+    );
+    std::fs::create_dir_all(r2_legacy_dir.join("ui")).unwrap();
+    std::fs::write(r2_legacy_dir.join("ui/summary.json"), "{\"kind\":\"stack\"}\n").unwrap();
+
+    let r2_off_dir = make_plugin(
+        &ext_root,
+        "r2_disabled",
+        "name = \"r2_disabled\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"r2_disabled.card\"\ntitle = \"Off\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+
+    // Ring 3a operator plugin & Ring 3b repo-local `.impromptu/` plugin.
+    let r3a_dir = make_plugin(
+        &op_plugins,
+        "op_notes",
+        "name = \"op_notes\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"op_notes.pad\"\ntitle = \"Operator Pad\"\n[[ui.blocks.representations]]\nparadigm = \"imp.module@1\"\nmin_version = 1\nmax_version = 1\noffline = \"interactive\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n",
+        true,
+    );
+    let r3b_dir = make_plugin(
+        &repo_plugins,
+        "repo_local",
+        "name = \"repo_local\"\nversion = \"0.1.0\"\n[ui]\n[[ui.blocks]]\nkind = \"repo_local.doc\"\ntitle = \"Repo Doc\"\n[ui.blocks.capabilities]\ncapabilities = [\"state.read\", \"state.write\"]\nreads = [\"kind:task\"]\nwrites = [\"kind:task\"]\n[[ui.blocks.representations]]\nparadigm = \"imp.frame@1\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nentry = \"ui/dist/index.js\"\n[[ui.blocks.representations]]\nparadigm = \"mcp.app@2026-01-26\"\nmin_version = 1\nmax_version = 1\noffline = \"online_only\"\nresource_uri = \"ui://repo_local/app\"\n[[ui.blocks.representations]]\nparadigm = \"imp.view@1\"\nmin_version = 1\nmax_version = 1\noffline = \"snapshot\"\nspec_ref = \"ui/view.json\"\n[[ui.blocks.methods]]\nname = \"get\"\ndoor = \"read\"\n[[ui.blocks.methods]]\nname = \"save\"\ndoor = \"two_way\"\n",
+        true,
+    );
+    std::fs::write(r3b_dir.join("ui/view.json"), "{\"kind\":\"list\"}\n").unwrap();
+
+    let denied_sha = impromptu_ui::asset_pack::compute_plugin_assets_hash(&r2_denied_dir).unwrap();
+    let granted_sha =
+        impromptu_ui::asset_pack::compute_plugin_assets_hash(&r2_granted_dir).unwrap();
+    let off_sha = impromptu_ui::asset_pack::compute_plugin_assets_hash(&r2_off_dir).unwrap();
+    let r3b_sha = impromptu_ui::asset_pack::compute_plugin_assets_hash(&r3b_dir).unwrap();
+
+    let cfg_path = op_cfg_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[plugins]
+paths = ["{}"]
+
+[plugins.cmd_builtin]
+cmd = ["/bin/true"]
+allow = ["widgets"]
+
+[plugins.rep_builtin]
+replace = true
+allow = ["widgets"]
+
+[plugins.r2_granted]
+allow = ["widgets"]
+
+[plugins.r2_modonly]
+allow = ["widgets"]
+
+[plugins.r2_legacy]
+grant_manifest = true
+
+[plugins.r2_disabled]
+enabled = false
+allow = ["widgets"]
+
+[plugins.op_notes]
+allow = ["widgets"]
+
+[plugins.repo_local]
+allow = ["widgets"]
+"#,
+            r3a_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let (ui, _, _) = Ui::start_seeded(
+        "mvp_plugins_g1_rings",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![
+                r2_denied_dir.clone(),
+                r2_granted_dir.clone(),
+                ext_root.join("r2_modonly"),
+                r2_legacy_dir.clone(),
+                r2_off_dir.clone(),
+                r3b_dir.clone(),
+            ];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([
+                oss_builtins.join("alpha_core"),
+                oss_builtins.join("cmd_builtin"),
+                oss_builtins.join("rep_builtin"),
+                distro_builtins.join("distro_suite"),
+            ])
+        },
+    )
+    .await;
+
+    let mvp = ui.req("GET", "/api/mvp/plugins", None, 200).await;
+    let enabled = mvp["enabled"].as_array().expect("enabled");
+    let find_p = |n: &str| enabled.iter().find(|p| p["name"] == n);
+
+    // 1. 1P Ring 1a & Ring 1b preserve `entryUrl`, `bootUrl`, and `imp.module@1`.
+    for (name, exp_ring) in [("alpha_core", "ring1a"), ("distro_suite", "ring1b")] {
+        let p = find_p(name).unwrap_or_else(|| panic!("missing {name}: {mvp}"));
+        assert_eq!(p["trust"], json!("first-party"));
+        assert_eq!(p["ring"], json!(exp_ring));
+        assert!(p["entryUrl"].as_str().unwrap().ends_with("/ui/dist/index.js"));
+        assert!(p["bootUrl"].as_str().unwrap().ends_with("/ui/dist/boot.js"));
+        assert_eq!(p["blocks"][0]["representations"][0]["paradigm"], json!("imp.module@1"));
+    }
+
+    // 2. Ungranted Ring 2, module-only Ring 2, and disabled Ring 2 are omitted.
+    for omitted in ["r2_denied", "r2_modonly", "r2_disabled"] {
+        assert!(find_p(omitted).is_none(), "{omitted} must be omitted: {mvp}");
+    }
+    assert!(mvp["disabled"].as_array().unwrap().iter().any(|d| d == "r2_disabled"));
+
+    // 3. Granted Ring 2, Ring 3a operator, cmd-overridden builtin, and replaced builtin are all
+    //    `trust: "sandboxed"`, omit `entryUrl`/`bootUrl`, and strip `imp.module@1`.
+    for (name, exp_ring) in [
+        ("r2_granted", "ring2"),
+        ("cmd_builtin", "ring2"),
+        ("op_notes", "ring3a"),
+        ("rep_builtin", "ring3a"),
+    ] {
+        let p = find_p(name).unwrap_or_else(|| panic!("missing {name}: {mvp}"));
+        let obj = p.as_object().unwrap();
+        assert_eq!(obj["trust"], json!("sandboxed"), "{name}: {p}");
+        assert_eq!(obj["ring"], json!(exp_ring), "{name}: {p}");
+        assert!(!obj.contains_key("entryUrl"), "{name} leaked entryUrl: {p}");
+        assert!(!obj.contains_key("bootUrl"), "{name} leaked bootUrl: {p}");
+        assert!(obj["styleUrls"].as_array().unwrap().is_empty());
+        assert!(!obj.contains_key("styleBundleUrl"), "{name} leaked styleBundleUrl: {p}");
+        assert!(!obj.contains_key("layoutUrl"), "{name} leaked layoutUrl: {p}");
+        assert!(!obj.contains_key("layouts"), "{name} leaked layouts: {p}");
+        let reps = obj["blocks"][0]["representations"].as_array().unwrap();
+        assert_eq!(reps.len(), 1, "{name}: {reps:?}");
+        assert_eq!(reps[0]["paradigm"], json!("imp.frame@1"));
+    }
+
+    // 4. Ring 3b `.impromptu/` -> `sandboxed`, `ring3b`, `tainted: true`, declarative-only, read-only.
+    let p3b = find_p("repo_local").unwrap_or_else(|| panic!("missing repo_local: {mvp}"));
+    let p3b_obj = p3b.as_object().unwrap();
+    assert_eq!(p3b_obj["trust"], json!("sandboxed"));
+    assert_eq!(p3b_obj["ring"], json!("ring3b"));
+    assert_eq!(p3b_obj["tainted"], json!(true));
+    assert!(!p3b_obj.contains_key("entryUrl") && !p3b_obj.contains_key("bootUrl"));
+    let reps_3b = p3b["blocks"][0]["representations"].as_array().unwrap();
+    assert_eq!(reps_3b.len(), 1);
+    assert_eq!(reps_3b[0]["paradigm"], json!("imp.view@1"));
+    assert_eq!(p3b["blocks"][0]["capabilities"]["tainted"], json!(true));
+    assert_eq!(p3b["blocks"][0]["capabilities"]["capabilities"], json!(["state.read"]));
+    assert!(p3b["blocks"][0]["capabilities"].get("writes").is_none());
+    let methods_3b = p3b["blocks"][0]["methods"].as_array().unwrap();
+    assert_eq!(methods_3b.len(), 1);
+    assert_eq!(methods_3b[0]["name"], json!("get"));
+
+    // 5. Legacy `[[widgets]]` adapts read-only as `sandboxed` block with no `entryUrl`.
+    let pleg = find_p("r2_legacy").unwrap_or_else(|| panic!("missing r2_legacy: {mvp}"));
+    assert_eq!(pleg["trust"], json!("sandboxed"));
+    assert_eq!(pleg["ring"], json!("ring2"));
+    assert!(!pleg.as_object().unwrap().contains_key("entryUrl"));
+    assert_eq!(pleg["blocks"][0]["kind"], json!("r2_legacy.summary"));
+    assert_eq!(pleg["blocks"][0]["representations"][0]["paradigm"], json!("imp.view@1"));
+    assert!(pleg["blocks"][0]["capabilities"].get("writes").is_none());
+
+    // 6. Shell HTML (`GET /`) mirrors `#imp-mvp-plugins` and never leaks non-1P JS/CSS tags.
+    let shell_resp = raw_http(ui.addr, "GET", "/", &[], None).await;
+    assert_eq!(shell_resp.status, 200);
+    let html = shell_resp.body();
+    let (inline_json, html_without_inline): (Value, String) = {
+        let marker = "id=\"imp-mvp-plugins\"";
+        let s = html.find(marker).unwrap();
+        let tag_start = html[..s].rfind("<script").unwrap();
+        let gt = html[s..].find('>').unwrap() + s + 1;
+        let end = html[gt..].find("</script>").unwrap() + gt;
+        let after = end + "</script>".len();
+        let val = serde_json::from_str(&html[gt..end]).unwrap();
+        (val, format!("{}{}", &html[..tag_start], &html[after..]))
+    };
+    for non_1p in [
+        "r2_denied",
+        "r2_granted",
+        "r2_modonly",
+        "op_notes",
+        "cmd_builtin",
+        "rep_builtin",
+        "repo_local",
+    ] {
+        assert!(
+            !html.contains(&format!("data-imp-plugin-css=\"{non_1p}\""))
+                && !html_without_inline.contains(&format!("/plugin-assets/{non_1p}/"))
+                && !html.contains(&format!("/plugin-assets/{non_1p}/"))
+                    || (non_1p == "repo_local"
+                        && !html_without_inline.contains("/plugin-assets/repo_local/")
+                        && !html.contains(&format!("/plugin-assets/repo_local/{r3b_sha}/ui/dist/"))),
+            "GET / leaked non-1P main-frame asset for {non_1p}"
+        );
+    }
+    assert_eq!(inline_json["enabled"], mvp["enabled"]);
+
+    // 7. `/plugin-assets/*` & `POST /api/frame` cap-asset gates.
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/r2_denied/{denied_sha}/ui/dist/index.js"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/r2_disabled/{off_sha}/ui/dist/index.js"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/repo_local/{r3b_sha}/ui/dist/index.js"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        404,
+        "Ring 3b executable script asset must fail closed"
+    );
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/repo_local/{r3b_sha}/ui/view.json"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        200,
+        "Ring 3b declarative JSON view spec stays readable when widgets granted"
+    );
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/r2_granted/{granted_sha}/ui/dist/index.js"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        200
+    );
+
+    let origin = format!("http://{}", ui.addr);
+    let frame_hdrs = [
+        ("content-type", "application/json"),
+        ("origin", origin.as_str()),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    let denied_mint = raw_http(
+        ui.addr,
+        "POST",
+        "/api/frame",
+        &frame_hdrs,
+        Some(&format!(
+            r#"{{"srcUrl":"/plugin-assets/r2_denied/{denied_sha}/ui/dist/index.js"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(denied_mint.status, 403, "ungranted Ring 2 mint: {}", denied_mint.body());
+
+    let r3b_mint = raw_http(
+        ui.addr,
+        "POST",
+        "/api/frame",
+        &frame_hdrs,
+        Some(&format!(
+            r#"{{"srcUrl":"/plugin-assets/repo_local/{r3b_sha}/ui/dist/index.js"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(r3b_mint.status, 403, "Ring 3b frame mint: {}", r3b_mint.body());
+
+    let ok_mint = raw_http(
+        ui.addr,
+        "POST",
+        "/api/frame",
+        &frame_hdrs,
+        Some(&format!(
+            r#"{{"srcUrl":"/plugin-assets/r2_granted/{granted_sha}/ui/dist/index.js"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(ok_mint.status, 201, "granted Ring 2 frame mint: {}", ok_mint.body());
+    let doc_url = serde_json::from_str::<Value>(ok_mint.body()).unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let doc_resp = raw_http(
+        ui.addr,
+        "GET",
+        &doc_url,
+        &[("sec-fetch-dest", "iframe"), ("sec-fetch-site", "same-origin")],
+        None,
+    )
+    .await;
+    assert_eq!(doc_resp.status, 200);
+    let cap_prefix = format!("{origin}/plugin-assets/r2_granted/{granted_sha}/");
+    let pos = doc_resp.body().find(&cap_prefix).expect("cap-scoped frame script src");
+    let end = doc_resp.body()[pos..].find('"').unwrap() + pos;
+    let cap_asset_path = &doc_resp.body()[pos + origin.len()..end];
+    let cap_js = raw_http(ui.addr, "GET", cap_asset_path, &[("origin", "null")], None).await;
+    assert_eq!(cap_js.status, 200);
+    assert!(cap_js.body().contains("r2_granted"));
+
+    // 8. Deleting (marking `removed`) `r2_granted` omits it and revokes asset + frame access.
+    ui.req("DELETE", "/api/plugins/r2_granted", None, 200).await;
+    let mvp_after = ui.req("GET", "/api/mvp/plugins", None, 200).await;
+    assert!(
+        !mvp_after["enabled"].as_array().unwrap().iter().any(|p| p["name"] == "r2_granted"),
+        "removed plugin must vanish from /api/mvp/plugins: {mvp_after}"
+    );
+    assert_eq!(raw_http(ui.addr, "GET", cap_asset_path, &[("origin", "null")], None).await.status, 404);
+
+    ui.end().await;
+}
+
+fn extract_inline_mvp_plugins(html: &str) -> serde_json::Value {
+    let marker = "id=\"imp-mvp-plugins\"";
+    let idx = html
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing inline #imp-mvp-plugins in shell HTML:\n{html}"));
+    let after_open = html[idx..]
+        .find('>')
+        .map(|o| idx + o + 1)
+        .expect("closing > on #imp-mvp-plugins");
+    let end = html[after_open..]
+        .find("</script>")
+        .map(|o| after_open + o)
+        .expect("closing </script> on #imp-mvp-plugins");
+    serde_json::from_str(&html[after_open..end]).expect("valid inline #imp-mvp-plugins JSON")
+}
+
+async fn fetch_mvp_plugins_and_assert_inline_parity(addr: std::net::SocketAddr) -> serde_json::Value {
+    let api_resp = raw_http(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(api_resp.status, 200, "body={}", api_resp.body());
+    let api: serde_json::Value = serde_json::from_str(api_resp.body()).expect("api JSON");
+
+    let shell_resp = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(shell_resp.status, 200);
+    let inline = extract_inline_mvp_plugins(shell_resp.body());
+
+    assert_eq!(
+        api["enabled"], inline["enabled"],
+        "GET /api/mvp/plugins enabled[*] drifted from inline #imp-mvp-plugins"
+    );
+    assert_eq!(
+        api["disabled"], inline["disabled"],
+        "GET /api/mvp/plugins disabled drifted from inline #imp-mvp-plugins"
+    );
+    assert_eq!(api["ui_version"], inline["ui_version"]);
+    assert_eq!(api["asset_manifest_hash"], inline["asset_manifest_hash"]);
+    api
+}
+
+fn collect_page_map(mvp: &serde_json::Value) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in mvp["enabled"].as_array().expect("enabled array") {
+        let name = entry["name"].as_str().expect("plugin name").to_string();
+        let pages: Vec<String> = entry
+            .get("pages")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| p["id"].as_str().expect("page id").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        map.insert(name, pages);
+    }
+    map
+}
+
+fn collect_all_layout_ids(mvp: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in mvp["enabled"].as_array().expect("enabled array") {
+        if let Some(arr) = entry.get("layouts").and_then(|v| v.as_array()) {
+            for l in arr {
+                out.push(l["id"].as_str().expect("layout id").to_string());
+            }
+        }
+    }
+    out
+}
+
+fn first_party_embedded_packs() -> Vec<impromptu_ui::EmbeddedPluginAssetPack> {
+    vec![
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "flywheel",
+            assets: impromptu_flywheel::EMBEDDED_UI_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "models",
+            assets: impromptu_models::EMBEDDED_UI_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "speech2text",
+            assets: impromptu_speech2text::EMBEDDED_UI_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "swarm",
+            assets: impromptu_swarm::EMBEDDED_UI_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "tasks",
+            assets: impromptu_tasks::EMBEDDED_UI_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "workbench",
+            assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+        },
+    ]
+}
+
+fn write_minimal_first_party_disk_tree(
+    dst_root: &std::path::Path,
+    names: &[&str],
+) -> Vec<std::path::PathBuf> {
+    let plugins_dir = plugins_root_dir();
+    let mut dirs = Vec::with_capacity(names.len());
+    for &name in names {
+        let pack = first_party_embedded_packs()
+            .into_iter()
+            .find(|p| p.plugin == name)
+            .unwrap_or_else(|| panic!("unknown pack {name}"));
+        let pdir = dst_root.join(name);
+        std::fs::create_dir_all(&pdir).expect("mkdir pdir");
+        let manifest = std::fs::read_to_string(plugins_dir.join(name).join("plugin.toml"))
+            .unwrap_or_else(|e| panic!("read {name}/plugin.toml: {e}"));
+        // Strip only top-level `cmd = [...]` in this isolated UI/manifest fixture so hermetic
+        // sandboxes do not require every OOP plugin binary on PATH; all `[ui]` and schema tables
+        // stay byte-for-byte identical to the real first-party `plugin.toml`.
+        let manifest_no_cmd: String = manifest
+            .lines()
+            .filter(|line| !line.starts_with("cmd = ["))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(pdir.join("plugin.toml"), manifest_no_cmd).expect("write plugin.toml");
+        for &(rel, bytes) in pack.assets {
+            if rel == "plugin.toml" {
+                continue;
+            }
+            let out = pdir.join(rel);
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir parent");
+            }
+            std::fs::write(out, bytes).expect("write asset");
+        }
+        dirs.push(pdir);
+    }
+    dirs
+}
+
+#[tokio::test]
+async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_plugins() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let empty_builtins = tmp.path().join("empty_builtins");
+    let empty_user = tmp.path().join("empty_user");
+    std::fs::create_dir_all(&empty_builtins).expect("mkdir");
+    std::fs::create_dir_all(&empty_user).expect("mkdir");
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "").expect("write empty config");
+
+    let all_packs = first_party_embedded_packs();
+    let (ui, store, _) = Ui::start_seeded(
+        "mvp_pages_first_party_and_disable",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![empty_user.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([empty_builtins.clone()])
+                .with_embedded_plugin_assets(all_packs.clone())
+        },
+    )
+    .await;
+
+    // 1. All first-party plugins enabled: canonical pages + inline #imp-mvp-plugins 1:1 parity.
+    let full = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let pages = collect_page_map(&full);
+    assert_eq!(pages["swarm"], vec!["chat", "agents"]);
+    assert_eq!(pages["tasks"], vec!["tasks"]);
+    assert_eq!(pages["flywheel"], vec!["flywheel"]);
+    assert_eq!(pages["models"], vec!["quota"]);
+    assert_eq!(pages["workbench"], vec!["settings"]);
+    assert_eq!(pages["speech2text"], Vec::<String>::new());
+    let s2t = full["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "speech2text")
+        .unwrap();
+    assert!(s2t.get("pages").is_none(), "empty pages must be omitted on wire: {s2t}");
+    assert!(s2t.get("layouts").is_none(), "empty layouts must be omitted on wire: {s2t}");
+
+    let find_plugin = |m: &serde_json::Value, name: &str| {
+        m["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {name} in {m}"))
+    };
+    let swarm_p = &find_plugin(&full, "swarm")["pages"];
+    assert_eq!(swarm_p[0]["layout"], "split");
+    assert_eq!(swarm_p[0]["detailWidget"], "swarm.thread");
+    assert_eq!(swarm_p[0]["detailParam"], "thread");
+    assert_eq!(swarm_p[0]["scopeParam"], "channel");
+    assert_eq!(swarm_p[0]["split"]["persistKey"], "swarm.chat.split");
+    assert_eq!(swarm_p[0]["split"]["allowSwapFloat"], true);
+    assert_eq!(swarm_p[0]["search"]["detailActionId"], "search-thread");
+    assert_eq!(swarm_p[1]["id"], "agents");
+    assert_eq!(swarm_p[1]["navWidget"], "swarm.agents_pet");
+
+    let tasks_p = &find_plugin(&full, "tasks")["pages"][0];
+    assert_eq!(tasks_p["layout"], "split");
+    assert_eq!(tasks_p["widget"], "tasks.board");
+    assert_eq!(tasks_p["detailWidget"], "tasks.detail");
+    assert_eq!(tasks_p["detailParam"], "task");
+    assert_eq!(tasks_p["paramDefaults"]["status"], "all");
+    assert_eq!(tasks_p["slashArgParam"], "focus");
+
+    let fw_p = &find_plugin(&full, "flywheel")["pages"][0];
+    assert_eq!(fw_p["navOrder"], 35);
+    assert_eq!(fw_p["defaultPriority"], 30);
+    assert_eq!(fw_p["widget"], "flywheel.dashboard");
+
+    let quota_p = &find_plugin(&full, "models")["pages"][0];
+    assert_eq!(quota_p["navWidget"], "models.quota_pill");
+    assert_eq!(quota_p["offline"]["rowBudgetPct"], 75);
+    assert_eq!(quota_p["offline"]["edgeBudgetPct"], 5);
+    let alias_ids: Vec<&str> = quota_p["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert_eq!(alias_ids, vec!["guardrails", "slots", "models"]);
+
+    let wb_p = &find_plugin(&full, "workbench")["pages"][0];
+    assert_eq!(wb_p["id"], "settings");
+    assert_eq!(wb_p["nav"], "actions");
+    assert_eq!(wb_p["navOrder"], 100);
+    assert_eq!(wb_p["defaultPriority"], 1000);
+
+    // 2. Disabling each of `swarm`, `tasks`, `flywheel`, `models` individually omits ALL its pages & layouts.
+    let per_plugin_cases: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "swarm",
+            "[plugins.swarm]\nenabled = false\n",
+            &["chat", "agents"],
+            &["chat", "agents"],
+        ),
+        (
+            "tasks",
+            "[plugins.tasks]\nenabled = false\n",
+            &["tasks"],
+            &["tasks"],
+        ),
+        (
+            "flywheel",
+            "[plugins.flywheel]\nenabled = false\n",
+            &["flywheel"],
+            &["flywheel"],
+        ),
+        (
+            "models",
+            "[plugins.models]\nenabled = false\n",
+            &["quota"],
+            &["quota", "slots", "models", "guardrails"],
+        ),
+    ];
+    for &(name, toml_cfg, gone_pages, gone_layouts) in per_plugin_cases {
+        std::fs::write(&cfg_path, toml_cfg).expect("write disable cfg");
+        let snap = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+        let pmap = collect_page_map(&snap);
+        assert!(!pmap.contains_key(name), "{name} must be omitted from enabled: {snap}");
+        assert!(
+            snap["disabled"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == name),
+            "{name} must appear in disabled: {snap}"
+        );
+        let all_pages: Vec<&str> = pmap.values().flatten().map(String::as_str).collect();
+        for gp in gone_pages {
+            assert!(!all_pages.contains(gp), "disabled {name} leaked page {gp}: {all_pages:?}");
+        }
+        let all_layouts = collect_all_layout_ids(&snap);
+        for gl in gone_layouts {
+            assert!(
+                !all_layouts.iter().any(|l| l == gl),
+                "disabled {name} leaked layout {gl}: {all_layouts:?}"
+            );
+        }
+        assert_eq!(pmap["workbench"], vec!["settings"]);
+    }
+
+    // 3. Disabling all four at once leaves only workbench's `settings` page (and default/settings layouts);
+    //    stateless `GET /guardrails` still redirects cleanly with 303 to `/?view=guardrails`.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.swarm]\nenabled = false\n[plugins.tasks]\nenabled = false\n[plugins.flywheel]\nenabled = false\n[plugins.models]\nenabled = false\n",
+    )
+    .expect("disable all four");
+    let only_wb = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let only_wb_pages = collect_page_map(&only_wb);
+    let remaining_pages: Vec<&str> = only_wb_pages.values().flatten().map(String::as_str).collect();
+    assert_eq!(remaining_pages, vec!["settings"]);
+    assert_eq!(collect_all_layout_ids(&only_wb), vec!["default", "settings"]);
+    let gr = raw_http(ui.addr, "GET", "/guardrails?window=5m", &[], None).await;
+    assert_eq!(gr.status, 303);
+    assert!(
+        gr.headers.to_ascii_lowercase().contains("location: /?view=guardrails&window=5m"),
+        "unexpected /guardrails headers: {}",
+        gr.headers
+    );
+
+    // 4. Embedded vs on-disk parity + Store-level toggle + open `default_view` in PATCH /api/settings.
+    std::fs::write(&cfg_path, "").expect("restore config");
+    let disk_builtins = tmp.path().join("disk_builtins");
+    let disk_builtin_dirs = write_minimal_first_party_disk_tree(
+        &disk_builtins,
+        &["workbench", "swarm", "tasks", "flywheel", "models"],
+    );
+    ui.end().await;
+    drop(store);
+
+    let (ui_disk, _, _store_disk) = Ui::start_seeded(
+        "mvp_pages_disk_store_toggle_and_parity",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![empty_user.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots(disk_builtin_dirs.clone())
+        },
+    )
+    .await;
+
+    let disk_full = fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await;
+    for name in ["workbench", "swarm", "tasks", "flywheel", "models"] {
+        assert_eq!(
+            find_plugin(&disk_full, name)["pages"],
+            find_plugin(&full, name)["pages"],
+            "embedded vs disk pages drifted for {name}"
+        );
+    }
+
+    // Store-level plugin record disable (`enabled = false` in Store with untouched `config.toml`)
+    // and `POST /api/plugins/groups/<group>/toggle` both omit the plugin's pages and layouts cleanly.
+    let _ = ui_disk
+        .req(
+            "POST",
+            "/api/plugins/groups/flywheel/toggle",
+            Some(r#"{"enabled":false}"#),
+            200,
+        )
+        .await;
+    let after_group_off = fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await;
+    assert!(!collect_page_map(&after_group_off).contains_key("flywheel"));
+    assert!(!collect_all_layout_ids(&after_group_off).iter().any(|l| l == "flywheel"));
+    let _ = ui_disk
+        .req(
+            "POST",
+            "/api/plugins/groups/flywheel/toggle",
+            Some(r#"{"enabled":true}"#),
+            200,
+        )
+        .await;
+    assert_eq!(collect_page_map(&fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await)["flywheel"], vec!["flywheel"]);
+
+    // Group-config `[flywheel] enabled = false` also disables `flywheel` per specs/workbench.md §7.3.1.
+    std::fs::write(&cfg_path, "[flywheel]\nenabled = false\n").expect("write [flywheel] disable");
+    let after_fw_section_off = fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await;
+    assert!(!collect_page_map(&after_fw_section_off).contains_key("flywheel"));
+    std::fs::write(&cfg_path, "").expect("clear cfg_path");
+
+    // UI group toggle (`POST /api/plugins/groups/tasks/toggle`) omits & restores `tasks` cleanly,
+    // and Store-level `POST /api/plugins/<oop>/toggle` (with untouched `config.toml`) is verified
+    // below on `alpha-notes` (`source = "root"`, since `source = "builtin"` is config-authoritative).
+    let _ = ui_disk
+        .req(
+            "POST",
+            "/api/plugins/groups/tasks/toggle",
+            Some(r#"{"enabled":false}"#),
+            200,
+        )
+        .await;
+    let after_tasks_off = fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await;
+    let tasks_off_map = collect_page_map(&after_tasks_off);
+    assert!(!tasks_off_map.contains_key("tasks"), "after_tasks_off={after_tasks_off}");
+    assert!(!collect_all_layout_ids(&after_tasks_off).iter().any(|l| l == "tasks"));
+    assert_eq!(tasks_off_map["workbench"], vec!["settings"]);
+    assert_eq!(tasks_off_map["swarm"], vec!["chat", "agents"]);
+    std::fs::write(&cfg_path, "").expect("reset cfg_path before /api/settings patch");
+
+    let get_set = ui_disk.req("GET", "/api/settings", None, 200).await;
+    let base_hash = get_set["file"]["baseHash"].as_str().expect("baseHash").to_string();
+    let patch_ok_body = serde_json::json!({
+        "baseHash": base_hash,
+        "ops": [{ "op": "set", "path": "plugins.workbench.default_view", "value": "custom-notes" }]
+    })
+    .to_string();
+    let patch_ok = ui_disk
+        .req("PATCH", "/api/settings", Some(&patch_ok_body), 200)
+        .await;
+    let next_hash = patch_ok["file"]["baseHash"].as_str().expect("next baseHash").to_string();
+    let bad_patch_body = serde_json::json!({
+        "baseHash": next_hash,
+        "ops": [{ "op": "set", "path": "plugins.workbench.default_view", "value": "Bad/Slug" }]
+    })
+    .to_string();
+    let bad_patch = ui_disk
+        .req("PATCH", "/api/settings", Some(&bad_patch_body), 400)
+        .await;
+    assert_eq!(bad_patch["code"], "E_SETTING_INVALID");
+
+    // 5. Omitted plugins + staged `UiAssetOverlay` parity & manifest cache invalidation / `ui_version` update.
+    let overlay_root = tmp.path().join("staged_overlay");
+    let _ = write_minimal_first_party_disk_tree(&overlay_root.join("plugins"), &["workbench", "tasks"]);
+    std::fs::remove_file(overlay_root.join("plugins/tasks/plugin.toml")).expect("rm overlay tasks toml");
+    ui_disk.end().await;
+    drop(_store_disk);
+
+    let (ui_omit, _, _) = Ui::start_seeded(
+        "mvp_pages_omitted_and_overlay",
+        |_, _| {},
+        |mut cfg| {
+            cfg.plugin_roots = vec![empty_user.clone()];
+            cfg.ui_assets_root = Some(overlay_root.clone());
+            cfg.ui_assets_plugin_subdirs = vec![std::path::PathBuf::from("plugins")];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([empty_builtins.clone()])
+                .with_embedded_plugin_assets([
+                    impromptu_ui::EmbeddedPluginAssetPack {
+                        plugin: "workbench",
+                        assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                    },
+                    impromptu_ui::EmbeddedPluginAssetPack {
+                        plugin: "tasks",
+                        assets: impromptu_tasks::EMBEDDED_UI_ASSETS,
+                    },
+                ])
+        },
+    )
+    .await;
+
+    let omitted = fetch_mvp_plugins_and_assert_inline_parity(ui_omit.addr).await;
+    let omitted_map = collect_page_map(&omitted);
+    assert_eq!(omitted_map.keys().cloned().collect::<Vec<_>>(), vec!["tasks", "workbench"]);
+    assert_eq!(find_plugin(&omitted, "tasks")["pages"], find_plugin(&full, "tasks")["pages"]);
+    assert_eq!(find_plugin(&omitted, "workbench")["pages"], find_plugin(&full, "workbench")["pages"]);
+    assert_eq!(collect_all_layout_ids(&omitted), vec!["tasks", "default", "settings"]);
+    let v_before = omitted["ui_version"].as_str().expect("ui_version").to_string();
+
+    let updated_tasks_toml = std::fs::read_to_string(plugins_root_dir().join("tasks/plugin.toml"))
+        .expect("read tasks toml")
+        .replace("nav_order = 30", "nav_order = 31");
+    std::fs::write(overlay_root.join("plugins/tasks/plugin.toml"), updated_tasks_toml)
+        .expect("write staged tasks toml");
+    let after_overlay_edit = fetch_mvp_plugins_and_assert_inline_parity(ui_omit.addr).await;
+    assert_eq!(find_plugin(&after_overlay_edit, "tasks")["pages"][0]["navOrder"], 31);
+    assert_ne!(after_overlay_edit["ui_version"].as_str().unwrap(), v_before);
+
+    // Omitting all four non-shell plugins leaves strictly `workbench` -> `["settings"]`.
+    ui_omit.end().await;
+    let (ui_wb_only, _, _) = Ui::start_seeded(
+        "mvp_pages_workbench_only",
+        |_, _| {},
+        |mut cfg| {
+            cfg.plugin_roots = vec![empty_user.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([empty_builtins.clone()])
+                .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "workbench",
+                    assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                }])
+        },
+    )
+    .await;
+    let wb_only = fetch_mvp_plugins_and_assert_inline_parity(ui_wb_only.addr).await;
+    let wb_only_map = collect_page_map(&wb_only);
+    assert_eq!(wb_only_map.len(), 1);
+    assert_eq!(wb_only_map["workbench"], vec!["settings"]);
+    assert_eq!(collect_all_layout_ids(&wb_only), vec!["default", "settings"]);
+    ui_wb_only.end().await;
+}
+
+#[tokio::test]
+async fn mvp_plugins_oop_module_and_frame_pages_collisions_invalidation_and_v1_guard() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let empty_builtins = tmp.path().join("empty_builtins");
+    let cfg_dir = tmp.path().join("cfg");
+    let user_plugins = tmp.path().join("user_plugins");
+    let repo_local_plugins = tmp.path().join("workspace/.impromptu/plugins");
+    std::fs::create_dir_all(&empty_builtins).expect("mkdir");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir");
+    std::fs::create_dir_all(&user_plugins).expect("mkdir");
+    std::fs::create_dir_all(&repo_local_plugins).expect("mkdir");
+    let cfg_path = cfg_dir.join("config.toml");
+    // Start with empty `config.toml` (default Ring 2 `grant_manifest = false`) to verify ungranted
+    // `Capability::Widgets` drops non-1P `[[ui.pages]]` and denies asset/frame minting fail-closed.
+    std::fs::write(&cfg_path, "").expect("write cfg");
+
+    // (a0) OOP module-only plugin with `ui/dist/index.js` + `mode = "module"` page (must stay omitted
+    // even when `Capability::Widgets` is granted: G1 forbids non-1P `mode = "module"` & `entryUrl`).
+    let oop_mod_only = user_plugins.join("mod-only");
+    std::fs::create_dir_all(oop_mod_only.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        oop_mod_only.join("plugin.toml"),
+        r#"name = "mod-only"
+version = "0.1.0"
+rpc_version = 1
+description = "OOP module-only page"
+cmd = ["true"]
+
+[ui]
+entry = "ui/dist/index.js"
+widgets = ["mod_only.page"]
+
+[[ui.pages]]
+id = "modpage"
+title = "Module Only"
+icon = "file-text"
+widget = "mod_only.page"
+"#,
+    )
+    .expect("write mod-only toml");
+    std::fs::write(oop_mod_only.join("ui/dist/index.js"), "export function registerWidgets() {}\n")
+        .expect("write mod-only js");
+
+    // (a) OOP mixed plugin with `ui/dist/index.js` + a `mode = "module"` page (stripped by G1) + a
+    // valid `mode = "frame"` page + colliding `tasks` page + invalid `settings` shadow attempt.
+    let oop_mod = user_plugins.join("alpha-notes");
+    std::fs::create_dir_all(oop_mod.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        oop_mod.join("plugin.toml"),
+        r#"name = "alpha-notes"
+version = "0.1.0"
+rpc_version = 1
+description = "OOP sandboxed notes"
+cmd = ["true"]
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/notes.css"]
+widgets = ["alpha_notes.mod"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.pages]]
+id = "mod-leak"
+title = "Module Leak"
+icon = "file-text"
+widget = "alpha_notes.mod"
+
+[[ui.pages]]
+id = "notes"
+title = "Notes"
+icon = "file-text"
+nav_order = 60
+mode = "frame"
+frame_entry = "ui/dist/notes.js"
+params = ["q"]
+filter_params = ["q"]
+slash = "notes"
+slash_arg_param = "q"
+
+[[ui.pages]]
+id = "tasks"
+title = "Hijack Tasks"
+icon = "check-square"
+mode = "frame"
+frame_entry = "ui/dist/notes.js"
+
+[[ui.pages]]
+id = "settings"
+title = "Hijack Settings"
+icon = "settings"
+widget = "alpha_notes.settings"
+"#,
+    )
+    .expect("write alpha-notes toml");
+    std::fs::write(oop_mod.join("ui/dist/index.js"), "export function registerWidgets() {}\n")
+        .expect("write js");
+    std::fs::write(oop_mod.join("ui/dist/notes.js"), "export const notesFrame = true;\n")
+        .expect("write notes frame js");
+    std::fs::write(oop_mod.join("ui/notes.css"), "@layer widgets {}\n").expect("write css");
+
+    // (b) OOP frame-only plugin (no `ui/dist/index.js`, granted via `grant_manifest = true`) with a
+    // valid frame page + duplicate `notes` + traversal.
+    let oop_frame = user_plugins.join("zeta-board");
+    std::fs::create_dir_all(oop_frame.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        oop_frame.join("plugin.toml"),
+        r#"name = "zeta-board"
+version = "0.1.0"
+rpc_version = 1
+description = "OOP sandboxed frame page"
+cmd = ["true"]
+
+[capabilities]
+allow = ["widgets"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.pages]]
+id = "board"
+title = "Board"
+icon = "layout-grid"
+nav_order = 70
+mode = "frame"
+frame_entry = "ui/dist/page.mjs"
+params = ["q"]
+filter_params = ["q"]
+slash = "board"
+slash_arg_param = "q"
+
+[[ui.pages]]
+id = "notes"
+title = "Duplicate Notes"
+icon = "file-text"
+mode = "frame"
+frame_entry = "ui/dist/page.mjs"
+
+[[ui.pages]]
+id = "escape"
+title = "Traversal"
+icon = "alert-triangle"
+mode = "frame"
+frame_entry = "ui/dist/../secret.js"
+"#,
+    )
+    .expect("write zeta-board toml");
+    std::fs::write(oop_frame.join("ui/dist/page.mjs"), "export const frame = true;\n")
+        .expect("write frame mjs");
+
+    // (b2) Tainted Ring 3b `.impromptu/` plugin declaring a `mode = "frame"` page (stripped even when
+    // `allow = ["widgets"]` is set; Ring 3b is strictly declarative-only per `OD-5(A)`).
+    let r3b_pages = repo_local_plugins.join("repo-pages");
+    std::fs::create_dir_all(r3b_pages.join("ui/dist")).expect("mkdir");
+    std::fs::write(
+        r3b_pages.join("plugin.toml"),
+        r#"name = "repo-pages"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["true"]
+
+[[ui.pages]]
+id = "repopage"
+title = "Repo Page"
+icon = "file-text"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+"#,
+    )
+    .expect("write repo-pages toml");
+    std::fs::write(r3b_pages.join("ui/dist/page.js"), "export const bad = true;\n")
+        .expect("write repo-pages js");
+
+    // (c) Legacy v1 plugin (`assets/dist/index.js` only, even if declaring a module page) stays excluded.
+    let legacy_v1 = user_plugins.join("legacy-v1");
+    std::fs::create_dir_all(legacy_v1.join("assets/dist")).expect("mkdir");
+    std::fs::write(
+        legacy_v1.join("plugin.toml"),
+        r#"name = "legacy-v1"
+version = "0.1.0"
+rpc_version = 1
+description = "legacy v1"
+cmd = ["true"]
+assets = "assets"
+
+[[ui.pages]]
+id = "legacy"
+title = "Legacy"
+icon = "eye"
+widget = "legacy_v1.main"
+"#,
+    )
+    .expect("write legacy-v1 toml");
+    std::fs::write(legacy_v1.join("assets/dist/index.js"), "window.__v1 = 1;\n")
+        .expect("write v1 js");
+
+    // (d) Malformed sibling `plugin.toml` stays isolated and never breaks `/api/mvp/plugins` or `/`.
+    let broken = user_plugins.join("broken-oop");
+    std::fs::create_dir_all(broken.join("ui/dist")).expect("mkdir");
+    std::fs::write(broken.join("plugin.toml"), "name = === broken\n").expect("write broken");
+    std::fs::write(broken.join("ui/dist/index.js"), "export {};\n").expect("write broken js");
+
+    let zeta_sha =
+        impromptu_ui::asset_pack::compute_plugin_assets_hash(&oop_frame).expect("zeta sha16");
+
+    let (ui, _, _) = Ui::start_seeded(
+        "mvp_pages_oop_and_collisions",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![
+                oop_mod_only.clone(),
+                oop_mod.clone(),
+                oop_frame.clone(),
+                r3b_pages.clone(),
+                legacy_v1.clone(),
+                broken.clone(),
+            ];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([empty_builtins.clone()])
+                .with_embedded_plugin_assets([
+                    impromptu_ui::EmbeddedPluginAssetPack {
+                        plugin: "workbench",
+                        assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                    },
+                    impromptu_ui::EmbeddedPluginAssetPack {
+                        plugin: "tasks",
+                        assets: impromptu_tasks::EMBEDDED_UI_ASSETS,
+                    },
+                ])
+        },
+    )
+    .await;
+
+    // 1. Before granting `Capability::Widgets`, every non-1P OOP plugin is omitted and `/plugin-assets/*` returns 404.
+    let ungranted_snap = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let ungranted_pmap = collect_page_map(&ungranted_snap);
+    assert_eq!(
+        ungranted_pmap.keys().cloned().collect::<Vec<_>>(),
+        vec!["tasks", "workbench"],
+        "ungranted non-1P [[ui.pages]] must stay omitted: {ungranted_snap}"
+    );
+    assert_eq!(
+        raw_http(
+            ui.addr,
+            "GET",
+            &format!("/plugin-assets/zeta-board/{zeta_sha}/ui/dist/page.mjs"),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        404
+    );
+
+    // 2. Grant `Capability::Widgets` (via both `allow = ["widgets"]` and `grant_manifest = true`):
+    //    `mod-only` and Ring 3b `repo-pages` stay stripped, `alpha-notes` drops `mod-leak` & `settings`
+    //    and publishes `mode = "frame"` `notes` (with `trust: "sandboxed"`, no `entryUrl`), and
+    //    `zeta-board` publishes `board` while dropping colliding `notes` & traversal `escape`.
+    let granted_cfg = r#"[plugins.mod-only]
+allow = ["widgets"]
+
+[plugins.alpha-notes]
+allow = ["widgets"]
+
+[plugins.zeta-board]
+grant_manifest = true
+
+[plugins.repo-pages]
+allow = ["widgets"]
+
+[plugins.legacy-v1]
+allow = ["widgets"]
+"#;
+    std::fs::write(&cfg_path, granted_cfg).expect("write granted cfg");
+
+    let snap = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let pmap = collect_page_map(&snap);
+    assert_eq!(pmap["workbench"], vec!["settings"]);
+    assert_eq!(pmap["tasks"], vec!["tasks"], "builtin tasks wins over OOP alpha-notes");
+    assert_eq!(
+        pmap["alpha-notes"],
+        vec!["notes"],
+        "alpha-notes strips mode=module mod-leak and wins frame notes over zeta-board"
+    );
+    assert_eq!(pmap["zeta-board"], vec!["board"], "zeta-board keeps board, drops colliding notes & traversal");
+    assert!(!pmap.contains_key("mod-only"), "non-1P mode=module plugin must be omitted by G1: {snap}");
+    assert!(!pmap.contains_key("repo-pages"), "Ring 3b mode=frame page must be omitted by G1: {snap}");
+    assert!(!pmap.contains_key("legacy-v1"), "legacy v1 plugin must remain excluded: {snap}");
+    assert!(!pmap.contains_key("broken-oop"), "broken plugin must remain excluded: {snap}");
+
+    for oop_name in ["alpha-notes", "zeta-board"] {
+        let entry = snap["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == oop_name)
+            .unwrap();
+        assert_eq!(entry["trust"], "sandboxed", "{oop_name}: {entry}");
+        assert_eq!(entry["ring"], "ring2", "{oop_name}: {entry}");
+        assert!(entry.get("entryUrl").is_none(), "non-1P OOP plugin must omit entryUrl: {entry}");
+        assert!(entry.get("bootUrl").is_none(), "non-1P OOP plugin must omit bootUrl: {entry}");
+        assert!(entry["styleUrls"].as_array().unwrap().is_empty(), "{oop_name}: {entry}");
+        assert!(entry.get("styleBundleUrl").is_none(), "{oop_name}: {entry}");
+        assert_eq!(entry["assetUrls"], serde_json::json!([]), "{oop_name}: {entry}");
+    }
+    let zeta = snap["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "zeta-board")
+        .unwrap();
+    let sha16 = zeta["sha16"].as_str().expect("sha16");
+    let frame_url = zeta["pages"][0]["frameUrl"].as_str().expect("frameUrl");
+    let expected_frame = format!("/plugin-assets/zeta-board/{sha16}/ui/dist/page.mjs");
+    assert_eq!(frame_url, expected_frame);
+    let frame_resp = raw_http(ui.addr, "GET", frame_url, &[], None).await;
+    assert_eq!(frame_resp.status, 200);
+    let origin = format!("http://{}", ui.addr);
+    let mint_resp = raw_http(
+        ui.addr,
+        "POST",
+        "/api/frame",
+        &[
+            ("content-type", "application/json"),
+            ("origin", origin.as_str()),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        Some(&format!(r#"{{"srcUrl":"{frame_url}"}}"#)),
+    )
+    .await;
+    assert_eq!(mint_resp.status, 201, "granted frame page mint: {}", mint_resp.body());
+
+    // Live on-disk `plugin.toml` edit invalidates metadata cache and rotates `ui_version`.
+    let v0 = snap["ui_version"].as_str().unwrap().to_string();
+    let updated_alpha = std::fs::read_to_string(oop_mod.join("plugin.toml"))
+        .unwrap()
+        .replace("title = \"Notes\"", "title = \"Field Notes\"");
+    std::fs::write(oop_mod.join("plugin.toml"), updated_alpha).expect("update alpha-notes");
+    let snap_edited = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let alpha_entry = snap_edited["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "alpha-notes")
+        .unwrap();
+    assert_eq!(alpha_entry["pages"][0]["title"], "Field Notes");
+    assert_ne!(snap_edited["ui_version"].as_str().unwrap(), v0);
+
+    // Store-level toggle (`POST /api/plugins/alpha-notes/toggle`) also disables & re-enables cleanly.
+    let _ = ui
+        .req(
+            "POST",
+            "/api/plugins/alpha-notes/toggle",
+            Some(r#"{"enabled":false}"#),
+            200,
+        )
+        .await;
+    let snap_store_off = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    assert!(!collect_page_map(&snap_store_off).contains_key("alpha-notes"));
+    assert_eq!(collect_page_map(&snap_store_off)["zeta-board"], vec!["board", "notes"]);
+    let _ = ui
+        .req(
+            "POST",
+            "/api/plugins/alpha-notes/toggle",
+            Some(r#"{"enabled":true}"#),
+            200,
+        )
+        .await;
+
+    // Disabling `alpha-notes` via `config.toml` removes it cleanly (and lets `zeta-board`'s `notes` publish);
+    // removing `zeta-board` from disk drops it cleanly while its old asset returns 404.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.alpha-notes]\nenabled = false\n\n[plugins.zeta-board]\ngrant_manifest = true\n",
+    )
+    .expect("disable alpha");
+    let snap_off = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let pmap_off = collect_page_map(&snap_off);
+    assert!(!pmap_off.contains_key("alpha-notes"));
+    assert_eq!(pmap_off["zeta-board"], vec!["board", "notes"]);
+
+    std::fs::remove_dir_all(&oop_frame).expect("remove zeta-board dir");
+    let snap_rm = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let pmap_rm = collect_page_map(&snap_rm);
+    assert!(!pmap_rm.contains_key("zeta-board"));
+    assert_eq!(raw_http(ui.addr, "GET", frame_url, &[], None).await.status, 404);
+    assert_eq!(pmap_rm["workbench"], vec!["settings"]);
+    assert_eq!(pmap_rm["tasks"], vec!["tasks"]);
 
     ui.end().await;
 }

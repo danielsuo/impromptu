@@ -23,7 +23,7 @@
 - `ui/core/focus.js`: announce, attachRovingFocus (+25)
 - `ui/core/format.js`: formatBytes, formatCount (+10)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
-- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+7)
+- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+11)
 - `ui/core/key.js`: canonicalizeChord, compileWhen (+12)
 - `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets (+24)
 - `ui/core/motion.js`: getMotionScale, glide (+11)
@@ -33,10 +33,10 @@
 - `ui/core/press.js`: attachPress
 - `ui/core/queue.js`: createIngestor, createQueue
 - `ui/core/reactive.js`: ReactiveCycleError, batch (+9)
-- `ui/core/state.js`: StateError, applyMergePatch (+4)
+- `ui/core/state.js`: StateError, applyMergePatch (+8)
 - `ui/core/state_ops.js`: stateOps
 - `ui/core/sw.js`: createSwController, instanceCachePrefix (+3)
-- `ui/core/transports/frame.js`: attachFrameHost, createFrameChannel (+2)
+- `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+4)
 - `ui/core/transports/memory.js`: createMemoryTransport
 - `ui/core/transports/sse_worker.js`: buildEventsUrl, createSseMuxHub (+3)
 - `ui/core/transports/store.js`: createStoreTransport, isValidClientOpId (+1)
@@ -65,7 +65,7 @@
 - `<imp-field>` (`ui/components/field.js`)|attrs:label,hint,error,required,orientation,disabled|props:controlElement,errorElement,hintElement,labelElement|slots:default,actions
 - `<imp-filter-box>` (`ui/components/filter_box.js`)|attrs:value,placeholder,open,size,disabled,aria-label,aria-labelledby|props:active,activeShortcuts,inputElement,observed,shortcuts,triggerElement|events:imp-change,imp-clear,imp-close,imp-input,imp-toggle|cmds:filter_box.clear,filter_box.set,filter_box.toggle
 - `<imp-form>` (`ui/components/form.js`)|attrs:disabled,busy,dirty,validate-on|props:errors,onSubmit,schema,validator,values|events:imp-change,imp-dirty,imp-invalid,imp-reset,imp-submit|slots:default,footer|cmds:form.reset,form.submit,form.validate
-- `<imp-frame>` (`ui/components/frame.js`)|attrs:title,src-html,src-module,src-url,protocol,max-height,dir|props:capabilities,faultReason,frameId,height,hostBridge,iframeElement,projectedTools,status|events:imp-error,imp-ready,imp-resize|cmds:frame.reload
+- `<imp-frame>` (`ui/components/frame.js`)|attrs:title,src-html,src-module,src-url,protocol,max-height,dir|props:capabilities,faultReason,frameId,height,hostBridge,iframeElement,projectedTools,status|events:imp-error,imp-frame-chord,imp-ready,imp-resize,imp-selection|cmds:frame.reload
 - `<imp-grid>` (`ui/components/grid.js`)|attrs:columns,min-col-width,gap|props:activeColumns|slots:default
 - `<imp-icon>` (`ui/components/icon.js`)|attrs:name,size,label
 - `<imp-input>` (`ui/components/input.js`)|attrs:type,value,placeholder,name,size,clearable,invalid,disabled,readonly,required,loading,min,max,step,minlength,maxlength,pattern,autocomplete,inputmode,spellcheck,enterkeyhint,aria-label,aria-labelledby|props:composing,defaultValue,inputElement,revealed|events:imp-change,imp-input|slots:leading,trailing|cmds:input.clear,input.focus,input.set

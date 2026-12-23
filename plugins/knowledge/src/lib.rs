@@ -17,6 +17,21 @@ pub use index::{
     ARTIFACT_NODE_KIND, ARTIFACT_VERSION_NODE_KIND, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
     MAX_SNIPPET_CHARS, VISIBILITY_BOARD_TAG, VISIBILITY_OWNER_ONLY_TAG,
 };
+
+/// Idempotently registers `plugins/knowledge` graph node schemas (`artifact`, `artifact_version`,
+/// `blob_ref`) onto `reg`.
+pub fn register_knowledge_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    use impromptu_store::{NodeKind, NodeSchema};
+    for kind in [ARTIFACT_NODE_KIND, ARTIFACT_VERSION_NODE_KIND, "blob_ref"] {
+        let schema = NodeSchema::new(NodeKind::new(kind)?);
+        if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    Ok(())
+}
 pub use memory::{
     effective_expires_at_ms, has_generalized_lesson_evidence, independent_evidence_ids,
     is_expired_at, is_lesson_generalized, kb_budget_for_role, render_kb_index_markdown,

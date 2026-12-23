@@ -152,12 +152,15 @@ pub struct StoreHooks {
     store_id: String,
     backend: std::sync::Weak<dyn StoreBackend>,
     ctx: RwLock<Arc<Context>>,
+    policy: RwLock<Option<ProtectedWrites>>,
     schema_registry: RwLock<Option<GraphSchemaHandle>>,
     commit_gate: tokio::sync::Mutex<()>,
     after_tx: mpsc::UnboundedSender<AfterBatch>,
     after_errors: Mutex<Vec<String>>,
     oop_plugins: Mutex<Option<ExecPlugins>>,
     oop_load_once: OnceCell<usize>,
+    init_done: std::sync::atomic::AtomicBool,
+    init_lock: Mutex<()>,
     cron_started: std::sync::atomic::AtomicBool,
     cron_cancel: tokio_util::sync::CancellationToken,
     runtime: OwnedHookRuntime,
@@ -175,13 +178,14 @@ impl StoreHooks {
         backend: Arc<dyn StoreBackend>,
         ctx: Context,
     ) -> Result<Arc<Self>, String> {
-        Self::new_with_schema_handle(store_id, backend, ctx, None)
+        Self::new_with_policy_and_schema(store_id, backend, ctx, None, None)
     }
 
-    pub(crate) fn new_with_schema_handle(
+    pub(crate) fn new_with_policy_and_schema(
         store_id: impl Into<String>,
         backend: Arc<dyn StoreBackend>,
         mut ctx: Context,
+        policy: Option<ProtectedWrites>,
         schema_registry: Option<GraphSchemaHandle>,
     ) -> Result<Arc<Self>, String> {
         if ctx.max_event_depth == 0 {
@@ -206,12 +210,15 @@ impl StoreHooks {
             store_id: store_id.into(),
             backend: Arc::downgrade(&backend),
             ctx: RwLock::new(Arc::new(ctx)),
+            policy: RwLock::new(policy),
             schema_registry: RwLock::new(schema_registry),
             commit_gate: tokio::sync::Mutex::new(()),
             after_tx,
             after_errors: Mutex::new(Vec::new()),
             oop_plugins: Mutex::new(None),
             oop_load_once: OnceCell::new(),
+            init_done: std::sync::atomic::AtomicBool::new(false),
+            init_lock: Mutex::new(()),
             cron_started: std::sync::atomic::AtomicBool::new(false),
             cron_cancel: tokio_util::sync::CancellationToken::new(),
             runtime,
@@ -230,12 +237,93 @@ impl StoreHooks {
         let mut ctx = Context::new();
         ctx.max_event_depth = DEFAULT_MAX_COMMIT_DEPTH;
         let schema_handle = policy.schema_handle();
+        let stored_policy = policy.shared_clone();
         ctx.install(&policy)?;
-        Self::new_with_schema_handle(store_id, backend, ctx, Some(schema_handle))
+        Self::new_with_policy_and_schema(
+            store_id,
+            backend,
+            ctx,
+            Some(stored_policy),
+            Some(schema_handle),
+        )
+    }
+
+    pub(crate) fn run_initializer_once(
+        &self,
+        f: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if self.init_done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.init_done.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        f()?;
+        self.init_done.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn clear_schema_handle(&self) {
+        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = None;
         *self.schema_registry.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Atomically updates the active [`ProtectedWrites`] policy installed on this hook engine
+    /// while preserving its shared [`GraphSchemaHandle`] (zero split-brain between
+    /// `register_graph_schemas`/`set_enforce_registered_schemas` and pre-commit enforcement).
+    /// Returns `Ok(false)` when `ProtectedWrites` is not active or no fields changed.
+    pub fn update_protected_writes(
+        &self,
+        f: impl FnOnce(&mut ProtectedWrites),
+    ) -> Result<bool, String> {
+        let shared_handle = {
+            let guard = self.schema_registry.read().unwrap_or_else(|e| e.into_inner());
+            let Some(h) = guard.as_ref() else {
+                return Ok(false);
+            };
+            h.share()
+        };
+        let mut pguard = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = pguard.as_ref() else {
+            return Ok(false);
+        };
+        let mut next = current.shared_clone();
+        f(&mut next);
+        next.set_schema_handle(shared_handle);
+        if &next == current {
+            return Ok(false);
+        }
+        let install_copy = next.shared_clone();
+        let replaced = self.mutate_context(|ctx| {
+            let is_pw = |func: &impromptu_core::Func| {
+                func.name == crate::policy::PROTECTED_WRITES_PLUGIN
+                    || func
+                        .meta
+                        .get("plugin")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::policy::PROTECTED_WRITES_PLUGIN)
+            };
+            if !ctx.funcs.iter().any(is_pw) {
+                return Ok(false);
+            }
+            let mut tmp = Context::new();
+            tmp.install(&install_copy)?;
+            ctx.funcs.retain(|func| !is_pw(func));
+            for func in tmp.funcs {
+                ctx.func(func);
+            }
+            Ok(true)
+        })?;
+        if replaced {
+            *pguard = Some(next);
+        }
+        Ok(replaced)
+    }
+
+    pub fn has_schema_registry(&self) -> bool {
+        self.schema_registry.read().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     fn require_schema_handle(&self) -> Result<GraphSchemaHandle, String> {
@@ -258,6 +346,22 @@ impl StoreHooks {
             .as_ref()
             .map(|h| (*h.snapshot()).clone())
             .unwrap_or_default()
+    }
+
+    pub fn has_registered_node_kind(&self, kind: &str) -> bool {
+        self.schema_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| h.has_node_kind(kind))
+    }
+
+    pub(crate) fn live_protected_writes_cloned(&self) -> Option<ProtectedWrites> {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
     }
 
     /// Mutates the [`GraphSchemaRegistry`] enforced in O(1) by [`ProtectedWrites`] without
@@ -299,6 +403,11 @@ impl StoreHooks {
 
     pub fn set_require_non_empty_edge_kinds(&self, require: bool) -> Result<(), String> {
         self.require_schema_handle()?.mutate(|reg| reg.require_non_empty_edge_kinds = require);
+        Ok(())
+    }
+
+    pub fn set_schema_warn_only(&self, warn_only: bool) -> Result<(), String> {
+        self.require_schema_handle()?.mutate(|reg| reg.warn_only = warn_only);
         Ok(())
     }
 

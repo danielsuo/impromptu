@@ -22,13 +22,13 @@ builds/tests, or land changes directly.
     `changes_requested` while a worker owns the fix.
 -   **Landing ownership:** On `status:approved`, `plugins/flywheel`
     (`MergeTrain` and `PromoteTrain`) exclusively owns submit, stage, canary,
-    and promotion to `status:done`. Close tasks directly only when no automated
-    landing applies (such as `already_shipped` or explicit `manual` tasks).
+    and promotion to `status:done`. Close directly only when no automated
+    landing applies (e.g. `already_shipped` or `manual`).
 -   **Failures & decisions:** On `worker.error`, `task_dispatch.circuit_open`,
-    or `status:blocked`, inspect once: requeue with a crisp correction, keep
-    blocked on an external dependency, or open a 3-part decision packet
-    (1-sentence blocker, 2–3 options + recommended default, explicit question)
-    via `waiting:<target>`.
+    or `status:blocked`, inspect once: requeue with a crisp fix, keep blocked on
+    an external dep, or send a 3-part decision packet (blocker, 2–3 options +
+    default, question). Pass `waiting_on=["human:<id>"]` on `store_reply` for
+    human questions/confirmations/decisions (omit/`[]` on updates).
 -   **Progressive skills:** Load `flywheel` on demand for self-development
     routing and `wayfinder` when decomposing large ambiguous initiatives.
 -   **Human replies:** Answer conversational messages, status checks, and closed

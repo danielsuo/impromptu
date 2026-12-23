@@ -25,7 +25,27 @@ pub const KIND_GITHUB_ISSUE_IDEM: &str = "github_issue_idem";
 pub const TAG_GITHUB: &str = "github";
 pub const TAG_UNTRUSTED: &str = "untrusted";
 pub const TAG_SELF: &str = "self:true";
-pub const EDGE_REPLY_TO: &str = "reply_to";
+pub const EDGE_REPLIES_TO: &str = "replies_to";
+
+/// Idempotently registers `plugins/github` sync node schemas onto `reg`.
+pub fn register_github_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    use impromptu_store::{NodeKind, NodeSchema};
+    for kind in [
+        KIND_GITHUB_ISSUE,
+        KIND_GITHUB_COMMENT,
+        KIND_GITHUB_SYNC_STATE,
+        KIND_GITHUB_COMMENT_IDEM,
+        KIND_GITHUB_ISSUE_IDEM,
+    ] {
+        let schema = NodeSchema::new(NodeKind::new(kind)?);
+        if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentCursor {
@@ -433,7 +453,7 @@ pub fn upsert_comment_in_store(
         wrote = true;
     }
     if existing.is_none() && store.node_get(&issue_id)?.is_some() {
-        store.edge_put_kind(caller, &id, &Handle::Node(issue_id), EDGE_REPLY_TO)?;
+        store.edge_put_kind(caller, &id, &Handle::Node(issue_id), EDGE_REPLIES_TO)?;
         wrote = true;
     }
     Ok(wrote)

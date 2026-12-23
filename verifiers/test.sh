@@ -959,6 +959,12 @@ if [[ -f "${CREATE_PLUGIN_TEST}" ]]; then
   echo "  ✓ create-plugin skill scaffold & drift tests passed"
 fi
 
+VIEWS_SKILL_TEST="${ROOT}/verifiers/test_views_skill.py"
+if [[ -f "${VIEWS_SKILL_TEST}" ]]; then
+  python3 "${VIEWS_SKILL_TEST}"
+  echo "  ✓ views skill scaffold, validator & UX lint tests passed"
+fi
+
 AUDIT_SH="${ROOT}/verifiers/pre_push_audit.sh"
 if [[ -x "${AUDIT_SH}" ]]; then
   "${AUDIT_SH}" --root "${ROOT}" --skip-tests

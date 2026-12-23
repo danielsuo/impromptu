@@ -36,6 +36,12 @@ change when contracts shift.
     ruling, set `waiting:<target>` and post
     `{done_summary, decision_question, options_with_recommended_default}` (2–3
     concrete options) — never block silently or scatter duplicate wait fields.
+    On any human question, confirmation, or go-ahead (including `"say the word"`
+    prompts), pass `waiting_on=["human:<id>"]` on `store_reply` (or use
+    `set_waiting_on` / `task_decide(action="open")`); `plugins/swarm` syncs the
+    linked active goal/task and auto-clears with `wait.resolved` on that human's
+    reply. Omit `waiting_on` (or pass `waiting_on=[]` for non-blocking notes) on
+    routine milestone/completion updates.
 3.  **Plan, Bitter-Lesson Hygiene & Proportional Tests**: On non-trivial slices,
     post a `<= 3`-bullet plan citing `>= 1` principle from
     [`../../../../skills/references/principles/`](../../../../skills/references/principles/)

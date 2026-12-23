@@ -823,7 +823,7 @@ describe(
             },
           },
         },
-        {PutEdge: {src: 'msg-1-r1', dst: 'node:msg-1', kind: 'reply_to'}},
+        {PutEdge: {src: 'msg-1-r1', dst: 'node:msg-1', kind: 'replies_to'}},
       ];
       const cres = await fetch(`${baseUrl}/api/commit`, {
         method: 'POST',

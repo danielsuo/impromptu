@@ -5,6 +5,7 @@
 use crate::config::{sanitize_slug, FlywheelConfig, WorkspaceMode};
 use crate::landing_gate::{
     extract_submitted_token, has_tag, is_done_status, is_task_or_legacy_goal,
+    sanitize_submitted_slug,
 };
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
@@ -1012,8 +1013,8 @@ async fn check_workspace_clean(
         ("FLYWHEEL_WORKSPACE_PATH".to_string(), ws_path.display().to_string()),
     ];
     if let Some(cl) = submitted_cl {
-        if let Ok(clean_cl) = sanitize_slug("submitted_cl", cl) {
-            envs.push(("FLYWHEEL_SUBMITTED_CL".to_string(), clean_cl.to_string()));
+        if let Ok(clean_cl) = sanitize_submitted_slug(cl) {
+            envs.push(("FLYWHEEL_SUBMITTED_CL".to_string(), clean_cl));
         }
     }
     let (ok, stdout) =
@@ -1039,8 +1040,8 @@ async fn remove_workspace(
             ("FLYWHEEL_WORKSPACE_PATH".to_string(), ws_path.display().to_string()),
         ];
         if let Some(cl) = submitted_cl {
-            if let Ok(clean_cl) = sanitize_slug("submitted_cl", cl) {
-                envs.push(("FLYWHEEL_SUBMITTED_CL".to_string(), clean_cl.to_string()));
+            if let Ok(clean_cl) = sanitize_submitted_slug(cl) {
+                envs.push(("FLYWHEEL_SUBMITTED_CL".to_string(), clean_cl));
             }
         }
         let (ok, _) = run_pgid_checked(argv.clone(), None, envs, "remove_cmd").await?;

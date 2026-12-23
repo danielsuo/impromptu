@@ -117,6 +117,8 @@ pub struct TaskGraphNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<TaskResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_id: Option<String>,
@@ -161,6 +163,7 @@ impl Default for TaskGraphNode {
             blocked_reason: None,
             parked_reason: None,
             resolution: None,
+            superseded_by: None,
             origin_message_id: None,
             origin_thread_id: None,
             file_scopes: Vec::new(),
@@ -256,6 +259,7 @@ impl TypedNode for TaskGraphNode {
             .with_field_type("blocked_reason", FieldType::String)
             .with_field_type("parked_reason", FieldType::String)
             .with_field_type("resolution", FieldType::String)
+            .with_field_type("superseded_by", FieldType::String)
             .with_field_type("origin_message_id", FieldType::String)
             .with_field_type("origin_thread_id", FieldType::String)
             .with_field_type("file_scopes", FieldType::Array)
@@ -703,6 +707,36 @@ impl TypedNode for TaskDefectRollupGraphNode {
     }
 }
 
+/// Idempotency marker node persisted at `id = "tasks:migration_v1"` by `task_migrate`
+/// (`KIND = "task_migration"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskMigrationGraphNode {
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Value>,
+}
+
+impl TypedNode for TaskMigrationGraphNode {
+    const KIND: &'static str = crate::types::TAG_TASK_MIGRATION;
+
+    fn schema() -> NodeSchema {
+        NodeSchema::new(NodeKind::new(Self::KIND).expect("valid static NodeKind"))
+            .with_required_fields(["version"])
+            .with_field_type("version", FieldType::Integer)
+            .with_field_type("migrated_at_ms", FieldType::Integer)
+            .with_field_type("max_seq", FieldType::Integer)
+            .with_field_type("conflicts", FieldType::Array)
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        vec![crate::types::TAG_STATE.to_string()]
+    }
+}
+
 /// Idempotently registers all `plugins/tasks` [`TypedNode`] and [`TypedEdge`] schemas into `reg`.
 pub fn register_tasks_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(), String> {
     register_typed_node_idempotent::<TaskGraphNode>(reg)?;
@@ -710,6 +744,7 @@ pub fn register_tasks_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(),
     register_typed_node_idempotent::<TaskProposalGraphNode>(reg)?;
     register_typed_node_idempotent::<TaskSeqGraphNode>(reg)?;
     register_typed_node_idempotent::<TaskDagEpochGraphNode>(reg)?;
+    register_typed_node_idempotent::<TaskMigrationGraphNode>(reg)?;
     register_typed_node_idempotent::<TaskDefectRollupGraphNode>(reg)?;
 
     register_typed_edge_idempotent::<DependsOnEdge>(reg)?;

@@ -24,8 +24,10 @@ a read-only coordinator, keeping `lead` unwoken unless escalation is required.
     `role_pool.escalated`, `role_pool.failed`, `task_dispatch.circuit_open`, or
     stall nudges. Re-slice or requeue stalled/failed tasks cleanly; track
     external waits with `waiting:<target>` (`set_waiting_on`) and interrupt the
-    human only with a concise 3-part decision packet (1-sentence blocker, 2–3
-    options with recommended default, explicit question). Escalate to
+    human only with a 3-part decision packet (blocker, 2–3 options + default,
+    question). On any human question, confirmation, or go-ahead, pass
+    `waiting_on=["human:<id>"]` on `store_reply` (syncs goal/task wait;
+    auto-clears on reply); omit or pass `[]` on routine updates. Escalate to
     `to=["role:lead"]` only for cross-goal conflicts, capacity/policy limits, or
     unrecoverable circuit breaks.
 -   **Human communication:** Post concise, delta-only milestone and completion

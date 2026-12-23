@@ -1,0 +1,53 @@
+//! First-class pure-Rust OSS PostgreSQL [`impromptu_store::StoreBackend`] and `core::rpc` v1
+//! `store` contract plugin (`impromptu_postgres_store`).
+//!
+//! Designed for both standard self-hosted PostgreSQL (14+) and managed serverless PostgreSQL
+//! providers (Neon, Supabase, Cloud SQL, RDS, Aurora) over pure-Rust `rustls` TLS with zero C/OpenSSL
+//! dependencies, zero kernel (`core/`) coupling, and full parity with `SqliteBackend` and
+//! `MemoryBackend`.
+
+pub mod backend;
+pub mod config;
+pub mod driver;
+pub mod listen;
+pub mod orm;
+pub mod schema;
+pub mod server;
+#[cfg(feature = "postgres-client")]
+pub mod tokio_driver;
+
+pub use backend::PostgresBackend;
+pub use config::{
+    is_postgres_url, parse_poll_interval, validate_scope, ChannelBindingMode, PoolerMode,
+    PostgresConfig, PostgresStoreSection, SslMode, DEFAULT_APPLICATION_NAME,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_KEEPALIVE_IDLE_SECS, DEFAULT_LISTEN_CATCHUP_POLL_MS,
+    DEFAULT_LISTEN_RECONNECT_BASE_MS, DEFAULT_LISTEN_RECONNECT_MAX_MS, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_NOTIFY_CHANNEL, DEFAULT_PG_PORT, DEFAULT_PG_SCHEMA, DEFAULT_SCOPE,
+    DEFAULT_STATEMENT_CACHE_CAPACITY, DEFAULT_TX_POOLER_POLL_MS, ENV_DATABASE_URL,
+    ENV_POSTGRES_DATABASE, ENV_POSTGRES_DIRECT_URL, ENV_POSTGRES_SCHEMA, ENV_POSTGRES_SCOPE,
+    ENV_POSTGRES_TARGET, ENV_POSTGRES_URL, MAX_CONNECT_TIMEOUT_MS, MAX_POLL_MS,
+    MAX_POOL_CONNECTIONS, MAX_SCOPE_LEN, MAX_STATEMENT_CACHE_CAPACITY, SUPABASE_TX_POOLER_PORT,
+};
+pub use driver::{
+    LruStatementCache, PgDriver, PgError, PgIsolation, PgListener, PgNotification, PgRow, PgTx,
+    PgValue, StatementCacheStats,
+};
+pub use listen::{reconnect_backoff_delay, ListenStats, NotifyPayload};
+pub use orm::{build_table_ddl, pg_col_type, pg_default_literal, sql_val_to_pg, TableScope};
+pub use schema::{
+    advisory_lock_key, build_migrations, is_core_table, migration_statements, qualify_table,
+    quote_ident, run_migrations, validate_dynamic_table_name, validate_pg_schema, Migration,
+    CORE_TABLES, POSTGRES_SCHEMA_VERSION,
+};
+pub use server::{
+    run_plugin_io_with_config_and_env, run_plugin_io_with_env, run_stdio_postgres_store_server,
+    run_stdio_postgres_store_server_with_options, run_unix_postgres_store_server,
+    run_unix_postgres_store_server_with_options, PostgresBackendFactory, PostgresStoreOpener,
+    PostgresStoreOptions, PLUGIN_CMD, PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION,
+    STORE_BACKEND_POSTGRES, STORE_DEFAULT_ID,
+};
+#[cfg(feature = "postgres-client")]
+pub use tokio_driver::{build_pg_client_config, TokioPostgresDriver};
+
+/// Embedded `plugins/postgres_store/plugin.toml` manifest for in-process builtin registration.
+pub const POSTGRES_STORE_PLUGIN_TOML: &str = include_str!("../plugin.toml");

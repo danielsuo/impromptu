@@ -11,8 +11,11 @@ pub mod widgets;
 mod wiring;
 
 pub use builtins::{
-    oss_builtin_entries, register_oss_builtins, register_self_store_daemon, run_store_server,
-    OSS_BUILTIN_PLUGIN_NAMES,
+    backfill_and_validate_builtin_store, builtin_strict_graph_schema_registry,
+    configure_builtin_store_schemas, oss_builtin_entries, register_builtin_graph_schemas,
+    register_extra_graph_schemas, register_oss_builtins, register_self_store_daemon,
+    resolve_store_server_uses_postgres, run_store_server, run_store_server_with_opts,
+    ExtraGraphSchemaFn, StoreServerCliOpts, OSS_BUILTIN_PLUGIN_NAMES,
 };
 pub use cli::{
     is_headless, parse_output_schema, AgentCli, AgentCliWith, EngineCommand, EngineOpts,
@@ -42,9 +45,9 @@ pub use wiring::{
 };
 
 use clap::Parser;
-use impromptu_core::{Context, IMP_VERSION};
 use impromptu_core::config as ic;
 use impromptu_core::plugin::{ModelDecl, PluginSpec};
+use impromptu_core::{Context, IMP_VERSION};
 use impromptu_models::PluginModel;
 use impromptu_store::Store;
 use serde_json::Value;
@@ -257,21 +260,25 @@ impl Agent {
             &self.builtin_plugin_roots,
             headless_ui,
         )?;
-        let (mut ctx, w, get_input, sess, cmd_timeout) = init_agent_context(AgentContextInitOpts {
-            cli: &cli,
-            cmd: &cmd,
-            cfg,
-            bin,
-            services: &services,
-            fallback_principal: self.fallback_principal.as_deref(),
-            headless_ui_daemon: headless_ui,
-            init_plugin_state: self.init_plugin_state,
-            input_handler: self.input_handler,
-            event_router: &self.event_router,
-        })?;
+        let (mut ctx, w, get_input, sess, cmd_timeout) =
+            init_agent_context(AgentContextInitOpts {
+                cli: &cli,
+                cmd: &cmd,
+                cfg,
+                bin,
+                services: &services,
+                fallback_principal: self.fallback_principal.as_deref(),
+                headless_ui_daemon: headless_ui,
+                init_plugin_state: self.init_plugin_state,
+                input_handler: self.input_handler,
+                event_router: &self.event_router,
+            })?;
         let headless = is_headless(&cmd, cli.opts.output_format);
         let idle = !cli::is_remote_only_emit(&cmd)
-            && matches!(cmd, EngineCommand::Run { prompt: None, keep_alive: false, .. } | EngineCommand::Repl);
+            && matches!(
+                cmd,
+                EngineCommand::Run { prompt: None, keep_alive: false, .. } | EngineCommand::Repl
+            );
         let ui_target = widgets::WireUiTarget {
             resolved_store: w.resolved_store_path.as_deref().or(services.store_path.as_deref()),
             store_socket: w.store_socket.as_deref(),
@@ -280,10 +287,16 @@ impl Agent {
         // Pre-register a shared `PluginReloadHandle` before `wire_ui` so the embedded UI
         // settings endpoint receives live `config/reload` slots + bootstrap plugin overrides once
         // `wire_plugins_and_models` prepares OOP plugins.
-        ctx.extensions
-            .insert(impromptu_core::plugin::PluginReloadHandle::default());
-        let (has_ui_bg, ui_srv) =
-            widgets::wire_ui(ui_preset.as_deref(), ui_detached, &cli.opts, ui_target, idle, &mut ctx).await?;
+        ctx.extensions.insert(impromptu_core::plugin::PluginReloadHandle::default());
+        let (has_ui_bg, ui_srv) = widgets::wire_ui(
+            ui_preset.as_deref(),
+            ui_detached,
+            &cli.opts,
+            ui_target,
+            idle,
+            &mut ctx,
+        )
+        .await?;
         let bootstrap_opts = build_bootstrap_opts(BootstrapBuildOpts {
             cli: &cli,
             cmd: &cmd,
@@ -320,7 +333,9 @@ impl Agent {
         {
             Ok(v) => v,
             Err(e) => {
-                if let Some(h) = ui_srv { h.shutdown().await; }
+                if let Some(h) = ui_srv {
+                    h.shutdown().await;
+                }
                 return Err(e);
             }
         };
@@ -373,8 +388,15 @@ pub async fn execute_engine_command(
     ctx: &mut Context,
     opts: EngineRunOpts<'_>,
 ) -> Result<(), String> {
-    if let EngineCommand::Store { listen } = cmd {
-        return run_store_server(listen.as_deref()).await;
+    if let EngineCommand::Store { listen, backend, database_url, scope } = cmd {
+        return run_store_server_with_opts(StoreServerCliOpts {
+            listen: listen.as_deref(),
+            backend: backend.as_deref(),
+            database_url: database_url.as_deref(),
+            scope: scope.as_deref(),
+            config_path: opts.cfg_path,
+        })
+        .await;
     }
     if let EngineCommand::Flywheel { args } = cmd {
         return builtins::run_flywheel_cli(&args, opts.output_format == OutputFormat::Json).await;

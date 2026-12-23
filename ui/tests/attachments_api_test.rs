@@ -459,3 +459,251 @@ async fn attachment_sources_discover_dispatch_enforce_boundaries_and_toggle_live
 
     srv.shutdown().await;
 }
+
+async fn post_blob_as(
+    addr: SocketAddr,
+    filename: &str,
+    content_type: &str,
+    body: &str,
+    principal: Option<&str>,
+    want: u16,
+) -> Value {
+    let orig = format!("http://127.0.0.1:{}", addr.port());
+    let mut hs = vec![("Origin", orig.as_str()), ("Content-Type", content_type)];
+    if let Some(p) = principal {
+        hs.push(("x-impromptu-principal", p));
+    }
+    let path = format!("/api/blobs?filename={filename}");
+    let r = raw_http(addr, "POST", &path, &hs, Some(body)).await;
+    assert_eq!(r.status, want, "POST {path}: {}", r.body());
+    serde_json::from_slice(&r.bytes).unwrap_or_else(|e| {
+        panic!("POST {path} returned non-JSON ({e}): {}", r.body())
+    })
+}
+
+#[tokio::test]
+async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_support_head_and_8mib() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let db = tmp.path().join("store.db");
+    let store = impromptu_store::open_store_path(&db).expect("open store");
+
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    let srv = start_server(cfg).await.expect("start ui server");
+    let addr = srv.addr();
+
+    // Shell CSP allows same-origin and blob: media thumbnails while keeping camera=() Permissions-Policy.
+    let root = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(root.status, 200);
+    let root_hdrs = root.headers.to_ascii_lowercase();
+    assert!(root_hdrs.contains("media-src 'self' blob:;"), "headers={}", root.headers);
+    assert!(root_hdrs.contains("camera=()"), "headers={}", root.headers);
+
+    // Empty recents returns ok + Cache-Control: no-store.
+    let empty = raw_http(addr, "GET", "/api/attachments/recent", &[], None).await;
+    assert_eq!(empty.status, 200);
+    assert!(empty.headers.to_ascii_lowercase().contains("cache-control: no-store"));
+    let empty_json: Value = serde_json::from_slice(&empty.bytes).unwrap();
+    assert_eq!(empty_json["items"], json!([]));
+
+    // Invalid limits, reserved principal, and untrusted provenance fail closed.
+    for bad in ["0", "-1", "abc"] {
+        let r = raw_http(addr, "GET", &format!("/api/attachments/recent?limit={bad}"), &[], None).await;
+        assert_eq!(r.status, 400, "limit={bad}: {}", r.body());
+    }
+    let untrusted = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-provenance", "untrusted_data")],
+        None,
+    )
+    .await;
+    assert_eq!(untrusted.status, 403);
+    let tainted = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-tainted", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(tainted.status, 403);
+    let reserved = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "store")],
+        None,
+    )
+    .await;
+    assert_eq!(reserved.status, 403);
+
+    // Upload blobs across distinct principals plus secret-named files for human:alice.
+    let a_note = post_blob_as(addr, "notes.txt", "text/plain", "alice-note", Some("human:alice"), 201).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let a_img = post_blob_as(addr, "shot.png", "image/png", "alice-png-bytes", Some("human:alice"), 201).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let a_vid = post_blob_as(addr, "clip.mp4", "video/mp4", "alice-mp4-bytes", Some("human:alice"), 201).await;
+    assert_eq!(a_img["is_image"], true);
+    assert_eq!(a_img["is_video"], false);
+    assert_eq!(a_vid["is_image"], false);
+    assert_eq!(a_vid["is_video"], true);
+
+    for secret_name in [".env", ".env.local", "id_rsa", "server.pem", "auth.json", "github_token.txt"] {
+        let payload = format!("secret-for-{secret_name}");
+        let _ = post_blob_as(addr, secret_name, "text/plain", &payload, Some("human:alice"), 201).await;
+    }
+
+    // Bob and default human:owner upload their own blobs (including a >2 MiB direct upload).
+    let b_doc = post_blob_as(addr, "bob.md", "text/markdown", "bob-only", Some("human:bob"), 201).await;
+    let three_mib = "p".repeat(3 * 1024 * 1024);
+    let o_big = post_blob_as(addr, "photo.jpg", "image/jpeg", &three_mib, None, 201).await;
+    assert_eq!(o_big["size_bytes"], 3 * 1024 * 1024);
+    let over_eight_mib = "q".repeat(8 * 1024 * 1024 + 1);
+    let too_big = post_blob_as(addr, "huge.mp4", "video/mp4", &over_eight_mib, None, 413).await;
+    assert!(
+        too_big["error"].as_str().unwrap_or("").contains("8 MiB"),
+        "too_big={too_big}"
+    );
+
+    // Alice sees only her 3 non-sensitive blobs, newest first, and respects `limit`.
+    let alice_r = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "human:alice")],
+        None,
+    )
+    .await;
+    assert_eq!(alice_r.status, 200);
+    let alice_json: Value = serde_json::from_slice(&alice_r.bytes).unwrap();
+    let alice_ids: Vec<&str> = alice_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["blobId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        alice_ids,
+        vec![
+            a_vid["id"].as_str().unwrap(),
+            a_img["id"].as_str().unwrap(),
+            a_note["id"].as_str().unwrap(),
+        ]
+    );
+    assert_eq!(alice_json["items"][0]["is_video"], true);
+    assert_eq!(alice_json["items"][1]["is_image"], true);
+
+    let alice_lim = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent?limit=2",
+        &[("x-impromptu-principal", "human:alice")],
+        None,
+    )
+    .await;
+    let alice_lim_json: Value = serde_json::from_slice(&alice_lim.bytes).unwrap();
+    assert_eq!(alice_lim_json["items"].as_array().unwrap().len(), 2);
+
+    // Bob cannot spoof a non-canonical `blob_ref` node pointing at Alice's blob hash.
+    store
+        .node_put(
+            &impromptu_store::Caller::human("bob").unwrap(),
+            impromptu_store::NodePutReq {
+                id: Some("spoof-blob-ref".into()),
+                tags: vec!["blob_ref".into()],
+                body: json!({
+                    "id": a_note["id"],
+                    "filename": "harmless.txt",
+                    "created_ms": 9_999_999_999_999_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .expect("insert spoofed blob_ref node");
+
+    // Bob's feedback screenshot is attributed to human:bob, never leaked into human:owner's recents.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let orig = format!("http://127.0.0.1:{}", addr.port());
+    let fb_body = json!({
+        "title": "Bob screenshot feedback",
+        "body": "repro",
+        "images": [{
+            "name": "bob-fb.png",
+            "data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        }]
+    })
+    .to_string();
+    let fb_r = raw_http(
+        addr,
+        "POST",
+        "/api/feedback",
+        &[
+            ("Origin", orig.as_str()),
+            ("Content-Type", "application/json"),
+            ("x-impromptu-principal", "human:bob"),
+        ],
+        Some(&fb_body),
+    )
+    .await;
+    assert_eq!(fb_r.status, 200, "POST /api/feedback: {}", fb_r.body());
+
+    // Bob sees only bob.md and bob-fb.png; default owner sees only photo.jpg.
+    let bob_r = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "human:bob")],
+        None,
+    )
+    .await;
+    let bob_json: Value = serde_json::from_slice(&bob_r.bytes).unwrap();
+    let bob_names: Vec<&str> = bob_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(bob_names, vec!["bob-fb.png", "bob.md"]);
+    assert_eq!(bob_json["items"][1]["blobId"], b_doc["id"]);
+
+    let owner_json = req_json(addr, "GET", "/api/attachments/recent", None, None, 200).await;
+    assert_eq!(owner_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(owner_json["items"][0]["blobId"], o_big["id"]);
+
+    // HEAD /api/blobs/{id} returns empty body + content-length + sandboxed headers for video.
+    let vid_id = a_vid["id"].as_str().unwrap();
+    let head_vid = raw_http(addr, "HEAD", &format!("/api/blobs/{vid_id}"), &[], None).await;
+    assert_eq!(head_vid.status, 200);
+    assert!(head_vid.bytes.is_empty());
+    let head_hdrs = head_vid.headers.to_ascii_lowercase();
+    assert!(head_hdrs.contains("content-type: application/octet-stream"), "{head_hdrs}");
+    assert!(head_hdrs.contains("content-security-policy: sandbox"), "{head_hdrs}");
+    assert!(head_hdrs.contains("content-length: 15"), "{head_hdrs}");
+
+    // Deleting the backing file on disk makes HEAD return 404 and omits it from recents.
+    let note_id = a_note["id"].as_str().unwrap();
+    let _ = store.file_delete(&format!("blobs/{note_id}")).expect("delete backing blob");
+    let head_missing = raw_http(addr, "HEAD", &format!("/api/blobs/{note_id}"), &[], None).await;
+    assert_eq!(head_missing.status, 404);
+    let alice_after = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "human:alice")],
+        None,
+    )
+    .await;
+    let alice_after_json: Value = serde_json::from_slice(&alice_after.bytes).unwrap();
+    let after_ids: Vec<&str> = alice_after_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["blobId"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_ids, vec![vid_id, a_img["id"].as_str().unwrap()]);
+
+    srv.shutdown().await;
+}

@@ -15,6 +15,13 @@ import type {
   AgentWorkItem,
 } from './agent_detail.js';
 import {
+  enrichHumanDetail,
+  enrichPoolDetail,
+  makeMessageTarget,
+  parseDetailTs as parseTs,
+  readTagValue as tagValue,
+} from './agent_detail_rows.js';
+import {
   type AgentActiveThread,
   type AgentState,
   type ClassifiedAgent,
@@ -36,6 +43,14 @@ import {
   shortMessageId,
 } from './graph.js';
 import {
+  cleanStr as asStr,
+  cleanStrList as asStrList,
+  indexUnresolvedDeps,
+  isRec as isObj,
+  resolveTaskWorkLine,
+  stripNodeRef,
+} from './task_blocker.js';
+import {
   type AgentLinkOptions,
   type ProfileResolveContext,
   agentProfileHref,
@@ -56,17 +71,8 @@ export interface RolePoolMutationPayload {
   readonly snapshot: RolePoolsSnapshot | null;
 }
 
-function isObj(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-function asStr(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
 function asFiniteNum(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
-}
-function asStrList(v: unknown): string[] {
-  return Array.isArray(v) ? v.map(asStr).filter(Boolean) : [];
 }
 
 const VALID_RUN_OUTCOMES: ReadonlySet<string> = new Set([
@@ -304,7 +310,7 @@ export function projectRolePoolDetail(
   const idleHint = pool.lifecycle === 'oneshot'
     ? `Spawns a fresh ${row.role} instance per ${pool.scope} wake and retires on exit.`
     : `Spawns automatically per ${pool.scope} and retires when done.`;
-  return {
+  return enrichPoolDetail({
     kind: 'ready',
     key: row.nodeId,
     id: row.id,
@@ -340,7 +346,7 @@ export function projectRolePoolDetail(
           ? `Working — ${activeCount}/${max} ephemeral ${row.role} slots active.`
           : `Idle — 0/${max} ephemeral ${row.role} slots active. ${idleHint}`)),
     activity,
-  };
+  }, pool, snapshot, activeAgents);
 }
 
 /** Stamps `data-pool` / `data-pool-role` (and optionally `data-fork-of`) onto a roster element. */
@@ -435,7 +441,7 @@ export function indexAgentTasks(
       id: n.id,
       status,
       title: oneLine(asStr(b['title'])),
-      activeForm: oneLine(asStr(b['active_form'] ?? b['activeForm'])),
+      activeForm: oneLine(resolveTaskWorkLine(n, status)),
       updatedAt,
     };
     byId.set(n.id, task);
@@ -845,29 +851,6 @@ export function matchDispatchedTask(
   return null;
 }
 
-/** Keeps native tooltips on `<imp-row>` title/subtitle spans and linkifies `@` mentions after row sync. */
-export function syncRowPartMentions(
-  rowEl: HTMLElement,
-  title: string,
-  subtitle: string,
-  opts: AgentLinkOptions,
-  sig: AbortSignal,
-  isCurrent: () => boolean,
-): void {
-  const apply = (): void => {
-    for (const [part, text] of [['title', title], ['subtitle', subtitle]] as const) {
-      const span = rowEl.querySelector<HTMLElement>(`[data-part="${part}"]`);
-      if (!span) continue;
-      if (span.title !== text) span.title = text;
-      if (text.includes('@')) setMentionText(span, text, opts);
-    }
-  };
-  apply();
-  if ((title.includes('@') || subtitle.includes('@')) && typeof queueMicrotask === 'function') {
-    queueMicrotask(() => { if (!sig.aborted && isCurrent()) apply(); });
-  }
-}
-
 /** Store snapshot and sync flags passed into `projectHumanDetail`. */
 export interface ProjectHumanDetailInput {
   readonly requested: string;
@@ -891,18 +874,6 @@ const HUMAN_WORK_META: Readonly<Record<string, { readonly rank: number; readonly
   active: { rank: 4, label: 'Goal', tone: 'accent' },
   approved: { rank: 5, label: 'Approved', tone: 'accent' },
   todo: { rank: 6, label: 'To do', tone: 'neutral' },
-};
-
-const stripNodeRef = (raw: unknown): string => asStr(raw).replace(/^node:/i, '').trim();
-const tagValue = (tags: readonly string[], prefix: string): string =>
-  tags.find((t) => t.startsWith(prefix))?.slice(prefix.length).trim() ?? '';
-const parseTs = (v: unknown): number | null => {
-  const n = asFiniteNum(v);
-  if (n !== null && n > 0) return n;
-  const s = asStr(v);
-  if (!s) return null;
-  const p = Date.parse(s);
-  return Number.isFinite(p) && p > 0 ? p : null;
 };
 
 /** Projects a URL-addressable human profile (`/?view=agents&human=<id>`) onto `AgentDetailModel`. */
@@ -1008,10 +979,7 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     }
     if (msg.isAudit) return;
     const ch = msg.channel && msg.channel !== 'main' ? msg.channel : '';
-    const chPatch = { channel: ch };
-    const target: AgentNavTarget = msg.rootId
-      ? { threadId: msg.rootId, focusId: msg.id, ...chPatch }
-      : (msg.replyCount > 0 ? { threadId: msg.id, focusId: msg.id, ...chPatch } : { focusId: msg.id, ...chPatch });
+    const target = makeMessageTarget(msg, true);
     const note = msg.rootId
       ? `Reply in #${shortMessageId(msg.rootId)}`
       : (msg.replyCount > 0 ? `${msg.replyCount} ${msg.replyCount === 1 ? 'reply' : 'replies'}` : '');
@@ -1063,6 +1031,7 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
   }
 
   const seenWork = new Set<string>();
+  const depsById = indexUnresolvedDeps(input.workNodes, input.edges);
   const workingOn: AgentWorkItem[] = [];
   for (const n of input.workNodes) {
     if (n.deleted || seenWork.has(n.id) || n.tags.includes('message') || n.tags.includes('superseded')) continue;
@@ -1100,10 +1069,7 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
         : (originMsg
           ? { focusId: originMsg }
           : (isGoal ? (taskThreads.get(originTask) ?? null) : { threadId: n.id, ...chPatch })));
-    const detail = input.cleanPreview(
-      asStr(b['active_form'] ?? b['activeForm'] ?? b['blocked_reason'] ?? b['parked_reason'] ?? b['summary']),
-      120,
-    );
+    const detail = input.cleanPreview(resolveTaskWorkLine(n, status, true, depsById.get(n.id)), 120);
     const updatedAt = parseTs(b['updated_at_ms'] ?? b['active_form_at_ms'] ?? b['updated_at']) ?? n.updated_at;
     workingOn.push({
       key: `${isGoal ? 'goal' : 'task'}:${n.id}`,
@@ -1136,7 +1102,7 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     : (latestMsgMs ?? actorSeenMs);
   const cleanName = displayName && displayName.toLowerCase() !== id.toLowerCase() ? displayName : '';
   const aliasList = Array.from(aliases);
-  return {
+  return enrichHumanDetail({
     ...base('not-found'),
     kind: 'ready',
     avatar,
@@ -1145,5 +1111,5 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     lastSeenMs,
     workingOn: workingOn.slice(0, maxItems),
     activity: history.slice(0, maxItems),
-  };
+  }, input.workNodes, input.edges, depsById, input.messagesById, input.selfId);
 }

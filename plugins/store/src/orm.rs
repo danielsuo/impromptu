@@ -1840,6 +1840,10 @@ pub struct GraphSchemaRegistry {
     /// (`kind: None` / `""`) and whitespace-padded edge kinds while keeping legacy reads/deletes
     /// working for idempotent migration via [`crate::backfill_typed_edges`].
     pub require_non_empty_edge_kinds: bool,
+    /// Emergency rollback mode (`schema_mode = "warn"`): runs the full schema checks on commit and
+    /// logs warnings instead of rejecting writes, while [`Store::validate_graph_against`] still
+    /// reports every violation.
+    pub warn_only: bool,
 }
 
 impl fmt::Debug for GraphSchemaRegistry {
@@ -1847,6 +1851,7 @@ impl fmt::Debug for GraphSchemaRegistry {
         f.debug_struct("GraphSchemaRegistry")
             .field("enforce_registered_schemas", &self.enforce_registered_schemas)
             .field("require_non_empty_edge_kinds", &self.require_non_empty_edge_kinds)
+            .field("warn_only", &self.warn_only)
             .field("node_kinds", &self.node_schemas().iter().map(|s| &s.kind).collect::<Vec<_>>())
             .field("edge_kinds", &self.edge_schemas().iter().map(|s| &s.kind).collect::<Vec<_>>())
             .finish()
@@ -1860,6 +1865,8 @@ struct GraphSchemaRegistryWire {
     enforce_registered_schemas: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     require_non_empty_edge_kinds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    warn_only: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nodes: Vec<NodeSchema>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1871,6 +1878,7 @@ impl Serialize for GraphSchemaRegistry {
         let wire = GraphSchemaRegistryWire {
             enforce_registered_schemas: self.enforce_registered_schemas,
             require_non_empty_edge_kinds: self.require_non_empty_edge_kinds,
+            warn_only: self.warn_only,
             nodes: self.node_schemas().into_iter().cloned().collect(),
             edges: self.edge_schemas().into_iter().cloned().collect(),
         };
@@ -1886,6 +1894,7 @@ impl<'de> Deserialize<'de> for GraphSchemaRegistry {
             edges: HashMap::with_capacity(wire.edges.len()),
             enforce_registered_schemas: wire.enforce_registered_schemas,
             require_non_empty_edge_kinds: wire.require_non_empty_edge_kinds,
+            warn_only: wire.warn_only,
         };
         for ns in wire.nodes {
             reg.register_node(ns).map_err(serde::de::Error::custom)?;
@@ -2085,13 +2094,29 @@ impl GraphSchemaRegistry {
             return Ok(());
         }
         if let Some(prev) = prev_tags {
-            if let Some(prev_compiled) = self.resolve_single_node_schema(node_id, prev)? {
-                let prev_k = prev_compiled.schema.kind.as_str();
-                if !tags.iter().any(|t| t == prev_k) {
-                    return Err(format!(
-                        "cannot remove registered node kind '{prev_k}' from node{}",
-                        fmt_node_label(node_id)
-                    ));
+            match self.resolve_single_node_schema(node_id, prev) {
+                Ok(Some(prev_compiled)) => {
+                    let prev_k = prev_compiled.schema.kind.as_str();
+                    if !tags.iter().any(|t| t == prev_k) {
+                        return Err(format!(
+                            "cannot remove registered node kind '{prev_k}' from node{}",
+                            fmt_node_label(node_id)
+                        ));
+                    }
+                }
+                Ok(None) => {}
+                // Allow legacy dual-kind rows to be repaired down to one of their existing
+                // registered kinds (the `tags` match below enforces single-kind on the result).
+                Err(_) => {
+                    let kept_existing = prev
+                        .iter()
+                        .any(|t| self.nodes.contains_key(t.as_str()) && tags.iter().any(|nt| nt == t));
+                    if !kept_existing {
+                        return Err(format!(
+                            "repairing multi-kind node{} must retain one of its existing registered node kinds",
+                            fmt_node_label(node_id)
+                        ));
+                    }
                 }
             }
         }
@@ -2185,6 +2210,52 @@ impl GraphSchemaHandle {
         let mut next = (**guard).clone();
         f(&mut next);
         *guard = Arc::new(next);
+    }
+
+    pub fn has_node_kind(&self, kind: &str) -> bool {
+        self.snapshot().node_schema(kind).is_some()
+    }
+}
+
+/// Canonical tag namespace applied when a caller-supplied freeform topic tag collides with a
+/// registered sibling [`NodeKind`] under single-kind strict [`GraphSchemaRegistry`] enforcement.
+pub const TOPIC_TAG_PREFIX: &str = "topic:";
+
+fn process_known_node_kinds() -> &'static RwLock<BTreeSet<String>> {
+    static KNOWN: std::sync::OnceLock<RwLock<BTreeSet<String>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(|| RwLock::new(BTreeSet::new()))
+}
+
+/// Extends the process-wide set of registered application [`NodeKind`] tags so domain plugins
+/// (including RPC clients whose local `Store` handle has no hook engine) can deterministically
+/// namespace colliding freeform caller tags without coupling to sibling/overlay plugin crates.
+pub fn register_known_node_kinds<I, S>(kinds: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut guard = process_known_node_kinds().write().unwrap_or_else(|e| e.into_inner());
+    for kind in kinds {
+        let k = kind.as_ref().trim();
+        if !k.is_empty() {
+            guard.insert(k.to_string());
+        }
+    }
+}
+
+/// Returns `true` when `tag` was registered via [`register_known_node_kinds`].
+pub fn is_known_node_kind_tag(tag: &str) -> bool {
+    let guard = process_known_node_kinds().read().unwrap_or_else(|e| e.into_inner());
+    guard.contains(tag)
+}
+
+/// If `tag` is a known sibling [`NodeKind`] distinct from `own_kind`, prefixes it with
+/// [`TOPIC_TAG_PREFIX`] (`topic:<tag>`) so attaching it never violates single-kind strict mode.
+pub fn namespace_sibling_kind_tag(tag: &str, own_kind: &str) -> String {
+    if tag != own_kind && is_known_node_kind_tag(tag) {
+        format!("{TOPIC_TAG_PREFIX}{tag}")
+    } else {
+        tag.to_string()
     }
 }
 
@@ -2479,4 +2550,32 @@ pub struct EdgeBackfillReport {
     pub unmatched: usize,
     /// Count of newly inserted canonical edges grouped by destination [`EdgeKind`].
     pub per_kind: BTreeMap<EdgeKind, usize>,
+}
+
+/// Single node or edge violation produced by [`crate::Store::validate_graph_strict`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphValidationIssue {
+    /// Subject identifier (`"<node_id>"` for nodes, `"<src> --<kind>--> <dst>"` for edges).
+    pub subject: String,
+    /// Human-readable validation failure from [`GraphSchemaRegistry`].
+    pub message: String,
+}
+
+/// Full-store strict schema audit report returned by [`crate::Store::validate_graph_strict`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphValidationReport {
+    pub nodes_scanned: usize,
+    pub edges_scanned: usize,
+    pub node_errors: Vec<GraphValidationIssue>,
+    pub edge_errors: Vec<GraphValidationIssue>,
+}
+
+impl GraphValidationReport {
+    pub fn is_clean(&self) -> bool {
+        self.node_errors.is_empty() && self.edge_errors.is_empty()
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.node_errors.len() + self.edge_errors.len()
+    }
 }

@@ -1,0 +1,14 @@
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.{{NAME}}"
+"x-category" = "plugins"
+"x-title" = "{{TITLE}}"
+"x-description" = "{{DESCRIPTION_TOML}}"
+
+[config_schema.properties.enabled]
+type = "boolean"
+default = true
+title = "Enable {{TITLE}}"
+description = "Enable {{NAME}} plugin behavior."
+"x-reload" = "hot"{{CONFIG_SCHEMA_EXTRA_PROPS}}

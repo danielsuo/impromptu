@@ -288,6 +288,7 @@ export const RESIZE_HYDRA = Object.freeze({
 });
 const MINIMAL = [
     pb('Mod+Shift+p', 'omnibox.focus'),
+    pb('Mod+p', 'omnibox.focus'),
     pb('Mod+Shift+f', 'ui.report_issue'),
     pb('Mod+Period', 'agent.stop_driving', 'agent.driving'),
 ];

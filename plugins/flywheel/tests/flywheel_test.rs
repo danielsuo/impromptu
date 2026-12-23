@@ -35,7 +35,13 @@ use std::time::Duration;
 use tokio::io::BufReader;
 
 fn store_with_flywheel(config: FlywheelConfig) -> Store {
-    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    store_with_flywheel_backend(config, Arc::new(MemoryBackend::new()))
+}
+
+fn store_with_flywheel_backend(
+    config: FlywheelConfig,
+    backend: Arc<dyn StoreBackend>,
+) -> Store {
     let mut hooks_ctx = Context::new();
     hooks_ctx.install(&LandingGate::new(config.clone())).unwrap();
     hooks_ctx.install(&WorkspaceCleaner::new(config)).unwrap();
@@ -307,18 +313,86 @@ fn landing_gate_blocks_unsubmitted_pending_cl_and_missing_dev_gate_and_allows_ex
         )
         .expect("hold_pending must pass landing_gate");
 
-    // 3. `resolution = "already_shipped"` cleanly bypasses both gates.
+    // 3. `resolution = "already_shipped"`, `"superseded"`, and `"duplicate"` cleanly bypass both
+    //    gates even with an abandoned draft `pending_cl`, while a bare `superseded` tag without an
+    //    explicit resolution still fails closed.
+    for (id, res) in [
+        ("task-shipped", "already_shipped"),
+        ("task-superseded", "superseded"),
+        ("task-duplicate", "duplicate"),
+    ] {
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:done".into()],
+                    body: json!({
+                        "title": format!("Closed {res}"),
+                        "pending_cl": "888",
+                        "resolution": res,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{res} must pass landing_gate: {e}"));
+    }
+    let err_bare_sup = store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("task-bare-sup".into()),
+                tags: vec!["task".into(), "status:done".into(), "superseded".into()],
+                body: json!({ "title": "Missing resolution", "pending_cl": "889", "superseded_by": "task-3" }),
+                expected_version: None,
+            },
+        )
+        .expect_err("bare superseded tag without explicit resolution must fail closed");
+    assert!(err_bare_sup.to_string().contains("no verified submitted_cl"), "{err_bare_sup}");
+
+    // Stripping an exempt resolution from an already-done task with unsubmitted pending_cl fails closed.
+    let err_strip_res = store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("task-superseded".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Stripped resolution", "pending_cl": "888" }),
+                expected_version: None,
+            },
+        )
+        .expect_err("stripping exempt resolution while done must fail closed");
+    assert!(err_strip_res.to_string().contains("no verified submitted_cl"), "{err_strip_res}");
+
+    // Stripping `submitted_cl` from a landed task via `resolution = "superseded"` fails closed
+    // (both with and without `pending_cl`).
     store
         .node_put(
             &caller,
             NodePutReq {
-                id: Some("task-shipped".into()),
+                id: Some("task-landed-only".into()),
                 tags: vec!["task".into(), "status:done".into()],
-                body: json!({ "title": "Already landed", "pending_cl": "888", "resolution": "already_shipped" }),
+                body: json!({
+                    "title": "Landed",
+                    "submitted_cl": 10050u64,
+                    "dev_verified": { "build_cl": 10050u64, "ok": true },
+                }),
                 expected_version: None,
             },
         )
-        .expect("already_shipped must pass landing_gate");
+        .unwrap();
+    let err_strip_sub = store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("task-landed-only".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Landed", "resolution": "superseded" }),
+                expected_version: None,
+            },
+        )
+        .expect_err("stripping submitted_cl with superseded resolution must fail closed");
+    assert!(err_strip_sub.to_string().contains("no verified submitted_cl"), "{err_strip_sub}");
 
     // 4. Non-code task cleanly passes even when dev_url is configured.
     store
@@ -2429,7 +2503,6 @@ fn channel_populator_and_backfill_do_not_duplicate_wake_router_wakes() {
         .install_hook_plugin(&AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         })
         .unwrap();
@@ -2517,7 +2590,6 @@ fn channel_populator_and_backfill_do_not_duplicate_wake_router_wakes() {
         s2.install_hook_plugin(&AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         })
         .unwrap();
@@ -3217,6 +3289,156 @@ async fn promote_train_coalesces_batch_and_closes_tasks_with_dev_verified() {
 }
 
 #[tokio::test]
+async fn promote_train_closes_exempt_resolutions_with_abandoned_pending_cl_without_submit_or_promote() {
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+
+    put_flywheel_task(
+        &store,
+        "t-sup",
+        "imp::flywheel",
+        "approved",
+        &["parked", "circuit-open"],
+        json!({
+            "pending_cl": "701",
+            "resolution": "superseded",
+            "superseded_by": "t-new",
+            "parked_reason": "stale",
+            "parked_stage": "submit",
+            "circuit_open": true,
+            "file_scopes": ["ui/**"],
+        }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-ship",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "702",
+            "resolution": "already_shipped",
+            "file_scopes": ["ui/**"],
+        }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-dup",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "703",
+            "resolution": "duplicate",
+            "file_scopes": ["ui/**"],
+        }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-sup-canon",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "cl/707",
+            "resolution": "superseded",
+            "file_scopes": ["ui/**"],
+        }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-sup-bad-sub",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "submitted_change": "not-a-cl",
+            "resolution": "superseded",
+            "file_scopes": ["ui/**"],
+        }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-hold",
+        "imp::flywheel",
+        "approved",
+        &["hold_pending"],
+        json!({ "pending_cl": "704", "file_scopes": ["ui/**"] }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-hold-bad-pending",
+        "imp::flywheel",
+        "approved",
+        &["hold_pending"],
+        json!({ "pending_change": false, "file_scopes": ["ui/**"] }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-unres",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "705", "file_scopes": ["ui/**"] }),
+    );
+
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    );
+
+    let prom = train.run_promote_once().await.unwrap();
+    match prom {
+        PromoteStepOutcome::AlreadyPromotedClosed { mut closed_tasks } => {
+            closed_tasks.sort();
+            assert_eq!(closed_tasks, vec!["t-dup", "t-ship", "t-sup", "t-sup-canon"]);
+        }
+        other => panic!("expected AlreadyPromotedClosed, got {other:?}"),
+    }
+    assert!(harness.canary_calls.lock().unwrap().is_empty());
+    assert!(harness.promote_calls.lock().unwrap().is_empty());
+
+    let sup = store.node_get("t-sup").unwrap().unwrap();
+    assert!(sup.has_tag("status:done") && sup.has_tag("superseded"));
+    assert!(!sup.has_tag("parked") && !sup.has_tag("circuit-open"));
+    assert!(sup.body.get("promoted_at_ms").is_none());
+    assert!(sup.body.get("completed_at_ms").and_then(Value::as_i64).is_some());
+    assert!(sup.body.get("parked_reason").is_none() && sup.body.get("circuit_open").is_none());
+    assert_eq!(sup.body["superseded_by"], json!("t-new"));
+
+    for id in ["t-ship", "t-dup", "t-sup-canon"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:done"), "{id}");
+        assert!(n.body.get("promoted_at_ms").is_none(), "{id}");
+    }
+    assert!(store.node_get("t-sup-canon").unwrap().unwrap().has_tag("superseded"));
+    for id in ["t-hold", "t-hold-bad-pending", "t-sup-bad-sub", "t-unres"] {
+        assert!(store.node_get(id).unwrap().unwrap().has_tag("status:approved"), "{id}");
+    }
+
+    // Submit lane also skips approved superseded tasks before promote runs.
+    put_flywheel_task(
+        &store,
+        "t-sup-sub",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "706", "resolution": "superseded", "file_scopes": ["ui/**"] }),
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "t-unres".into(),
+        SubmitOutcome::Submitted { submitted_cl: 705, receipt: json!({ "submitted_cl": 705 }) },
+    );
+    let sub = train.run_submit_once().await.unwrap();
+    assert_eq!(sub.submitted, vec![("t-unres".into(), 705)]);
+    assert_eq!(harness.submit_calls.lock().unwrap().as_slice(), &["t-unres".to_string()]);
+}
+
+#[tokio::test]
 async fn promote_train_double_buffers_submit_lane_during_canary_promotion() {
     let cfg = train_test_cfg();
     let store = store_with_flywheel(cfg.clone());
@@ -3844,6 +4066,9 @@ async fn promote_train_mixed_binary_watermark_unsynced_docs_plugin_roots_and_cul
 #[derive(Default)]
 struct MockIntegrationOps {
     reset_calls: Mutex<Vec<Option<u64>>>,
+    reset_errors: Mutex<std::collections::VecDeque<String>>,
+    prep_outcomes: Mutex<std::collections::VecDeque<Result<CandidatePrepOutcome, String>>>,
+    verify_errors: Mutex<std::collections::VecDeque<String>>,
     stack_calls: Mutex<Vec<(String, Option<u64>)>>,
     verify_calls: Mutex<Vec<Vec<String>>>,
     rebase_calls: Mutex<Vec<(Option<u64>, Vec<String>)>>,
@@ -3869,6 +4094,9 @@ impl IntegrationWorkspaceOps for MockIntegrationOps {
     ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<IntegrationPrepReceipt, String>> {
         Box::pin(async move {
             self.reset_calls.lock().unwrap().push(base_rev);
+            if let Some(err) = self.reset_errors.lock().unwrap().pop_front() {
+                return Err(err);
+            }
             Ok(IntegrationPrepReceipt {
                 workspace_root: PathBuf::from("/tmp/mock_integration_ws"),
                 base_rev,
@@ -3881,7 +4109,13 @@ impl IntegrationWorkspaceOps for MockIntegrationOps {
         _task: &'a Node,
         _cfg: &'a FlywheelConfig,
     ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<CandidatePrepOutcome, String>> {
-        Box::pin(async move { Ok(CandidatePrepOutcome::Ready) })
+        Box::pin(async move {
+            self.prep_outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(CandidatePrepOutcome::Ready))
+        })
     }
 
     fn try_stack_candidate<'a>(
@@ -3923,6 +4157,9 @@ impl IntegrationWorkspaceOps for MockIntegrationOps {
             }
             if let Some(hook) = self.on_verify_hook.lock().unwrap().take() {
                 hook();
+            }
+            if let Some(err) = self.verify_errors.lock().unwrap().pop_front() {
+                return Err(err);
             }
             if let Some(bad) = self.failing_task_in_verify.lock().unwrap().as_ref() {
                 if ids.iter().any(|id| id == bad) {
@@ -4372,6 +4609,1540 @@ async fn merge_train_binary_search_isolates_failing_verify_culprit() {
         vcalls.iter().any(|c| c == &vec!["t1", "t2", "t4"]),
         "remaining subset [t1,t2,t4] must verify green: {vcalls:?}"
     );
+    assert!(
+        vcalls.iter().all(|c| !c.is_empty()),
+        "culprit at index > 0 must not run an extra clean base_rev check: {vcalls:?}"
+    );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedVerifyCall {
+    base_rev: Option<u64>,
+    task_ids: Vec<String>,
+    touched_files: Vec<String>,
+}
+
+#[derive(Default)]
+struct BaselineVerifyOps {
+    head_rev: Mutex<Option<u64>>,
+    next_head_revs: Mutex<std::collections::VecDeque<Option<u64>>>,
+    fail_reset_at_call: Mutex<Option<(usize, String)>>,
+    reset_calls: Mutex<Vec<Option<u64>>>,
+    stack_calls: Mutex<Vec<(String, Option<u64>)>>,
+    verify_calls: Mutex<Vec<RecordedVerifyCall>>,
+    /// `(gate, error, fixed_at_rev)` — fails unless a `repair_task` is stacked or `rev >= fixed_at_rev`.
+    baseline_failure: Mutex<Option<(String, String, Option<u64>)>>,
+    repair_task: Mutex<Option<String>>,
+    /// Per-task `(gate, error)` failure injected whenever that task is stacked.
+    task_failures: Mutex<BTreeMap<String, (String, String)>>,
+    /// Optional override returned when verifying an empty (`stacked.is_empty()`) clean baseline.
+    empty_verify_override: Mutex<Option<Result<VerifyStackOutcome, String>>>,
+    /// Optional `(task_id, error)` conflict triggered on the second+ stack attempt of `task_id`.
+    conflict_on_restack: Mutex<Option<(String, String)>>,
+    /// Optional non-empty stack-size threshold above which verify returns a timeout `TempFail`
+    /// (evaluated after `baseline_failure` / `task_failures`, matching `run_shell_verify`).
+    timeout_above: Mutex<Option<usize>>,
+    /// Optional per-stack-length override evaluated before failure checks (for non-empty stacks).
+    len_overrides: Mutex<BTreeMap<usize, VerifyStackOutcome>>,
+    /// Optional store observed during `verify_merged_stack` to snapshot `active_prep.candidate_task_ids`.
+    observe_store: Mutex<Option<Store>>,
+    observed_active_prep: Mutex<Vec<Option<Vec<String>>>>,
+}
+
+impl BaselineVerifyOps {
+    fn at_rev(rev: u64) -> Arc<Self> {
+        let ops = Self::default();
+        *ops.head_rev.lock().unwrap() = Some(rev);
+        Arc::new(ops)
+    }
+
+    fn verified_stacks(&self) -> Vec<Vec<String>> {
+        self.verify_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.task_ids.clone())
+            .collect()
+    }
+}
+
+impl IntegrationWorkspaceOps for BaselineVerifyOps {
+    fn reset_and_prepare<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<IntegrationPrepReceipt, String>> {
+        Box::pin(async move {
+            let call_idx = {
+                let mut calls = self.reset_calls.lock().unwrap();
+                calls.push(base_rev);
+                calls.len()
+            };
+            if let Some((target_idx, ref err)) = *self.fail_reset_at_call.lock().unwrap() {
+                if call_idx == target_idx {
+                    return Err(err.clone());
+                }
+            }
+            let resolved = self
+                .next_head_revs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| *self.head_rev.lock().unwrap())
+                .or(base_rev);
+            Ok(IntegrationPrepReceipt {
+                workspace_root: PathBuf::from("/tmp/baseline_verify_ws"),
+                base_rev: resolved,
+            })
+        })
+    }
+
+    fn prepare_candidate_disjoint<'a>(
+        &'a self,
+        _task: &'a Node,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<CandidatePrepOutcome, String>> {
+        Box::pin(async move { Ok(CandidatePrepOutcome::Ready) })
+    }
+
+    fn try_stack_candidate<'a>(
+        &'a self,
+        task: &'a Node,
+        prep: &'a IntegrationPrepReceipt,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<StackCandidateOutcome, String>> {
+        Box::pin(async move {
+            let prior = {
+                let mut calls = self.stack_calls.lock().unwrap();
+                let count = calls.iter().filter(|(id, _)| id == &task.id).count();
+                calls.push((task.id.clone(), prep.base_rev));
+                count
+            };
+            if prior >= 1 {
+                if let Some((ref target, ref err)) = *self.conflict_on_restack.lock().unwrap() {
+                    if target == &task.id {
+                        return Ok(StackCandidateOutcome::Conflict {
+                            conflict_files: vec![format!("plugins/{}/src/lib.rs", task.id)],
+                            error: err.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(StackCandidateOutcome::Merged {
+                rev_id: format!("rev/{}", task.id),
+                changed_files: vec![format!("plugins/{}/src/lib.rs", task.id)],
+            })
+        })
+    }
+
+    fn verify_merged_stack<'a>(
+        &'a self,
+        prep: &'a IntegrationPrepReceipt,
+        stacked: &'a [&'a Node],
+        _scope: &'a PreSubmitCheckScope,
+        touched_files: &'a [String],
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<VerifyStackOutcome, String>> {
+        Box::pin(async move {
+            let ids: Vec<String> = stacked.iter().map(|n| n.id.clone()).collect();
+            self.verify_calls.lock().unwrap().push(RecordedVerifyCall {
+                base_rev: prep.base_rev,
+                task_ids: ids.clone(),
+                touched_files: touched_files.to_vec(),
+            });
+            if let Some(store) = self.observe_store.lock().unwrap().clone() {
+                let state_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+                let active = store
+                    .node_get(&state_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|n| serde_json::from_value::<MergeTrainState>(n.body).ok())
+                    .and_then(|s| s.active_prep)
+                    .map(|p| p.candidate_task_ids);
+                self.observed_active_prep.lock().unwrap().push(active);
+            }
+            if ids.is_empty() {
+                if let Some(override_res) = self.empty_verify_override.lock().unwrap().take() {
+                    return override_res;
+                }
+            } else if let Some(outcome) = self.len_overrides.lock().unwrap().get(&ids.len()).cloned()
+            {
+                return Ok(outcome);
+            }
+            let has_repair = self
+                .repair_task
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|rep| ids.iter().any(|id| id == rep));
+            if !has_repair {
+                if let Some((ref gate, ref err, fixed_at)) = *self.baseline_failure.lock().unwrap() {
+                    let healed = fixed_at.is_some_and(|fix| prep.base_rev.is_some_and(|r| r >= fix));
+                    if !healed {
+                        return Ok(VerifyStackOutcome::Failed {
+                            failing_check: gate.clone(),
+                            error: err.clone(),
+                        });
+                    }
+                }
+            }
+            let failures = self.task_failures.lock().unwrap();
+            for id in &ids {
+                if let Some((gate, err)) = failures.get(id) {
+                    return Ok(VerifyStackOutcome::Failed {
+                        failing_check: gate.clone(),
+                        error: err.clone(),
+                    });
+                }
+            }
+            drop(failures);
+            if let Some(limit) = *self.timeout_above.lock().unwrap() {
+                if !ids.is_empty() && ids.len() > limit {
+                    return Ok(VerifyStackOutcome::TempFail {
+                        error: format!("verify#2: verify#2 timed out after 300s (n={})", ids.len()),
+                        timed_out: true,
+                    });
+                }
+            }
+            Ok(VerifyStackOutcome::Passed {
+                checks: vec!["doctor".into()],
+                duration_ms: 1,
+            })
+        })
+    }
+
+    fn check_head_and_rebase<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        _stacked: &'a [&'a Node],
+        _touched_files: &'a [String],
+        _prep: &'a IntegrationPrepReceipt,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<HeadRebaseOutcome, String>> {
+        Box::pin(async move {
+            Ok(HeadRebaseOutcome::FastForward {
+                head_rev: base_rev.unwrap_or(0),
+            })
+        })
+    }
+}
+
+fn seed_approved_batch(
+    store: &Store,
+    harness: &MockTrainHarness,
+    specs: &[(&str, i64, u64)],
+) {
+    for (idx, &(id, priority, pending)) in specs.iter().enumerate() {
+        put_flywheel_task(
+            store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": pending.to_string(),
+                "priority": priority,
+                "file_scopes": [format!("plugins/{id}/**")],
+                "created_at": 1_000 + idx as i64,
+            }),
+        );
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: pending + 100,
+                receipt: json!({ "submitted_cl": pending + 100 }),
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn merge_train_baseline_red_aborts_three_task_batch_without_peeling_and_picks_up_p0_fix() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 30_000;
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+    let store = store_with_flywheel_backend(cfg.clone(), backend);
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t1", 1, 401), ("t2", 1, 402), ("t3", 2, 403)]);
+
+    let ops = BaselineVerifyOps::at_rev(900);
+    let huge_err = format!("arch ratchet exceeded baseline\n{}\ntail-end", "x".repeat(5_000));
+    *ops.baseline_failure.lock().unwrap() = Some(("doctor".into(), huge_err, None));
+    *ops.repair_task.lock().unwrap() = Some("t-p0".into());
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(ops.clone());
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert!(rep.conflicts.is_empty(), "healthy tasks must not be peeled: {rep:?}");
+    assert!(rep.submitted.is_empty(), "red batch must not submit: {rep:?}");
+    assert!(rep.tempfails.is_empty(), "healthy tasks must not be marked tempfail: {rep:?}");
+    assert!(rep.failed.is_empty(), "healthy tasks must not be marked failed: {rep:?}");
+    let diag: impromptu_flywheel::BaselineRedDiagnostic =
+        rep.baseline_red.expect("typed baseline_red diagnostic recorded");
+    assert_eq!(diag.batch_id, 1);
+    assert_eq!(diag.base_rev, Some(900));
+    assert_eq!(diag.failing_check, "doctor");
+    assert_eq!(diag.deferred_task_ids, vec!["t1", "t2", "t3"]);
+    assert_eq!(diag.detected_at_ms, 1_000_000);
+    assert!(diag.error.len() <= impromptu_flywheel::promote_train::MAX_CACHED_FAILURE_ERROR_BYTES);
+    assert!(diag.error.contains("arch ratchet exceeded baseline") && diag.error.contains("tail-end"));
+    assert_eq!(
+        ops.verified_stacks(),
+        vec![vec!["t1", "t2", "t3"], vec!["t1", "t2"], vec!["t1"], vec![]],
+        "bisection must probe clean base_rev once at index 0 and stop"
+    );
+    let baseline_call = ops.verify_calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        baseline_call,
+        RecordedVerifyCall {
+            base_rev: Some(900),
+            task_ids: vec![],
+            touched_files: vec!["plugins/t1/src/lib.rs".to_string()],
+        }
+    );
+
+    for id in ["t1", "t2", "t3"] {
+        let node = store.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"), "{id} must stay approved: {node:?}");
+        assert!(!node.has_tag("status:in_progress"), "{id} must not be demoted: {node:?}");
+        assert!(node.body.get("last_submit_error").is_none(), "{id} must stay untouched: {node:?}");
+    }
+
+    let (mt_state, _) = train.load_merge_train_state().unwrap();
+    assert!(mt_state.active_prep.is_none());
+    assert_eq!(mt_state.baseline_red.as_ref(), Some(&diag));
+    assert_eq!(mt_state.last_error_phase.as_deref(), Some("verifying"));
+    assert_eq!(mt_state.last_error_at_ms, Some(1_000_000));
+    assert_eq!(mt_state.consecutive_errors, 1);
+    assert_eq!(mt_state.backoff_until_ms, Some(1_030_000));
+    let saved_err = mt_state.last_error.as_deref().expect("last_error persisted");
+    assert!(diag.summary().starts_with(impromptu_flywheel::REASON_BASELINE_RED));
+    assert!(saved_err.starts_with(impromptu_flywheel::REASON_BASELINE_RED));
+    assert!(saved_err.len() <= impromptu_flywheel::promote_train::MAX_CACHED_FAILURE_ERROR_BYTES);
+
+    let events = store.events_since(0, None).unwrap();
+    assert!(events.iter().all(|e| {
+        e.kind != EVENT_BATCH_PEELED
+            && e.kind != EVENT_BATCH_VERIFIED
+            && e.kind != EVENT_BATCH_SUBMITTED
+    }));
+    let baseline_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_BASELINE_RED
+        })
+        .collect();
+    assert_eq!(baseline_events.len(), 1, "expected single baseline-red event: {events:?}");
+    assert!(events.iter().all(|e| {
+        !(e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+            && e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_FAILED)
+    }));
+    let ev = &baseline_events[0].payload;
+    assert_eq!(ev["batch_id"], 1);
+    assert_eq!(ev["phase"], "verifying");
+    assert_eq!(ev["reason"], impromptu_flywheel::REASON_BASELINE_RED);
+    assert_eq!(ev["base_rev"], 900);
+    assert_eq!(ev["failing_check"], "doctor");
+    assert_eq!(ev["deferred_task_ids"], json!(["t1", "t2", "t3"]));
+    assert_eq!(ev["candidate_task_ids"], json!(["t1", "t2", "t3"]));
+    assert_eq!(ev["backoff_until_ms"], 1_030_000);
+    for forbidden in ["rev", "last_promoted_rev", "rollback", "canary_failed", "outcome", "status"]
+    {
+        assert!(ev.get(forbidden).is_none(), "unexpected key `{forbidden}` in {ev}");
+    }
+
+    // Unchanged queue stays backed off without churning batches or resetting the workspace.
+    let resets_after_abort = ops.reset_calls.lock().unwrap().len();
+    now.store(1_005_000, Ordering::SeqCst);
+    let skipped = train.run_submit_once().await.unwrap();
+    assert_eq!(skipped, impromptu_flywheel::SubmitRunReport::default());
+    assert_eq!(ops.reset_calls.lock().unwrap().len(), resets_after_abort);
+    assert_eq!(train.load_merge_train_state().unwrap().0.next_batch_seq, 1);
+
+    // Newly approved P0 repair bypasses baseline-red backoff immediately and lands the full stack.
+    seed_approved_batch(&store, &harness, &[("t-p0", 0, 400)]);
+    ops.verify_calls.lock().unwrap().clear();
+    let rep2 = train.run_submit_once().await.unwrap();
+    assert!(rep2.conflicts.is_empty() && rep2.baseline_red.is_none(), "{rep2:?}");
+    assert_eq!(rep2.submitted.len(), 4, "{rep2:?}");
+    assert_eq!(
+        ops.verified_stacks(),
+        vec![vec!["t-p0", "t1", "t2", "t3"]],
+        "passing full stack with P0 repair must pay zero extra baseline check"
+    );
+    let (healed, _) = train.load_merge_train_state().unwrap();
+    assert!(healed.active_prep.is_none());
+    assert!(healed.baseline_red.is_none());
+    assert!(healed.last_error.is_none());
+    assert_eq!(healed.consecutive_errors, 0);
+    assert!(healed.backoff_until_ms.is_none());
+}
+
+#[tokio::test]
+async fn merge_train_baseline_red_single_task_avoids_peeling() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 10_000;
+    let now = Arc::new(AtomicI64::new(2_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+    let store = store_with_flywheel_backend(cfg.clone(), backend);
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t-solo", 2, 601)]);
+
+    let ops = BaselineVerifyOps::at_rev(910);
+    *ops.baseline_failure.lock().unwrap() =
+        Some(("doctor".into(), "arch ratchet exceeded baseline".into(), None));
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone());
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert!(rep.conflicts.is_empty(), "single healthy task must not be peeled: {rep:?}");
+    let diag = rep.baseline_red.expect("single-task baseline_red diagnostic");
+    assert_eq!(diag.base_rev, Some(910));
+    assert_eq!(diag.failing_check, "doctor");
+    assert_eq!(diag.deferred_task_ids, vec!["t-solo"]);
+    assert!(store.node_get("t-solo").unwrap().unwrap().has_tag("status:approved"));
+    assert_eq!(ops.verified_stacks(), vec![vec!["t-solo".to_string()], vec![]]);
+    assert!(store.events_since(0, None).unwrap().iter().all(|e| e.kind != EVENT_BATCH_PEELED));
+
+    // Once backoff expires and baseline heals externally, the single task lands cleanly.
+    *ops.baseline_failure.lock().unwrap() = None;
+    *ops.head_rev.lock().unwrap() = Some(911);
+    now.store(2_010_000, Ordering::SeqCst);
+    let rep2 = train.run_submit_once().await.unwrap();
+    assert_eq!(rep2.submitted, vec![("t-solo".to_string(), 701)]);
+    assert!(train.load_merge_train_state().unwrap().0.baseline_red.is_none());
+}
+
+#[tokio::test]
+async fn merge_train_green_baseline_peels_index_zero_culprit_and_lands_rest() {
+    let cfg = train_test_cfg();
+
+    // Multi-task batch: culprit at index 0 is peeled after clean base_rev passes; [1..] land.
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t0", 1, 701), ("t1", 1, 702), ("t2", 1, 703)]);
+    let ops = BaselineVerifyOps::at_rev(920);
+    ops.task_failures
+        .lock()
+        .unwrap()
+        .insert("t0".into(), ("doctor".into(), "t0 broke ratchet".into()));
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(ops.clone());
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.conflicts, vec!["t0".to_string()]);
+    assert!(rep.baseline_red.is_none());
+    let mut landed: Vec<String> = rep.submitted.into_iter().map(|(id, _)| id).collect();
+    landed.sort();
+    assert_eq!(landed, vec!["t1", "t2"]);
+    assert!(store.node_get("t0").unwrap().unwrap().has_tag("status:in_progress"));
+    assert_eq!(
+        ops.verified_stacks(),
+        vec![vec!["t0", "t1", "t2"], vec!["t0", "t1"], vec!["t0"], vec![], vec!["t1", "t2"]]
+    );
+
+    // Single-task batch on green base_rev still peels the genuine culprit.
+    let store_solo = store_with_flywheel(cfg.clone());
+    let harness_solo = MockTrainHarness::new();
+    seed_approved_batch(&store_solo, &harness_solo, &[("t-bad", 1, 710)]);
+    let ops_solo = BaselineVerifyOps::at_rev(920);
+    ops_solo
+        .task_failures
+        .lock()
+        .unwrap()
+        .insert("t-bad".into(), ("rust".into(), "compile error".into()));
+    let train_solo = PromoteTrain::with_runners(
+        store_solo.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness_solo.clone(),
+        harness_solo,
+    )
+    .with_integration_ops(ops_solo.clone());
+    let rep_solo = train_solo.run_submit_once().await.unwrap();
+    assert_eq!(rep_solo.conflicts, vec!["t-bad".to_string()]);
+    assert!(rep_solo.baseline_red.is_none());
+    assert!(store_solo.node_get("t-bad").unwrap().unwrap().has_tag("status:in_progress"));
+    assert_eq!(ops_solo.verified_stacks(), vec![vec!["t-bad".to_string()], vec![]]);
+
+    // Stack conflict at index 0 during bisection skips the baseline probe and peels t0 directly.
+    let store_cf = store_with_flywheel(cfg.clone());
+    let harness_cf = MockTrainHarness::new();
+    seed_approved_batch(&store_cf, &harness_cf, &[("t0", 1, 720), ("t1", 1, 721)]);
+    let ops_cf = BaselineVerifyOps::at_rev(920);
+    ops_cf
+        .task_failures
+        .lock()
+        .unwrap()
+        .insert("t0".into(), ("doctor".into(), "initial fail".into()));
+    *ops_cf.conflict_on_restack.lock().unwrap() = Some(("t0".into(), "rebase conflict".into()));
+    let train_cf = PromoteTrain::with_runners(
+        store_cf,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness_cf.clone(),
+        harness_cf,
+    )
+    .with_integration_ops(ops_cf.clone());
+    let rep_cf = train_cf.run_submit_once().await.unwrap();
+    assert_eq!(rep_cf.conflicts, vec!["t0".to_string()]);
+    assert_eq!(rep_cf.submitted, vec![("t1".to_string(), 821)]);
+    assert!(ops_cf.verified_stacks().iter().all(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn merge_train_red_baseline_with_p0_repair_at_index_zero_lands_and_isolates_bad_sibling() {
+    let cfg = train_test_cfg();
+
+    // Fresh batch with P0 repair at index 0 on red base_rev lands with zero baseline overhead.
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t-fix", 0, 800), ("t1", 1, 801), ("t2", 2, 802)]);
+    let ops = BaselineVerifyOps::at_rev(930);
+    *ops.baseline_failure.lock().unwrap() =
+        Some(("doctor".into(), "arch ratchet exceeded baseline".into(), None));
+    *ops.repair_task.lock().unwrap() = Some("t-fix".into());
+    let train = PromoteTrain::with_runners(
+        store,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone());
+    let rep = train.run_submit_once().await.unwrap();
+    assert!(rep.conflicts.is_empty() && rep.baseline_red.is_none(), "{rep:?}");
+    assert_eq!(rep.submitted.len(), 3);
+    assert_eq!(ops.reset_calls.lock().unwrap().len(), 1);
+    assert_eq!(ops.verified_stacks(), vec![vec!["t-fix", "t1", "t2"]]);
+
+    // P0 repair at index 0 + genuine culprit at index 1 peels only index 1 and lands [t-fix, t2].
+    let store2 = store_with_flywheel(cfg.clone());
+    let harness2 = MockTrainHarness::new();
+    seed_approved_batch(&store2, &harness2, &[("t-fix", 0, 810), ("t-bad", 1, 811), ("t2", 2, 812)]);
+    let ops2 = BaselineVerifyOps::at_rev(930);
+    *ops2.baseline_failure.lock().unwrap() =
+        Some(("doctor".into(), "arch ratchet exceeded baseline".into(), None));
+    *ops2.repair_task.lock().unwrap() = Some("t-fix".into());
+    ops2.task_failures
+        .lock()
+        .unwrap()
+        .insert("t-bad".into(), ("doctor".into(), "t-bad re-broke ratchet".into()));
+    let train2 = PromoteTrain::with_runners(
+        store2,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness2.clone(),
+        harness2,
+    )
+    .with_integration_ops(ops2.clone());
+    let rep2 = train2.run_submit_once().await.unwrap();
+    assert_eq!(rep2.conflicts, vec!["t-bad".to_string()]);
+    assert!(rep2.baseline_red.is_none());
+    let mut landed: Vec<String> = rep2.submitted.into_iter().map(|(id, _)| id).collect();
+    landed.sort();
+    assert_eq!(landed, vec!["t-fix", "t2"]);
+    assert!(ops2.verified_stacks().iter().all(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn merge_train_baseline_probe_errors_fail_closed_and_advanced_base_rechecks() {
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 20_000;
+
+    // 1. Reset failure on the clean base_rev probe (call #3: assemble, [t1], clean base) fails
+    //    closed without peeling and enforces global backoff even if a new task arrives.
+    let store1 = store_with_flywheel(cfg.clone());
+    let harness1 = MockTrainHarness::new();
+    seed_approved_batch(&store1, &harness1, &[("t1", 1, 901), ("t2", 1, 902)]);
+    let ops1 = BaselineVerifyOps::at_rev(940);
+    *ops1.baseline_failure.lock().unwrap() = Some(("doctor".into(), "red".into(), None));
+    *ops1.fail_reset_at_call.lock().unwrap() = Some((3, "checkout lock busy".into()));
+    let train1 = PromoteTrain::with_runners(
+        store1.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness1.clone(),
+        harness1.clone(),
+    )
+    .with_integration_ops(ops1.clone());
+    let err1 = train1.run_submit_once().await.unwrap_err();
+    assert!(err1.contains("checkout lock busy") && err1.contains("before peeling `t1`"), "{err1}");
+    assert!(store1.node_get("t1").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store1.node_get("t2").unwrap().unwrap().has_tag("status:approved"));
+    assert!(train1.load_merge_train_state().unwrap().0.baseline_red.is_none());
+    seed_approved_batch(&store1, &harness1, &[("t-new", 0, 900)]);
+    assert_eq!(train1.run_submit_once().await.unwrap(), impromptu_flywheel::SubmitRunReport::default());
+    assert_eq!(ops1.reset_calls.lock().unwrap().len(), 3);
+
+    // 2. Verify Err and mismatched failing gate on clean base_rev both abort without peeling.
+    for (override_res, needle) in [
+        (Err("probe runner crashed".to_string()), "probe runner crashed"),
+        (
+            Ok(VerifyStackOutcome::Failed {
+                failing_check: "frontend".into(),
+                error: "other gate red".into(),
+            }),
+            "failed `frontend` while probing `doctor`",
+        ),
+    ] {
+        let store = store_with_flywheel(cfg.clone());
+        let harness = MockTrainHarness::new();
+        seed_approved_batch(&store, &harness, &[("t1", 1, 911), ("t2", 1, 912)]);
+        let ops = BaselineVerifyOps::at_rev(940);
+        *ops.baseline_failure.lock().unwrap() = Some(("doctor".into(), "red".into(), None));
+        *ops.empty_verify_override.lock().unwrap() = Some(override_res);
+        let train = PromoteTrain::with_runners(
+            store.clone(),
+            Caller::new("human:owner"),
+            Arc::new(std::sync::RwLock::new(cfg.clone())),
+            harness.clone(),
+            harness,
+        )
+        .with_integration_ops(ops);
+        let err = train.run_submit_once().await.unwrap_err();
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+        assert!(store.node_get("t1").unwrap().unwrap().has_tag("status:approved"));
+        assert!(store.node_get("t2").unwrap().unwrap().has_tag("status:approved"));
+        assert!(train.load_merge_train_state().unwrap().0.baseline_red.is_none());
+    }
+
+    // 3. Transient TempFail on clean base_rev defers all tasks as approved without peeling.
+    let store3 = store_with_flywheel(cfg.clone());
+    let harness3 = MockTrainHarness::new();
+    seed_approved_batch(&store3, &harness3, &[("t1", 1, 921), ("t2", 1, 922)]);
+    let ops3 = BaselineVerifyOps::at_rev(940);
+    *ops3.baseline_failure.lock().unwrap() = Some(("doctor".into(), "red".into(), None));
+    *ops3.empty_verify_override.lock().unwrap() = Some(Ok(VerifyStackOutcome::TempFail {
+        error: "runner busy".into(),
+        timed_out: false,
+    }));
+    let train3 = PromoteTrain::with_runners(
+        store3.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness3.clone(),
+        harness3,
+    )
+    .with_integration_ops(ops3);
+    let rep3 = train3.run_submit_once().await.unwrap();
+    assert!(rep3.conflicts.is_empty() && rep3.baseline_red.is_none());
+    assert_eq!(rep3.tempfails, vec!["t1", "t2"]);
+    assert!(store3.node_get("t1").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store3.node_get("t2").unwrap().unwrap().has_tag("status:approved"));
+
+    // 4. External repair advances base_rev (940 -> 941) during the baseline probe: re-checking
+    //    t1 on 941 avoids falsely peeling t1, rebuilds the batch on 941, and lands both tasks.
+    let store4 = store_with_flywheel(cfg.clone());
+    let harness4 = MockTrainHarness::new();
+    seed_approved_batch(&store4, &harness4, &[("t1", 1, 931), ("t2", 1, 932)]);
+    let ops4 = BaselineVerifyOps::at_rev(941);
+    *ops4.next_head_revs.lock().unwrap() = [Some(940), Some(940), Some(941)].into();
+    *ops4.baseline_failure.lock().unwrap() =
+        Some(("doctor".into(), "red at 940".into(), Some(941)));
+    let train4 = PromoteTrain::with_runners(
+        store4,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness4.clone(),
+        harness4,
+    )
+    .with_integration_ops(ops4.clone());
+    let rep4 = train4.run_submit_once().await.unwrap();
+    assert!(rep4.conflicts.is_empty() && rep4.baseline_red.is_none(), "{rep4:?}");
+    assert_eq!(rep4.submitted.len(), 2);
+    assert_eq!(
+        ops4.verified_stacks(),
+        vec![vec!["t1", "t2"], vec!["t1"], vec![], vec!["t1"], vec!["t1", "t2"]]
+    );
+
+    // 5. Genuine culprit at index 0 is still peeled when base_rev advances (940 -> 941).
+    let store5 = store_with_flywheel(cfg.clone());
+    let harness5 = MockTrainHarness::new();
+    seed_approved_batch(&store5, &harness5, &[("t1", 1, 941), ("t2", 1, 942)]);
+    let ops5 = BaselineVerifyOps::at_rev(941);
+    *ops5.next_head_revs.lock().unwrap() = [Some(940), Some(940), Some(941)].into();
+    ops5.task_failures
+        .lock()
+        .unwrap()
+        .insert("t1".into(), ("doctor".into(), "t1 still broken".into()));
+    let train5 = PromoteTrain::with_runners(
+        store5,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness5.clone(),
+        harness5,
+    )
+    .with_integration_ops(ops5);
+    let rep5 = train5.run_submit_once().await.unwrap();
+    assert_eq!(rep5.conflicts, vec!["t1".to_string()]);
+    assert_eq!(rep5.submitted, vec![("t2".to_string(), 1042)]);
+}
+
+#[tokio::test]
+async fn merge_train_shell_ops_probes_only_failing_gate_preserving_label_and_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let int_ws = tmp.path().join("int_ws");
+    let live_ws = tmp.path().join("live_ws");
+    fs::create_dir_all(int_ws.join("plugins/a/src")).unwrap();
+    fs::create_dir_all(&live_ws).unwrap();
+
+    let v0_log = tmp.path().join("v0.log");
+    let v1_log = tmp.path().join("v1.log");
+    let v0_script = tmp.path().join("v0.sh");
+    let v1_script = tmp.path().join("v1.sh");
+    fs::write(
+        &v0_script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$FLYWHEEL_BATCH_TASKS\" >> \"{}\"\n", v0_log.display()),
+    )
+    .unwrap();
+    fs::write(
+        &v1_script,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$FLYWHEEL_BATCH_TASKS\" \"$FLYWHEEL_PRESUBMIT_SCOPE\" \"$FLYWHEEL_TOUCHED_FILES\" >> \"{}\"\necho 'gate1 red' >&2\nexit 1\n",
+            v1_log.display()
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = train_test_cfg();
+    cfg.workspace.root = Some(live_ws.display().to_string());
+    cfg.landing.integration_workspace_root = Some(int_ws.display().to_string());
+    cfg.landing.pre_submit_verify_cmds = vec![
+        vec!["/bin/sh".into(), v0_script.display().to_string()],
+        vec!["/bin/sh".into(), v1_script.display().to_string()],
+    ];
+
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t-shell", 1, 951)]);
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness,
+    );
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert!(rep.conflicts.is_empty(), "{rep:?}");
+    let diag = rep.baseline_red.expect("shell ops must preserve /bin/sh#1 label on baseline probe");
+    assert_eq!(diag.failing_check, "/bin/sh#1");
+    assert!(diag.error.contains("gate1 red"), "{}", diag.error);
+    assert!(store.node_get("t-shell").unwrap().unwrap().has_tag("status:approved"));
+    assert_eq!(
+        fs::read_to_string(&v0_log).unwrap().lines().collect::<Vec<_>>(),
+        vec!["t-shell"],
+        "unrelated passing gate #0 must not re-run during baseline probe"
+    );
+    assert_eq!(
+        fs::read_to_string(&v1_log).unwrap().lines().collect::<Vec<_>>(),
+        vec!["t-shell|code|plugins/t-shell", "|code|plugins/t-shell"]
+    );
+
+    // `doc_hygiene` probe runs only the doc-hygiene check without invoking shell verify commands.
+    fs::write(int_ws.join("EMPTY.md"), "").unwrap();
+    let prep = IntegrationPrepReceipt { workspace_root: int_ws, base_rev: Some(1) };
+    let doc_touched = vec!["EMPTY.md".to_string()];
+    let doc_scope = impromptu_flywheel::classify_presubmit_scope(&doc_touched);
+    let doc_out = ShellIntegrationWorkspaceOps
+        .verify_stack_check(&prep, &[], &doc_scope, &doc_touched, "doc_hygiene", &cfg)
+        .await
+        .unwrap();
+    assert!(
+        matches!(doc_out, VerifyStackOutcome::Failed { ref failing_check, .. } if failing_check == "doc_hygiene"),
+        "{doc_out:?}"
+    );
+    assert_eq!(fs::read_to_string(&v0_log).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(&v1_log).unwrap().lines().count(), 2);
+
+    // Unknown/synthetic labels (such as `verify_join`) fail closed instead of returning Passed.
+    let err = ShellIntegrationWorkspaceOps
+        .verify_stack_check(&prep, &[], &PreSubmitCheckScope::default(), &[], "verify_join", &cfg)
+        .await
+        .unwrap_err();
+    assert!(err.contains("verify_join"), "{err}");
+}
+
+#[tokio::test]
+async fn merge_train_shell_ops_14_task_timeout_shrinks_to_p0_prefix_without_penalizing_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let int_ws = tmp.path().join("int_ws");
+    let live_ws = tmp.path().join("live_ws");
+    fs::create_dir_all(&int_ws).unwrap();
+    fs::create_dir_all(&live_ws).unwrap();
+
+    let log_path = tmp.path().join("verify.log");
+    let script_path = tmp.path().join("verify.sh");
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$FLYWHEEL_BATCH_TASKS\" >> \"{}\"\nIFS=,\nset -- $FLYWHEEL_BATCH_TASKS\nif [ \"$#\" -gt 7 ]; then\n  exec sleep 10\nfi\nexit 0\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = train_test_cfg();
+    cfg.workspace.root = Some(live_ws.display().to_string());
+    cfg.landing.integration_workspace_root = Some(int_ws.display().to_string());
+    cfg.landing.submit_timeout_secs = 1;
+    cfg.landing.retry_backoff_ms = 30_000;
+    cfg.landing.pre_submit_verify_cmds =
+        vec![vec!["/bin/sh".into(), script_path.display().to_string()]];
+
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    // Seed 13 P1/P2 tasks with earlier created_ms, then a P0 repair with a later created_ms and
+    // higher lexicographical ID so priority + created_ms ordering puts `t-z-p0` at index 0.
+    let mut expected_order = vec!["t-z-p0".to_string()];
+    for idx in 1..=13u64 {
+        let id = format!("t-{:02}", 14 - idx);
+        let priority = if idx <= 10 { 1 } else { 2 };
+        let mut body = json!({
+            "pending_change": (1_000 + idx).to_string(),
+            "priority": priority,
+            "file_scopes": [format!("plugins/{id}/**")],
+            "created_ms": 1_000 + idx as i64,
+        });
+        if idx == 10 {
+            body["submit_consecutive_failures"] = json!(1);
+        }
+        put_flywheel_task(&store, &id, "imp::flywheel", "approved", &[], body);
+        harness.submit_results.lock().unwrap().insert(
+            id.clone(),
+            SubmitOutcome::Submitted {
+                submitted_cl: 2_000 + idx,
+                receipt: json!({ "submitted_cl": 2_000 + idx }),
+            },
+        );
+        expected_order.push(id);
+    }
+    put_flywheel_task(
+        &store,
+        "t-z-p0",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "1099",
+            "priority": 0,
+            "file_scopes": ["plugins/t-z-p0/**"],
+            "created_ms": 9_000,
+        }),
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "t-z-p0".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 2_099,
+            receipt: json!({ "submitted_cl": 2_099 }),
+        },
+    );
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    );
+
+    let rep = train.run_submit_once().await.unwrap();
+    let expected_prefix = &expected_order[..7];
+    let expected_tail = &expected_order[7..];
+    let submitted_ids: BTreeSet<String> = rep.submitted.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(
+        submitted_ids,
+        expected_prefix.iter().cloned().collect::<BTreeSet<_>>(),
+        "timed-out 14-task stack must shrink to leading P0-led prefix and submit: {rep:?}"
+    );
+    assert!(rep.conflicts.is_empty(), "no task may be peeled on timeout: {rep:?}");
+    assert!(rep.tempfails.is_empty(), "trimmed tail must not enter tempfail backoff: {rep:?}");
+    assert_eq!(rep.deferred, expected_tail, "trimmed tail must be reported deferred: {rep:?}");
+    assert!(rep.failed.is_empty(), "no task may fail on timeout shrink: {rep:?}");
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap().lines().collect::<Vec<_>>(),
+        vec![expected_order.join(","), expected_prefix.join(",")]
+    );
+    for id in expected_tail {
+        let node = store.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"), "{id} must stay approved: {node:?}");
+        assert!(!node.has_tag("status:in_progress"), "{id} must not be peeled: {node:?}");
+        assert!(node.body.get("last_submit_error").is_none(), "{id} must stay clean: {node:?}");
+        assert!(
+            node.body.get("submit_next_retry_at_ms").is_none(),
+            "{id} must not get backoff: {node:?}"
+        );
+        let expected_failures = if id == &expected_order[10] { Some(1) } else { None };
+        assert_eq!(
+            node.body.get("submit_consecutive_failures").and_then(Value::as_u64),
+            expected_failures,
+            "{id} must not increment submit_consecutive_failures: {node:?}"
+        );
+    }
+
+    let events = store.events_since(0, None).unwrap();
+    assert!(events.iter().all(|e| e.kind != EVENT_BATCH_PEELED));
+    let shrink_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_SHRUNK
+        })
+        .collect();
+    assert_eq!(shrink_events.len(), 1, "expected single shrink trace event: {events:?}");
+    let sev = &shrink_events[0].payload;
+    assert_eq!(sev["reason"], impromptu_flywheel::REASON_VERIFY_TIMEOUT);
+    assert_eq!(sev["batch_id"], 1);
+    assert_eq!(sev["phase"], "verifying");
+    assert_eq!(sev["kept_task_ids"], json!(expected_prefix));
+    assert_eq!(sev["deferred_task_ids"], json!(expected_tail));
+    assert!(sev["error"].as_str().is_some_and(|s| s.contains("timed out after 1s")), "{sev}");
+    for forbidden in ["rev", "last_promoted_rev", "rollback", "canary_failed", "outcome", "status"]
+    {
+        assert!(sev.get(forbidden).is_none(), "unexpected key `{forbidden}` in {sev}");
+    }
+    let verified_ev = events.iter().find(|e| e.kind == EVENT_BATCH_VERIFIED).unwrap();
+    assert_eq!(verified_ev.payload["tasks"], json!(expected_prefix));
+
+    // Next submit pass immediately drains the unpenalized 7-task tail without waiting for backoff.
+    let rep2 = train.run_submit_once().await.unwrap();
+    let submitted2: BTreeSet<String> = rep2.submitted.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(submitted2, expected_tail.iter().cloned().collect::<BTreeSet<_>>());
+    assert!(rep2.deferred.is_empty() && rep2.tempfails.is_empty() && rep2.conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn merge_train_timeout_shrink_multistep_single_task_and_non_timeout_tempfail() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 30_000;
+
+    // 1. Multi-step 14 -> 7 -> 3 shrink on a red baseline with P0 repair at index 0:
+    //    rebuilds the workspace strictly to each kept prefix and refreshes active_prep.
+    let store1 = store_with_flywheel(cfg.clone());
+    let harness1 = MockTrainHarness::new();
+    let mut specs: Vec<(String, i64, u64)> = vec![("t-p0".into(), 0, 500)];
+    for i in 1..=13u64 {
+        specs.push((format!("t-{i:02}"), if i <= 8 { 1 } else { 2 }, 500 + i));
+    }
+    let spec_refs: Vec<(&str, i64, u64)> =
+        specs.iter().map(|(id, p, cl)| (id.as_str(), *p, *cl)).collect();
+    seed_approved_batch(&store1, &harness1, &spec_refs);
+    let ids: Vec<String> = specs.iter().map(|(id, _, _)| id.clone()).collect();
+
+    let ops1 = BaselineVerifyOps::at_rev(900);
+    *ops1.baseline_failure.lock().unwrap() = Some(("doctor".into(), "ratchet red".into(), None));
+    *ops1.repair_task.lock().unwrap() = Some("t-p0".into());
+    *ops1.timeout_above.lock().unwrap() = Some(3);
+    *ops1.observe_store.lock().unwrap() = Some(store1.clone());
+
+    let train1 = PromoteTrain::with_runners(
+        store1.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness1.clone(),
+        harness1,
+    )
+    .with_integration_ops(ops1.clone());
+    let rep1 = train1.run_submit_once().await.unwrap();
+    assert_eq!(
+        ops1.verified_stacks(),
+        vec![ids[..14].to_vec(), ids[..7].to_vec(), ids[..3].to_vec()]
+    );
+    assert_eq!(
+        *ops1.observed_active_prep.lock().unwrap(),
+        vec![Some(ids[..14].to_vec()), Some(ids[..7].to_vec()), Some(ids[..3].to_vec())]
+    );
+    assert_eq!(*ops1.reset_calls.lock().unwrap(), vec![None, Some(900), Some(900)]);
+    let expected_stacks: Vec<String> =
+        ids[..14].iter().chain(&ids[..7]).chain(&ids[..3]).cloned().collect();
+    let actual_stacks: Vec<String> =
+        ops1.stack_calls.lock().unwrap().iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(actual_stacks, expected_stacks, "workspace must be rebuilt to each kept prefix");
+    assert_eq!(
+        rep1.submitted.iter().map(|(id, _)| id.clone()).collect::<BTreeSet<_>>(),
+        ids[..3].iter().cloned().collect::<BTreeSet<_>>()
+    );
+    let mut expected_deferred = ids[7..14].to_vec();
+    expected_deferred.extend_from_slice(&ids[3..7]);
+    assert_eq!(rep1.deferred, expected_deferred);
+    assert!(rep1.tempfails.is_empty() && rep1.conflicts.is_empty() && rep1.baseline_red.is_none());
+    for id in &ids[3..] {
+        let node = store1.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"));
+        assert!(node.body.get("submit_next_retry_at_ms").is_none());
+        assert!(node.body.get("last_submit_error").is_none());
+        assert!(node.body.get("submit_consecutive_failures").is_none());
+    }
+    assert!(train1.load_merge_train_state().unwrap().0.active_prep.is_none());
+
+    // 2. Single-task timeout records normal TempFail backoff and stops (no shrink event).
+    let now = Arc::new(AtomicI64::new(2_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+    let store2 = store_with_flywheel_backend(cfg.clone(), backend);
+    let harness2 = MockTrainHarness::new();
+    seed_approved_batch(&store2, &harness2, &[("t-solo", 0, 601)]);
+    let ops2 = BaselineVerifyOps::at_rev(910);
+    *ops2.timeout_above.lock().unwrap() = Some(0);
+    let train2 = PromoteTrain::with_runners(
+        store2.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness2.clone(),
+        harness2,
+    )
+    .with_integration_ops(ops2.clone());
+
+    let rep2 = train2.run_submit_once().await.unwrap();
+    assert!(rep2.submitted.is_empty() && rep2.conflicts.is_empty() && rep2.deferred.is_empty());
+    assert_eq!(rep2.tempfails, vec!["t-solo"]);
+    assert_eq!(ops2.verified_stacks(), vec![vec!["t-solo"]]);
+    let solo = store2.node_get("t-solo").unwrap().unwrap();
+    assert!(solo.has_tag("status:approved"));
+    assert_eq!(solo.body["submit_next_retry_at_ms"], json!(2_030_000));
+    assert!(solo.body["last_submit_error"].as_str().unwrap().contains("timed out after 300s"));
+    assert!(solo.body.get("submit_consecutive_failures").is_none());
+    assert!(store2
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .all(|e| e.payload["action"] != impromptu_flywheel::ACTION_MERGE_TRAIN_SHRUNK));
+    now.store(2_029_999, Ordering::SeqCst);
+    assert_eq!(
+        train2.run_submit_once().await.unwrap(),
+        impromptu_flywheel::SubmitRunReport::default()
+    );
+    assert_eq!(ops2.verified_stacks().len(), 1);
+    *ops2.timeout_above.lock().unwrap() = None;
+    now.store(2_030_000, Ordering::SeqCst);
+    assert_eq!(train2.run_submit_once().await.unwrap().submitted, vec![("t-solo".into(), 701)]);
+
+    // 3. Multi-task stack timing out all the way down (4 -> 2 -> 1) backs off only index 0.
+    let store3 = store_with_flywheel(cfg.clone());
+    let harness3 = MockTrainHarness::new();
+    seed_approved_batch(
+        &store3,
+        &harness3,
+        &[("t1", 0, 701), ("t2", 1, 702), ("t3", 1, 703), ("t4", 2, 704)],
+    );
+    let ops3 = BaselineVerifyOps::at_rev(920);
+    *ops3.timeout_above.lock().unwrap() = Some(0);
+    let train3 = PromoteTrain::with_runners(
+        store3.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness3.clone(),
+        harness3,
+    )
+    .with_integration_ops(ops3.clone());
+    let rep3 = train3.run_submit_once().await.unwrap();
+    assert_eq!(
+        ops3.verified_stacks(),
+        vec![vec!["t1", "t2", "t3", "t4"], vec!["t1", "t2"], vec!["t1"]]
+    );
+    assert_eq!(rep3.tempfails, vec!["t1"]);
+    assert_eq!(rep3.deferred, vec!["t3", "t4", "t2"]);
+    assert!(rep3.conflicts.is_empty() && rep3.submitted.is_empty());
+    assert!(store3.node_get("t1").unwrap().unwrap().body.get("submit_next_retry_at_ms").is_some());
+    for id in ["t2", "t3", "t4"] {
+        let node = store3.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"));
+        assert!(node.body.get("submit_next_retry_at_ms").is_none());
+        assert!(node.body.get("submit_consecutive_failures").is_none());
+    }
+
+    // 4. Non-timeout TempFail on a 14-task stack defers once without O(log N) re-runs.
+    let store4 = store_with_flywheel(cfg.clone());
+    let harness4 = MockTrainHarness::new();
+    seed_approved_batch(&store4, &harness4, &spec_refs);
+    let ops4 = BaselineVerifyOps::at_rev(930);
+    ops4.len_overrides.lock().unwrap().insert(
+        14,
+        VerifyStackOutcome::TempFail {
+            error: "workspace unavailable (timed out acquiring lock)".into(),
+            timed_out: false,
+        },
+    );
+    let train4 = PromoteTrain::with_runners(
+        store4.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness4.clone(),
+        harness4,
+    )
+    .with_integration_ops(ops4.clone());
+    let rep4 = train4.run_submit_once().await.unwrap();
+    assert_eq!(ops4.verified_stacks(), vec![ids.clone()], "must not shrink non-timeout TempFail");
+    assert_eq!(rep4.tempfails, ids);
+    assert!(rep4.deferred.is_empty() && rep4.conflicts.is_empty() && rep4.submitted.is_empty());
+    for id in &ids {
+        let node = store4.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"));
+        assert!(node.body.get("submit_next_retry_at_ms").is_some());
+        assert!(node.body.get("submit_consecutive_failures").is_none());
+    }
+    assert!(store4
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .all(|e| e.payload["action"] != impromptu_flywheel::ACTION_MERGE_TRAIN_SHRUNK));
+}
+
+#[tokio::test]
+async fn merge_train_timeout_shrink_preserves_bisect_and_baseline_red_protection() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 30_000;
+    let six = [
+        ("t1", 0, 801),
+        ("t2", 1, 802),
+        ("t3", 1, 803),
+        ("t4", 1, 804),
+        ("t5", 1, 805),
+        ("t6", 2, 806),
+    ];
+
+    // 1. Bisection prefix timeout with lo == 0 (len 3 times out -> shrinks to 1) and lo == 3
+    //    (len 3 passes, len 5 times out -> shrinks to already-passing prefix len 3).
+    for (timeout_above, expected_kept, expected_deferred) in [
+        (2usize, vec!["t1"], vec!["t2", "t3", "t4", "t5", "t6"]),
+        (3usize, vec!["t1", "t2", "t3"], vec!["t4", "t5", "t6"]),
+    ] {
+        let store = store_with_flywheel(cfg.clone());
+        let harness = MockTrainHarness::new();
+        seed_approved_batch(&store, &harness, &six);
+        let ops = BaselineVerifyOps::at_rev(950);
+        ops.task_failures
+            .lock()
+            .unwrap()
+            .insert("t6".into(), ("doctor".into(), "t6 lint fail".into()));
+        *ops.timeout_above.lock().unwrap() = Some(timeout_above);
+        let train = PromoteTrain::with_runners(
+            store.clone(),
+            Caller::new("human:owner"),
+            Arc::new(std::sync::RwLock::new(cfg.clone())),
+            harness.clone(),
+            harness,
+        )
+        .with_integration_ops(ops);
+        let rep = train.run_submit_once().await.unwrap();
+        assert_eq!(
+            rep.submitted.iter().map(|(id, _)| id.as_str()).collect::<BTreeSet<_>>(),
+            expected_kept.into_iter().collect::<BTreeSet<_>>(),
+            "timeout_above={timeout_above}: {rep:?}"
+        );
+        assert_eq!(rep.deferred, expected_deferred);
+        assert!(rep.conflicts.is_empty() && rep.tempfails.is_empty());
+    }
+
+    // 2. Clean base_rev probe timeout defers the whole batch without peeling or shrinking.
+    let store_probe = store_with_flywheel(cfg.clone());
+    let harness_probe = MockTrainHarness::new();
+    seed_approved_batch(&store_probe, &harness_probe, &[("t1", 1, 811), ("t2", 1, 812)]);
+    let ops_probe = BaselineVerifyOps::at_rev(955);
+    *ops_probe.baseline_failure.lock().unwrap() = Some(("doctor".into(), "red".into(), None));
+    *ops_probe.empty_verify_override.lock().unwrap() = Some(Ok(VerifyStackOutcome::TempFail {
+        error: "doctor timed out after 300s".into(),
+        timed_out: true,
+    }));
+    let train_probe = PromoteTrain::with_runners(
+        store_probe,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness_probe.clone(),
+        harness_probe,
+    )
+    .with_integration_ops(ops_probe);
+    let rep_probe = train_probe.run_submit_once().await.unwrap();
+    assert!(rep_probe.conflicts.is_empty() && rep_probe.deferred.is_empty());
+    assert_eq!(rep_probe.tempfails, vec!["t1", "t2"]);
+
+    // 3. Timeout shrink followed by baseline_red folds trimmed tail into deferred_task_ids so
+    //    the unchanged queue stays backed off while a newly approved P0 repair bypasses backoff.
+    let now = Arc::new(AtomicI64::new(3_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+    let store_red = store_with_flywheel_backend(cfg.clone(), backend);
+    let harness_red = MockTrainHarness::new();
+    seed_approved_batch(
+        &store_red,
+        &harness_red,
+        &[("t1", 1, 821), ("t2", 1, 822), ("t3", 1, 823), ("t4", 2, 824)],
+    );
+    let ops_red = BaselineVerifyOps::at_rev(960);
+    *ops_red.baseline_failure.lock().unwrap() = Some(("doctor".into(), "base red".into(), None));
+    *ops_red.repair_task.lock().unwrap() = Some("t-p0".into());
+    ops_red.len_overrides.lock().unwrap().insert(
+        4,
+        VerifyStackOutcome::TempFail {
+            error: "doctor timed out after 300s".into(),
+            timed_out: true,
+        },
+    );
+    let train_red = PromoteTrain::with_runners(
+        store_red.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness_red.clone(),
+        harness_red.clone(),
+    )
+    .with_integration_ops(ops_red);
+    let rep_red = train_red.run_submit_once().await.unwrap();
+    assert!(
+        rep_red.conflicts.is_empty()
+            && rep_red.submitted.is_empty()
+            && rep_red.tempfails.is_empty()
+    );
+    let diag = rep_red.baseline_red.expect("baseline_red recorded after shrink");
+    assert_eq!(diag.deferred_task_ids, vec!["t1", "t2", "t3", "t4"]);
+    now.store(3_005_000, Ordering::SeqCst);
+    assert_eq!(
+        train_red.run_submit_once().await.unwrap(),
+        impromptu_flywheel::SubmitRunReport::default(),
+        "trimmed tail must not falsely bypass baseline-red backoff"
+    );
+    seed_approved_batch(&store_red, &harness_red, &[("t-p0", 0, 820)]);
+    let rep_fix = train_red.run_submit_once().await.unwrap();
+    assert!(rep_fix.baseline_red.is_none() && rep_fix.conflicts.is_empty());
+    assert_eq!(rep_fix.submitted.len(), 5);
+}
+
+#[tokio::test]
+async fn merge_train_shell_ops_decouples_verify_timeout_and_prefers_non_timeout_tempfail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let int_ws = tmp.path().join("int_ws");
+    let live_ws = tmp.path().join("live_ws");
+    fs::create_dir_all(&int_ws).unwrap();
+    fs::create_dir_all(&live_ws).unwrap();
+    let prep = IntegrationPrepReceipt { workspace_root: int_ws.clone(), base_rev: Some(10) };
+
+    let slow_script = tmp.path().join("slow.sh");
+    fs::write(&slow_script, "#!/bin/sh\nexec sleep 2\n").unwrap();
+    let mut cfg = train_test_cfg();
+    cfg.workspace.root = Some(live_ws.display().to_string());
+    cfg.landing.integration_workspace_root = Some(int_ws.display().to_string());
+    cfg.landing.submit_timeout_secs = 1;
+    cfg.landing.pre_submit_verify_cmds =
+        vec![vec!["/bin/sh".into(), slow_script.display().to_string()]];
+
+    // Unset verify_timeout_secs inherits submit_timeout_secs = 1s and returns timed_out = true.
+    let timed_out = ShellIntegrationWorkspaceOps
+        .verify_merged_stack(&prep, &[], &PreSubmitCheckScope::default(), &[], &cfg)
+        .await
+        .unwrap();
+    assert!(
+        matches!(timed_out, VerifyStackOutcome::TempFail { timed_out: true, ref error } if error.contains("timed out after 1s")),
+        "{timed_out:?}"
+    );
+
+    // Configured verify_timeout_secs = 10s lets the 2s check pass despite submit_timeout_secs = 1s.
+    cfg.landing.verify_timeout_secs = Some(10);
+    let passed = ShellIntegrationWorkspaceOps
+        .verify_merged_stack(&prep, &[], &PreSubmitCheckScope::default(), &[], &cfg)
+        .await
+        .unwrap();
+    assert!(matches!(passed, VerifyStackOutcome::Passed { .. }), "{passed:?}");
+
+    // EX_TEMPFAIL (exit 75) mentioning "timed out" sets timed_out = false and takes precedence
+    // over a concurrent wall-clock timeout, so a multi-task stack defers in a single verify pass.
+    let busy_log = tmp.path().join("busy.log");
+    let busy_script = tmp.path().join("busy.sh");
+    fs::write(
+        &busy_script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$FLYWHEEL_BATCH_TASKS\" >> \"{}\"\necho 'timed out acquiring workspace lock' >&2\nexit 75\n",
+            busy_log.display()
+        ),
+    )
+    .unwrap();
+    cfg.landing.verify_timeout_secs = None;
+    cfg.landing.pre_submit_verify_cmds = vec![
+        vec!["/bin/sh".into(), slow_script.display().to_string()],
+        vec!["/bin/sh".into(), busy_script.display().to_string()],
+    ];
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    seed_approved_batch(&store, &harness, &[("t1", 0, 961), ("t2", 1, 962), ("t3", 1, 963)]);
+    let train = PromoteTrain::with_runners(
+        store,
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    );
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.tempfails, vec!["t1", "t2", "t3"]);
+    assert!(rep.deferred.is_empty() && rep.conflicts.is_empty() && rep.submitted.is_empty());
+    assert_eq!(
+        fs::read_to_string(&busy_log).unwrap().lines().collect::<Vec<_>>(),
+        vec!["t1,t2,t3"]
+    );
+}
+
+#[tokio::test]
+async fn merge_train_max_batch_size_caps_assembly_preemption_and_preserves_baseline_backoff() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // 1. 10 approved tasks with max_batch_size = 4 drain in priority + created_ms chunks.
+    let mut cfg = train_test_cfg();
+    cfg.landing.max_batch_size = Some(4);
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    let specs: Vec<(String, i64, u64)> = (0..10u64)
+        .map(|i| (format!("t-{i:02}"), if i == 0 { 0 } else { 1 }, 1_100 + i))
+        .collect();
+    let spec_refs: Vec<(&str, i64, u64)> =
+        specs.iter().map(|(id, p, cl)| (id.as_str(), *p, *cl)).collect();
+    seed_approved_batch(&store, &harness, &spec_refs);
+    let ops = BaselineVerifyOps::at_rev(2_000);
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone());
+    let r1 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r1.submitted.iter().map(|(id, _)| id.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["t-00", "t-01", "t-02", "t-03"])
+    );
+    for (id, _, _) in &specs[4..] {
+        let node = store.node_get(id).unwrap().unwrap();
+        assert!(node.has_tag("status:approved"));
+        assert!(node.body.get("submit_next_retry_at_ms").is_none());
+    }
+    let r2 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r2.submitted.iter().map(|(id, _)| id.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["t-04", "t-05", "t-06", "t-07"])
+    );
+    assert_eq!(
+        ops.verified_stacks(),
+        vec![
+            vec!["t-00", "t-01", "t-02", "t-03"],
+            vec!["t-04", "t-05", "t-06", "t-07"],
+        ]
+    );
+
+    // 2. P0 preemption respects max_batch_size = 2 and leaves the displaced tail untouched.
+    let mut cfg2 = train_test_cfg();
+    cfg2.landing.max_batch_size = Some(2);
+    let store2 = store_with_flywheel(cfg2.clone());
+    let harness2 = MockTrainHarness::new();
+    seed_approved_batch(&store2, &harness2, &[("t-p1", 1, 1_201), ("t-p2", 2, 1_202)]);
+    harness2.submit_results.lock().unwrap().insert(
+        "t-p0".into(),
+        SubmitOutcome::Submitted { submitted_cl: 1_300, receipt: json!({ "submitted_cl": 1_300 }) },
+    );
+    let int_ops = MockIntegrationOps::new();
+    let store_hook = store2.clone();
+    *int_ops.on_verify_hook.lock().unwrap() = Some(Box::new(move || {
+        put_flywheel_task(
+            &store_hook,
+            "t-p0",
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": "1200", "priority": 0, "file_scopes": ["plugins/t-p0/**"] }),
+        );
+    }));
+    let train2 = PromoteTrain::with_runners(
+        store2.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg2.clone())),
+        harness2.clone(),
+        harness2,
+    )
+    .with_integration_ops(int_ops.clone());
+    let rep2 = train2.run_submit_once().await.unwrap();
+    assert_eq!(
+        rep2.submitted.iter().map(|(id, _)| id.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["t-p0", "t-p1"])
+    );
+    assert_eq!(
+        *int_ops.verify_calls.lock().unwrap(),
+        vec![vec!["t-p1", "t-p2"], vec!["t-p0", "t-p1"]]
+    );
+    let displaced = store2.node_get("t-p2").unwrap().unwrap();
+    assert!(displaced.has_tag("status:approved"));
+    assert!(displaced.body.get("submit_next_retry_at_ms").is_none());
+
+    // 3. Capped batch on red base_rev stays backed off until a higher-priority P0 repair arrives.
+    cfg2.landing.retry_backoff_ms = 30_000;
+    let now = Arc::new(AtomicI64::new(4_000_000));
+    let clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || clock.load(Ordering::SeqCst))));
+    let store3 = store_with_flywheel_backend(cfg2.clone(), backend);
+    let harness3 = MockTrainHarness::new();
+    seed_approved_batch(
+        &store3,
+        &harness3,
+        &[("t1", 1, 1_401), ("t2", 1, 1_402), ("t3", 1, 1_403), ("t4", 2, 1_404)],
+    );
+    let ops3 = BaselineVerifyOps::at_rev(2_000);
+    *ops3.baseline_failure.lock().unwrap() = Some(("doctor".into(), "base red".into(), None));
+    *ops3.repair_task.lock().unwrap() = Some("t-p0".into());
+    let train3 = PromoteTrain::with_runners(
+        store3.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg2)),
+        harness3.clone(),
+        harness3.clone(),
+    )
+    .with_integration_ops(ops3);
+    let rep3 = train3.run_submit_once().await.unwrap();
+    assert_eq!(rep3.baseline_red.unwrap().deferred_task_ids, vec!["t1", "t2"]);
+    now.store(4_005_000, Ordering::SeqCst);
+    assert_eq!(
+        train3.run_submit_once().await.unwrap(),
+        impromptu_flywheel::SubmitRunReport::default()
+    );
+    seed_approved_batch(&store3, &harness3, &[("t-p0", 0, 1_400)]);
+    let rep_fix = train3.run_submit_once().await.unwrap();
+    assert_eq!(
+        rep_fix.submitted.iter().map(|(id, _)| id.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["t-p0", "t1"])
+    );
+}
+
+#[test]
+fn landing_config_verify_timeout_and_max_batch_size_validation_and_schema_parity() {
+    use impromptu_core::rpc::validate_json_schema;
+    use impromptu_flywheel::config::{MAX_BATCH_SIZE, MAX_VERIFY_TIMEOUT_SECS};
+
+    // Existing TOML omitting the new keys parses cleanly under #[serde(default, deny_unknown_fields)].
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("legacy.toml");
+    fs::write(
+        &cfg_path,
+        "[plugins.flywheel.landing]\nmerge_train_enabled = true\nmax_concurrent_submits = 4\nsubmit_timeout_secs = 300\nretry_backoff_ms = 30000\nmax_consecutive_failures = 3\n",
+    )
+    .unwrap();
+    let raw: Value = impromptu_core::config::try_load_config(&cfg_path).unwrap();
+    let parsed = FlywheelConfig::from_value(&raw["plugins"]["flywheel"]).unwrap();
+    assert_eq!(parsed.landing.verify_timeout_secs, None);
+    assert_eq!(parsed.landing.max_batch_size, None);
+    assert_eq!(parsed.landing.effective_verify_timeout_secs(), 300);
+
+    // Valid boundary values (including explicit null, == submit_timeout_secs, and maxima).
+    for (landing, expected_verify, expected_batch) in [
+        (json!({ "verify_timeout_secs": null, "max_batch_size": null }), 300, None),
+        (
+            json!({ "submit_timeout_secs": 300, "verify_timeout_secs": 300, "max_batch_size": 1 }),
+            300,
+            Some(1),
+        ),
+        (
+            json!({
+                "submit_timeout_secs": 300,
+                "verify_timeout_secs": MAX_VERIFY_TIMEOUT_SECS,
+                "max_batch_size": MAX_BATCH_SIZE,
+            }),
+            MAX_VERIFY_TIMEOUT_SECS,
+            Some(MAX_BATCH_SIZE),
+        ),
+    ] {
+        let cfg = FlywheelConfig::from_value(&json!({ "landing": landing })).unwrap();
+        assert_eq!(cfg.landing.effective_verify_timeout_secs(), expected_verify);
+        assert_eq!(cfg.landing.max_batch_size, expected_batch);
+    }
+
+    // Invalid bounds, verify_timeout_secs < submit_timeout_secs, and unknown fields fail closed.
+    for bad in [
+        json!({ "verify_timeout_secs": 0 }),
+        json!({ "submit_timeout_secs": 300, "verify_timeout_secs": 299 }),
+        json!({ "verify_timeout_secs": MAX_VERIFY_TIMEOUT_SECS + 1 }),
+        json!({ "max_batch_size": 0 }),
+        json!({ "max_batch_size": MAX_BATCH_SIZE + 1 }),
+        json!({ "unknown_landing_key": 1 }),
+    ] {
+        assert!(
+            FlywheelConfig::from_value(&json!({ "landing": bad })).is_err(),
+            "expected landing config {bad} to fail closed"
+        );
+    }
+
+    // plugin.toml `plugins.flywheel.landing` schema parity and JSON Schema validation.
+    let (spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
+        "flywheel",
+        Path::new("."),
+        FLYWHEEL_PLUGIN_TOML,
+        None,
+    )
+    .unwrap();
+    let schema = spec.config_schema.expect("config_schema");
+    let landing_schema = schema["x-sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["x-section"] == "plugins.flywheel.landing")
+        .expect("plugins.flywheel.landing x-section");
+    let vt = &landing_schema["properties"]["verify_timeout_secs"];
+    assert_eq!(vt["type"], json!(["integer", "null"]));
+    assert_eq!(vt["minimum"], json!(1));
+    assert_eq!(vt["maximum"], json!(MAX_VERIFY_TIMEOUT_SECS));
+    assert_eq!(vt["x-reload"], json!("hot"));
+    assert!(vt.get("default").is_none());
+
+    let mb = &landing_schema["properties"]["max_batch_size"];
+    assert_eq!(mb["type"], json!(["integer", "null"]));
+    assert_eq!(mb["minimum"], json!(1));
+    assert_eq!(mb["maximum"], json!(MAX_BATCH_SIZE));
+    assert_eq!(mb["x-reload"], json!("hot"));
+    assert!(mb.get("default").is_none());
+
+    let default_val = serde_json::to_value(&parsed.landing).unwrap();
+    assert_eq!(default_val["verify_timeout_secs"], Value::Null);
+    assert_eq!(default_val["max_batch_size"], Value::Null);
+    validate_json_schema(landing_schema, &default_val).expect("default landing matches schema");
+    validate_json_schema(
+        landing_schema,
+        &json!({ "verify_timeout_secs": 900, "max_batch_size": 6 }),
+    )
+    .expect("valid landing limits match schema");
+    assert!(validate_json_schema(vt, &json!(0)).is_err());
+    assert!(validate_json_schema(vt, &json!(MAX_VERIFY_TIMEOUT_SECS + 1)).is_err());
+    assert!(validate_json_schema(mb, &json!(0)).is_err());
+    assert!(validate_json_schema(mb, &json!(MAX_BATCH_SIZE + 1)).is_err());
 }
 
 #[tokio::test]
@@ -4680,6 +6451,292 @@ printf '%s\n' "$FLYWHEEL_PRESUBMIT_SCOPE" > "{}"
     let non_fw = store.node_get("t-non-fw").unwrap().unwrap();
     assert!(non_fw.has_tag("status:approved"));
     assert!(non_fw.body.get("submitted_cl").is_none());
+    assert!(non_fw.body.get("submitted_change").is_none());
+}
+
+#[tokio::test]
+async fn merge_and_promote_train_handle_canonical_pending_and_submitted_change() {
+    use impromptu_flywheel::promote_train::CmdSubmitRunner;
+    use impromptu_flywheel::triage::ExecutionHandle;
+    use impromptu_flywheel::{FlywheelExecutor, ImpromptuExecutor};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seen_dir = tmp.path().join("seen");
+    fs::create_dir_all(&seen_dir).unwrap();
+    let submit_script = tmp.path().join("submit.sh");
+    fs::write(
+        &submit_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf '%s' "${{FLYWHEEL_PENDING_CL:-}}" > "{}/$FLYWHEEL_TASK_ID"
+case "${{FLYWHEEL_PENDING_CL:-}}" in
+  82937) printf '{{"submitted_cl":83001}}\n' ;;
+  cl/82938) printf '{{"submitted_change":"cl/83002"}}\n' ;;
+  82939) printf '{{"submitted_cl":83003}}\n' ;;
+  cl/82940) printf '{{"submitted_change":{{"id":83004}}}}\n' ;;
+  cl/82941) printf '{{"submitted_cl":83005}}\n' ;;
+  *) echo "unexpected pending: ${{FLYWHEEL_PENDING_CL:-}}" >&2; exit 1 ;;
+esac
+"#,
+            seen_dir.display()
+        ),
+    )
+    .unwrap();
+    let stack_script = tmp.path().join("stack.sh");
+    fs::write(
+        &stack_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf '%s' "${{FLYWHEEL_PENDING_CL:-}}" > "{}/stack-$FLYWHEEL_TASK_ID"
+printf '{{"rev_id":"%s","changed_files":["pkg_%s/lib.rs"]}}\n' "${{FLYWHEEL_PENDING_CL:-}}" "$FLYWHEEL_TASK_ID"
+"#,
+            seen_dir.display()
+        ),
+    )
+    .unwrap();
+    let int_ws = tmp.path().join("int-ws");
+    fs::create_dir_all(&int_ws).unwrap();
+    let prep_script = tmp.path().join("prep.sh");
+    fs::write(
+        &prep_script,
+        format!("#!/bin/sh\nprintf '{{\"workspace_root\":\"{}\"}}'\n", int_ws.display()),
+    )
+    .unwrap();
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.submit_cmd = Some(vec!["/bin/sh".into(), submit_script.display().to_string()]);
+    cfg.landing.integration_workspace_root = Some(int_ws.display().to_string());
+    cfg.landing.integration_prepare_cmd =
+        Some(vec!["/bin/sh".into(), prep_script.display().to_string()]);
+    cfg.landing.integration_stack_cmd =
+        Some(vec!["/bin/sh".into(), stack_script.display().to_string()]);
+    let store = store_with_flywheel(cfg.clone());
+    let caller = Caller::new("human:owner");
+    let tcfg = impromptu_tasks::TasksConfig::default();
+
+    // 1. Tasks updated solely via impromptu_tasks::update_task_in_store (zero pending_cl key).
+    for (id, pc) in [
+        ("t-str", json!("82937")),
+        ("t-pref", json!("cl/82938")),
+        ("t-num", json!(82939)),
+        ("t-obj", json!({ "id": "cl/82940", "url": "https://example.invalid/82940" })),
+    ] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "file_scopes": [format!("pkg_{id}/**")], "pending_cl": "111" }),
+        );
+        let upd = impromptu_tasks::update_task_in_store(
+            &store,
+            &caller,
+            &tcfg,
+            impromptu_tasks::TaskUpdateReq {
+                task_id: id.into(),
+                pending_change: Some(pc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(upd.node.body.get("pending_cl").is_none(), "{id} must strip legacy pending_cl");
+    }
+
+    // 2. Dual-key task: canonical pending_change must win over stale legacy pending_cl,
+    //    and submit must clear both keys.
+    put_flywheel_task(
+        &store,
+        "t-dual",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "file_scopes": ["pkg_t-dual/**"],
+            "pending_change": "cl/82941",
+            "pending_cl": "100",
+        }),
+    );
+
+    // 3. Pre-submitted task carrying ONLY submitted_change (via task_update) + ghost pending_change
+    //    and a pre-cutover task carrying legacy submitted_cl + ghost pending_change.
+    put_flywheel_task(
+        &store,
+        "t-sub-only",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "file_scopes": ["pkg_sub/**"], "submitted_cl": 12 }),
+    );
+    let sub_upd = impromptu_tasks::update_task_in_store(
+        &store,
+        &caller,
+        &tcfg,
+        impromptu_tasks::TaskUpdateReq {
+            task_id: "t-sub-only".into(),
+            pending_change: Some(json!("82000")),
+            submitted_change: Some(json!("cl/83006")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(sub_upd.node.body.get("submitted_cl").is_none());
+    put_flywheel_task(
+        &store,
+        "t-legacy-ghost",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "file_scopes": ["pkg_ghost/**"],
+            "pending_change": "82001",
+            "submitted_cl": 83007,
+        }),
+    );
+
+    // 4. Non-numeric OSS git/jj submitted_change must not panic, re-submit, or exempt-close.
+    put_flywheel_task(
+        &store,
+        "t-oss-sub",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "ssyqwrsx", "submitted_change": "deadbeef1234" }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-oss-sub-only",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_change": "cafebabe99" }),
+    );
+
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        caller.clone(),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        Arc::new(CmdSubmitRunner),
+        harness.clone(),
+    );
+
+    let sub_rep = train.run_submit_once().await.unwrap();
+    assert!(sub_rep.conflicts.is_empty() && sub_rep.failed.is_empty(), "sub_rep={sub_rep:?}");
+    assert_eq!(sub_rep.submitted.len(), 5, "sub_rep={sub_rep:?}");
+    for (id, expected_pending, expected_sub) in [
+        ("t-str", "82937", 83001u64),
+        ("t-pref", "cl/82938", 83002),
+        ("t-num", "82939", 83003),
+        ("t-obj", "cl/82940", 83004),
+        ("t-dual", "cl/82941", 83005),
+    ] {
+        assert_eq!(fs::read_to_string(seen_dir.join(id)).unwrap(), expected_pending);
+        assert_eq!(
+            fs::read_to_string(seen_dir.join(format!("stack-{id}"))).unwrap(),
+            expected_pending
+        );
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:approved"));
+        assert_eq!(n.body.get("submitted_change"), Some(&json!(expected_sub)), "{id}");
+        assert_eq!(n.body.get("submitted_cl"), Some(&json!(expected_sub)), "{id}");
+        assert!(n.body.get("pending_change").is_none(), "{id} ghost pending_change");
+        assert!(n.body.get("pending_cl").is_none(), "{id} ghost pending_cl");
+    }
+    assert!(!seen_dir.join("t-sub-only").exists());
+    assert!(!seen_dir.join("t-legacy-ghost").exists());
+    assert!(!seen_dir.join("t-oss-sub").exists());
+
+    // PromoteTrain promotes all 7 numeric-submitted tasks to status:done and clears ghost pending keys.
+    let prom = train.run_promote_once().await.unwrap();
+    assert!(
+        matches!(prom, PromoteStepOutcome::Promoted { target_rev: 83007, .. }),
+        "prom={prom:?}"
+    );
+    for id in ["t-str", "t-pref", "t-num", "t-obj", "t-dual", "t-sub-only", "t-legacy-ghost"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:done"), "{id} stranded: {:?}", n.tags);
+        assert!(n.body.get("pending_change").is_none(), "{id} ghost pending_change after promote");
+        assert!(n.body.get("pending_cl").is_none(), "{id} ghost pending_cl after promote");
+    }
+    assert!(store.node_get("t-oss-sub").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store.node_get("t-oss-sub-only").unwrap().unwrap().has_tag("status:approved"));
+
+    // ImpromptuExecutor::poll surfaces canonical submitted_change (numeric and OSS token).
+    let exec = ImpromptuExecutor::new("impromptu");
+    let poll_str = exec
+        .poll(
+            &store,
+            &ExecutionHandle {
+                executor_name: "impromptu".into(),
+                execution_id: "t-str".into(),
+                url: None,
+                dispatched_at_ms: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_str.change_ref.as_deref(), Some("83001"));
+    assert_eq!(poll_str.landed_artifact.unwrap().change_ref, "83001");
+    let poll_oss = exec
+        .poll(
+            &store,
+            &ExecutionHandle {
+                executor_name: "impromptu".into(),
+                execution_id: "t-oss-sub".into(),
+                url: None,
+                dispatched_at_ms: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_oss.change_ref.as_deref(), Some("deadbeef1234"));
+
+    // LandingGate: structured pending_change blocks done without submitted_change; OSS token and
+    // cl/<n> submitted_change pass verify_submitted_cmd cleanly (normalizing cl/<n> to digits).
+    let verify_script = tmp.path().join("verify_sub.sh");
+    fs::write(
+        &verify_script,
+        "#!/bin/sh\n[ \"$FLYWHEEL_SUBMITTED_CL\" = \"54321\" ] || [ \"$FLYWHEEL_SUBMITTED_CL\" = \"deadbeef1234\" ]\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&verify_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut vcfg = FlywheelConfig::default();
+    vcfg.landing.verify_submitted_cmd = Some(vec![verify_script.to_string_lossy().into_owned()]);
+    let vstore = store_with_flywheel(vcfg);
+    assert!(vstore
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("t-v-obj".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "pending_change": { "change_id": "ssyqwrsx" } }),
+                expected_version: None,
+            },
+        )
+        .is_err());
+    for (id, sub) in [("t-v-cl", json!("cl/54321")), ("t-v-oss", json!({ "commit": "deadbeef1234" }))]
+    {
+        vstore
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:done".into()],
+                    body: json!({ "submitted_change": sub }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4803,7 +6860,10 @@ async fn merge_train_head_rebase_conflict_empty_ids_restacks_and_bisect_tempfail
                 if stacked.len() == 2 {
                     Ok(VerifyStackOutcome::Failed { failing_check: "rust".into(), error: "combined fail".into() })
                 } else {
-                    Ok(VerifyStackOutcome::TempFail { error: "rabbit busy".into() })
+                    Ok(VerifyStackOutcome::TempFail {
+                        error: "runner busy".into(),
+                        timed_out: false,
+                    })
                 }
             })
         }
@@ -5075,6 +7135,245 @@ async fn merge_train_prepares_at_head_ahead_of_stale_promote_base_and_enforces_m
     assert_eq!(ops_stuck.reset_calls.lock().unwrap().as_slice(), &[None, Some(1005)]);
     assert!(ops_stuck.stack_calls.lock().unwrap().is_empty());
     assert!(store_stuck.node_get("t-stuck").unwrap().unwrap().has_tag("status:approved"));
+}
+
+#[tokio::test]
+async fn merge_train_prepare_failure_records_bounded_error_backs_off_and_clears_on_recovery() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 10_000;
+
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let now_clock = Arc::clone(&now);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || now_clock.load(Ordering::SeqCst))));
+    let store = store_with_flywheel_backend(cfg.clone(), backend);
+
+    put_flywheel_task(
+        &store,
+        "t-prep",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "3001", "file_scopes": ["plugins/flywheel/**"] }),
+    );
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-prep".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 3002,
+            receipt: json!({ "submitted_cl": 3002 }),
+        },
+    );
+
+    let huge_err = format!(
+        "integration_prepare exited 1: stale working copy\n{}\ntail-marker-end",
+        "é".repeat(4000)
+    );
+    let int_ops = MockIntegrationOps::new();
+    {
+        let mut errs = int_ops.reset_errors.lock().unwrap();
+        errs.push_back(huge_err.clone());
+        errs.push_back("integration_prepare exited 1: workspace lock busy".into());
+    }
+
+    // Verify `last_error` is already cleared once assembly succeeds (while verifying is running).
+    let merge_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+    let store_hook = store.clone();
+    let merge_id_hook = merge_id.clone();
+    let cleared_during_verify = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleared_flag = Arc::clone(&cleared_during_verify);
+    *int_ops.on_verify_hook.lock().unwrap() = Some(Box::new(move || {
+        let body = store_hook.node_get(&merge_id_hook).unwrap().unwrap().body;
+        let is_clear = body.get("last_error").is_none()
+            && body.get("last_error_phase").is_none()
+            && body.get("last_error_at_ms").is_none()
+            && body.get("consecutive_errors").is_none()
+            && body.get("backoff_until_ms").is_none()
+            && body["active_prep"]["phase"] == "verifying";
+        cleared_flag.store(is_clear, Ordering::SeqCst);
+    }));
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(int_ops.clone());
+
+    // 1. First failure at t=1_000_000: persists bounded diagnostic, clears active_prep, emits event.
+    let err1 = train.run_submit_once().await.unwrap_err();
+    assert_eq!(err1, huge_err);
+    assert_eq!(int_ops.reset_calls.lock().unwrap().len(), 1);
+    let body1 = store.node_get(&merge_id).unwrap().unwrap().body;
+    assert!(body1.get("active_prep").is_none(), "active_prep must clear: {body1}");
+    let seq_after_1 = body1["next_batch_seq"].as_u64().unwrap();
+    assert_eq!(seq_after_1, 1);
+    let saved_err1 = body1["last_error"].as_str().expect("last_error persisted");
+    assert!(
+        saved_err1.len() <= impromptu_flywheel::promote_train::MAX_CACHED_FAILURE_ERROR_BYTES,
+        "expected bounded last_error, got {} bytes",
+        saved_err1.len()
+    );
+    assert!(saved_err1.contains("stale working copy") && saved_err1.contains("tail-marker-end"));
+    assert_eq!(body1["last_error_phase"], "assembling");
+    assert_eq!(body1["last_error_at_ms"], 1_000_000);
+    assert_eq!(body1["consecutive_errors"], 1);
+    assert_eq!(body1["backoff_until_ms"], 1_010_000);
+
+    // 2. Repeated polls inside the 10s backoff window must not retry or burn `next_batch_seq`.
+    for ts in [1_002_000, 1_005_000, 1_009_999] {
+        now.store(ts, Ordering::SeqCst);
+        let skipped = train.run_submit_once().await.unwrap();
+        assert!(skipped.submitted.is_empty() && skipped.failed.is_empty());
+    }
+    assert_eq!(int_ops.reset_calls.lock().unwrap().len(), 1);
+    assert_eq!(train.load_merge_train_state().unwrap().0.next_batch_seq, seq_after_1);
+
+    // 3. At t=1_010_000 (exact deadline), retry runs and fails again -> count=2, backoff doubles (20s).
+    now.store(1_010_000, Ordering::SeqCst);
+    let err2 = train.run_submit_once().await.unwrap_err();
+    assert!(err2.contains("workspace lock busy"));
+    assert_eq!(int_ops.reset_calls.lock().unwrap().len(), 2);
+    let body2 = store.node_get(&merge_id).unwrap().unwrap().body;
+    assert_eq!(body2["next_batch_seq"], 2);
+    assert_eq!(body2["last_error"], "integration_prepare exited 1: workspace lock busy");
+    assert_eq!(body2["last_error_phase"], "assembling");
+    assert_eq!(body2["last_error_at_ms"], 1_010_000);
+    assert_eq!(body2["consecutive_errors"], 2);
+    assert_eq!(body2["backoff_until_ms"], 1_030_000);
+
+    // Still backed off at t=1_029_999.
+    now.store(1_029_999, Ordering::SeqCst);
+    let _ = train.run_submit_once().await.unwrap();
+    assert_eq!(int_ops.reset_calls.lock().unwrap().len(), 2);
+    assert_eq!(train.load_merge_train_state().unwrap().0.next_batch_seq, 2);
+
+    let fail_events: Vec<_> = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_FAILED
+        })
+        .collect();
+    assert_eq!(fail_events.len(), 2, "only actual failed attempts emit events");
+    assert_eq!(fail_events[0].payload["batch_id"], 1);
+    assert_eq!(fail_events[0].payload["phase"], "assembling");
+    assert_eq!(fail_events[0].payload["failed_at_ms"], 1_000_000);
+    assert_eq!(fail_events[0].payload["consecutive_errors"], 1);
+    assert_eq!(fail_events[0].payload["backoff_ms"], 10_000);
+    assert_eq!(fail_events[0].payload["backoff_until_ms"], 1_010_000);
+    assert_eq!(fail_events[0].payload["candidate_task_ids"], json!(["t-prep"]));
+    assert!(fail_events[0].payload.get("rev").is_none());
+    assert_eq!(fail_events[1].payload["batch_id"], 2);
+    assert_eq!(fail_events[1].payload["failed_at_ms"], 1_010_000);
+    assert_eq!(fail_events[1].payload["consecutive_errors"], 2);
+    assert_eq!(fail_events[1].payload["backoff_ms"], 20_000);
+    assert_eq!(fail_events[1].payload["backoff_until_ms"], 1_030_000);
+    assert!(store
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .all(|e| e.kind != EVENT_BATCH_ASSEMBLED));
+
+    // 4. At t=1_030_000, prepare succeeds -> clears error on assembly & completion, submits cleanly.
+    now.store(1_030_000, Ordering::SeqCst);
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.submitted, vec![("t-prep".to_string(), 3002)]);
+    assert!(cleared_during_verify.load(Ordering::SeqCst), "error must clear once assembled");
+    let body3 = store.node_get(&merge_id).unwrap().unwrap().body;
+    assert!(body3.get("active_prep").is_none());
+    assert!(body3.get("last_error").is_none());
+    assert!(body3.get("last_error_phase").is_none());
+    assert!(body3.get("last_error_at_ms").is_none());
+    assert!(body3.get("consecutive_errors").is_none());
+    assert!(body3.get("backoff_until_ms").is_none());
+    assert_eq!(body3["next_batch_seq"], 3);
+    let (typed_state, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(typed_state.last_error, None);
+    assert_eq!(typed_state.last_error_phase, None);
+    assert_eq!(typed_state.last_error_at_ms, None);
+    assert_eq!(typed_state.consecutive_errors, 0);
+    assert_eq!(typed_state.backoff_until_ms, None);
+
+    // 5. Disjoint prep error records `assembling` failure; a subsequent candidate-only TempFail
+    //    (skipping workspace prepare) does not prematurely clear `last_error`.
+    put_flywheel_task(
+        &store,
+        "t-phase",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "3003", "file_scopes": ["plugins/flywheel/**"] }),
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "t-phase".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 3004,
+            receipt: json!({ "submitted_cl": 3004 }),
+        },
+    );
+    int_ops
+        .prep_outcomes
+        .lock()
+        .unwrap()
+        .push_back(Err("guard transport failure".into()));
+    now.store(2_000_000, Ordering::SeqCst);
+    assert_eq!(train.run_submit_once().await.unwrap_err(), "guard transport failure");
+    let (st_prep_err, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(st_prep_err.last_error.as_deref(), Some("guard transport failure"));
+    assert_eq!(st_prep_err.last_error_phase.as_deref(), Some("assembling"));
+    assert_eq!(st_prep_err.consecutive_errors, 1);
+    assert_eq!(st_prep_err.backoff_until_ms, Some(2_010_000));
+
+    int_ops
+        .prep_outcomes
+        .lock()
+        .unwrap()
+        .push_back(Ok(CandidatePrepOutcome::TempFail {
+            error: "transient guard".into(),
+        }));
+    now.store(2_010_000, Ordering::SeqCst);
+    let rep_tf = train.run_submit_once().await.unwrap();
+    assert_eq!(rep_tf.tempfails, vec!["t-phase".to_string()]);
+    let (st_after_tf, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(st_after_tf.last_error.as_deref(), Some("guard transport failure"));
+    assert_eq!(st_after_tf.consecutive_errors, 1);
+
+    // 6. Once assembly succeeds, prior `assembling` error clears; repeated `verifying` errors
+    //    keep incrementing `consecutive_errors` across clean assembly until a batch finishes.
+    {
+        let mut verrs = int_ops.verify_errors.lock().unwrap();
+        verrs.push_back("verify runner crashed 1".into());
+        verrs.push_back("verify runner crashed 2".into());
+    }
+    now.store(2_020_000, Ordering::SeqCst);
+    assert_eq!(train.run_submit_once().await.unwrap_err(), "verify runner crashed 1");
+    let (st_v1, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(st_v1.last_error_phase.as_deref(), Some("verifying"));
+    assert_eq!(st_v1.consecutive_errors, 1);
+    assert_eq!(st_v1.backoff_until_ms, Some(2_030_000));
+
+    now.store(2_030_000, Ordering::SeqCst);
+    assert_eq!(train.run_submit_once().await.unwrap_err(), "verify runner crashed 2");
+    let (st_v2, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(st_v2.last_error_phase.as_deref(), Some("verifying"));
+    assert_eq!(st_v2.consecutive_errors, 2);
+    assert_eq!(st_v2.backoff_until_ms, Some(2_050_000));
+
+    now.store(2_050_000, Ordering::SeqCst);
+    let rep_ok = train.run_submit_once().await.unwrap();
+    assert_eq!(rep_ok.submitted, vec![("t-phase".to_string(), 3004)]);
+    let (st_done, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(st_done.last_error, None);
+    assert_eq!(st_done.consecutive_errors, 0);
+    assert_eq!(st_done.backoff_until_ms, None);
 }
 
 #[derive(Default)]
@@ -6503,7 +8802,6 @@ async fn store_channel_binds_only_genuine_open_unlinked_feedback_without_mention
         .install_hook_plugin(&AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         })
         .unwrap();
@@ -6848,7 +9146,6 @@ async fn store_channel_prunes_stale_and_malformed_bindings_idempotently() {
         .install_hook_plugin(&AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         })
         .unwrap();
@@ -8929,3 +11226,2290 @@ async fn promote_train_cmd_runner_latest_rev_fast_forwards_via_diff_range_cmd() 
     assert_eq!(traces[0].payload["outcome"], json!("head_fast_forward"));
     assert_eq!(traces[0].payload["skipped_revs"], json!([401, 402, 403]));
 }
+
+#[tokio::test]
+async fn flywheel_and_github_reply_edges_pass_live_swarm_before_commit_hook() {
+    use impromptu_flywheel::{build_cleanup_reply_commit, CleanupReport};
+    use impromptu_github::{
+        comment_node_id, issue_node_id, upsert_comment_in_store, upsert_issue_in_store,
+        EffectiveRepoConfig, GithubComment, GithubIssue, RepoSlug,
+    };
+    use impromptu_swarm::{
+        require_canonical_write_edge_kind, swarm_protected_writes_rules, Swarm,
+    };
+
+    assert!(require_canonical_write_edge_kind(Some("reply_to")).is_err());
+    assert_eq!(require_canonical_write_edge_kind(Some("replies_to")).unwrap(), "replies_to");
+
+    let cfg = train_test_cfg();
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let alice = Caller::new("human:alice");
+    let owner = Caller::new("human:owner");
+
+    // Seed pre-migration legacy `reply_to` + `replies_to` + `parent` edges directly
+    // on the unhooked backend before arming `Swarm`'s `store.commit.before` gate.
+    let seed = Store::from_backend_unhooked(backend.clone());
+    seed.commit_as(
+        &alice,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-human-root".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: alice.principal.clone(),
+                body: json!({ "body": "Please fix reply edges", "channel": "main" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-detach-canon".into()),
+                tags: vec!["task".into(), "status:todo".into(), "channel:main".into()],
+                owner: alice.principal.clone(),
+                body: json!({
+                    "title": "Fix reply edges",
+                    "status": "todo",
+                    "channel": "main",
+                    "thread_id": "msg-human-root",
+                }),
+            },
+            CommitOp::PutNode {
+                id: Some("msg-detach-reply".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: alice.principal.clone(),
+                body: json!({
+                    "body": "Plan note",
+                    "node_id": "task-detach-canon",
+                    "thread_id": "msg-human-root",
+                    "reply_to": "msg-human-root",
+                    "channel": "main",
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: alice.principal.clone(),
+                src: "msg-detach-reply".into(),
+                dst: Handle::Node("task-detach-canon".into()),
+                kind: Some("about".into()),
+            },
+            CommitOp::PutEdge {
+                actor: alice.principal.clone(),
+                src: "msg-detach-reply".into(),
+                dst: Handle::Node("msg-human-root".into()),
+                kind: Some("reply_to".into()),
+            },
+            CommitOp::PutEdge {
+                actor: alice.principal.clone(),
+                src: "msg-detach-reply".into(),
+                dst: Handle::Node("msg-human-root".into()),
+                kind: Some("replies_to".into()),
+            },
+            CommitOp::PutEdge {
+                actor: alice.principal.clone(),
+                src: "msg-detach-reply".into(),
+                dst: Handle::Node("msg-human-root".into()),
+                kind: Some("parent".into()),
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut hooks_ctx = Context::new();
+    hooks_ctx
+        .install(&ProtectedWrites::default().with_rules(swarm_protected_writes_rules()))
+        .unwrap();
+    hooks_ctx.install(&Swarm::default()).unwrap();
+    hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
+    let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
+    let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
+
+    // Confirm live `Swarm` `store.commit.before` vetoes retired `reply_to` PutEdge writes.
+    let veto = store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutEdge {
+                actor: alice.principal.clone(),
+                src: "msg-detach-reply".into(),
+                dst: Handle::Node("msg-human-root".into()),
+                kind: Some("reply_to".into()),
+            }],
+        )
+        .expect_err("Swarm before-commit hook must veto retired reply_to edge");
+    assert!(veto.to_string().contains("legacy edge kind 'reply_to' is retired"), "got {veto}");
+
+    // 1. `sync_store_channel` deletes stale legacy `reply_to`/`replies_to`/`parent` edges
+    //    and writes a canonical `replies_to` edge while preserving `body.reply_to`.
+    sync_store_channel(&store, &human_caller(), &FlywheelConfig::default(), &ChannelSyncReq::default())
+        .expect("sync_store_channel must pass Swarm before-commit hook");
+    assert!(
+        store.edge_list(Some("msg-detach-reply"), Some("node:msg-human-root")).unwrap().is_empty(),
+        "stale legacy reply edges to human root must still be deleted"
+    );
+    let det_root = task_root_message_id("task-detach-canon");
+    let det_edges =
+        store.edge_list(Some("msg-detach-reply"), Some(&format!("node:{det_root}"))).unwrap();
+    assert_eq!(det_edges.len(), 1);
+    assert_eq!(det_edges[0].kind, "replies_to");
+    let det_msg = store.node_get("msg-detach-reply").unwrap().unwrap();
+    assert_eq!(det_msg.body["reply_to"], json!(det_root));
+
+    // 2. `build_cleanup_reply_commit` writes a canonical `replies_to` edge + `body.reply_to`.
+    let det_task = store.node_get("task-detach-canon").unwrap().unwrap();
+    let report = CleanupReport {
+        reaped_workers: vec!["worker-task-detach-canon".into()],
+        ..Default::default()
+    };
+    let cleanup = build_cleanup_reply_commit(&det_task, &det_root, &report, None, &owner.principal, 5_000)
+        .unwrap()
+        .expect("cleanup reply commit");
+    store
+        .commit_as(&owner, &cleanup.preconditions, &cleanup.ops)
+        .expect("cleanup reply commit must pass Swarm before-commit hook");
+    let cleanup_id = impromptu_flywheel::cleanup_reply_message_id(&det_task.id, &report);
+    let cleanup_edges =
+        store.edge_list(Some(&cleanup_id), Some(&format!("node:{det_root}"))).unwrap();
+    assert_eq!(cleanup_edges.len(), 1);
+    assert_eq!(cleanup_edges[0].kind, "replies_to");
+    assert_eq!(store.node_get(&cleanup_id).unwrap().unwrap().body["reply_to"], json!(det_root));
+
+    // 3. `PromoteTrain::run_promote_once` closes a task with `thread_id` and posts its
+    //    promotion note using canonical `replies_to` (no veto on `append_task_note_ops`).
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("fw-thread-t-promo".into()),
+                tags: vec!["message".into(), FLYWHEEL_CHANNEL_TAG.into()],
+                body: json!({ "body": "[task] t-promo", "channel": FLYWHEEL_CHANNEL }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let reviewer = Caller::new("agent:reviewer-1");
+    store
+        .edge_put_kind(&reviewer, "agent:reviewer-1", &Handle::Node("t-promo".into()), "approves")
+        .unwrap();
+    put_flywheel_task(
+        &store,
+        "t-promo",
+        FLYWHEEL_CHANNEL,
+        "approved",
+        &[],
+        json!({
+            "submitted_cl": 501,
+            "thread_id": "fw-thread-t-promo",
+            "file_scopes": ["plugins/flywheel/**"],
+        }),
+    );
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        owner.clone(),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    );
+    let outcome = train
+        .run_promote_once()
+        .await
+        .expect("PromoteTrain closeout note must pass Swarm before-commit hook");
+    assert_eq!(
+        outcome,
+        PromoteStepOutcome::Promoted {
+            target_rev: 501,
+            max_binary_cl: 501,
+            tier: BatchTier::Binary,
+            closed_tasks: vec!["t-promo".into()],
+        }
+    );
+    assert!(store.node_get("t-promo").unwrap().unwrap().has_tag("status:done"));
+    let promo_edges = store.edge_list(None, Some("node:fw-thread-t-promo")).unwrap();
+    assert_eq!(promo_edges.len(), 1);
+    assert_eq!(promo_edges[0].kind, "replies_to");
+
+    // 4. `plugins/github` `upsert_comment_in_store` writes a canonical `replies_to` edge.
+    let gh_cfg = EffectiveRepoConfig {
+        slug: RepoSlug { owner: "octo".into(), repo: "impromptu".into() },
+        enabled: true,
+        api_base: "https://api.github.com".into(),
+        poll_interval_secs: 60,
+        token_env: "GITHUB_TOKEN".into(),
+        token_file: None,
+        allow_unauthenticated_read: false,
+        public_safe: true,
+        trusted_authors: vec!["octo".into()],
+        trust_collaborators: false,
+        labels: vec![],
+        allowed_issue_labels: vec![],
+        state: Default::default(),
+        include_pull_requests: false,
+        bot_login: Some("octo".into()),
+        max_pages_per_poll: 1,
+        blocked_hosts: vec![],
+        blocked_patterns: vec![],
+    };
+    let issue: GithubIssue = serde_json::from_value(json!({
+        "id": 1,
+        "number": 1,
+        "state": "open",
+        "title": "Issue 1",
+        "body": "body",
+        "user": { "login": "octo" },
+        "author_association": "OWNER",
+        "labels": [],
+        "comments": 1,
+        "html_url": "https://github.com/octo/impromptu/issues/1",
+        "created_at": "2026-12-22T00:00:00Z",
+        "updated_at": "2026-12-22T00:00:00Z",
+    }))
+    .unwrap();
+    let comment: GithubComment = serde_json::from_value(json!({
+        "id": 101,
+        "body": "Comment 101",
+        "user": { "login": "octo" },
+        "author_association": "OWNER",
+        "html_url": "https://github.com/octo/impromptu/issues/1#issuecomment-101",
+        "created_at": "2026-12-22T00:01:00Z",
+        "updated_at": "2026-12-22T00:01:00Z",
+    }))
+    .unwrap();
+    upsert_issue_in_store(&store, &owner, &gh_cfg, &issue).unwrap();
+    upsert_comment_in_store(&store, &owner, &gh_cfg, 1, &comment, None)
+        .expect("upsert_comment_in_store must pass Swarm before-commit hook");
+    let cid = comment_node_id(&gh_cfg.slug, 101);
+    let iid = issue_node_id(&gh_cfg.slug, 1);
+    let gh_edges = store.edge_list(Some(&cid), Some(&format!("node:{iid}"))).unwrap();
+    assert_eq!(gh_edges.len(), 1);
+    assert_eq!(gh_edges[0].kind, "replies_to");
+    assert!(store.edge_list_kind(None, None, Some("reply_to")).unwrap().is_empty());
+}
+
+struct CommitVetoPlugin {
+    veto_messages: bool,
+    veto_task_ids: BTreeSet<String>,
+}
+
+impl impromptu_core::Plugin for CommitVetoPlugin {
+    fn name(&self) -> &str {
+        "test-commit-veto"
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        let veto_messages = self.veto_messages;
+        let veto_task_ids = self.veto_task_ids.clone();
+        ctx.func(impromptu_core::annotate_contract(
+            impromptu_core::Func::on(
+                "test-commit-veto",
+                [impromptu_store::EVENT_STORE_COMMIT_BEFORE],
+                move |inp: impromptu_core::Input, _state: Option<impromptu_core::StateFn>| {
+                    let veto_ids = veto_task_ids.clone();
+                    async move {
+                        if let Some(ops) = inp.event.payload.get("ops").and_then(Value::as_array) {
+                            for op in ops {
+                                if veto_messages {
+                                    if let Some(put) = op.get("PutNode") {
+                                        if put.get("tags").and_then(Value::as_array).is_some_and(
+                                            |ts| ts.iter().any(|t| t.as_str() == Some("message")),
+                                        ) {
+                                            return Err(
+                                                "message writes vetoed by channel policy".into()
+                                            );
+                                        }
+                                    }
+                                }
+                                for key in ["PutNode", "PatchNode", "AddTags", "RemoveTags", "DeleteNode"] {
+                                    if let Some(id) = op
+                                        .get(key)
+                                        .and_then(|inner| inner.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        if veto_ids.contains(id) {
+                                            return Err(format!(
+                                                "policy veto on poisoned task '{id}'"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(impromptu_core::Output::default())
+                    }
+                },
+            ),
+            "Test veto hook for message writes and specific poisoned task IDs.",
+            &[],
+            &[],
+            &[],
+            &["store"],
+        ));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn merge_train_peels_and_lands_siblings_with_dangling_or_deleted_thread_id() {
+    let mut cfg = train_test_cfg();
+    cfg.require_submitted_on_done = true;
+    cfg.require_dev_gate = Some(true);
+    let store = store_with_flywheel(cfg.clone());
+    let caller = Caller::new("human:owner");
+
+    // Create and then delete a root thread message to exercise soft-deleted `thread_id` targets
+    // alongside completely nonexistent `thread_id` targets (exact live `task-238` / `task-253`
+    // reproduction where `edge replies_to endpoint not found` wedged 1,285 batches).
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("msg-deleted-root".into()),
+                tags: vec!["message".into(), "channel:impromptu".into()],
+                body: json!({ "body": "old root", "author": "owner" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store.node_delete(&caller, "msg-deleted-root", None).unwrap();
+
+    // Task A: dangling `thread_id`, conflicts during `try_stack_candidate`.
+    put_flywheel_task(
+        &store,
+        "t-dangling-stack",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "1001",
+            "thread_id": "msg-nonexistent-root",
+            "channel": "impromptu",
+            "file_scopes": ["plugins/a/**"],
+        }),
+    );
+    // Task B: soft-deleted `thread_id`, fails combined verification and is isolated by bisection.
+    put_flywheel_task(
+        &store,
+        "t-deleted-verify",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "1002",
+            "thread_id": "msg-deleted-root",
+            "channel": "impromptu",
+            "file_scopes": ["plugins/b/**"],
+        }),
+    );
+    // Task C: dangling `thread_id`, clean CL -> stacks, verifies, submits, and promotes to done.
+    put_flywheel_task(
+        &store,
+        "t-dangling-clean",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "1003",
+            "thread_id": "msg-nonexistent-close",
+            "channel": "impromptu",
+            "file_scopes": ["plugins/c/**"],
+        }),
+    );
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-dangling-clean".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 2003,
+            receipt: json!({ "submitted_cl": 2003 }),
+        },
+    );
+    harness.diff_result.lock().unwrap().insert(
+        (0, 2003),
+        DiffRangeResult {
+            files: vec![RepoChangedFile::new("plugins/c/src/lib.rs", false)],
+            per_rev: BTreeMap::from([(
+                2003,
+                vec![RepoChangedFile::new("plugins/c/src/lib.rs", false)],
+            )]),
+        },
+    );
+
+    let int_ops = MockIntegrationOps::new();
+    int_ops.stack_outcomes.lock().unwrap().insert(
+        "t-dangling-stack".into(),
+        StackCandidateOutcome::Conflict {
+            conflict_files: vec!["plugins/a/src/lib.rs".into()],
+            error: "jj conflict stacking cl/1001".into(),
+        },
+    );
+    *int_ops.failing_task_in_verify.lock().unwrap() = Some("t-deleted-verify".into());
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        caller,
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(int_ops);
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        rep.conflicts,
+        vec![
+            "t-dangling-stack".to_string(),
+            "t-deleted-verify".to_string(),
+        ]
+    );
+    assert_eq!(rep.submitted, vec![("t-dangling-clean".to_string(), 2003)]);
+    assert!(rep.failed.is_empty(), "{rep:?}");
+
+    for peeled_id in ["t-dangling-stack", "t-deleted-verify"] {
+        let n = store.node_get(peeled_id).unwrap().unwrap();
+        assert!(n.tags.iter().any(|t| t == "status:in_progress"), "{n:?}");
+        assert!(!n.tags.iter().any(|t| t == "status:approved"), "{n:?}");
+        assert!(n.body["last_submit_error"].as_str().is_some(), "{n:?}");
+    }
+
+    let clean = store.node_get("t-dangling-clean").unwrap().unwrap();
+    assert_eq!(clean.body["submitted_cl"], json!(2003));
+    assert_eq!(clean.body["submitted_change"], json!(2003));
+
+    let (mt_state, _) = train.load_merge_train_state().unwrap();
+    assert!(mt_state.active_prep.is_none(), "{mt_state:?}");
+    assert!(mt_state.last_error.is_none(), "{mt_state:?}");
+    assert_eq!(mt_state.consecutive_errors, 0);
+
+    // Promote closes `t-dangling-clean` cleanly despite its dangling `thread_id`.
+    let prom = train.run_promote_once().await.unwrap();
+    assert!(
+        matches!(prom, PromoteStepOutcome::Promoted { target_rev: 2003, ref closed_tasks, .. }
+            if closed_tasks == &vec!["t-dangling-clean".to_string()]),
+        "{prom:?}"
+    );
+    let closed = store.node_get("t-dangling-clean").unwrap().unwrap();
+    assert!(closed.tags.iter().any(|t| t == "status:done"), "{closed:?}");
+    assert!(closed.tags.iter().any(|t| t == "dev_verified:2003"), "{closed:?}");
+
+    // Zero stray unthreaded messages were posted to `channel:impromptu`.
+    let live_msgs = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["message".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(live_msgs.is_empty(), "unexpected orphan messages: {live_msgs:?}");
+}
+
+#[tokio::test]
+async fn merge_train_decouples_vetoed_thread_note_from_task_transitions() {
+    let cfg = train_test_cfg();
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let unhooked = Store::from_backend_unhooked(backend.clone());
+    unhooked
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some("msg-live-root".into()),
+                tags: vec!["message".into(), "channel:impromptu".into()],
+                body: json!({ "body": "live root", "author": "owner" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let mut hooks_ctx = Context::new();
+    hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
+    hooks_ctx
+        .install(&CommitVetoPlugin {
+            veto_messages: true,
+            veto_task_ids: BTreeSet::new(),
+        })
+        .unwrap();
+    let hooked = unhooked.with_hooks(StoreHooks::new("default", backend, hooks_ctx).unwrap());
+
+    put_flywheel_task(
+        &hooked,
+        "t-note-veto-peel",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "1101",
+            "thread_id": "msg-live-root",
+            "channel": "impromptu",
+            "file_scopes": ["plugins/a/**"],
+        }),
+    );
+    put_flywheel_task(
+        &hooked,
+        "t-note-veto-land",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_cl": "1102",
+            "thread_id": "msg-live-root",
+            "channel": "impromptu",
+            "file_scopes": ["plugins/b/**"],
+        }),
+    );
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-note-veto-land".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 2102,
+            receipt: json!({ "submitted_cl": 2102 }),
+        },
+    );
+    harness.diff_result.lock().unwrap().insert(
+        (0, 2102),
+        DiffRangeResult {
+            files: vec![RepoChangedFile::new("README.md", false)],
+            per_rev: BTreeMap::from([(2102, vec![RepoChangedFile::new("README.md", false)])]),
+        },
+    );
+    let int_ops = MockIntegrationOps::new();
+    int_ops.stack_outcomes.lock().unwrap().insert(
+        "t-note-veto-peel".into(),
+        StackCandidateOutcome::Conflict {
+            conflict_files: vec!["plugins/a/lib.rs".into()],
+            error: "conflict".into(),
+        },
+    );
+
+    let train = PromoteTrain::with_runners(
+        hooked.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(int_ops);
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.conflicts, vec!["t-note-veto-peel".to_string()]);
+    assert_eq!(rep.submitted, vec![("t-note-veto-land".to_string(), 2102)]);
+
+    let peeled = hooked.node_get("t-note-veto-peel").unwrap().unwrap();
+    assert!(peeled.tags.iter().any(|t| t == "status:in_progress"));
+
+    let prom = train.run_promote_once().await.unwrap();
+    assert!(matches!(prom, PromoteStepOutcome::Promoted { target_rev: 2102, .. }), "{prom:?}");
+    let done = hooked.node_get("t-note-veto-land").unwrap().unwrap();
+    assert!(done.tags.iter().any(|t| t == "status:done"));
+    // Prove the message veto hook actually fired on both peel and close notes without blocking either.
+    let msgs = hooked
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["message".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(msgs.len(), 1, "only msg-live-root should exist: {msgs:?}");
+    assert_eq!(msgs[0].id, "msg-live-root");
+}
+
+#[tokio::test]
+async fn merge_train_isolates_poison_candidate_commit_without_wedging_or_churning() {
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 60_000;
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let unhooked = Store::from_backend_unhooked(backend.clone());
+    put_flywheel_task(
+        &unhooked,
+        "t-poison",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "1201", "file_scopes": ["plugins/poison/**"] }),
+    );
+    put_flywheel_task(
+        &unhooked,
+        "t-good-1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "1202", "file_scopes": ["plugins/good1/**"] }),
+    );
+
+    let mut hooks_ctx = Context::new();
+    hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
+    hooks_ctx
+        .install(&CommitVetoPlugin {
+            veto_messages: false,
+            veto_task_ids: BTreeSet::from(["t-poison".to_string()]),
+        })
+        .unwrap();
+    let hooked = unhooked.with_hooks(StoreHooks::new("default", backend, hooks_ctx).unwrap());
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-good-1".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 2202,
+            receipt: json!({ "submitted_cl": 2202 }),
+        },
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "t-good-p0".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 2203,
+            receipt: json!({ "submitted_cl": 2203 }),
+        },
+    );
+
+    let int_ops = MockIntegrationOps::new();
+    int_ops.stack_outcomes.lock().unwrap().insert(
+        "t-poison".into(),
+        StackCandidateOutcome::Conflict {
+            conflict_files: vec!["plugins/poison/lib.rs".into()],
+            error: "poison conflict".into(),
+        },
+    );
+
+    let train = PromoteTrain::with_runners(
+        hooked.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(int_ops.clone());
+
+    // Batch #1: `t-poison` peel is vetoed, yet `t-good-1` STILL stacks, verifies, and submits!
+    let rep1 = train.run_submit_once().await.unwrap();
+    assert_eq!(rep1.failed, vec!["t-poison".to_string()]);
+    assert_eq!(rep1.submitted, vec![("t-good-1".to_string(), 2202)]);
+    let (mt1, _) = train.load_merge_train_state().unwrap();
+    assert!(mt1.active_prep.is_none(), "active_prep must clear: {mt1:?}");
+    assert!(
+        mt1.last_error.as_deref().is_some_and(|e| e.contains("t-poison")),
+        "{mt1:?}"
+    );
+    assert!(
+        mt1.backoff_until_ms.is_none(),
+        "isolated poison task must not impose global backoff: {mt1:?}"
+    );
+    let seq_after_1 = mt1.next_batch_seq;
+    let resets_after_1 = int_ops.reset_calls.lock().unwrap().len();
+
+    // Immediate retry with no new tasks: `t-poison` is cooled down -> zero batch_id churn!
+    let rep2 = train.run_submit_once().await.unwrap();
+    assert_eq!(rep2, impromptu_flywheel::promote_train::SubmitRunReport::default());
+    let (mt2, _) = train.load_merge_train_state().unwrap();
+    assert_eq!(mt2.next_batch_seq, seq_after_1, "batch_id must not churn on cooled-down task");
+    assert_eq!(int_ops.reset_calls.lock().unwrap().len(), resets_after_1);
+
+    // Newly arrived P0 task lands IMMEDIATELY without waiting on `t-poison`'s cooldown!
+    put_flywheel_task(
+        &hooked,
+        "t-good-p0",
+        "imp::flywheel",
+        "approved",
+        &["priority:p0"],
+        json!({ "pending_cl": "1203", "priority": 0, "file_scopes": ["plugins/good2/**"] }),
+    );
+    let rep3 = train.run_submit_once().await.unwrap();
+    assert_eq!(rep3.submitted, vec![("t-good-p0".to_string(), 2203)]);
+    assert!(rep3.failed.is_empty(), "t-poison must remain cooled down: {rep3:?}");
+    let (mt3, _) = train.load_merge_train_state().unwrap();
+    assert!(mt3.active_prep.is_none());
+    assert!(mt3.last_error.is_none(), "clean batch clears prior warning: {mt3:?}");
+}
+
+#[tokio::test]
+async fn merge_train_global_failure_clears_active_prep_and_enforces_durable_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FlakyPrepareOps {
+        calls: AtomicUsize,
+        fail_next: std::sync::atomic::AtomicBool,
+        resolved_head: u64,
+        observed_prep_base_on_stack: Mutex<Option<Option<u64>>>,
+        store: Store,
+    }
+
+    impl IntegrationWorkspaceOps for FlakyPrepareOps {
+        fn reset_and_prepare<'a>(
+            &'a self,
+            _base_rev: Option<u64>,
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<IntegrationPrepReceipt, String>>
+        {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next.load(Ordering::SeqCst) {
+                    return Err("integration workspace sync temporary outage".into());
+                }
+                Ok(IntegrationPrepReceipt {
+                    workspace_root: PathBuf::from("/tmp/mock_ws"),
+                    base_rev: Some(self.resolved_head),
+                })
+            })
+        }
+
+        fn prepare_candidate_disjoint<'a>(
+            &'a self,
+            _task: &'a Node,
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<CandidatePrepOutcome, String>>
+        {
+            Box::pin(async move { Ok(CandidatePrepOutcome::Ready) })
+        }
+
+        fn try_stack_candidate<'a>(
+            &'a self,
+            task: &'a Node,
+            _prep: &'a IntegrationPrepReceipt,
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<StackCandidateOutcome, String>>
+        {
+            Box::pin(async move {
+                let state_id = format!("state:human:owner:{STATE_MERGE_TRAIN_KEY}");
+                let base = self
+                    .store
+                    .node_get(&state_id)
+                    .unwrap()
+                    .and_then(|n| n.body["active_prep"]["base_rev"].as_u64());
+                *self.observed_prep_base_on_stack.lock().unwrap() = Some(base);
+                Ok(StackCandidateOutcome::Merged {
+                    rev_id: task.id.clone(),
+                    changed_files: vec!["plugins/x/lib.rs".into()],
+                })
+            })
+        }
+
+        fn verify_merged_stack<'a>(
+            &'a self,
+            _prep: &'a IntegrationPrepReceipt,
+            _stacked: &'a [&'a Node],
+            _scope: &'a PreSubmitCheckScope,
+            _touched: &'a [String],
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<VerifyStackOutcome, String>>
+        {
+            Box::pin(async move {
+                Ok(VerifyStackOutcome::Passed {
+                    checks: vec!["mock".into()],
+                    duration_ms: 1,
+                })
+            })
+        }
+
+        fn check_head_and_rebase<'a>(
+            &'a self,
+            base_rev: Option<u64>,
+            _stacked: &'a [&'a Node],
+            _touched: &'a [String],
+            _prep: &'a IntegrationPrepReceipt,
+            _cfg: &'a FlywheelConfig,
+        ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<HeadRebaseOutcome, String>>
+        {
+            Box::pin(async move {
+                Ok(HeadRebaseOutcome::FastForward {
+                    head_rev: base_rev.unwrap_or(self.resolved_head),
+                })
+            })
+        }
+    }
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 60_000;
+    let store = store_with_flywheel(cfg.clone());
+
+    // Seed old `last_promoted_rev = 100` while real `@HEAD` is `950`.
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(format!("state:human:owner:{STATE_PROMOTE_TRAIN_KEY}")),
+                tags: vec!["state".into(), "flywheel".into()],
+                body: serde_json::to_value(PromoteTrainState {
+                    last_promoted_rev: 100,
+                    ..Default::default()
+                })
+                .unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_flywheel_task(
+        &store,
+        "t-backoff",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "951", "file_scopes": ["plugins/x/**"] }),
+    );
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-backoff".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 952,
+            receipt: json!({ "submitted_cl": 952 }),
+        },
+    );
+    let ops = Arc::new(FlakyPrepareOps {
+        calls: AtomicUsize::new(0),
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+        resolved_head: 950,
+        observed_prep_base_on_stack: Mutex::new(None),
+        store: store.clone(),
+    });
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(ops.clone());
+
+    let err = train.run_submit_once().await.unwrap_err();
+    assert!(err.contains("temporary outage"), "{err}");
+    assert_eq!(ops.calls.load(Ordering::SeqCst), 1);
+
+    let (failed_state, ver) = train.load_merge_train_state().unwrap();
+    assert!(failed_state.active_prep.is_none(), "active_prep must clear on Err");
+    assert_eq!(failed_state.consecutive_errors, 1);
+    assert_eq!(failed_state.last_error_phase.as_deref(), Some("assembling"));
+    assert!(failed_state.backoff_until_ms.is_some());
+    let seq_after_fail = failed_state.next_batch_seq;
+
+    // During backoff window: zero workspace calls, zero batch_id increments (even across a fresh
+    // PromoteTrain instance reading durable Store state!).
+    let noop = train.run_submit_once().await.unwrap();
+    assert_eq!(noop, impromptu_flywheel::promote_train::SubmitRunReport::default());
+    assert_eq!(ops.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(train.load_merge_train_state().unwrap().0.next_batch_seq, seq_after_fail);
+
+    // Expire backoff and heal workspace -> refreshes `active_prep.base_rev` to 950 and clears error!
+    let mut expired = failed_state;
+    expired.backoff_until_ms = Some(0);
+    train.save_merge_train_state(&expired, ver).unwrap();
+    ops.fail_next.store(false, Ordering::SeqCst);
+
+    let ok = train.run_submit_once().await.unwrap();
+    assert_eq!(ok.submitted, vec![("t-backoff".to_string(), 952)]);
+    assert_eq!(
+        *ops.observed_prep_base_on_stack.lock().unwrap(),
+        Some(Some(950)),
+        "active_prep.base_rev must refresh to resolved @HEAD (950), not stay stuck at 100"
+    );
+    let (healed, _) = train.load_merge_train_state().unwrap();
+    assert!(healed.active_prep.is_none());
+    assert_eq!(healed.consecutive_errors, 0);
+    assert!(healed.last_error.is_none());
+    assert!(healed.backoff_until_ms.is_none());
+}
+
+#[tokio::test]
+async fn merge_train_promote_train_and_landing_gate_support_canonical_change_fields() {
+    let mut cfg = train_test_cfg();
+    cfg.require_submitted_on_done = true;
+    cfg.require_dev_gate = Some(true);
+    let store = store_with_flywheel(cfg.clone());
+    let caller = Caller::new("human:owner");
+
+    // 1. Task with ONLY `pending_change` (no legacy `pending_cl`) cannot close unsubmitted.
+    put_flywheel_task(
+        &store,
+        "t-canon-pending",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "cl/3001", "file_scopes": ["plugins/canon/**"] }),
+    );
+    let premature = store.commit_as(
+        &caller,
+        &[],
+        &[
+            CommitOp::RemoveTags {
+                id: "t-canon-pending".into(),
+                tags: vec!["status:approved".into()],
+                actor: caller.principal.clone(),
+            },
+            CommitOp::AddTags {
+                id: "t-canon-pending".into(),
+                tags: vec!["status:done".into()],
+                actor: caller.principal.clone(),
+            },
+            CommitOp::PatchNode {
+                id: "t-canon-pending".into(),
+                patch: json!({ "status": "done" }),
+                actor: caller.principal.clone(),
+            },
+        ],
+    );
+    assert!(premature.is_err(), "LandingGate must block unsubmitted pending_change");
+
+    // 2. Task with malformed `pending_change: false` (no `pending_cl`) also fails closed on done.
+    put_flywheel_task(
+        &store,
+        "t-canon-malformed",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": false, "file_scopes": ["plugins/bad/**"] }),
+    );
+    let bad_close = store.commit_as(
+        &caller,
+        &[],
+        &[
+            CommitOp::AddTags {
+                id: "t-canon-malformed".into(),
+                tags: vec!["status:done".into()],
+                actor: caller.principal.clone(),
+            },
+            CommitOp::PatchNode {
+                id: "t-canon-malformed".into(),
+                patch: json!({ "status": "done" }),
+                actor: caller.principal.clone(),
+            },
+        ],
+    );
+    assert!(bad_close.is_err(), "LandingGate must fail closed on malformed pending_change");
+
+    // 3. Task with ONLY `submitted_change` (no legacy `submitted_cl`) skips Lane 1 and promotes on Lane 2.
+    put_flywheel_task(
+        &store,
+        "t-canon-submitted",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "3000",
+            "submitted_change": 4000,
+            "file_scopes": ["plugins/sub/**"],
+        }),
+    );
+
+    let harness = MockTrainHarness::new();
+    harness.submit_results.lock().unwrap().insert(
+        "t-canon-pending".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 4001,
+            receipt: json!({ "submitted_cl": 4001 }),
+        },
+    );
+    harness.diff_result.lock().unwrap().insert(
+        (0, 4001),
+        DiffRangeResult {
+            files: vec![
+                RepoChangedFile::new("plugins/sub/lib.rs", false),
+                RepoChangedFile::new("plugins/canon/lib.rs", false),
+            ],
+            per_rev: BTreeMap::from([
+                (4000, vec![RepoChangedFile::new("plugins/sub/lib.rs", false)]),
+                (4001, vec![RepoChangedFile::new("plugins/canon/lib.rs", false)]),
+            ]),
+        },
+    );
+
+    let int_ops = MockIntegrationOps::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        caller,
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(int_ops);
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.submitted, vec![("t-canon-pending".to_string(), 4001)]);
+    assert_eq!(
+        harness.submit_calls.lock().unwrap().as_slice(),
+        &["t-canon-pending".to_string()],
+        "already-submitted `submitted_change` task must not be re-submitted"
+    );
+
+    let prom = train.run_promote_once().await.unwrap();
+    assert!(
+        matches!(
+            prom,
+            PromoteStepOutcome::Promoted {
+                target_rev: 4001,
+                ref closed_tasks,
+                ..
+            } if closed_tasks == &vec![
+                "t-canon-submitted".to_string(),
+                "t-canon-pending".to_string(),
+            ]
+        ),
+        "{prom:?}"
+    );
+
+    for (tid, expected_cl) in [("t-canon-submitted", 4000u64), ("t-canon-pending", 4001u64)] {
+        let n = store.node_get(tid).unwrap().unwrap();
+        assert!(n.tags.iter().any(|t| t == "status:done"), "{n:?}");
+        assert_eq!(n.body["submitted_change"], json!(expected_cl), "{n:?}");
+        assert_eq!(n.body["submitted_cl"], json!(expected_cl), "{n:?}");
+        assert!(n.body.get("pending_change").is_none_or(Value::is_null), "{n:?}");
+        assert!(n.body.get("pending_cl").is_none_or(Value::is_null), "{n:?}");
+    }
+}
+
+type FullVerifyLog = Vec<(Option<u64>, Vec<String>)>;
+type SingleCheckLog = Vec<(Option<u64>, String, Vec<String>)>;
+
+#[derive(Clone)]
+struct BaselineLabOps {
+    head_rev: Arc<std::sync::Mutex<u64>>,
+    /// When `Some((check, err))`, `check` fails on `base_rev <= red_through_rev` unless one of
+    /// `repair_tasks` is present in `stacked`.
+    red_gate: Arc<std::sync::Mutex<Option<(u64, String, String)>>>,
+    repair_tasks: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Per-task `(check, err)` failures independent of baseline health.
+    culprit_tasks: Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>>>,
+    /// When `Some(max_ok)`, `verify_merged_stack` returns a timeout `TempFail` for `stacked.len() > max_ok`.
+    timeout_above_len: Arc<std::sync::Mutex<Option<usize>>>,
+    /// One-shot `TempFail` errors returned on the next `verify_merged_stack` call.
+    queued_tempfails: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// Optional hook invoked right before the clean-baseline `verify_stack_check` probe (`stacked.is_empty()`).
+    on_clean_probe_prepare: Arc<std::sync::Mutex<Option<u64>>>,
+    full_verify_calls: Arc<std::sync::Mutex<FullVerifyLog>>,
+    single_check_calls: Arc<std::sync::Mutex<SingleCheckLog>>,
+}
+
+impl BaselineLabOps {
+    fn new(head_rev: u64) -> Self {
+        Self {
+            head_rev: Arc::new(std::sync::Mutex::new(head_rev)),
+            red_gate: Arc::new(std::sync::Mutex::new(None)),
+            repair_tasks: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+            culprit_tasks: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            timeout_above_len: Arc::new(std::sync::Mutex::new(None)),
+            queued_tempfails: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            on_clean_probe_prepare: Arc::new(std::sync::Mutex::new(None)),
+            full_verify_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            single_check_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn into_arc(self) -> Arc<dyn impromptu_flywheel::IntegrationWorkspaceOps> {
+        Arc::new(self)
+    }
+
+    fn eval_check(&self, base_rev: Option<u64>, ids: &[String], only: Option<&str>) -> VerifyStackOutcome {
+        let matches_filter = |chk: &str| only.is_none_or(|target| target == chk);
+        let culprits = self.culprit_tasks.lock().unwrap().clone();
+        for id in ids {
+            if let Some((chk, err)) = culprits.get(id) {
+                if matches_filter(chk) {
+                    return VerifyStackOutcome::Failed {
+                        failing_check: chk.clone(),
+                        error: err.clone(),
+                    };
+                }
+            }
+        }
+        if let Some((red_through, chk, err)) = self.red_gate.lock().unwrap().clone() {
+            if matches_filter(&chk) && base_rev.unwrap_or(0) <= red_through {
+                let repairs = self.repair_tasks.lock().unwrap();
+                let healed = ids.iter().any(|id| repairs.contains(id));
+                if !healed {
+                    return VerifyStackOutcome::Failed {
+                        failing_check: chk,
+                        error: err,
+                    };
+                }
+            }
+        }
+        let checks = match only {
+            Some(c) => vec![c.to_string()],
+            None => vec!["doctor".into(), "frontend".into(), "rust".into()],
+        };
+        VerifyStackOutcome::Passed {
+            checks,
+            duration_ms: 5,
+        }
+    }
+}
+
+impl impromptu_flywheel::IntegrationWorkspaceOps for BaselineLabOps {
+    fn reset_and_prepare<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<
+        'a,
+        Result<impromptu_flywheel::IntegrationPrepReceipt, String>,
+    > {
+        Box::pin(async move {
+            if base_rev.is_some() {
+                if let Some(next_head) = self.on_clean_probe_prepare.lock().unwrap().take() {
+                    let mut h = self.head_rev.lock().unwrap();
+                    if next_head > *h {
+                        *h = next_head;
+                    }
+                }
+            }
+            let head = *self.head_rev.lock().unwrap();
+            let resolved = base_rev.map_or(head, |floor| head.max(floor));
+            Ok(impromptu_flywheel::IntegrationPrepReceipt {
+                workspace_root: std::path::PathBuf::from("/tmp/merge-train-baseline-lab"),
+                base_rev: Some(resolved),
+            })
+        })
+    }
+
+    fn prepare_candidate_disjoint<'a>(
+        &'a self,
+        _task: &'a Node,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<
+        'a,
+        Result<impromptu_flywheel::CandidatePrepOutcome, String>,
+    > {
+        Box::pin(async { Ok(impromptu_flywheel::CandidatePrepOutcome::Ready) })
+    }
+
+    fn try_stack_candidate<'a>(
+        &'a self,
+        task: &'a Node,
+        _prep: &'a impromptu_flywheel::IntegrationPrepReceipt,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<
+        'a,
+        Result<impromptu_flywheel::StackCandidateOutcome, String>,
+    > {
+        Box::pin(async move {
+            Ok(impromptu_flywheel::StackCandidateOutcome::Merged {
+                rev_id: format!("rev-{}", task.id),
+                changed_files: vec![format!("plugins/{}/src/lib.rs", task.id)],
+            })
+        })
+    }
+
+    fn verify_merged_stack<'a>(
+        &'a self,
+        prep: &'a impromptu_flywheel::IntegrationPrepReceipt,
+        stacked: &'a [&'a Node],
+        _scope: &'a impromptu_flywheel::PreSubmitCheckScope,
+        _touched_files: &'a [String],
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<VerifyStackOutcome, String>> {
+        Box::pin(async move {
+            let ids: Vec<String> = stacked.iter().map(|n| n.id.clone()).collect();
+            self.full_verify_calls
+                .lock()
+                .unwrap()
+                .push((prep.base_rev, ids.clone()));
+            if let Some(err) = self.queued_tempfails.lock().unwrap().pop_front() {
+                return Ok(VerifyStackOutcome::TempFail {
+                    error: err,
+                    timed_out: false,
+                });
+            }
+            if let Some(max_ok) = *self.timeout_above_len.lock().unwrap() {
+                if ids.len() > max_ok {
+                    return Ok(VerifyStackOutcome::TempFail {
+                        error: format!("verify_2: verify_2 timed out after 300s (stack={})", ids.len()),
+                        timed_out: true,
+                    });
+                }
+            }
+            Ok(self.eval_check(prep.base_rev, &ids, None))
+        })
+    }
+
+    fn verify_stack_check<'a>(
+        &'a self,
+        prep: &'a impromptu_flywheel::IntegrationPrepReceipt,
+        stacked: &'a [&'a Node],
+        _scope: &'a impromptu_flywheel::PreSubmitCheckScope,
+        _touched_files: &'a [String],
+        check: &'a str,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<VerifyStackOutcome, String>> {
+        Box::pin(async move {
+            let ids: Vec<String> = stacked.iter().map(|n| n.id.clone()).collect();
+            self.single_check_calls
+                .lock()
+                .unwrap()
+                .push((prep.base_rev, check.to_string(), ids.clone()));
+            Ok(self.eval_check(prep.base_rev, &ids, Some(check)))
+        })
+    }
+
+    fn check_head_and_rebase<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        _stacked: &'a [&'a Node],
+        _touched_files: &'a [String],
+        _prep: &'a impromptu_flywheel::IntegrationPrepReceipt,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<
+        'a,
+        Result<impromptu_flywheel::HeadRebaseOutcome, String>,
+    > {
+        Box::pin(async move {
+            let head = *self.head_rev.lock().unwrap();
+            Ok(impromptu_flywheel::HeadRebaseOutcome::FastForward {
+                head_rev: base_rev.unwrap_or(head).max(head),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn merge_train_baseline_red_never_peels_defers_and_p0_repair_unblocks_queue() {
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 60_000;
+    let store = store_with_flywheel(cfg.clone());
+
+    for (idx, id) in ["t-p2-a", "t-p2-b", "t-p2-c"].into_iter().enumerate() {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{}", 1000 + idx),
+                "priority": 2,
+                "file_scopes": [format!("plugins/{id}/**")],
+                "created_at": 1000 + idx as i64,
+            }),
+        );
+    }
+
+    let harness = MockTrainHarness::new();
+    for (cl, id) in [
+        (101u64, "t-p0-fix"),
+        (102, "t-p1-other"),
+        (103, "t-p2-a"),
+        (104, "t-p2-b"),
+        (105, "t-p2-c"),
+    ] {
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+
+    let ops = BaselineLabOps::new(100);
+    *ops.red_gate.lock().unwrap() = Some((
+        100,
+        "doctor".into(),
+        "architecture ratchet check failed: ui_domain_api_loc exceeded baseline".into(),
+    ));
+    ops.repair_tasks.lock().unwrap().insert("t-p0-fix".into());
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone().into_arc());
+
+    // 1. Multi-task batch on red base_rev=100 probes clean base_rev using ONLY `doctor`, records
+    //    `baseline_red`, and peels ZERO healthy candidates.
+    let rep1 = train.run_submit_once().await.unwrap();
+    assert!(rep1.submitted.is_empty() && rep1.conflicts.is_empty() && rep1.failed.is_empty());
+    let diag1 = rep1.baseline_red.expect("expected baseline_red diagnostic");
+    assert_eq!(diag1.base_rev, Some(100));
+    assert_eq!(diag1.failing_check, "doctor");
+    assert_eq!(
+        diag1.deferred_task_ids,
+        vec!["t-p2-a".to_string(), "t-p2-b".to_string(), "t-p2-c".to_string()]
+    );
+    assert!(
+        ops.single_check_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, chk, _)| chk == "doctor"),
+        "bisect and clean probe must run only the failing check"
+    );
+    assert!(
+        ops.single_check_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(rev, chk, ids)| *rev == Some(100) && chk == "doctor" && ids.is_empty()),
+        "clean base_rev=100 probe must run with empty candidate stack"
+    );
+    for id in ["t-p2-a", "t-p2-b", "t-p2-c"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:approved"), "{id} must remain status:approved");
+        assert_eq!(
+            n.body
+                .get("submit_consecutive_failures")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            0
+        );
+    }
+    let (mt1, _) = train.load_merge_train_state().unwrap();
+    assert!(mt1.active_prep.is_none());
+    assert_eq!(mt1.baseline_red.as_ref().map(|d| d.base_rev), Some(Some(100)));
+    assert!(mt1.backoff_until_ms.is_some());
+    let seq1 = mt1.next_batch_seq;
+
+    let events = store.events_since(0, None).unwrap();
+    assert!(!events.iter().any(|e| e.kind == EVENT_BATCH_PEELED));
+    assert!(events.iter().any(|e| {
+        e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_BASELINE_RED
+            && e.payload["reason"] == impromptu_flywheel::REASON_BASELINE_RED
+            && e.payload["failing_check"] == "doctor"
+    }));
+
+    // 2. Repeated tick with only already-deferred tasks respects durable backoff (0 batch churn).
+    let full_before = ops.full_verify_calls.lock().unwrap().len();
+    let rep_idle = train.run_submit_once().await.unwrap();
+    assert!(rep_idle.submitted.is_empty() && rep_idle.baseline_red.is_none());
+    assert_eq!(ops.full_verify_calls.lock().unwrap().len(), full_before);
+    assert_eq!(train.load_merge_train_state().unwrap().0.next_batch_seq, seq1);
+
+    // 3. New non-fixing P1 candidate bypasses backoff, fails doctor, is deferred without peeling,
+    //    and preserves all deferred IDs in priority order.
+    put_flywheel_task(
+        &store,
+        "t-p1-other",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "1010",
+            "priority": 1,
+            "file_scopes": ["plugins/t-p1-other/**"],
+            "created_at": 1010,
+        }),
+    );
+    let rep2 = train.run_submit_once().await.unwrap();
+    assert!(rep2.conflicts.is_empty() && rep2.submitted.is_empty());
+    let diag2 = rep2.baseline_red.expect("new candidate on red base_rev must not peel");
+    assert_eq!(
+        diag2.deferred_task_ids,
+        vec![
+            "t-p2-a".to_string(),
+            "t-p2-b".to_string(),
+            "t-p2-c".to_string(),
+            "t-p1-other".to_string(),
+        ]
+    );
+    assert!(store.node_get("t-p1-other").unwrap().unwrap().has_tag("status:approved"));
+
+    // 4. P0 baseline-repair candidate arrives while backoff is active: immediately bypasses
+    //    backoff at stack head, heals `doctor` for the full batch in one pass, clears
+    //    `baseline_red`, and drains all 5 approved tasks with 0 peels.
+    put_flywheel_task(
+        &store,
+        "t-p0-fix",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "1020",
+            "priority": 0,
+            "file_scopes": ["plugins/t-p0-fix/**"],
+            "created_at": 1020,
+        }),
+    );
+    let rep3 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        rep3.submitted,
+        vec![
+            ("t-p0-fix".to_string(), 101),
+            ("t-p1-other".to_string(), 102),
+            ("t-p2-a".to_string(), 103),
+            ("t-p2-b".to_string(), 104),
+            ("t-p2-c".to_string(), 105),
+        ]
+    );
+    assert!(rep3.conflicts.is_empty() && rep3.baseline_red.is_none());
+    let (mt3, _) = train.load_merge_train_state().unwrap();
+    assert!(mt3.baseline_red.is_none());
+    assert!(mt3.last_error.is_none());
+    assert!(mt3.backoff_until_ms.is_none());
+    assert_eq!(mt3.consecutive_errors, 0);
+}
+
+#[tokio::test]
+async fn merge_train_verify_timeout_shrinks_mega_stack_to_land_p0_and_drains_tail() {
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 60_000;
+    let store = store_with_flywheel(cfg.clone());
+
+    let specs = [
+        ("t-p0-fix", 0, 2000i64, 201u64),
+        ("t-p1-a", 1, 2001, 202),
+        ("t-p1-b", 1, 2002, 203),
+        ("t-p2-a", 2, 2003, 204),
+        ("t-p2-b", 2, 2004, 205),
+    ];
+    let harness = MockTrainHarness::new();
+    for (id, prio, created, cl) in specs {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": prio,
+                "file_scopes": [format!("plugins/{id}/**")],
+                "created_at": created,
+            }),
+        );
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+
+    let ops = BaselineLabOps::new(200);
+    *ops.red_gate.lock().unwrap() = Some((200, "doctor".into(), "ratchet exceeded".into()));
+    ops.repair_tasks.lock().unwrap().insert("t-p0-fix".into());
+    *ops.timeout_above_len.lock().unwrap() = Some(2);
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone().into_arc());
+
+    // Batch 1: 5-task stack hits verify timeout -> shrinks to leading [t-p0-fix, t-p1-a],
+    // submits P0 repair + t-p1-a, and leaves the 3 shed tasks untouched (no retry cooldown).
+    let r1 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r1.submitted,
+        vec![("t-p0-fix".to_string(), 201), ("t-p1-a".to_string(), 202)]
+    );
+    assert!(r1.tempfails.is_empty() && r1.conflicts.is_empty());
+    for id in ["t-p1-b", "t-p2-a", "t-p2-b"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:approved"));
+        assert!(n.body.get("submit_next_retry_at_ms").is_none(), "shed task {id} must not be penalized");
+    }
+    let events = store.events_since(0, None).unwrap();
+    assert!(events.iter().any(|e| {
+        e.payload["action"] == impromptu_flywheel::ACTION_MERGE_TRAIN_SHRUNK
+            && e.payload["kept_task_ids"] == json!(["t-p0-fix", "t-p1-a"])
+    }));
+
+    // Batch 2 & 3: remaining 3 tasks shrink 3 -> 1 [t-p1-b], then submit [t-p2-a, t-p2-b].
+    *ops.head_rev.lock().unwrap() = 202;
+    let r2 = train.run_submit_once().await.unwrap();
+    assert_eq!(r2.submitted, vec![("t-p1-b".to_string(), 203)]);
+    let r3 = train.run_submit_once().await.unwrap();
+    assert_eq!(r3.submitted, vec![("t-p2-a".to_string(), 204), ("t-p2-b".to_string(), 205)]);
+}
+
+#[tokio::test]
+async fn merge_train_holds_p2_for_first_imminent_p0_retry_without_starving_on_chronic_tempfail() {
+    let mut cfg = train_test_cfg();
+    cfg.landing.retry_backoff_ms = 20_000;
+    let store = store_with_flywheel(cfg.clone());
+
+    put_flywheel_task(
+        &store,
+        "t-p0",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "301", "priority": 0, "file_scopes": ["plugins/p0/**"], "created_at": 1 }),
+    );
+    let harness = MockTrainHarness::new();
+    for (id, cl) in [("t-p0", 301u64), ("t-p2", 302)] {
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+    let ops = BaselineLabOps::new(300);
+    ops.queued_tempfails
+        .lock()
+        .unwrap()
+        .push_back("transient runner unavailable".into());
+    ops.queued_tempfails
+        .lock()
+        .unwrap()
+        .push_back("transient runner unavailable again".into());
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.clone().into_arc());
+
+    // First P0 tempfail sets 1x retry_backoff_ms (20s).
+    let r1 = train.run_submit_once().await.unwrap();
+    assert_eq!(r1.tempfails, vec!["t-p0".to_string()]);
+    let p0_after_1 = store.node_get("t-p0").unwrap().unwrap();
+    let retry1 = p0_after_1.body["submit_next_retry_at_ms"].as_i64().unwrap();
+
+    // Newly approved P2 arrives during P0's first short retry window -> held so P0 is not inverted.
+    put_flywheel_task(
+        &store,
+        "t-p2",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "302", "priority": 2, "file_scopes": ["plugins/p2/**"], "created_at": 2 }),
+    );
+    let r_held = train.run_submit_once().await.unwrap();
+    assert!(r_held.submitted.is_empty() && r_held.tempfails.is_empty());
+
+    // Expire P0's first retry window and trigger a 2nd consecutive tempfail on P0 (solo by gating P2 briefly).
+    let now = store.now_ms();
+    store
+        .commit(&[], &[
+            CommitOp::PatchNode {
+                id: "t-p0".into(),
+                patch: json!({ "submit_next_retry_at_ms": now - 1 }),
+                actor: "human:owner".into(),
+            },
+            CommitOp::PatchNode {
+                id: "t-p2".into(),
+                patch: json!({ "submit_next_retry_at_ms": now + 60_000 }),
+                actor: "human:owner".into(),
+            },
+        ])
+        .unwrap();
+    let r2 = train.run_submit_once().await.unwrap();
+    assert_eq!(r2.tempfails, vec!["t-p0".to_string()]);
+    let retry2 = store.node_get("t-p0").unwrap().unwrap().body["submit_next_retry_at_ms"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        retry2 - store.now_ms() > 25_000,
+        "2nd consecutive TempFail must back off exponentially (2x=40s): retry1={retry1}, retry2={retry2}"
+    );
+
+    // Ready P2 is no longer held behind a 2x-tempfailing P0 and lands cleanly.
+    store
+        .commit(&[], &[CommitOp::PatchNode {
+            id: "t-p2".into(),
+            patch: json!({ "submit_next_retry_at_ms": store.now_ms() - 1 }),
+            actor: "human:owner".into(),
+        }])
+        .unwrap();
+    let r3 = train.run_submit_once().await.unwrap();
+    assert_eq!(r3.submitted, vec![("t-p2".to_string(), 302)]);
+
+    // Once P0's retry window elapses, P0 lands cleanly too.
+    store
+        .commit(&[], &[CommitOp::PatchNode {
+            id: "t-p0".into(),
+            patch: json!({ "submit_next_retry_at_ms": store.now_ms() - 1 }),
+            actor: "human:owner".into(),
+        }])
+        .unwrap();
+    let r4 = train.run_submit_once().await.unwrap();
+    assert_eq!(r4.submitted, vec![("t-p0".to_string(), 301)]);
+}
+
+#[tokio::test]
+async fn merge_train_distinguishes_index0_culprit_advanced_base_and_stacked_p0_rescue() {
+    // Case A: green base_rev + real index-0 culprit peels ONLY index 0 and submits index 1.
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    for (id, prio, cl) in [("t-bad0", 1, 401u64), ("t-ok1", 1, 402)] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": format!("{cl}"), "priority": prio, "file_scopes": [format!("plugins/{id}/**")], "created_at": cl }),
+        );
+    }
+    let harness = MockTrainHarness::new();
+    for (id, cl) in [("t-bad0", 401u64), ("t-ok1", 402)] {
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted { submitted_cl: cl, receipt: json!({ "submitted_cl": cl }) },
+        );
+    }
+    let ops = BaselineLabOps::new(400);
+    ops.culprit_tasks
+        .lock()
+        .unwrap()
+        .insert("t-bad0".into(), ("rust".into(), "compile error in t-bad0".into()));
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness,
+    )
+    .with_integration_ops(ops.into_arc());
+    let ra = train.run_submit_once().await.unwrap();
+    assert_eq!(ra.conflicts, vec!["t-bad0".to_string()]);
+    assert_eq!(ra.submitted, vec![("t-ok1".to_string(), 402)]);
+    assert!(ra.baseline_red.is_none());
+    assert!(store.node_get("t-bad0").unwrap().unwrap().has_tag("status:in_progress"));
+
+    // Case B: base_rev=500 was red during initial verify, but external fix rev 505 landed before
+    // the clean probe -> head rechecks green on 505 and the entire stack lands with 0 peels.
+    let store_b = store_with_flywheel(cfg.clone());
+    let harness_b = MockTrainHarness::new();
+    for (id, cl) in [("t-b0", 506u64), ("t-b1", 507)] {
+        put_flywheel_task(
+            &store_b,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": format!("{cl}"), "priority": 2, "file_scopes": [format!("plugins/{id}/**")], "created_at": cl }),
+        );
+        harness_b.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted { submitted_cl: cl, receipt: json!({ "submitted_cl": cl }) },
+        );
+    }
+    let ops_b = BaselineLabOps::new(500);
+    *ops_b.red_gate.lock().unwrap() = Some((500, "doctor".into(), "red at 500".into()));
+    *ops_b.on_clean_probe_prepare.lock().unwrap() = Some(505);
+    let train_b = PromoteTrain::with_runners(
+        store_b.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness_b.clone(),
+        harness_b,
+    )
+    .with_integration_ops(ops_b.into_arc());
+    let rb = train_b.run_submit_once().await.unwrap();
+    assert!(rb.conflicts.is_empty() && rb.baseline_red.is_none());
+    assert_eq!(rb.submitted, vec![("t-b0".to_string(), 506), ("t-b1".to_string(), 507)]);
+
+    // Case C: stacked P0 rescue — [t-p0-breaker, t-p0-repair, t-p2-tail] on red base_rev=600:
+    // t-p0-breaker independently fails `doctor` while t-p0-repair (at index 1) heals `doctor` solo.
+    // MergeTrain rescues and submits t-p0-repair immediately without peeling healthy t-p2-tail.
+    let store_c = store_with_flywheel(cfg.clone());
+    let harness_c = MockTrainHarness::new();
+    for (id, prio, created, cl) in [
+        ("t-p0-breaker", 0, 1i64, 601u64),
+        ("t-p0-repair", 0, 2, 602),
+        ("t-p2-tail", 2, 3, 603),
+    ] {
+        put_flywheel_task(
+            &store_c,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": format!("{cl}"), "priority": prio, "file_scopes": [format!("plugins/{id}/**")], "created_at": created }),
+        );
+        harness_c.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted { submitted_cl: cl, receipt: json!({ "submitted_cl": cl }) },
+        );
+    }
+    let ops_c = BaselineLabOps::new(600);
+    *ops_c.red_gate.lock().unwrap() = Some((600, "doctor".into(), "red at 600".into()));
+    ops_c.repair_tasks.lock().unwrap().insert("t-p0-repair".into());
+    ops_c
+        .culprit_tasks
+        .lock()
+        .unwrap()
+        .insert("t-p0-breaker".into(), ("doctor".into(), "regresses ratchet".into()));
+    let train_c = PromoteTrain::with_runners(
+        store_c.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness_c.clone(),
+        harness_c,
+    )
+    .with_integration_ops(ops_c.into_arc());
+    let rc = train_c.run_submit_once().await.unwrap();
+    assert_eq!(rc.submitted, vec![("t-p0-repair".to_string(), 602)]);
+    assert!(rc.conflicts.is_empty() && rc.baseline_red.is_none());
+    assert!(store_c.node_get("t-p2-tail").unwrap().unwrap().has_tag("status:approved"));
+
+    // Case D: persistent index-0 culprit that still fails on advanced base_rev (650 -> 655) is
+    // peeled cleanly while its healthy sibling lands.
+    let store_d = store_with_flywheel(cfg.clone());
+    let harness_d = MockTrainHarness::new();
+    for (id, cl) in [("t-d0-bad", 656u64), ("t-d1-ok", 657)] {
+        put_flywheel_task(
+            &store_d,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": format!("{cl}"), "priority": 1, "file_scopes": [format!("plugins/{id}/**")], "created_at": cl }),
+        );
+        harness_d.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted { submitted_cl: cl, receipt: json!({ "submitted_cl": cl }) },
+        );
+    }
+    let ops_d = BaselineLabOps::new(650);
+    ops_d
+        .culprit_tasks
+        .lock()
+        .unwrap()
+        .insert("t-d0-bad".into(), ("doctor".into(), "still broken on 655".into()));
+    *ops_d.on_clean_probe_prepare.lock().unwrap() = Some(655);
+    let train_d = PromoteTrain::with_runners(
+        store_d.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness_d.clone(),
+        harness_d,
+    )
+    .with_integration_ops(ops_d.into_arc());
+    let rd = train_d.run_submit_once().await.unwrap();
+    assert_eq!(rd.conflicts, vec!["t-d0-bad".to_string()]);
+    assert_eq!(rd.submitted, vec![("t-d1-ok".to_string(), 657)]);
+    assert!(rd.baseline_red.is_none());
+
+    // Case E: a deferred P0 candidate whose author pushes an updated pending_change (bumping
+    // `updated_at > detected_at_ms`) bypasses baseline_red backoff and gets a fresh solo probe.
+    let mut cfg_e = cfg;
+    cfg_e.landing.retry_backoff_ms = 60_000;
+    let store_e = store_with_flywheel(cfg_e.clone());
+    let harness_e = MockTrainHarness::new();
+    put_flywheel_task(
+        &store_e,
+        "t-p0-evolve",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_change": "680", "priority": 0, "file_scopes": ["ui/**"], "created_at": 1 }),
+    );
+    harness_e.submit_results.lock().unwrap().insert(
+        "t-p0-evolve".into(),
+        SubmitOutcome::Submitted { submitted_cl: 681, receipt: json!({ "submitted_cl": 681 }) },
+    );
+    let ops_e = BaselineLabOps::new(679);
+    *ops_e.red_gate.lock().unwrap() = Some((679, "doctor".into(), "ratchet red".into()));
+    let train_e = PromoteTrain::with_runners(
+        store_e.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg_e)),
+        harness_e.clone(),
+        harness_e,
+    )
+    .with_integration_ops(ops_e.clone().into_arc());
+    let re1 = train_e.run_submit_once().await.unwrap();
+    assert!(re1.baseline_red.is_some() && re1.conflicts.is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    ops_e.repair_tasks.lock().unwrap().insert("t-p0-evolve".into());
+    store_e
+        .commit(&[], &[CommitOp::PatchNode {
+            id: "t-p0-evolve".into(),
+            patch: json!({ "pending_change": "681" }),
+            actor: "human:owner".into(),
+        }])
+        .unwrap();
+    let re2 = train_e.run_submit_once().await.unwrap();
+    assert_eq!(re2.submitted, vec![("t-p0-evolve".to_string(), 681)]);
+    assert!(train_e.load_merge_train_state().unwrap().0.baseline_red.is_none());
+}
+
+#[tokio::test]
+async fn merge_train_shell_ops_probes_only_failing_check_on_red_baseline_without_peeling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("int-ws");
+    fs::create_dir_all(&ws).unwrap();
+    let log = tmp.path().join("invocations.log");
+
+    let prep_sh = tmp.path().join("prep.sh");
+    fs::write(
+        &prep_sh,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '{{\"workspace_root\":\"{}\",\"base_rev\":777}}\\n'\n",
+            ws.display()
+        ),
+    )
+    .unwrap();
+    let stack_sh = tmp.path().join("stack.sh");
+    fs::write(
+        &stack_sh,
+        "#!/usr/bin/env bash\nset -euo pipefail\nprintf '{\"rev_id\":\"r1\",\"changed_files\":[\"plugins/flywheel/src/lib.rs\"]}\\n'\n",
+    )
+    .unwrap();
+    let gate_sh = tmp.path().join("gate.sh");
+    fs::write(
+        &gate_sh,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s|tasks=%s\\n' \"$1\" \"${{FLYWHEEL_BATCH_TASKS:-}}\" >> '{}'\nif [[ \"$1\" == \"doctor\" ]]; then\n  echo 'arch-ratchet failed at base_rev 777' >&2\n  exit 1\nfi\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&prep_sh, &stack_sh, &gate_sh] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.merge_train_enabled = true;
+    cfg.landing.integration_workspace_root = Some(ws.to_string_lossy().into_owned());
+    cfg.landing.integration_prepare_cmd = Some(vec![prep_sh.to_string_lossy().into_owned()]);
+    cfg.landing.integration_stack_cmd = Some(vec![stack_sh.to_string_lossy().into_owned()]);
+    cfg.landing.pre_submit_verify_cmds = vec![
+        vec![gate_sh.to_string_lossy().into_owned(), "doctor".into()],
+        vec![gate_sh.to_string_lossy().into_owned(), "rust".into()],
+    ];
+
+    let store = store_with_flywheel(cfg.clone());
+    for (id, cl) in [("t-s1", 701), ("t-s2", 702)] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "pending_change": format!("{cl}"), "file_scopes": [format!("plugins/{id}/**")], "created_at": cl }),
+        );
+    }
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness,
+    );
+
+    let rep = train.run_submit_once().await.unwrap();
+    assert!(rep.submitted.is_empty() && rep.conflicts.is_empty());
+    let diag = rep.baseline_red.expect("expected baseline_red from shell ops");
+    assert_eq!(diag.base_rev, Some(777));
+    assert_eq!(diag.deferred_task_ids, vec!["t-s1".to_string(), "t-s2".to_string()]);
+    assert!(store.node_get("t-s1").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store.node_get("t-s2").unwrap().unwrap().has_tag("status:approved"));
+
+    let lines: Vec<String> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    // `rust` may run at most once (during the initial full parallel verify), NEVER during
+    // single-check bisection (`tasks=t-s1`) or clean baseline probe (`tasks=`).
+    assert!(lines.iter().any(|l| l == "doctor|tasks=t-s1,t-s2"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "doctor|tasks=t-s1"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "doctor|tasks="), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "rust|tasks=t-s1"), "bisect must skip rust: {lines:?}");
+    assert!(!lines.iter().any(|l| l == "rust|tasks="), "clean probe must skip rust: {lines:?}");
+}
+
+#[tokio::test]
+async fn merge_train_mixed_tier_red_baseline_does_not_false_peel_and_isolates_real_culprit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("ui/static")).unwrap();
+    fs::write(ws.join("ui/static/app.css"), "body{}").unwrap();
+    let state_file = tmp.path().join("head_state");
+    fs::write(&state_file, "200|red").unwrap();
+
+    let prep_sh = tmp.path().join("prep.sh");
+    fs::write(
+        &prep_sh,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nrev=$(cut -d'|' -f1 '{}')\nprintf '{{\"base_rev\":%s}}\\n' \"$rev\"\n",
+            state_file.display()
+        ),
+    )
+    .unwrap();
+    let stack_sh = tmp.path().join("stack.sh");
+    fs::write(
+        &stack_sh,
+        "#!/usr/bin/env bash\nset -euo pipefail\ntid=\"${FLYWHEEL_TASK_ID:-}\"\ncase \"$tid\" in\n  t-ui*)  f='ui/static/app.css' ;;\n  t-doc*) f='docs/notes.md' ;;\n  *)      f=\"plugins/${tid}/src/lib.rs\" ;;\nesac\nprintf '{\"rev_id\":\"r1\",\"changed_files\":[\"%s\"]}\\n' \"$f\"\n",
+    )
+    .unwrap();
+    // Mirrors scoped pre-submit checks: `doctor` passes under `ui_only` (`--ui-only`) and
+    // fails on code-tier ratchet violations when clean `base_rev` is red (unless `t-fix` is
+    // stacked), `ui_red` passes under `docs_only` and fails under `ui_only` (like `frontend`),
+    // while `t-bad` breaks `doctor` even on a green `base_rev`.
+    let gate_sh = tmp.path().join("gate.sh");
+    fs::write(
+        &gate_sh,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nmode=$(cut -d'|' -f2 '{}')\nscope=\"${{FLYWHEEL_PRESUBMIT_SCOPE:-code}}\"\ntasks=\",${{FLYWHEEL_BATCH_TASKS:-}},\"\nif [[ \"$mode\" == \"ui_red\" ]]; then\n  [[ \"$scope\" == \"docs_only\" ]] && exit 0\n  echo 'frontend red at base_rev' >&2; exit 1\nfi\nif [[ \"$scope\" == \"ui_only\" ]]; then exit 0; fi\nif [[ \"$mode\" == \"red\" && \"$tasks\" != *\",t-fix,\"* ]]; then\n  echo 'code arch-ratchet red at base_rev' >&2\n  exit 1\nfi\nif [[ \"$tasks\" == *\",t-bad,\"* ]]; then\n  echo 't-bad introduced code ratchet violation' >&2\n  exit 1\nfi\nexit 0\n",
+            state_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&prep_sh, &stack_sh, &gate_sh] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let mut cfg = train_test_cfg();
+    cfg.landing.merge_train_enabled = true;
+    cfg.landing.integration_workspace_root = Some(ws.to_string_lossy().into_owned());
+    cfg.landing.integration_prepare_cmd = Some(vec![prep_sh.to_string_lossy().into_owned()]);
+    cfg.landing.integration_stack_cmd = Some(vec![stack_sh.to_string_lossy().into_owned()]);
+    cfg.landing.pre_submit_verify_cmds =
+        vec![vec![gate_sh.to_string_lossy().into_owned(), "doctor".into()]];
+
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    for (id, prio, created, cl, scope) in [
+        ("t-ui", 1, 1000i64, 801u64, "ui/static/app.css"),
+        ("t-code-1", 1, 1001, 802, "plugins/t-code-1/src/lib.rs"),
+        ("t-code-2", 1, 1002, 803, "plugins/t-code-2/src/lib.rs"),
+    ] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": prio,
+                "file_scopes": [scope],
+                "created_at": created,
+            }),
+        );
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    );
+
+    // 1. Mixed `[ui_only, code, code]` on red `base_rev=200` (live batch #1375 pattern):
+    // `[t-ui]` passes under `ui_only` (`lo = 1`), clean `base_rev` is probed under `code` tier,
+    // and ZERO healthy code tasks are falsely peeled.
+    let r1 = train.run_submit_once().await.unwrap();
+    assert!(r1.submitted.is_empty() && r1.conflicts.is_empty(), "{r1:?}");
+    let diag = r1.baseline_red.expect("expected baseline_red on mixed-tier stack");
+    assert_eq!(diag.base_rev, Some(200));
+    assert_eq!(
+        diag.deferred_task_ids,
+        vec!["t-ui".to_string(), "t-code-1".to_string(), "t-code-2".to_string()]
+    );
+    for id in ["t-ui", "t-code-1", "t-code-2"] {
+        assert!(
+            store.node_get(id).unwrap().unwrap().has_tag("status:approved"),
+            "{id} must not be falsely peeled on mixed-tier red baseline"
+        );
+    }
+
+    // 2. Fresh P1 repair `t-fix` (created after `t-ui`/`t-code-*`) bypasses backoff, heals the red
+    // baseline (rescued solo even when `t-bad` is not present, or stacked cleanly), and lands all 4.
+    put_flywheel_task(
+        &store,
+        "t-fix",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "804",
+            "priority": 1,
+            "file_scopes": ["plugins/t-fix/src/lib.rs"],
+            "created_at": 1003,
+        }),
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "t-fix".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 804,
+            receipt: json!({ "submitted_cl": 804 }),
+        },
+    );
+    let r2 = train.run_submit_once().await.unwrap();
+    assert_eq!(r2.submitted.len(), 4, "{r2:?}");
+    assert!(r2.baseline_red.is_none());
+
+    // 3. On a GREEN `base_rev=900`, a genuinely broken `t-bad` at `lo = 1` behind `t-ui2` IS
+    // isolated and peeled while `t-ui2` and `t-good` submit cleanly.
+    fs::write(&state_file, "900|green").unwrap();
+    for (id, created, cl, scope) in [
+        ("t-ui2", 2000i64, 901u64, "ui/static/app.css"),
+        ("t-bad", 2001, 902, "plugins/t-bad/src/lib.rs"),
+        ("t-good", 2002, 903, "plugins/t-good/src/lib.rs"),
+    ] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": 1,
+                "file_scopes": [scope],
+                "created_at": created,
+            }),
+        );
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+    let r3 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r3.submitted,
+        vec![("t-ui2".to_string(), 901), ("t-good".to_string(), 903)]
+    );
+    assert!(store.node_get("t-bad").unwrap().unwrap().has_tag("status:in_progress"));
+
+    // 4. Mixed `[docs_only, ui_only]` on red UI/frontend `base_rev=950` also probes clean
+    // `base_rev` without falsely peeling `t-ui3`.
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::write(ws.join("docs/notes.md"), "# Notes\n").unwrap();
+    fs::write(&state_file, "950|ui_red").unwrap();
+    for (id, created, cl, scope) in [
+        ("t-doc", 3000i64, 951u64, "docs/notes.md"),
+        ("t-ui3", 3001, 952, "ui/static/app.css"),
+    ] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": 1,
+                "file_scopes": [scope],
+                "created_at": created,
+            }),
+        );
+    }
+    let r4 = train.run_submit_once().await.unwrap();
+    assert!(r4.submitted.is_empty() && r4.conflicts.is_empty(), "{r4:?}");
+    assert_eq!(
+        r4.baseline_red.as_ref().map(|d| d.deferred_task_ids.clone()),
+        Some(vec!["t-doc".to_string(), "t-ui3".to_string()])
+    );
+    assert!(store.node_get("t-doc").unwrap().unwrap().has_tag("status:approved"));
+    assert!(store.node_get("t-ui3").unwrap().unwrap().has_tag("status:approved"));
+}
+
+#[tokio::test]
+async fn merge_train_timeout_shrink_retains_fresh_candidate_under_baseline_red_without_livelock() {
+    // Sub-case A: Deferred P0 head `[d-p0-1, d-p0-2]` + fresh P0 repair `fix-p0` (created later)
+    // under verify timeout above 2 -> sheds deferred P0s first, lands `fix-p0`, then drains both.
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    for (id, created, cl) in [("d-p0-1", 100i64, 201u64), ("d-p0-2", 101, 202)] {
+        put_flywheel_task(
+            &store,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": 0,
+                "file_scopes": [format!("plugins/{id}/**")],
+                "created_at": created,
+            }),
+        );
+        harness.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+    let ops = BaselineLabOps::new(200);
+    *ops.red_gate.lock().unwrap() = Some((200, "doctor".into(), "ratchet red".into()));
+    ops.repair_tasks.lock().unwrap().insert("fix-p0".into());
+    *ops.timeout_above_len.lock().unwrap() = Some(2);
+
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    )
+    .with_integration_ops(ops.clone().into_arc());
+
+    let r1 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r1.baseline_red.as_ref().map(|d| d.deferred_task_ids.clone()),
+        Some(vec!["d-p0-1".to_string(), "d-p0-2".to_string()])
+    );
+
+    // Approve fresh P0 repair behind the 2 older deferred P0s (`[d-p0-1, d-p0-2, fix-p0]`).
+    put_flywheel_task(
+        &store,
+        "fix-p0",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "203",
+            "priority": 0,
+            "file_scopes": ["plugins/fix-p0/**"],
+            "created_at": 102,
+        }),
+    );
+    harness.submit_results.lock().unwrap().insert(
+        "fix-p0".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 203,
+            receipt: json!({ "submitted_cl": 203 }),
+        },
+    );
+    let r2 = train.run_submit_once().await.unwrap();
+    assert_eq!(r2.submitted, vec![("fix-p0".to_string(), 203)], "{r2:?}");
+    assert!(r2.baseline_red.is_none());
+    for id in ["d-p0-1", "d-p0-2"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(n.has_tag("status:approved"));
+        assert!(n.body.get("submit_next_retry_at_ms").is_none());
+    }
+    *ops.head_rev.lock().unwrap() = 203;
+    let r3 = train.run_submit_once().await.unwrap();
+    assert_eq!(
+        r3.submitted,
+        vec![("d-p0-1".to_string(), 201), ("d-p0-2".to_string(), 202)]
+    );
+
+    // Sub-case B: Deferred P1s `[d-p1-1, d-p1-2]` + fresh non-repair P1 `fresh-p1` under timeout
+    // shrinks to `[fresh-p1]`, records it in `deferred_task_ids`, and enters quiet backoff on the
+    // very next tick (zero repeat timeout churn); then fresh P1 repair `fix-p1` (like task-266)
+    // lands immediately and unblocks all 3 deferred P1s.
+    let store_b = store_with_flywheel(cfg.clone());
+    let harness_b = MockTrainHarness::new();
+    for (id, created, cl) in [("d-p1-1", 300i64, 401u64), ("d-p1-2", 301, 402)] {
+        put_flywheel_task(
+            &store_b,
+            id,
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({
+                "pending_change": format!("{cl}"),
+                "priority": 1,
+                "file_scopes": [format!("plugins/{id}/**")],
+                "created_at": created,
+            }),
+        );
+        harness_b.submit_results.lock().unwrap().insert(
+            id.into(),
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            },
+        );
+    }
+    let ops_b = BaselineLabOps::new(400);
+    *ops_b.red_gate.lock().unwrap() = Some((400, "doctor".into(), "ratchet red".into()));
+    ops_b.repair_tasks.lock().unwrap().insert("fix-p1".into());
+    *ops_b.timeout_above_len.lock().unwrap() = Some(2);
+
+    let train_b = PromoteTrain::with_runners(
+        store_b.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness_b.clone(),
+        harness_b.clone(),
+    )
+    .with_integration_ops(ops_b.clone().into_arc());
+
+    let b1 = train_b.run_submit_once().await.unwrap();
+    assert_eq!(
+        b1.baseline_red.as_ref().map(|d| d.deferred_task_ids.clone()),
+        Some(vec!["d-p1-1".to_string(), "d-p1-2".to_string()])
+    );
+
+    put_flywheel_task(
+        &store_b,
+        "fresh-p1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "403",
+            "priority": 1,
+            "file_scopes": ["plugins/fresh-p1/**"],
+            "created_at": 302,
+        }),
+    );
+    harness_b.submit_results.lock().unwrap().insert(
+        "fresh-p1".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 403,
+            receipt: json!({ "submitted_cl": 403 }),
+        },
+    );
+    let b2 = train_b.run_submit_once().await.unwrap();
+    assert!(b2.submitted.is_empty());
+    assert_eq!(
+        b2.baseline_red.as_ref().map(|d| d.deferred_task_ids.clone()),
+        Some(vec![
+            "d-p1-1".to_string(),
+            "d-p1-2".to_string(),
+            "fresh-p1".to_string(),
+        ])
+    );
+
+    // Next tick MUST NOT re-run or livelock — all 3 candidates are now deferred.
+    let calls_before_b3 = ops_b.full_verify_calls.lock().unwrap().len();
+    let b3 = train_b.run_submit_once().await.unwrap();
+    assert_eq!(b3, impromptu_flywheel::SubmitRunReport::default());
+    assert_eq!(
+        ops_b.full_verify_calls.lock().unwrap().len(),
+        calls_before_b3,
+        "must hold quiet baseline_red backoff with zero repeat timeout churn"
+    );
+
+    // Now fresh P1 repair `fix-p1` arrives at tail -> shrinks 4 -> `[fix-p1]`, submits, and clears red.
+    put_flywheel_task(
+        &store_b,
+        "fix-p1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "pending_change": "404",
+            "priority": 1,
+            "file_scopes": ["plugins/fix-p1/**"],
+            "created_at": 303,
+        }),
+    );
+    harness_b.submit_results.lock().unwrap().insert(
+        "fix-p1".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 404,
+            receipt: json!({ "submitted_cl": 404 }),
+        },
+    );
+    let b4 = train_b.run_submit_once().await.unwrap();
+    assert_eq!(b4.submitted, vec![("fix-p1".to_string(), 404)], "{b4:?}");
+    assert!(b4.baseline_red.is_none());
+
+    *ops_b.head_rev.lock().unwrap() = 404;
+    let b5 = train_b.run_submit_once().await.unwrap();
+    let b6 = train_b.run_submit_once().await.unwrap();
+    assert_eq!(b5.submitted.len() + b6.submitted.len(), 3);
+}
+

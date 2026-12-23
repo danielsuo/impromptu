@@ -32,7 +32,7 @@ const {
   isRangeAfterText, matchOmniboxTrigger, matchSearchTagBackspaceRange, matchTokenBackspaceRange,
   normalizeApplicableSearchQuery, parsePageSearchQuery, pickInitialOmniboxIndex,
   resolveOmniboxInlineInsert, sanitizeNodeSearchTag, scoreOmniboxCandidate,
-  scorePageSearchCandidate, spliceOmniboxInsert, splitOmniboxLabelSpans,
+  scorePageSearchCandidate, setOmniboxPersistenceHost, spliceOmniboxInsert, splitOmniboxLabelSpans,
 } = await import('../components/omnibox_helpers.ts');
 const {
   isSafeMarkdownUrl, matchBlockMarkdownTrigger, matchFenceOpenLine,
@@ -178,14 +178,28 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     clearOmniboxPersistence();
   });
 
-  it('parses strictly leading ?, / and caret-local @ (and optional inline /) while keeping prose, #, :, > quiet', () => {
-    const all = new Set(['?', '/', '@'] as const);
+  it('parses strictly leading ?, >, #, / and caret-local @ (and optional inline /) while keeping prose, headings, :, and mid-text >/# quiet', () => {
+    const all = new Set(['?', '>', '#', '/', '@'] as const);
     assert.deepEqual(matchTrigger('?', 1, all), { trigger: '?', query: '', start: 0, end: 1 });
     assert.deepEqual(matchTrigger('?quota', 6, all), { trigger: '?', query: 'quota', start: 0, end: 6 });
     assert.deepEqual(matchTrigger('?  agent row', 12, all), { trigger: '?', query: 'agent row', start: 0, end: 12 });
+    assert.deepEqual(matchTrigger('?#unread', 8, all), { trigger: '?', query: '#unread', start: 0, end: 8 });
+    assert.deepEqual(matchTrigger('>', 1, all), { trigger: '>', query: '', start: 0, end: 1 });
+    assert.deepEqual(matchTrigger('>ops', 4, all), { trigger: '>', query: 'ops', start: 0, end: 4 });
+    assert.deepEqual(matchTrigger('> ops', 5, all), { trigger: '>', query: 'ops', start: 0, end: 5 });
+    assert.deepEqual(matchTrigger('>  imp::flywheel', 16, all), { trigger: '>', query: 'imp::flywheel', start: 0, end: 16 });
+    assert.deepEqual(matchTrigger('>tasks', 6, all), { trigger: '>', query: 'tasks', start: 0, end: 6 });
+    assert.deepEqual(matchTrigger('#', 1, all), { trigger: '#', query: '', start: 0, end: 1 });
+    assert.deepEqual(matchTrigger('#unread', 7, all), { trigger: '#', query: 'unread', start: 0, end: 7 });
+    assert.deepEqual(matchTrigger('#waiting:', 9, all), { trigger: '#', query: 'waiting:', start: 0, end: 9 });
+    assert.deepEqual(matchTrigger('#waiting:me', 11, all), { trigger: '#', query: 'waiting:me', start: 0, end: 11 });
+    assert.deepEqual(matchTrigger('#area:ui', 8, all), { trigger: '#', query: 'area:ui', start: 0, end: 8 });
+    assert.deepEqual(matchTrigger('#role:eng/reviewer', 18, all), { trigger: '#', query: 'role:eng/reviewer', start: 0, end: 18 });
+    assert.deepEqual(matchTrigger('#waiting:@alice', 15, all), { trigger: '#', query: 'waiting:@alice', start: 0, end: 15 });
     assert.deepEqual(matchTrigger('/th', 3, all), { trigger: '/', query: 'th', start: 0, end: 3 });
     assert.deepEqual(matchTrigger('@mi', 3, all), { trigger: '@', query: 'mi', start: 0, end: 3 });
     assert.deepEqual(matchTrigger('ping @mira now', 10, all), { trigger: '@', query: 'mira', start: 5, end: 10 });
+    assert.deepEqual(matchTrigger('#foo @mira', 10, all), { trigger: '@', query: 'mira', start: 5, end: 10 });
     for (const quiet of [
       '',
       'hello world',
@@ -193,15 +207,30 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
       'foo ?bar',
       ' ?leading-space',
       '?line1\nline2',
-      '#',
-      '#foo',
+      '# ',
       '# heading',
+      '# Heading',
+      '##',
+      '## Subheading',
+      '###sub',
+      '#foo bar',
+      ' #foo',
+      '#!/bin/sh',
+      'a#b',
+      'foo#bar',
+      'https://example.com#anchor',
+      'https://x#y',
+      '#line1\nline2',
+      'line1\n#unread',
       'see #spec',
       ':foo',
       ':split',
-      '>',
-      '>  open',
-      '> quote',
+      'x > y',
+      'a>b',
+      ' >ops',
+      '>line1\nline2',
+      '> quote 1\n> quote 2',
+      'line1\n>ops',
       'user@example.com',
       'https://example.com/th',
       'http://x:8080',
@@ -209,6 +238,12 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
       'hi /sum',
     ]) {
       assert.equal(matchTrigger(quiet, quiet.length, all, false), null, `expected quiet for ${JSON.stringify(quiet)}`);
+    }
+    // Without a registered '>' or '#' provider (or in inlineSlash composer mode), leading '>' and '#' stay quiet.
+    const noGoOrTag = new Set(['?', '/', '@'] as const);
+    for (const s of ['>', '>ops', '> quote', '#', '#foo', '#waiting:me', '#area:ui']) {
+      assert.equal(matchTrigger(s, s.length, noGoOrTag, false), null, `expected quiet without provider for ${JSON.stringify(s)}`);
+      assert.equal(matchTrigger(s, s.length, all, true), null, `expected quiet in composer for ${JSON.stringify(s)}`);
     }
     assert.deepEqual(matchTrigger('hi /sum', 7, all, true), { trigger: '/', query: 'sum', start: 3, end: 7 });
     // Leading '/' with inlineSlash=true is token-delimited so picked '/summarize ' closes & allows '@mira'.
@@ -254,6 +289,33 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'default:thread-a'), '');
     clearOmniboxPersistence();
 
+    // Ephemeral hosts (persist: false) keep drafts/frecency strictly in memory with zero localStorage I/O.
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    let storageTouches = 0;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: () => { storageTouches += 1; return '{"default:":"leaked"}'; },
+        setItem: () => { storageTouches += 1; },
+        removeItem: () => { storageTouches += 1; },
+      },
+    });
+    try {
+      setOmniboxPersistenceHost({ persist: false });
+      assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'default:'), '');
+      saveTargetDraft('imp.omnibox.drafts.v2', 'demo:general', 'ephemeral draft');
+      assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'demo:general'), 'ephemeral draft');
+      recordOmniboxFrecency('demo:cmd', 1_700_000_000_000);
+      assert.ok(getOmniboxFrecency('demo:cmd', 1_700_000_000_000) > 0);
+      clearOmniboxPersistence();
+      assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'demo:general'), '');
+      assert.equal(storageTouches, 0, 'persist: false must never read or write localStorage');
+    } finally {
+      setOmniboxPersistenceHost({ persist: true });
+      if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+      else delete (globalThis as Record<string, unknown>)['localStorage'];
+    }
+
     assert.equal(isImeComposing({ isComposing: true, keyCode: 13, key: 'Enter' } as KeyboardEvent), true);
     assert.equal(isImeComposing({ isComposing: false, keyCode: 229, key: 'Enter' } as KeyboardEvent), true);
     assert.equal(isImeComposing({ isComposing: false, keyCode: 13, key: 'Process' } as KeyboardEvent), true);
@@ -273,16 +335,26 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.deepEqual(normalizeMessageTime(Number.POSITIVE_INFINITY), { iso: '', label: '' });
   });
 
-  it('supports ? general-search trigger, 3 filter pills, multi-token scoring, match spans, category grouping & versioned cache', () => {
-    const allowed = new Set(['?', '/', '@'] as const);
+  it('supports ? search, > Go & # Tags triggers, 5 filter pills, multi-token scoring, match spans, category grouping & versioned cache', () => {
+    const allowed = new Set(['?', '>', '#', '/', '@'] as const);
     assert.deepEqual(matchOmniboxTrigger('?split dual', 11, allowed), { trigger: '?', query: 'split dual', start: 0, end: 11 });
+    assert.deepEqual(matchOmniboxTrigger('> imp::flywheel', 15, allowed), { trigger: '>', query: 'imp::flywheel', start: 0, end: 15 });
+    assert.deepEqual(matchOmniboxTrigger('#area:ui', 8, allowed), { trigger: '#', query: 'area:ui', start: 0, end: 8 });
     // Even if an untyped caller passes legacy triggers in the allowed set, they stay inert.
-    const legacyAllowed = new Set(['?', '/', '@', '#', ':', '>', '']) as unknown as ReadonlySet<'?' | '/' | '@'>;
-    for (const s of [':split', '#spec', '>open', 'plain search', 'http://x:8080']) {
-      assert.equal(matchOmniboxTrigger(s, s.length, legacyAllowed), null, `legacy trigger must stay inert: ${s}`);
+    const legacyAllowed = new Set(['?', '>', '#', '/', '@', ':', '']) as unknown as ReadonlySet<'?' | '>' | '#' | '/' | '@'>;
+    for (const s of [':split', 'plain search', 'http://x:8080', '# Heading', '##spec', 'see #spec']) {
+      assert.equal(matchOmniboxTrigger(s, s.length, legacyAllowed), null, `legacy/prose trigger must stay inert: ${s}`);
     }
-    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.trig), ['?', '/', '@']);
-    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.label), ['? Search', '/ Commands', '@ Mentions']);
+    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.trig), ['?', '>', '#', '/', '@']);
+    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.label), ['? Search', '> Go', '# Tags', '/ Commands', '@ Mentions']);
+
+    // '>' and '#' act as word boundaries so '>imp::flywheel' and '#waiting:me' score strongly on bare queries.
+    const goScored = scoreOmniboxCandidate('imp::flywheel', { id: 'go:ch', label: '>imp::flywheel', category: 'Channels' });
+    assert.ok(goScored !== null && goScored.score >= 600, `expected word-boundary score >= 600, got ${goScored?.score}`);
+    assert.deepEqual(goScored!.spans, [{ start: 1, end: 14 }]);
+    const tagScored = scoreOmniboxCandidate('waiting:me', { id: 'tag:chat:waiting:me', label: '#waiting:me', category: 'Chat tags' });
+    assert.ok(tagScored !== null && tagScored.score >= 600, `expected # word-boundary score >= 600, got ${tagScored?.score}`);
+    assert.deepEqual(tagScored!.spans, [{ start: 1, end: 11 }]);
 
     const scored = scoreOmniboxCandidate(
       'split dual',
@@ -522,9 +594,9 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
   });
 
   it('task-75: resolves Backspace token-body deletion ranges for all active triggers and rejects non-tokens/code', () => {
-    const omni = new Set(['?', '/', '@'] as const);
+    const omni = new Set(['?', '>', '#', '/', '@'] as const);
     const comp = new Set(['@', '/'] as const);
-    const apply = (s: string, caret = s.length, allowed: ReadonlySet<'?' | '/' | '@'> = omni, inlineSlash = false): string | null => {
+    const apply = (s: string, caret = s.length, allowed: ReadonlySet<'?' | '>' | '#' | '/' | '@'> = omni, inlineSlash = false): string | null => {
       const r = matchTokenBackspaceRange(s, caret, caret, allowed, inlineSlash);
       return r ? `${s.slice(0, r.start)}${s.slice(r.end)}` : null;
     };
@@ -548,16 +620,27 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(apply('/theme dark', 6), '/ dark');
     assert.equal(apply('?split'), '?');
     assert.equal(apply('?imp::flywheel'), '?');
+    assert.equal(apply('>ops'), '>');
+    assert.equal(apply('>imp::flywheel'), '>');
+    assert.equal(apply('#unread'), '#');
+    assert.equal(apply('#waiting:me'), '#');
+    assert.equal(apply('#area:ui'), '#');
+    assert.equal(apply('#waiting:role:eng/reviewer'), '#');
+    assert.equal(apply('#waiting:@alice'), '#');
     // Inline slash is active only in <imp-composer> (inlineSlash = true).
     assert.equal(apply('see /help', 9, omni, false), null);
     assert.equal(apply('see /help', 9, comp, true), 'see /');
     assert.equal(apply('hi @role:lead', 13, comp, true), 'hi @');
     assert.equal(apply('?split', 6, comp, true), null);
-    // Unregistered @ provider stays inert in standalone omnibox.
+    assert.equal(apply('>ops', 4, omni, true), null);
+    assert.equal(apply('#unread', 7, omni, true), null);
+    // Unregistered @, >, and # providers stay inert in standalone omnibox.
     assert.equal(apply('@worker', 7, new Set(['?', '/'] as const)), null);
+    assert.equal(apply('>ops', 4, new Set(['?', '/'] as const)), null);
+    assert.equal(apply('#unread', 7, new Set(['?', '/'] as const)), null);
 
     // Bare trigger (second Backspace), trailing space, trailing punctuation, and arguments delete 1 char normally.
-    for (const s of ['', '@', '/', '?', 'hi @', '@worker ', '@worker\u00a0', '/help ', '?split ', '@worker,', '@worker.', '@worker:', '/theme dark', '?split dual', '? split', '1. ', '- ', '> ', '# ']) {
+    for (const s of ['', '@', '/', '?', '>', '#', 'hi @', '@worker ', '@worker\u00a0', '/help ', '?split ', '>ops ', '> ops', '> quoted', '#unread ', '#waiting:', '# Heading', '#foo bar', '@worker,', '@worker.', '@worker:', '/theme dark', '?split dual', '? split', '1. ', '- ', '> ', '# ']) {
       assert.equal(apply(s), null, `expected normal Backspace for ${JSON.stringify(s)}`);
     }
     // Mid-token caret and non-collapsed selection stay untouched.
@@ -570,9 +653,9 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(matchTokenBackspaceRange('@worker', 4, 7, omni), null);
     assert.equal(matchTokenBackspaceRange('@worker', 0, 7, omni), null);
 
-    // Emails, URLs, paths, doubled sigils, and retired/inert legacy triggers (#, :, >) stay untouched.
-    const legacy = new Set(['?', '/', '@', '#', ':', '>']) as unknown as ReadonlySet<'?' | '/' | '@'>;
-    for (const s of ['user@example.com', 'https://a.b/path', 'http://x:8080', 'foo/bar', './foo', '../bar', '/usr/local/bin', '//comment', '@@worker', '???', '///', '/help\nmore', '#main', '#imp::flywheel', ':split', '>open']) {
+    // Emails, URLs, paths, doubled sigils, and retired/inert legacy trigger (:) stay untouched.
+    const legacy = new Set(['?', '>', '#', '/', '@', ':']) as unknown as ReadonlySet<'?' | '>' | '#' | '/' | '@'>;
+    for (const s of ['user@example.com', 'https://a.b/path', 'https://x#y', 'foo#bar', 'http://x:8080', 'foo/bar', './foo', '../bar', '/usr/local/bin', '//comment', '@@worker', '???', '>>>', '///', '##sub', '###', '/help\nmore', '>ops\nmore', '#unread\nmore', 'line1\n#unread', ':split']) {
       assert.equal(apply(s, s.length, legacy, false), null, `expected non-match (omnibox) for ${JSON.stringify(s)}`);
       assert.equal(apply(s, s.length, legacy, true), null, `expected non-match (composer) for ${JSON.stringify(s)}`);
     }

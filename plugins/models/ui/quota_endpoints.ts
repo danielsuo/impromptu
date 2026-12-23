@@ -5,6 +5,11 @@ import type {ImpBadge} from '@imp/components/badge';
 import type {ImpButton} from '@imp/components/button';
 import type {ImpMeter} from '@imp/components/meter';
 import {
+  type PageSearchTag,
+  isSearchTagBody,
+  sanitizeNodeSearchTag,
+} from '@imp/components/omnibox_search';
+import {
   formatNumber,
   formatPercent,
   formatSI,
@@ -322,6 +327,7 @@ export interface RenderModelEndpointsOptions {
   readonly summary: ModelEndpointsSummary;
   readonly visibility: ModelVisibilityFilter;
   readonly readOnly: boolean;
+  readonly offline?: boolean;
   readonly highlightedModelId: string | null;
   readonly collapsedProviders: ReadonlySet<string>;
   readonly onToggleProvider: (provider: string) => void;
@@ -972,6 +978,42 @@ function matchesModelStatusToken(r: ModelEndpointRow, val: string): boolean {
   return r.status.kind === val || r.model.status.toLowerCase() === val;
 }
 
+/** Declared `#<tag>` facets surfaced by `models.quota` in omnibox `#` and `?` search. */
+export const QUOTA_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
+  {tag: 'healthy', description: 'Healthy usable endpoints', icon: 'check-circle', alwaysShow: true},
+  {tag: 'configured', description: 'Models in config', icon: 'settings', alwaysShow: true},
+  {tag: 'warn', description: 'Warning headroom or status', icon: 'alert-triangle', alwaysShow: true},
+  {tag: 'danger', description: 'Critical or exhausted status', icon: 'x-circle', alwaysShow: true},
+  {tag: 'stale', description: 'Stale or expired telemetry', icon: 'alert-circle'},
+  {tag: 'fallback', description: 'Fallback model or target', icon: 'refresh-cw'},
+  {tag: 'excluded', description: 'Excluded endpoints', icon: 'eye-off'},
+  {tag: 'dropped', description: 'Dropped endpoints', icon: 'x-circle'},
+  {tag: 'unmetered', description: 'Unmetered endpoints', icon: 'gauge'},
+  {tag: 'default', description: 'Default model', icon: 'check'},
+  {tag: 'pool:slot', description: 'Shared-slot pool endpoints', icon: 'gauge'},
+  {tag: 'pool:per-user', description: 'Per-user pool endpoints', icon: 'gauge'},
+]);
+
+/** Collects canonical lowercase `#` search tags for a projected Quota model endpoint row. */
+export function collectModelEndpointSearchTags(r: ModelEndpointRow): readonly string[] {
+  const out = new Set<string>();
+  if (!r.status.isExcluded && r.model.healthy) out.add('healthy');
+  if (r.model.inConfig) out.add('configured');
+  if (r.model.isDefault) out.add('default');
+  if (r.status.tone === 'warn') out.add('warn');
+  if (r.status.tone === 'danger') out.add('danger');
+  if (r.isStale || r.windowExpired) out.add('stale');
+  if (r.model.isFallback || r.fallbackTarget !== null) out.add('fallback');
+  if (r.status.isExcluded) out.add('excluded');
+  if (r.status.isDropped) out.add('dropped');
+  if (r.headroomMode === 'unmetered') out.add('unmetered');
+  if (r.model.slotId || r.bucket?.scopeCategory === 'shared-slot') out.add('pool:slot');
+  if (r.bucket?.scopeCategory === 'per-user') out.add('pool:per-user');
+  const prov = sanitizeNodeSearchTag(`provider:${r.model.provider}`);
+  if (prov) out.add(prov);
+  return [...out];
+}
+
 /** Filters model endpoint rows by visibility, provider, structured tokens, and free text. */
 export function filterModelEndpoints(
   rows: readonly ModelEndpointRow[],
@@ -985,7 +1027,16 @@ export function filterModelEndpoints(
   let queryTargetsExcluded = false;
 
   for (const tok of tokens) {
-    const lower = tok.toLowerCase();
+    let lower = tok.toLowerCase();
+    if (lower.startsWith('#') && isSearchTagBody(lower.slice(1))) {
+      const tag = lower.slice(1);
+      if (EXCLUDED_STATUS_TOKENS.has(tag)) queryTargetsExcluded = true;
+      if (!tag.includes(':') || tag.startsWith('provider:') || tag === 'pool:slot' || tag === 'pool:per-user') {
+        preds.push((r) => collectModelEndpointSearchTags(r).includes(tag));
+        continue;
+      }
+      lower = tag;
+    }
     const colon = lower.indexOf(':');
     if (colon > 0 && colon < lower.length - 1) {
       const key = lower.slice(0, colon);
@@ -1081,12 +1132,13 @@ export function modelEndpointsSignature(
   opts: {
     readonly visibility: ModelVisibilityFilter;
     readonly readOnly: boolean;
+    readonly offline?: boolean;
     readonly highlightedModelId: string | null;
     readonly collapsedProviders: ReadonlySet<string>;
   },
 ): string {
   const parts: string[] = [
-    `${opts.visibility}|${opts.readOnly ? 1 : 0}|${opts.highlightedModelId ?? ''}|${[...opts.collapsedProviders].sort().join(',')}`,
+    `${opts.visibility}|${opts.readOnly ? 1 : 0}|${opts.offline ? 1 : 0}|${opts.highlightedModelId ?? ''}|${[...opts.collapsedProviders].sort().join(',')}`,
     `${summary.total}|${summary.usable}|${summary.configured}|${summary.dropped}|${summary.droppedExcluded}|${summary.excluded}|${summary.unavailableInConfig}|${summary.freshnessText}|${summary.hasStale ? 1 : 0}`,
   ];
   for (const r of rows) {
@@ -1342,9 +1394,16 @@ function renderEndpointRow(
     setBtn.dataset['modelId'] = m.id;
     if (row.bucket) setBtn.setAttribute('data-desktop-only', '');
     setBtn.textContent = 'Set default';
-    setBtn.setAttribute('aria-label', `Set ${m.displayName} as default model`);
+    const off = opts.offline === true;
+    setBtn.disabled = off;
+    if (off) setBtn.title = 'Unavailable offline';
+    setBtn.setAttribute(
+      'aria-label',
+      off ? `Set ${m.displayName} as default model (Unavailable offline)` : `Set ${m.displayName} as default model`,
+    );
     setBtn.addEventListener('imp-action', (ev) => {
       ev.stopPropagation();
+      if (off) return;
       opts.onSetDefaultModel(m.id);
     });
     actions.append(setBtn);

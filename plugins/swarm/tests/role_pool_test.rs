@@ -3753,7 +3753,8 @@ workspace_mode = "none"
     let nt_node = store_nt.node_get("notape").unwrap().unwrap();
     assert_eq!(nt_node.body["status"], json!("in_progress"));
     assert_eq!(nt_node.body["workspace_id"], json!("dev-notape-a1"));
-    assert_eq!(nt_node.body["pending_cl"], json!("9001"));
+    assert_eq!(nt_node.body["pending_change"], json!("9001"));
+    assert!(nt_node.body.get("pending_cl").is_none());
     assert_eq!(nt_node.body["steps"], json!(["[x] step 1", "[~] step 2"]));
 
     // Second consecutive exit 143 without a supervisor restart must still be bounded

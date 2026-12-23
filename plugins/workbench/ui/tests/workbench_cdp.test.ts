@@ -823,78 +823,332 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.ok(rmRtl.rtlOverflow <= 1, `RTL overflow ${rmRtl.rtlOverflow}px`);
   });
 
-  it('Oracle #2: strict 2-shortcut default keymap (Mod+Shift+f, Mod+Shift+p) + 0 silent shortcuts + live [ui.shortcuts].bindings reload & Reset', async () => {
+  it('Oracle #2: strict 3-shortcut default keymap (Mod+Shift+f, Mod+Shift+p, Mod+p) + 0 silent shortcuts + live [ui.shortcuts].bindings reload & Reset', async () => {
     const { cdp } = chrome;
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
 
-    // Verify activeBindings('builtin') is STRICTLY ['Mod+Shift+f', 'Mod+Shift+p'] AND dispatch
+    // Verify activeBindings('builtin') is STRICTLY ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'] AND dispatch
     // every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
     const builtinList = await evalJs<string[]>(cdp, `[...window.__impWorkbench.activeBindings('builtin')].sort()`);
-    assert.deepEqual(builtinList, ['Mod+Shift+f', 'Mod+Shift+p']);
+    assert.deepEqual(builtinList, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+    const inspectedBuiltins = await evalJs<string[]>(cdp, `[...window.__impWorkbench.inspect().builtinBindings].sort()`);
+    assert.deepEqual(inspectedBuiltins, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
     const defaultKeyCheck = await evalJs<{
       viewAfterForbidden: string;
       dialogOpenAfterForbidden: boolean;
       omniFocusedAfterForbidden: boolean;
+      modPSameTickFocus: boolean;
+      modPPrevented: boolean;
+      modPValue: string;
+      modPPopupOpen: boolean;
       omniFocusedAfterModShiftP: boolean;
+      modShiftPValue: string;
+      modShiftPPopupOpen: boolean;
+      modPAfterOpenBrowse: { focused: boolean; value: string; popupOpen: boolean; cmdMode: string };
+      modPAfterBlurredBrowse: { focused: boolean; value: string; popupOpen: boolean; cmdMode: string };
+      modPAfterTypedQuestionEsc: { focused: boolean; value: string; popupOpen: boolean; sel: [number, number] };
+      modPAfterQuery: { focused: boolean; value: string; popupOpen: boolean; sel: [number, number] };
+      modPAfterSlash: { focused: boolean; value: string; popupOpen: boolean; sel: [number, number] };
+      modPAfterDraft: { value: string; selAfterBlur: [number, number]; selWhenFocused: [number, number] };
+      modPRestoredDraft: { value: string; popupOpen: boolean; cmdMode: string };
+      modPInModal: { stayedInModal: boolean; value: string; popupOpen: boolean };
+      modPUnbound: { prevented: boolean; focused: boolean };
+      modPFrameKey: { focused: boolean; value: string; popupOpen: boolean };
+      beforePrintCount: number;
     }>(
       cdp,
       `(async () => {
-        document.body.focus();
-        if (document.activeElement && document.activeElement !== document.body) {
-          document.activeElement.blur();
-        }
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        let beforePrintCount = 0;
+        const onBeforePrint = () => { beforePrintCount++; };
+        window.addEventListener('beforeprint', onBeforePrint);
+        const blurAll = () => {
+          if (document.activeElement && document.activeElement !== document.body) {
+            document.activeElement.blur();
+          }
+          document.body.focus();
+        };
+        blurAll();
         const fire = (key, mods = {}) => {
-          document.dispatchEvent(new KeyboardEvent('keydown', {
+          const ev = new KeyboardEvent('keydown', {
             key,
             ctrlKey: Boolean(mods.ctrl),
             metaKey: Boolean(mods.meta),
             shiftKey: Boolean(mods.shift),
             altKey: Boolean(mods.alt),
+            isComposing: Boolean(mods.composing),
             bubbles: true,
             cancelable: true,
-          }));
+          });
+          document.dispatchEvent(ev);
+          return ev;
         };
-        // Every non-default shortcut from WORKBENCH.md §6.2 #2:
+        // Every non-default shortcut from WORKBENCH.md §6.2 #2 (plus wrong-platform Meta+p & IME Ctrl+p):
         fire(',', { ctrl: true });
         fire('k', { ctrl: true });
         fire('[', { ctrl: true });
         fire(']', { ctrl: true });
         fire('A', { ctrl: true, shift: true });
         fire('R', { ctrl: true, shift: true });
+        fire('p', { meta: true });
+        fire('p', { ctrl: true, composing: true });
         fire('?', { shift: true });
         fire('/');
         fire('g');
         fire('c');
         fire(' ');
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await raf2();
         const shell = document.querySelector('[data-widget="workbench.shell"]');
         const dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
         const omniWrap = document.querySelector('[data-widget="workbench.omnibox"]');
+        const om = omniWrap.querySelector('imp-omnibox');
+        const inp = om.inputElement;
+        const setVal = (v) => {
+          inp.focus();
+          inp.value = v;
+          inp.setSelectionRange(v.length, v.length);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        };
         const omniFocusedAfterForbidden = Boolean(omniWrap && omniWrap.contains(document.activeElement));
 
-        // Now Mod+Shift+P MUST focus the Omnibox!
+        // Mod+P focuses the Omnibox in 0ms without '?', keeps popup closed, and calls preventDefault().
+        const modPEv = fire('p', { ctrl: true });
+        const modPSameTickFocus = document.activeElement === inp;
+        const modPPrevented = modPEv.defaultPrevented;
+        await raf2();
+        const modPValue = inp.value;
+        const modPPopupOpen = Boolean(om.popupOpen);
+
+        // Mod+Shift+P still opens the '?' browse palette on an empty draft; Mod+P clears it back to ''.
+        blurAll();
         fire('P', { ctrl: true, shift: true });
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await raf2();
         const omniFocusedAfterModShiftP = Boolean(omniWrap && omniWrap.contains(document.activeElement));
+        const modShiftPValue = inp.value;
+        const modShiftPPopupOpen = Boolean(om.popupOpen);
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterOpenBrowse = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          cmdMode: omniWrap.dataset.commandMode || '',
+        };
+
+        // Mod+Shift+P -> click outside (dismisses popup, blurs) -> Mod+P still clears untouched bare '?'.
+        blurAll();
+        fire('P', { ctrl: true, shift: true });
+        await raf2();
+        document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        blurAll();
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterBlurredBrowse = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          cmdMode: omniWrap.dataset.commandMode || '',
+        };
+
+        // User-typed '?' opens transient page search; Escape closes & clears it so Mod+P focuses empty input.
+        setVal('?');
+        await raf2();
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        blurAll();
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterTypedQuestionEsc = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          sel: [inp.selectionStart, inp.selectionEnd],
+        };
+
+        // Active '?q' page search closes & clears transient query on Mod+P (never leaving stray '?q');
+        // non-'?' transient '/q' closes popup without erasing text or jumping caret to 0.
+        setVal('?q');
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterQuery = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          sel: [inp.selectionStart, inp.selectionEnd],
+        };
+        setVal('/q');
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterSlash = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          sel: [inp.selectionStart, inp.selectionEnd],
+        };
+
+        // Non-empty draft preserves text, mid-draft caret across blur, and live caret (no select-all).
+        setVal('how are you?');
+        inp.setSelectionRange(4, 4);
+        blurAll();
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const selAfterBlur = [inp.selectionStart, inp.selectionEnd];
+        inp.setSelectionRange(7, 7);
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPAfterDraft = {
+          value: inp.value,
+          selAfterBlur,
+          selWhenFocused: [inp.selectionStart, inp.selectionEnd],
+        };
+
+        // Replacing a saved draft with open bare '?' then pressing Mod+P restores the saved draft.
+        setVal('?');
+        await raf2();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPRestoredDraft = {
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+          cmdMode: omniWrap.dataset.commandMode || '',
+        };
+
+        // While a blocking modal <imp-dialog> makes the omnibox inert, Mod+P does not steal focus or clear '?'.
+        setVal('');
+        blurAll();
+        fire('P', { ctrl: true, shift: true });
+        await raf2();
+        const probeDlg = document.createElement('imp-dialog');
+        const probeBtn = document.createElement('button');
+        probeBtn.type = 'button';
+        probeBtn.textContent = 'Stay';
+        probeDlg.append(probeBtn);
+        document.body.append(probeDlg);
+        probeDlg.open = true;
+        await raf2();
+        probeBtn.focus();
+        fire('p', { ctrl: true });
+        await raf2();
+        const modPInModal = {
+          stayedInModal: probeDlg.contains(document.activeElement),
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+        };
+        probeDlg.open = false;
+        await raf2();
+        probeDlg.remove();
+        setVal('');
+        blurAll();
+
+        // Unbinding omnibox.focus leaves Mod+P unhandled (restoring native Print), then reset restores it.
+        window.__impWorkbench.applyShortcutOverrides({ bindings: { 'omnibox.focus': '' } });
+        const unboundEv = fire('p', { ctrl: true });
+        await raf2();
+        const modPUnbound = {
+          prevented: unboundEv.defaultPrevented,
+          focused: document.activeElement === inp,
+        };
+        window.__impWorkbench.applyShortcutOverrides({ bindings: {} });
+
+        // Bubbled imp-frame-key Mod+p focuses plainly without '?'.
+        document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { chord: 'Mod+p' } }));
+        await raf2();
+        const modPFrameKey = {
+          focused: document.activeElement === inp,
+          value: inp.value,
+          popupOpen: Boolean(om.popupOpen),
+        };
+        blurAll();
+        window.removeEventListener('beforeprint', onBeforePrint);
         return {
           viewAfterForbidden: shell.dataset.view || '',
           dialogOpenAfterForbidden: Boolean(dlg && dlg.open),
           omniFocusedAfterForbidden,
+          modPSameTickFocus,
+          modPPrevented,
+          modPValue,
+          modPPopupOpen,
           omniFocusedAfterModShiftP,
+          modShiftPValue,
+          modShiftPPopupOpen,
+          modPAfterOpenBrowse,
+          modPAfterBlurredBrowse,
+          modPAfterTypedQuestionEsc,
+          modPAfterQuery,
+          modPAfterSlash,
+          modPAfterDraft,
+          modPRestoredDraft,
+          modPInModal,
+          modPUnbound,
+          modPFrameKey,
+          beforePrintCount,
         };
       })()`,
     );
 
     assert.equal(defaultKeyCheck.viewAfterForbidden, 'chat', 'forbidden shortcuts must not navigate');
     assert.equal(defaultKeyCheck.dialogOpenAfterForbidden, false, 'forbidden shortcuts must not open feedback');
-    assert.equal(defaultKeyCheck.omniFocusedAfterForbidden, false, 'Mod+k / `/` / `?` must NOT focus omnibox by default');
+    assert.equal(defaultKeyCheck.omniFocusedAfterForbidden, false, 'Mod+k / `/` / `?` / Meta+p / IME Mod+p must NOT focus omnibox by default');
+    assert.equal(defaultKeyCheck.modPSameTickFocus, true, 'Mod+P must focus omnibox in 0ms same tick');
+    assert.equal(defaultKeyCheck.modPPrevented, true, 'Mod+P must preventDefault to suppress browser print');
+    assert.equal(defaultKeyCheck.modPValue, '', 'Mod+P must not prefill ? on empty draft');
+    assert.equal(defaultKeyCheck.modPPopupOpen, false, 'Mod+P must keep browse popup closed');
     assert.equal(defaultKeyCheck.omniFocusedAfterModShiftP, true, 'Mod+Shift+P must focus omnibox');
+    assert.equal(defaultKeyCheck.modShiftPValue, '?', 'Mod+Shift+P must still prefill ? on empty draft');
+    assert.equal(defaultKeyCheck.modShiftPPopupOpen, true, 'Mod+Shift+P must still open browse popup');
+    assert.deepEqual(defaultKeyCheck.modPAfterOpenBrowse, { focused: true, value: '', popupOpen: false, cmdMode: 'false' });
+    assert.deepEqual(defaultKeyCheck.modPAfterBlurredBrowse, { focused: true, value: '', popupOpen: false, cmdMode: 'false' });
+    assert.deepEqual(defaultKeyCheck.modPAfterTypedQuestionEsc, { focused: true, value: '', popupOpen: false, sel: [0, 0] });
+    assert.deepEqual(defaultKeyCheck.modPAfterQuery, { focused: true, value: '', popupOpen: false, sel: [0, 0] });
+    assert.deepEqual(defaultKeyCheck.modPAfterSlash, { focused: true, value: '/q', popupOpen: false, sel: [2, 2] });
+    assert.deepEqual(defaultKeyCheck.modPAfterDraft, { value: 'how are you?', selAfterBlur: [4, 4], selWhenFocused: [7, 7] });
+    assert.deepEqual(defaultKeyCheck.modPRestoredDraft, { value: 'how are you?', popupOpen: false, cmdMode: 'false' });
+    assert.deepEqual(defaultKeyCheck.modPInModal, { stayedInModal: true, value: '?', popupOpen: true });
+    assert.deepEqual(defaultKeyCheck.modPUnbound, { prevented: false, focused: false });
+    assert.deepEqual(defaultKeyCheck.modPFrameKey, { focused: true, value: '', popupOpen: false });
+    assert.equal(defaultKeyCheck.beforePrintCount, 0, 'Mod+P must not trigger beforeprint');
+
+    // Trusted hardware Ctrl+P (CDP Input.dispatchKeyEvent) also suppresses Print and focuses cleanly without '?'.
+    await evalJs(cdp, `(() => {
+      window.__bpCount = 0;
+      window.__onBp = () => { window.__bpCount++; };
+      window.addEventListener('beforeprint', window.__onBp);
+      document.activeElement?.blur?.();
+    })()`);
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'p',
+      code: 'KeyP',
+      windowsVirtualKeyCode: 80,
+      modifiers: 2,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'p',
+      code: 'KeyP',
+      windowsVirtualKeyCode: 80,
+      modifiers: 2,
+    });
+    const trustedModP = await evalJs<{ focused: boolean; value: string; popupOpen: boolean; bp: number }>(cdp, `(() => {
+      window.removeEventListener('beforeprint', window.__onBp);
+      const bp = window.__bpCount;
+      delete window.__bpCount;
+      delete window.__onBp;
+      const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+      return { focused: document.activeElement === om.inputElement, value: om.value, popupOpen: Boolean(om.popupOpen), bp };
+    })()`);
+    assert.deepEqual(trustedModP, { focused: true, value: '', popupOpen: false, bp: 0 });
 
     // Add `workbench.view.settings = "Mod+,"` via live Settings UI (map editor on `ui.shortcuts.bindings`),
     // verify `Mod+,` immediately navigates from chat -> settings with 0 reload, then click Reset and verify
     // `Mod+,` is inert again AND `config.toml` is byte-for-byte identical to INITIAL_CONFIG_TOML!
     const customChord = await evalJs<{
+      pageSearchClosedByModP: boolean;
       addedOk: boolean;
       viewAfterCustomChord: string;
       resetOk: boolean;
@@ -908,8 +1162,26 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           if (document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) break;
           await new Promise((r) => setTimeout(r, 40));
         }
+        // Pressing Mod+P while unified omnibox '?' page search is open closes it and focuses dock omnibox.
+        let pageSearchClosedByModP = false;
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        if (!document.querySelector('#pane-topbar [data-action="search-settings"]') && om) {
+          om.openBrowse('?', '');
+          for (let i = 0; i < 60; i++) {
+            if (om.hasAttribute('data-page-search') && om.dataset.searchView === 'settings' && om.popupOpen) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          if (om.hasAttribute('data-page-search') && om.dataset.searchView === 'settings' && om.popupOpen) {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true, cancelable: true }));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            pageSearchClosedByModP = !om.hasAttribute('data-page-search')
+              && document.activeElement === om.inputElement
+              && om.value === ''
+              && !om.popupOpen;
+          }
+        }
         const row = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
-        if (!row) return { addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
+        if (!row) return { pageSearchClosedByModP, addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
         const keyHost = row.querySelector('[data-setting-map-key="ui.shortcuts.bindings"]');
         const valHost = row.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]');
         const addBtn = row.querySelector('[data-setting-map-add="ui.shortcuts.bindings"]');
@@ -956,10 +1228,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const viewAfterResetChord = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
-        return { addedOk, viewAfterCustomChord, resetOk, viewAfterResetChord };
+        return { pageSearchClosedByModP, addedOk, viewAfterCustomChord, resetOk, viewAfterResetChord };
       })()`,
     );
 
+    assert.equal(customChord.pageSearchClosedByModP, true, 'Mod+P must close open pageSearch overlay and focus dock omnibox');
     assert.equal(customChord.addedOk, true, 'PATCH [ui.shortcuts].bindings via Settings UI must succeed');
     assert.equal(customChord.viewAfterCustomChord, 'settings', 'live custom Mod+, must navigate to settings with 0 reload');
     assert.equal(customChord.resetOk, true, 'Reset on ui.shortcuts.bindings must succeed');
@@ -1069,7 +1342,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
 
     assert.equal(step1.initialKind, 'omni');
     assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
-    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? \u00b7 / \u00b7 @', 'thread composer must use succinct single-line trigger placeholder');
+    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? > # / @', 'thread composer must use succinct single-line trigger placeholder');
     assert.equal(step1.preservedAcrossViews, true, 'thread target and draft "B" must persist across Quota/Agents/Settings');
     assert.equal(step1.chipHiddenAcrossViews, true, 'omnibox must NEVER show thread chip across Quota/Agents/Settings');
     assert.ok(step1.maxBarHeightAcrossViews <= 52, `omnibox bar must stay 1-row <=52px across views (got ${step1.maxBarHeightAcrossViews}px)`);
@@ -4267,8 +4540,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const onAction = (e) => { if (e.detail?.id === 'submit') submitted.push(e.detail.value); };
         om.addEventListener('imp-action', onAction);
 
-        // 0. Plain focus and plain typing (including #, :, >, and mid-sentence ? / /) stay completely quiet
-        const quietSamples = ['hello world from chat', 'how are you?', 'foo ?bar', 'hi /sum', '#', '#foo', '# heading', ':foo', ':quot', '>', '> quote', '> grdrl'];
+        // 0. Plain focus and plain typing (including Markdown headings, :, and mid-sentence/multi-line ? / > / # / /) stay completely quiet
+        const quietSamples = ['hello world from chat', 'how are you?', 'foo ?bar', 'hi /sum', 'x > y', 'a>b', ' >ops', 'line1\\n>ops', '> quote 1\\n> quote 2', '# ', '# heading', '##', '## sub', '#foo bar', 'a#b', 'https://x#y', 'line1\\n#foo', ':foo', ':quot'];
         const quietViolations = [];
         input.focus();
         await waitMs(60);
@@ -4320,7 +4593,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const searchHasQuota = searchLabels.some((t) => t === 'Quota');
         const markCount = om.querySelectorAll('.imp-omnibox-option-label mark').length;
         const pillSwitchValues = [];
-        for (const t of ['/', '@', '?']) {
+        for (const t of ['>', '#', '/', '@', '?']) {
           om.querySelector('[data-part="filters"] [data-trig="' + t + '"]')?.click();
           await waitMs(80);
           pillSwitchValues.push(input.value);
@@ -4399,8 +4672,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           }
         };
         om.addEventListener('imp-action', captureVerbatim, { capture: true });
-        for (const msg of ['how are you?', 'foo ?bar /baz', '#foo', '# heading', ':foo', '> quote']) {
+        for (const msg of ['how are you?', 'foo ?bar /baz', 'x > y', '#foo', '# heading', ':foo', '> quote']) {
           await typeVal(msg);
+          if (msg === '> quote' || msg === '#foo') {
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            await waitMs(40);
+          }
           input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
           await waitMs(40);
         }
@@ -4411,7 +4688,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-42' });
         await waitMs(100);
         const threadQuietViolations = [];
-        for (const s of ['reply prose?', '#foo', ':foo', '> quote']) {
+        for (const s of ['reply prose?', '# heading', '## sub', 'a#b', ':foo', 'a > b', 'line1\\n> quote', 'line1\\n#foo']) {
           await typeVal(s);
           if (om.popupOpen) threadQuietViolations.push(s);
         }
@@ -4492,9 +4769,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(probe.quietViolations, [], `plain focus/typing must stay quiet: ${probe.quietViolations.join(', ')}`);
     assert.deepEqual(probe.threadQuietViolations, [], `thread reply plain typing must stay quiet: ${probe.threadQuietViolations.join(', ')}`);
     assert.equal(probe.paletteOpen, true, '? must open omnibox search palette');
-    assert.equal(probe.pillCount, 3, `expected strictly 3 visible filter pills, got ${probe.pillCount}`);
-    assert.deepEqual(probe.pillTrigs, ['?', '/', '@'], 'filter pills must be strictly ?, /, @');
-    assert.deepEqual(probe.pillSwitchValues, ['/quot', '@quot', '?quot'], 'clicking filter pills must switch cleanly among /, @, ?');
+    assert.equal(probe.pillCount, 5, `expected strictly 5 visible filter pills, got ${probe.pillCount}`);
+    assert.deepEqual(probe.pillTrigs, ['?', '>', '#', '/', '@'], 'filter pills must be strictly ?, >, #, /, @');
+    assert.deepEqual(probe.pillSwitchValues, ['>quot', '#quot', '/quot', '@quot', '?quot'], 'clicking filter pills must switch cleanly among >, #, /, @, ?');
     assert.ok(probe.headerCount >= 1, `expected >= 1 visible [data-part="group-header"], got ${probe.headerCount}`);
     assert.equal(probe.firstHeaderNoBorder, true, 'first visible group header must have data-first and 0px top border');
     assert.equal(probe.declaredLayoutHits, 6, `? palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6)`);
@@ -4518,7 +4795,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(probe.restoredPreCmd, 'keep my draft', 'selecting ? result must restore pre-command draft');
     assert.equal(probe.navigatedBackChat, true, 'Enter on ?chat must navigate back to chat');
     assert.equal(probe.searchLeakedSubmit, false, 'selecting ? result must never submit ?query as a chat message');
-    assert.deepEqual(probe.verbatimSubmits, ['how are you?', 'foo ?bar /baz', '#foo', '# heading', ':foo', '> quote'], 'plain prose must submit verbatim');
+    assert.deepEqual(probe.verbatimSubmits, ['how are you?', 'foo ?bar /baz', 'x > y', '#foo', '# heading', ':foo', '> quote'], 'plain prose and Escape-dismissed > quote must submit verbatim');
     assert.equal(probe.asyncDedupOk, true, 'sync + async duplicate /-prefixed items must dedup safely without TypeError');
     assert.equal(probe.gatedPluginExcluded, true, 'non-opted-in plugins must remain excluded');
 
@@ -4613,7 +4890,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 
-  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · ? · / · @" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
+  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · ? > # / @" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
     const { cdp } = chrome;
     const viewports: Array<{ width: number; height: number; mobile: boolean; path: string }> = [
       { width: 360, height: 800, mobile: true, path: '/?view=quota&thread=msg-42' },
@@ -4731,7 +5008,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         })()`,
       );
 
-      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 ? \u00b7 / \u00b7 @' : 'Message \u00b7 ? \u00b7 / \u00b7 @';
+      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 ? > # / @' : 'Message \u00b7 ? > # / @';
       assert.equal(m.placeholder, expectedPh, `${vp.width}x${vp.height} ${vp.path}: placeholder mismatch`);
       assert.ok(m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder clipped (${m.textW} > ${m.inpW})`);
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
@@ -4995,16 +5272,23 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: ks.keyVal, code: ks.code, text: ks.text, windowsVirtualKeyCode: ks.vk });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ks.keyVal, code: ks.code, windowsVirtualKeyCode: ks.vk });
       const opened = await evalJs<{ ok: boolean; expanded: string | null; controls: string | null; hasCapture: boolean }>(cdp, `(async () => {
+        let d = null;
         for (let i = 0; i < 80; i++) {
-          const d = document.querySelector('#workbench-feedback-dialog');
-          if (d?.open) {
-            const btn = document.querySelector('#imp-wb-feedback-btn');
-            const cap = window.__impWorkbench.feedback.lastCapture.peek();
-            return { ok: true, expanded: btn.getAttribute('aria-expanded'), controls: btn.getAttribute('aria-controls'), hasCapture: Boolean(cap?.dataUrl?.startsWith('data:image/png;base64,')) };
-          }
+          d = document.querySelector('#workbench-feedback-dialog');
+          if (d?.open) break;
           await new Promise((r) => setTimeout(r, 30));
         }
-        return { ok: false, expanded: null, controls: null, hasCapture: false };
+        if (!d?.open) return { ok: false, expanded: null, controls: null, hasCapture: false };
+        const btn = document.querySelector('#imp-wb-feedback-btn');
+        const expanded = btn.getAttribute('aria-expanded');
+        const controls = btn.getAttribute('aria-controls');
+        for (let i = 0; i < 100; i++) {
+          const card = d.querySelector('[data-part="screenshot-card"]');
+          if (card?.dataset.capturing !== 'true') break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const cap = window.__impWorkbench.feedback.lastCapture.peek();
+        return { ok: true, expanded, controls, hasCapture: Boolean(cap?.dataUrl?.startsWith('data:image/png;base64,')) };
       })()`);
       assert.deepEqual(opened, { ok: true, expanded: 'true', controls: 'workbench-feedback-dialog', hasCapture: true }, `${ks.label} opens feedback modal with capture & aria-expanded=true`);
       await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
@@ -5031,6 +5315,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       for (let i = 0; i < 80; i++) {
         dlg = document.querySelector('#workbench-feedback-dialog');
         if (dlg?.open) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      for (let i = 0; i < 100; i++) {
+        const card = dlg?.querySelector('[data-part="screenshot-card"]');
+        if (card?.dataset.capturing !== 'true' && !btn.hasAttribute('aria-busy')) break;
         await new Promise((r) => setTimeout(r, 30));
       }
       await new Promise((r) => setTimeout(r, 80));

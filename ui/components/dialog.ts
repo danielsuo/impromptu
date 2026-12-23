@@ -144,18 +144,21 @@ export class ImpDialog extends HTMLElement {
   private _activate(): void {
     const dlg = this._dlg; if (!dlg) return;
     this._restoreFocus = true; this._afterExit = null;
+    this._syncVv();
     if (!this._locked) { setLock(this.ownerDocument, true); this._locked = true; }
     const fresh = !this._scopeAc;
+    let sc: AbortController | null = null;
     if (fresh) {
-      const [sc, win, host, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, this, (): void => { if (this.open) this._syncVv(); }];
+      const [nextSc, win, host, upd] = [(this._scopeAc = new AbortController()), this.ownerDocument.defaultView, this, (): void => { if (this.open) this._syncVv(); }];
+      sc = nextSc;
       // `pushFocusScope` reads `restoreFocus` on scope abort; expose a getter so `close(..., { restoreFocus: false })` applies.
-      pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible) this.close('escape'); } } : {}), signal: sc.signal });
-      win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
-      for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
-      attachKeyboardScrollAnchor(dlg, { signal: sc.signal });
+      pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible) this.close('escape'); } } : {}), signal: nextSc.signal });
+      win?.addEventListener('resize', upd, { passive: true, signal: nextSc.signal });
+      for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: nextSc.signal });
     }
-    this._syncVv(); dlg.hidden = false; if (!dlg.open) { try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); } }
+    dlg.hidden = false; if (!dlg.open) { try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); } }
     this._sig.set(true);
+    if (sc) attachKeyboardScrollAnchor(dlg, { signal: sc.signal });
     if (fresh || !dlg.contains(this.ownerDocument.activeElement)) {
       const tgt = dlg.querySelector<HTMLElement>('[autofocus]') ?? Array.from(dlg.querySelectorAll<HTMLElement>(TAB)).find((e) => e !== this._closeBtn && e.tabIndex >= 0 && isElementVisible(e)) ?? (this._closeBtn && !this._closeBtn.hidden ? this._closeBtn : dlg);
       tgt.focus({ preventScroll: true });

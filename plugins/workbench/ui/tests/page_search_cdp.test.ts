@@ -1,7 +1,8 @@
-// Real-server CDP regression test for page-scoped search (`<imp-omnibox mode="search">`)
+// Real-server CDP regression test for unified omnibox `?` page-scoped search
 // across Settings, Agents (virtualized <imp-list>), Tasks (collapsed <details> + filter
-// shortcuts), and Chat (virtualized <imp-feed>), plus [data-imp-preserve-overlays],
-// dismissal, and mobile/soft-keyboard/desktop geometry (task-200).
+// shortcuts), Chat (virtualized <imp-feed>), Thread, Flywheel, and Quota, plus
+// zero per-page search buttons, active-filter strip, [data-imp-preserve-overlays],
+// dismissal, and mobile/soft-keyboard/desktop geometry (task-200, task-217, task-222, task-306).
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -132,10 +133,45 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
   };
+  const OMNI = '#workbench-omnibox';
+  const PS = '#workbench-omnibox[data-page-search]';
+  const activePill = (scope: string) => `[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="${scope}"]`;
+  const activeEdit = (scope: string) => `[data-part="active-filters"]:not([hidden]) [data-action="edit-active-filter"][data-scope-id="${scope}"]`;
+  const activeClear = (scope: string) => `[data-part="active-filters"]:not([hidden]) [data-action="clear-active-filter"][data-scope-id="${scope}"]`;
+  const assertNoSearchButtons = async (tag: string): Promise<void> => {
+    const found = await ev<string[]>(`
+      const hits = [];
+      for (const el of document.querySelectorAll('button, imp-button')) {
+        if (el.closest('#workbench-omnibox [data-part="popup"]')) continue;
+        const act = el.dataset?.action || '';
+        const hasSearchIcon = [...el.querySelectorAll('imp-icon')].some((ic) => (ic.name || ic.getAttribute('name')) === 'search');
+        if (hasSearchIcon || ['toggle-chat-filter', 'toggle-agent-filter', 'toggle-task-filter', 'search-thread', 'search-settings'].includes(act)) {
+          hits.push(el.tagName + ':' + (act || el.getAttribute('aria-label') || el.className));
+        }
+      }
+      return hits;
+    `);
+    assert.deepEqual(found, [], `${tag}: unexpected dedicated search button(s)`);
+  };
+  const openPageSearch = async (expectedView?: string): Promise<void> => {
+    await ev(`
+      const box = document.querySelector('${OMNI}');
+      if (box.hasAttribute('data-page-search')) box.closeModal(false);
+    `);
+    const hasDraft = await ev<boolean>(`Boolean(document.querySelector('${OMNI}')?.value)`);
+    if (hasDraft) {
+      await ev(`document.querySelector('${OMNI}').openBrowse('?', '')`);
+    } else {
+      await clickSel(`${OMNI} [data-part="input"]`);
+      await cdp.send('Input.insertText', { text: '?' });
+    }
+    const viewSel = expectedView ? `[data-search-view="${expectedView}"]` : '';
+    await waitFor(`Boolean(document.querySelector('${PS}${viewSel}')?.popupOpen)`, `omnibox ? open${expectedView ? ` (${expectedView})` : ''}`);
+  };
   const setSearchQuery = async (q: string): Promise<void> => {
     await ev(`
-      const box = document.querySelector('#imp-wb-page-search');
-      if (box.value) box.value = '';
+      const box = document.querySelector('${OMNI}');
+      box.openBrowse('?', '');
       box.inputElement.focus();
     `);
     if (q) await cdp.send('Input.insertText', { text: q });
@@ -149,7 +185,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
   };
   const assertOverlayGeometry = async (tag: string, mobile: boolean, maxBottom?: number): Promise<void> => {
     await waitFor(`(() => {
-      const p = document.querySelector('#imp-wb-page-search [data-part="popup"]');
+      const p = document.querySelector('${PS} [data-part="popup"]');
       return Boolean(p && p.dataset.state === 'open' && p.getAnimations().length === 0);
     })()`, `${tag}: popup enter transition settled`);
     const g = await ev<{
@@ -159,7 +195,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       send: { w: number; h: number };
       minOptH: number; minChipH: number; minChipW: number;
     }>(`
-      const box = document.querySelector('#imp-wb-page-search');
+      const box = document.querySelector('${PS}');
       const bar = box.querySelector('[data-part="bar"]').getBoundingClientRect();
       const popEl = box.querySelector('[data-part="popup"]');
       const pop = popEl.getBoundingClientRect();
@@ -184,6 +220,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     assert.ok(g.bar.l >= 0 && g.bar.r <= g.vw + 0.5, `${tag}: bar clipped X ${JSON.stringify(g.bar)}`);
     assert.ok(g.bar.t >= g.tbBottom - 0.5, `${tag}: bar overlaps topbar (${g.bar.t} < ${g.tbBottom})`);
     assert.ok(g.pop.l >= 0 && g.pop.r <= g.vw + 0.5 && g.pop.ovX <= 0, `${tag}: popup clipped X ${JSON.stringify(g.pop)}`);
+    assert.ok(g.pop.t >= g.tbBottom - 0.5, `${tag}: popup overlaps topbar (${g.pop.t} < ${g.tbBottom})`);
+    assert.ok(g.pop.b <= g.bar.t + 0.5, `${tag}: popup must anchor upward above omnibox bar (${g.pop.b} > ${g.bar.t})`);
     const limitB = maxBottom ?? Math.min(g.vh, g.safeBottom);
     assert.ok(g.pop.b <= limitB + 1 && g.pop.h > 0, `${tag}: popup clipped Y (${g.pop.b} > ${limitB}, h=${g.pop.h})`);
     if (mobile) {
@@ -284,100 +322,126 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     ];
     await postJson('/api/commit', { ops: agentOps });
 
-    // 1. Settings @ 1440x900: ARIA, zero global/cross-page leakage, enum match, preserveDom, keyboard jump, [data-imp-preserve-overlays].
+    // 1. Settings @ 1440x900: zero search button, ARIA, page-scoped items + preserved cross-page ?, enum match, preserveDom, keyboard jump, [data-imp-preserve-overlays].
     await setVp(1440, 900, 1, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings` });
-    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="search-settings"]') && document.querySelector('[data-setting-path="ui.theme"]'))`, 'settings ready');
-    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search') && document.querySelector('imp-omnibox') === window.__impWorkbench.omnibox.element`), true);
+    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="view-toml"]') && document.querySelector('[data-setting-path="ui.theme"]'))`, 'settings ready');
+    await assertNoSearchButtons('settings-1440');
+    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search') && document.querySelectorAll('imp-omnibox').length === 1 && document.querySelector('imp-omnibox') === window.__impWorkbench.omnibox.element`), true);
     assert.deepEqual(
       await ev<string[]>(`[...document.querySelectorAll('#pane-topbar .imp-wb-view-action-btn')].map((b) => b.dataset.viewActionId)`),
-      ['search', 'view-toml'],
-      'settings topbar exposes [search, view-toml]',
+      ['view-toml'],
+      'settings topbar exposes only [view-toml] (no search button)',
     );
 
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"] [role="option"]'))`, 'settings search open');
+    // Mid-sentence '?' in normal prose never opens the search modal.
+    await clickSel(`${OMNI} [data-part="input"]`);
+    await cdp.send('Input.insertText', { text: 'Ready to ship?' });
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+    assert.equal(await ev<boolean>(`!document.querySelector('${OMNI}').popupOpen && !document.querySelector('${PS}')`), true, 'mid-sentence ? stays quiet');
+    // Opening ? via openBrowse preserves the draft; backspacing ? closes and restores it.
+    await ev(`document.querySelector('${OMNI}').openBrowse('?', '')`);
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="settings"] [role="option"][data-page-item]'))`, 'settings search open over draft');
+    await pressKey('Backspace', 'Backspace', 8);
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}').value === 'Ready to ship?'`, 'backspacing ? restores draft');
+    await ev(`document.querySelector('${OMNI}').value = '';`);
+
+    await openPageSearch('settings');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'settings search open');
     const aria = await ev<Record<string, unknown>>(`
-      const box = document.querySelector('#imp-wb-page-search');
-      const frame = box.querySelector('[data-part="frame"]');
+      const box = document.querySelector('${PS}');
       const inp = box.inputElement;
       const list = box.querySelector('[data-part="list"]');
-      const ids = [...box.querySelectorAll('[role="option"]')].map((e) => e.dataset.itemId);
+      const first = box.querySelector('[role="option"]');
+      const pageIds = [...box.querySelectorAll('[role="option"][data-page-item]')].map((e) => e.dataset.itemId);
       const act = inp.getAttribute('aria-activedescendant');
       return {
+        singleOmnibox: document.querySelectorAll('imp-omnibox').length === 1,
         dockFirst: document.querySelector('imp-omnibox') === window.__impWorkbench.omnibox.element,
         focused: document.activeElement === inp,
-        frameRole: frame.getAttribute('role'),
         inpRole: inp.getAttribute('role'),
         expanded: inp.getAttribute('aria-expanded'),
         controlsMatch: inp.getAttribute('aria-controls') === list.id,
         listRole: list.getAttribute('role'),
+        listLabel: list.getAttribute('aria-label'),
         activeValid: Boolean(act && document.getElementById(act)?.getAttribute('aria-selected') === 'true'),
         filtersHidden: box.querySelector('[data-part="filters"]').hidden,
         hasPageFilters: Boolean(box.querySelector('[data-part="page-filters"]')),
-        allSettings: ids.length > 0 && ids.every((id) => id.startsWith('setting:') || id.startsWith('settings-')),
+        firstIsPage: Boolean(first?.hasAttribute('data-page-item')),
+        allSettings: pageIds.length > 0 && pageIds.every((id) => id.startsWith('setting:') || id.startsWith('settings-')),
       };
     `);
     assert.deepEqual(aria, {
-      dockFirst: true, focused: true, frameRole: 'dialog', inpRole: 'combobox', expanded: 'true',
-      controlsMatch: true, listRole: 'listbox', activeValid: true, filtersHidden: true, hasPageFilters: false, allSettings: true,
+      singleOmnibox: true, dockFirst: true, focused: true, inpRole: 'combobox', expanded: 'true',
+      controlsMatch: true, listRole: 'listbox', listLabel: 'Page search results', activeValid: true,
+      filtersHidden: false, hasPageFilters: false, firstIsPage: true, allSettings: true,
     });
     await assertOverlayGeometry('settings-1440', false);
     await shot('settings_open_1440x900.png');
 
     for (const leak of ['ZephyrChatSentinel', 'QuartzLiveTask', 'alpha-sentinel', '/theme']) {
       await setSearchQuery(leak);
-      const res = await ev<{ count: number; empty: string; emptyVis: boolean }>(`
-        const box = document.querySelector('#imp-wb-page-search');
-        const em = box.querySelector('[data-part="empty"]');
-        return { count: box.querySelectorAll('[role="option"]').length, empty: em.textContent || '', emptyVis: !em.hidden };
-      `);
-      assert.deepEqual(res, { count: 0, empty: 'No matches on this page', emptyVis: true }, `no leakage for ${leak}`);
+      assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, `no page-item leakage for ${leak}`);
     }
+    // Cross-page ? navigation/command items stay reachable; truly unmatched query shows page empty state.
+    await setSearchQuery('/theme');
+    assert.ok(await ev<number>(`document.querySelectorAll('${PS} [role="option"]:not([data-page-item])').length`) >= 1, 'cross-page ? command preserved');
+    await setSearchQuery('zzzz-no-such-page-item-999');
+    assert.deepEqual(await ev<{ count: number; empty: string; emptyVis: boolean }>(`
+      const box = document.querySelector('${PS}');
+      const em = box.querySelector('[data-part="empty"]');
+      return { count: box.querySelectorAll('[role="option"]').length, empty: em.textContent || '', emptyVis: !em.hidden };
+    `), { count: 0, empty: 'No matches on this page', emptyVis: true });
 
-    // Plain typing matches enum value without leading '?'.
+    // Typing after '?' matches enum value.
     await setSearchQuery('warm-paper');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search [data-item-id="setting:ui.theme"]'))`), true, 'matches enum value warm-paper');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS} [data-item-id="setting:ui.theme"][data-page-item]'))`), true, 'matches enum value warm-paper');
 
-    // Clear (×) button clears non-empty query, dismisses without ghost click, and restores trigger focus.
+    // Clear (×) button clears transient ?query, dismisses without ghost click, and restores desktop omnibox focus.
     await ev(`
-      const box = document.querySelector('#imp-wb-page-search');
+      const box = document.querySelector('${OMNI}');
       const rec = { inputs: [], valueOnClose: null, ghostClicks: 0 };
       window.__psClearRec = rec;
-      box.addEventListener('imp-input', (e) => rec.inputs.push(e.detail?.value));
-      box.addEventListener('imp-close', () => { rec.valueOnClose = box.value; });
+      const onInp = (e) => rec.inputs.push(e.detail?.value);
+      const onCls = () => { rec.valueOnClose = box.value; };
       const onGhost = () => { rec.ghostClicks++; };
-      window.__psClearDrop = () => document.querySelector('#pane-settings')?.removeEventListener('click', onGhost, true);
+      box.addEventListener('imp-input', onInp);
+      box.addEventListener('imp-close', onCls);
       document.querySelector('#pane-settings')?.addEventListener('click', onGhost, true);
+      window.__psClearDrop = () => {
+        box.removeEventListener('imp-input', onInp);
+        box.removeEventListener('imp-close', onCls);
+        document.querySelector('#pane-settings')?.removeEventListener('click', onGhost, true);
+      };
     `);
-    await clickSel('#imp-wb-page-search [data-part="send"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'clear button dismisses overlay');
+    await clickSel(`${PS} [data-part="send"]`);
+    await waitFor(`!document.querySelector('${PS}')`, 'clear button dismisses page search');
     await ev('await new Promise((r) => setTimeout(r, 80));');
-    const clearRec = await ev<{ inputs: unknown[]; valueOnClose: unknown; ghostClicks: number; focusedTrigger: boolean; stillClosed: boolean }>(`
+    const clearRec = await ev<{ inputs: unknown[]; valueOnClose: unknown; ghostClicks: number; focusedInput: boolean; stillClosed: boolean }>(`
       window.__psClearDrop?.();
       const rec = window.__psClearRec;
       delete window.__psClearRec; delete window.__psClearDrop;
       return {
         ...rec,
-        focusedTrigger: document.activeElement === document.querySelector('#pane-topbar [data-action="search-settings"]'),
-        stillClosed: !document.querySelector('#imp-wb-page-search'),
+        focusedInput: document.activeElement === document.querySelector('${OMNI}')?.inputElement,
+        stillClosed: !document.querySelector('${PS}'),
       };
     `);
-    assert.deepEqual(clearRec, { inputs: [''], valueOnClose: '', ghostClicks: 0, focusedTrigger: true, stillClosed: true });
+    assert.deepEqual(clearRec, { inputs: [''], valueOnClose: '', ghostClicks: 0, focusedInput: true, stillClosed: true });
 
-    // Reopening starts empty; ArrowDown/ArrowUp move selection.
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search')?.value === '' && document.querySelectorAll('#imp-wb-page-search [role="option"]').length > 1`, 'reopened search starts empty');
-    const firstId = await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`);
+    // Reopening starts at '?'; ArrowDown/ArrowUp move selection.
+    await openPageSearch('settings');
+    await waitFor(`document.querySelector('${PS}')?.value === '?' && document.querySelectorAll('${PS} [role="option"]').length > 1`, 'reopened search starts empty');
+    const firstId = await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`);
     await pressKey('ArrowDown', 'ArrowDown', 40);
-    const secondId = await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`);
+    const secondId = await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`);
     assert.notEqual(secondId, firstId, 'ArrowDown advances active option');
     await pressKey('ArrowUp', 'ArrowUp', 38);
-    assert.equal(await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`), firstId, 'ArrowUp returns');
+    assert.equal(await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`), firstId, 'ArrowUp returns');
 
     // Reactive preserveDom update on live settingsSnapshot change.
     const preserved = await ev<{ ok: boolean; path: string }>(`
-      const box = document.querySelector('#imp-wb-page-search');
+      const box = document.querySelector('${PS}');
       const row = box.querySelector('[data-item-id="setting:ui.theme"]');
       const child = row?.firstElementChild;
       const snap = window.__impWorkbench.settingsSnapshot.peek();
@@ -397,7 +461,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `);
     assert.equal(preserved.ok, true, 'unchanged option row & children preserved across live snapshot update');
     await setSearchQuery('reactive-nova');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search [data-item-id="setting:${preserved.path}"]'))`), true, 'live updated value indexed');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS} [data-item-id="setting:${preserved.path}"]'))`), true, 'live updated value indexed');
 
     // [data-imp-preserve-overlays]: Feedback trigger stays uncovered & keeps page search open through Feedback dialog Escape.
     const fbHit = await ev<boolean>(`
@@ -409,12 +473,12 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     assert.equal(fbHit, true, 'feedback button uncovered while page search is open');
     await clickSel('#imp-wb-feedback-btn');
     await waitFor(`Boolean(document.querySelector('#workbench-feedback-dialog')?.open)`, 'feedback dialog opened');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`), true, 'page search preserved on Feedback tap');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS}'))`), true, 'page search preserved on Feedback tap');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#workbench-feedback-dialog')?.open`, 'feedback dialog closed');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`), true, 'page search stays open after closing Feedback');
+    await waitFor(`!document.querySelector('#workbench-feedback-dialog')?.open && !document.querySelector('#workbench-feedback-dialog dialog[open]') && !document.querySelector('${OMNI}')?.closest('[inert]')`, 'feedback dialog closed');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS}'))`), true, 'page search stays open after closing Feedback');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="search-settings"]')`, 'Escape closes page search & restores trigger focus');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && document.activeElement === document.querySelector('${OMNI}')?.inputElement`, 'Escape closes page search & clears ?');
 
     // Reopen starts empty; select a deep setting wrapped in a closed <details> via Enter -> expands, clears sticky header, focuses, highlights.
     const deepPath = await ev<string>(`
@@ -428,12 +492,11 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       det.append(sum, target);
       return target.dataset.settingPath;
     `);
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'settings search reopened');
-    assert.equal(await ev<string>(`document.querySelector('#imp-wb-page-search').value`), '', 'query reset on reopen');
+    await openPageSearch('settings');
+    assert.equal(await ev<string>(`document.querySelector('${PS}').value`), '?', 'query reset on reopen');
     await setSearchQuery(deepPath);
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.querySelector('#ps-test-details')?.open === true`, 'collapsed setting expanded on Enter');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && document.querySelector('#ps-test-details')?.open === true`, 'collapsed setting expanded on Enter');
     const rowClearExpr = `(() => {
       const row = document.querySelector('[data-setting-path="${deepPath}"]');
       const head = document.querySelector('.imp-wb-settings-head').getBoundingClientRect();
@@ -451,48 +514,42 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `), true, 'jumped setting highlighted and focused');
     await shot('settings_jumped_1440x900.png');
 
-    // Re-tap trigger closes without reopening; scrim click closes without ghost click; route change closes.
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for re-tap');
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await ev('await new Promise((r) => setTimeout(r, 80));');
-    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search')`), true, 're-tap closes without reopening');
-
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for scrim');
+    // Outside click closes; route change closes and clears transient ?query.
+    await openPageSearch('settings');
     await clickAt(40, 500);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'scrim click closes');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === ''`, 'outside click closes');
 
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for route change');
+    await openPageSearch('settings');
     await setSearchQuery('density');
     await ev(`window.__impWorkbench.navigateView('agents')`);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]'))`, 'route change closes overlay');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 'route change closes page search');
+    await assertNoSearchButtons('agents-1440');
 
-    // 2. Agents @ 443x862: virtualized off-screen item + pointer selection + zero cross-page leakage + mobile/soft-KB geometry.
+    // 2. Agents @ 443x862: virtualized off-screen item + pointer selection + zero cross-page page-item leakage + mobile/soft-KB geometry.
     await setVp(443, 862, 2, true);
     await waitFor(`document.querySelectorAll('.swarm-agents-list imp-row').length > 0 && (document.querySelector('.swarm-agents-list')?.items?.length ?? 0) >= 26`, 'agents roster hydrated');
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"] [role="option"]'))`, 'agents search open');
+    await assertNoSearchButtons('agents-443');
+    await openPageSearch('agents');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'agents search open');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.swarm-agents-tools')?.hidden)`), true, 'inline agents filter stays hidden');
     await assertOverlayGeometry('agents-443', true);
     assert.equal(
-      await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"] .imp-omnibox-option-desc')?.textContent ?? ''`),
+      await ev<string>(`document.querySelector('${PS} [role="option"][data-page-item] .imp-omnibox-option-desc')?.textContent ?? ''`),
       'model-alpha · Idle',
       'agent row description does not duplicate state label',
     );
     await shot('agents_open_443x862.png');
 
     await setSearchQuery('warm-paper');
-    assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, 'no settings leak on agents');
+    assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, 'no settings leak on agents');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`, 'agents Escape closes & restores trigger focus');
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"] [role="option"]'))`, 'agents search reopened');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && !document.activeElement?.closest?.('imp-omnibox')`, 'agents Escape closes & blurs on mobile');
+    await openPageSearch('agents');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'agents search reopened');
     await setSearchQuery('omega-offscreen');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'off-screen agent indexed');
-    await clickSel('#imp-wb-page-search [role="option"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('.swarm-agents-list imp-row[data-agent-id="omega-offscreen"][data-imp-search-highlight]'))`, 'off-screen agent jumped & highlighted');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1 && document.querySelector('${PS} [role="option"][aria-selected="true"]')?.hasAttribute('data-page-item')`, 'off-screen agent indexed first');
+    await clickSel(`${PS} [role="option"][data-page-item]`);
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && Boolean(document.querySelector('.swarm-agents-list imp-row[data-agent-id="omega-offscreen"][data-imp-search-highlight]'))`, 'off-screen agent jumped & highlighted');
     await waitFor(`(() => {
       const row = document.querySelector('.swarm-agents-list imp-row[data-agent-id="omega-offscreen"]');
       if (!row) return false;
@@ -517,9 +574,10 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Settings mobile 443x862, soft-keyboard (--imp-inset-kb: 320px & 443x520), and 375x812 geometry.
     await ev(`window.__impWorkbench.navigateView('settings')`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="search-settings"]'))`, 'settings mobile ready');
-    await clickSel('#pane-topbar [data-action="search-settings"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open] [role="option"]'))`, 'settings mobile open');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 'settings mobile ready');
+    await assertNoSearchButtons('settings-443');
+    await openPageSearch('settings');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'settings mobile open');
     await assertOverlayGeometry('settings-443', true);
     await shot('settings_open_443x862.png');
     await ev(`document.documentElement.style.setProperty('--imp-inset-kb', '320px'); document.querySelector('#shell').measure(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
@@ -530,71 +588,52 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setVp(375, 812, 2, true);
     await assertOverlayGeometry('settings-375', true);
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'settings mobile closed');
+    await waitFor(`!document.querySelector('${PS}')`, 'settings mobile closed');
 
-    // 3. Tasks @ 443x862: preserves icon='filter' pre-task-199; with icon='search', surfaces shortcuts & expands collapsed Achieved <details>.
-    const ensureTasksSearchIcon = async (checkUntouched = false): Promise<void> => {
-      await ev(`
-        const btn = document.querySelector('#pane-topbar [data-action="toggle-task-filter"]');
-        const ic = btn.querySelector('imp-icon')?.name;
-        if (ic === 'filter') {
-          if (${checkUntouched} && btn.getAttribute('aria-haspopup') === 'dialog') throw new Error('icon=filter must stay untouched');
-          const fb = document.querySelector('#pane-tasks imp-filter-box');
-          document.querySelector('#pane-tasks').dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
-            bubbles: true,
-            detail: {
-              view: 'tasks',
-              actions: [
-                { id: 'filter', icon: 'search', action: 'toggle-task-filter', ariaLabel: 'Filter tasks', controls: fb?.id, pressed: false, expanded: false, onActivate: () => {} },
-                { id: 'new-task', icon: 'plus', action: 'new-task', ariaLabel: 'New task', hasPopup: 'dialog', onActivate: () => {} },
-              ],
-            },
-          }));
-        }
-      `);
-      await waitFor(`document.querySelector('#pane-topbar [data-action="toggle-task-filter"] imp-icon')?.name === 'search'`, 'tasks search icon ready');
-    };
+    // 3. Tasks @ 443x862: zero search button, omnibox ? surfaces shortcuts, active-filter pill, & expands collapsed Achieved <details>.
     await setVp(443, 862, 2, true);
     await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-task-filter"]') && document.querySelector('#pane-tasks article[data-task-id]'))`, 'tasks ready');
-    await ensureTasksSearchIcon(true);
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open] [data-part="page-filters"] .imp-wb-page-search-chip'))`, 'tasks search + shortcuts open');
-    assert.equal(await ev<boolean>(`document.querySelector('#imp-wb-page-search [data-part="filters"]').hidden`), true, 'global trigger pills hidden on tasks');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]') && document.querySelector('#pane-tasks article[data-task-id]'))`, 'tasks ready');
+    await assertNoSearchButtons('tasks-443');
+    await openPageSearch('tasks');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-part="page-filters"] .imp-wb-page-search-chip'))`, 'tasks search + shortcuts open');
     await assertOverlayGeometry('tasks-443', true);
     await shot('tasks_open_443x862.png');
     await setSearchQuery('ZephyrChatSentinel');
-    assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, 'no chat leak on tasks');
+    assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, 'no chat page-item leak on tasks');
     await setSearchQuery('QuartzLiveTask');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'live task indexed');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1`, 'live task indexed');
 
-    // Tapping a page-local filter shortcut toggles it and dismisses the overlay.
-    await clickSel('#imp-wb-page-search [data-shortcut-id="status:in_progress"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && location.search.includes('status=in_progress')`, 'shortcut toggles filter & closes');
+    // Tapping a page-local filter shortcut toggles it and dismisses the popup.
+    await clickSel(`${PS} [data-shortcut-id="status:in_progress"]`);
+    await waitFor(`!document.querySelector('${PS}') && location.search.includes('status=in_progress')`, 'shortcut toggles filter & closes');
 
-    // Reopen with active filter + query: Clear chip clears URL/persisted filter, indicator dot & overlay in one tap.
-    await waitFor(`document.querySelector('#pane-topbar [data-action="toggle-task-filter"] [data-part="action-indicator"]')?.hidden === false`, 'tasks filter indicator lit');
-    await ensureTasksSearchIcon();
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open] [data-action="clear-page-filters"]'))`, 'tasks Clear chip visible');
+    // Active-filter pill surfaces above omnibox; reopen via pill -> Clear chip clears URL/persisted filter, pill & popup in one tap.
+    await waitFor(`Boolean(document.querySelector('${activeEdit('tasks')}'))`, 'tasks active-filter pill visible');
+    await clickSel(activeEdit('tasks'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'tasks Clear chip visible');
     await setSearchQuery('QuartzLiveTask');
     await ev(`
-      const clr = document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]');
+      const clr = document.querySelector('${PS} [data-action="clear-page-filters"]');
       clr.scrollIntoView({ inline: 'nearest', block: 'nearest' });
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     `);
     await shot('tasks_clear_open_443x862.png');
     await ev(`
-      const box = document.querySelector('#imp-wb-page-search');
+      const box = document.querySelector('${OMNI}');
       const rec = { valueOnClose: null, ghostClicks: 0 };
       window.__psChipRec = rec;
-      box.addEventListener('imp-close', () => { rec.valueOnClose = box.value; });
+      const onCls = () => { rec.valueOnClose = box.value; };
       const onGhost = () => { rec.ghostClicks++; };
-      window.__psChipDrop = () => document.querySelector('#pane-tasks')?.removeEventListener('click', onGhost, true);
+      box.addEventListener('imp-close', onCls);
       document.querySelector('#pane-tasks')?.addEventListener('click', onGhost, true);
+      window.__psChipDrop = () => {
+        box.removeEventListener('imp-close', onCls);
+        document.querySelector('#pane-tasks')?.removeEventListener('click', onGhost, true);
+      };
     `);
-    await clickSel('#imp-wb-page-search [data-action="clear-page-filters"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && !location.search.includes('status=in_progress') && document.querySelector('#pane-topbar [data-action="toggle-task-filter"] [data-part="action-indicator"]')?.hidden === true`, 'Clear chip resets filter, indicator & dismisses');
+    await clickSel(`${PS} [data-action="clear-page-filters"]`);
+    await waitFor(`!document.querySelector('${PS}') && !location.search.includes('status=in_progress') && !document.querySelector('${activePill('tasks')}')`, 'Clear chip resets filter, active pill & dismisses');
     await ev('await new Promise((r) => setTimeout(r, 80));');
     const chipRec = await ev<{ valueOnClose: unknown; ghostClicks: number; filterBoxHidden: boolean; editableFocused: boolean }>(`
       window.__psChipDrop?.();
@@ -618,55 +657,46 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global', status: 'done' })`);
     await waitFor(`Boolean(document.querySelector('#pane-tasks details.imp-tasks-achieved article[data-task-id]'))`, 'achieved tasks loaded');
     await ev(`document.querySelector('#pane-tasks details.imp-tasks-achieved').open = false;`);
-    await ensureTasksSearchIcon();
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open] [role="option"]'))`, 'done tasks search open');
+    await openPageSearch('tasks');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'done tasks search open');
     await setSearchQuery('AmberDoneTask');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'collapsed done task indexed');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1 && document.querySelector('${PS} [role="option"][aria-selected="true"]')?.hasAttribute('data-page-item')`, 'collapsed done task indexed first');
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.querySelector('#pane-tasks details.imp-tasks-achieved')?.open === true && Boolean(document.querySelector('#pane-tasks article[data-imp-search-highlight]'))`, 'achieved details expanded & task highlighted');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('#pane-tasks details.imp-tasks-achieved')?.open === true && Boolean(document.querySelector('#pane-tasks article[data-imp-search-highlight]'))`, 'achieved details expanded & task highlighted');
 
-    // 4. Chat @ 1440x900: indexes <imp-feed> strictly & leaves dock omnibox '?'/'/' untouched.
+    // 4. Chat @ 1440x900: indexes <imp-feed> first & leaves dock omnibox '/' untouched.
     await setVp(1440, 900, 1, false);
     await ev(`window.__impWorkbench.navigateView('chat')`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]') && (document.querySelector('#pane-feed imp-feed')?.items?.length ?? 0) > 0)`, 'chat ready');
-    await ev(`
-      const btn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
-      if (btn.querySelector('imp-icon')?.name === 'filter') {
-        const fb = document.querySelector('#pane-feed imp-filter-box');
-        document.querySelector('#pane-feed').dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
-          bubbles: true,
-          detail: { view: 'chat', actions: [{ id: 'filter', icon: 'search', action: 'toggle-chat-filter', ariaLabel: 'Filter messages', controls: fb?.id, pressed: false, expanded: false, onActivate: () => {} }] },
-        }));
-      }
-    `);
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open] [role="option"]'))`, 'chat search open');
+    await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat' && (document.querySelector('#pane-feed imp-feed')?.items?.length ?? 0) > 0`, 'chat ready');
+    await assertNoSearchButtons('chat-1440');
+    await openPageSearch('chat');
+    await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'chat search open');
     for (const leak of ['warm-paper', 'omega-offscreen', '/theme']) {
       await setSearchQuery(leak);
-      assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, `no ${leak} leak on chat`);
+      assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, `no ${leak} page-item leak on chat`);
     }
-    // Tab moves focus inside the overlay (with :focus-visible outline) instead of activating an option.
+    // Tab moves focus to omnibox action controls (with :focus-visible outline) instead of activating an option.
     await setSearchQuery('ZephyrChatSentinel');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'chat message indexed');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1 && document.querySelector('${PS} [role="option"][aria-selected="true"]')?.hasAttribute('data-page-item')`, 'chat message indexed first');
     await pressKey('Tab', 'Tab', 9);
-    const tabFocus = await ev<{ onSend: boolean; outlinePx: number; stillOpen: boolean }>(`
-      const send = document.querySelector('#imp-wb-page-search [data-part="send"]');
+    const tabFocus = await ev<{ inActions: boolean; outlinePx: number; stillOpen: boolean }>(`
+      const ae = document.activeElement;
+      const box = document.querySelector('${PS}');
       return {
-        onSend: document.activeElement === send,
-        outlinePx: send ? Number.parseFloat(getComputedStyle(send).outlineWidth) || 0 : 0,
-        stillOpen: Boolean(document.querySelector('#imp-wb-page-search[open]')),
+        inActions: Boolean(ae && box && box.querySelector('[data-part="actions"]')?.contains(ae)),
+        outlinePx: ae ? Number.parseFloat(getComputedStyle(ae).outlineWidth) || 0 : 0,
+        stillOpen: Boolean(box),
       };
     `);
-    assert.ok(tabFocus.onSend && tabFocus.stillOpen && tabFocus.outlinePx >= 2, `Tab focus-visible on clear btn: ${JSON.stringify(tabFocus)}`);
-    await ev(`document.querySelector('#imp-wb-page-search').inputElement.focus();`);
+    assert.ok(tabFocus.inActions && tabFocus.stillOpen && tabFocus.outlinePx >= 2, `Tab focus-visible inside actions: ${JSON.stringify(tabFocus)}`);
+    await ev(`document.querySelector('${PS}').inputElement.focus();`);
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('#pane-feed [data-imp-search-highlight]'))`, 'chat message highlighted');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && Boolean(document.querySelector('#pane-feed [data-imp-search-highlight]'))`, 'chat message highlighted');
 
     // Dock omnibox retains quiet default & global '/' commands.
     const dockOk = await ev<boolean>(`
       const dock = window.__impWorkbench.omnibox.element;
-      const phOk = dock.placeholder === 'Message · ? · / · @';
+      const phOk = dock.placeholder === 'Message · ? > # / @';
       dock.openBrowse('/');
       const hasGlobal = dock.popupOpen && !dock.querySelector('[data-part="filters"]').hidden && dock.querySelectorAll('[role="option"]').length > 0;
       dock.value = '';
@@ -692,7 +722,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
         return {
           boxes,
           bars,
-          overlay: Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"]')),
+          overlay: Boolean(document.querySelector('${PS}')),
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         };
       `);
@@ -701,13 +731,11 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       assert.equal(st.overlay, expectOverlay, `${tag}: page-search overlay open=${st.overlay} expected=${expectOverlay}`);
       assert.ok(st.docOv <= 0, `${tag}: doc overflow ${st.docOv}`);
     };
-    const triggerState = (action: string) => ev<{ indicator: boolean; expanded: string | null; active: string | null; controls: string | null }>(`
-      const btn = document.querySelector('#pane-topbar [data-action="${action}"]');
-      const pip = btn?.querySelector('[data-part="action-indicator"]');
+    const pillState = (scope: string) => ev<{ visible: boolean; expanded: string | null; controls: string | null }>(`
+      const btn = document.querySelector(${JSON.stringify(activeEdit(scope))});
       return {
-        indicator: Boolean(pip && !pip.hidden),
+        visible: Boolean(btn && btn.getBoundingClientRect().height > 0),
         expanded: btn?.getAttribute('aria-expanded') ?? null,
-        active: btn?.dataset.active ?? null,
         controls: btn?.getAttribute('aria-controls') ?? null,
       };
     `);
@@ -729,23 +757,23 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
         },
       }],
     });
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search [data-shortcut-id="unread"] .imp-wb-page-search-chip-count')?.textContent === '1'`, 'chat unread live count in omnibox');
+    await openPageSearch('chat');
+    await waitFor(`document.querySelector('${PS} [data-shortcut-id="unread"] .imp-wb-page-search-chip-count')?.textContent === '1'`, 'chat unread live count in omnibox');
     await assertNoDockedFilterBox('chat-open-before-unread', true);
-    await clickChip('#imp-wb-page-search [data-shortcut-id="unread"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && new URLSearchParams(location.search).get('filter') === 'unread'`, 'unread shortcut applied & overlay dismissed');
+    await clickChip(`${PS} [data-shortcut-id="unread"]`);
+    await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('filter') === 'unread'`, 'unread shortcut applied & overlay dismissed');
     await assertNoDockedFilterBox('chat-after-unread-dismiss');
-    assert.deepEqual(await triggerState('toggle-chat-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
 
     // Switch to Tasks tab and back to Chat (exact owner repro), plus channel switch & viewport checks.
     const navBtn = (slotId: string) => `[data-widget="workbench.nav"] button[data-slot-id="${slotId}"]`;
     await clickSel(navBtn('tasks'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-task-filter"]'))`, 'switched to tasks');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]'))`, 'switched to tasks');
     await clickSel(navBtn('chat'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'returned to chat with persisted filter=unread');
+    await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat' && new URLSearchParams(location.search).get('filter') === 'unread'`, 'returned to chat with persisted filter=unread');
     await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
     await assertNoDockedFilterBox('chat-tab-return-443');
-    assert.deepEqual(await triggerState('toggle-chat-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
     assert.equal(await ev<number>(`document.querySelector('#pane-feed imp-feed')?.items?.length ?? 0`), 1, 'unread filter stays applied after tab return');
     await shot('chat_unread_return_443x862.png');
 
@@ -763,107 +791,111 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await shot('chat_unread_return_1440x900.png');
     await setVp(443, 862, 2, true);
 
-    // Re-tap search icon -> canonical omnibox shows active Unread + Clear; Escape keeps filter & restores focus.
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"] [data-shortcut-id="unread"][aria-pressed="true"][data-active]') && document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'reopened chat omnibox shows active Unread + Clear');
+    // Tap active-filter pill -> omnibox ? shows active Unread + Clear; Escape keeps filter & restores focus to pill.
+    await clickSel(activeEdit('chat'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-shortcut-id="unread"][aria-pressed="true"][data-active]') && document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'reopened chat omnibox shows active Unread + Clear');
     await assertNoDockedFilterBox('chat-reopen-443', true);
     await assertOverlayGeometry('chat-unread-reopen-443', true);
-    assert.deepEqual(await triggerState('toggle-chat-filter'), { indicator: true, expanded: 'true', active: 'true', controls: 'imp-wb-page-search' });
+    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'true', controls: 'workbench-omnibox' });
     await shot('chat_unread_reopen_443x862.png');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]')`, 'Escape closes chat search & restores focus');
+    await waitFor(`!document.querySelector('${PS}') && document.activeElement === document.querySelector('${activeEdit('chat')}')`, 'Escape closes chat search & restores pill focus');
     assert.equal(await ev<string | null>(`new URLSearchParams(location.search).get('filter')`), 'unread', 'Escape on overlay preserves active filter');
 
-    // Re-tap & Clear -> clears filter and dismisses overlay without latching legacy docked <imp-filter-box> open.
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'chat Clear ready');
-    await clickChip('#imp-wb-page-search [data-action="clear-page-filters"]');
-    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('#imp-wb-page-search')`, 'chat filter cleared & overlay dismissed via omnibox');
+    // Backspacing '?' also preserves active filter; one-tap Clear in omnibox clears & dismisses.
+    await openPageSearch('chat');
+    await pressKey('Backspace', 'Backspace', 8);
+    await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('filter') === 'unread'`, 'Backspace ? closes & keeps filter');
+    await openPageSearch('chat');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'chat Clear ready');
+    await clickChip(`${PS} [data-action="clear-page-filters"]`);
+    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${PS}')`, 'chat filter cleared & overlay dismissed via omnibox');
     await assertNoDockedFilterBox('chat-after-clear-closed');
-    assert.deepEqual(await triggerState('toggle-chat-filter'), { indicator: false, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: false, expanded: null, controls: null });
 
-    // 5b. Tasks round-trip + ?tab=attention @ 443x862.
+    // 5b. Tasks round-trip + ?filter=needs_you + one-tap active-filter pill clear @ 443x862.
     await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global', status: 'all' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-task-filter"]')) && !new URLSearchParams(location.search).get('status')`, 'tasks reset');
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-shortcut-id="status:in_progress"]'))`, 'tasks omnibox open');
-    await clickChip('#imp-wb-page-search [data-shortcut-id="status:in_progress"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'tasks in_progress applied');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]')) && !new URLSearchParams(location.search).get('status')`, 'tasks reset');
+    await openPageSearch('tasks');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-shortcut-id="status:in_progress"]'))`, 'tasks omnibox open');
+    await clickChip(`${PS} [data-shortcut-id="status:in_progress"]`);
+    await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'tasks in_progress applied');
     await assertNoDockedFilterBox('tasks-after-shortcut');
     await clickSel(navBtn('swarm.agents_pet'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]'))`, 'switched to agents');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 'switched to agents');
     await clickSel(navBtn('tasks'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-task-filter"]')) && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'returned to tasks with persisted status');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]')) && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'returned to tasks with persisted status');
     await assertNoDockedFilterBox('tasks-tab-return');
-    assert.deepEqual(await triggerState('toggle-task-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-shortcut-id="status:in_progress"][aria-pressed="true"][data-active]') && document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'tasks reopen shows active shortcut + Clear');
-    await clickChip('#imp-wb-page-search [data-action="clear-page-filters"]');
-    await waitFor(`!new URLSearchParams(location.search).get('status') && !document.querySelector('#imp-wb-page-search')`, 'tasks filter cleared & overlay dismissed');
+    assert.deepEqual(await pillState('tasks'), { visible: true, expanded: 'false', controls: null });
+    await clickSel(activeEdit('tasks'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-shortcut-id="status:in_progress"][aria-pressed="true"][data-active]') && document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'tasks reopen shows active shortcut + Clear');
+    await clickChip(`${PS} [data-action="clear-page-filters"]`);
+    await waitFor(`!new URLSearchParams(location.search).get('status') && !document.querySelector('${PS}')`, 'tasks filter cleared & overlay dismissed');
     await assertNoDockedFilterBox('tasks-after-clear-closed');
-    assert.equal((await triggerState('toggle-task-filter')).indicator, false);
-    await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'attention' })`);
-    await waitFor(`new URLSearchParams(location.search).get('tab') === 'attention'`, 'tasks attention tab');
-    await assertNoDockedFilterBox('tasks-attention');
-    assert.equal((await triggerState('toggle-task-filter')).indicator, true);
+    assert.equal((await pillState('tasks')).visible, false);
+    await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global', filter: 'needs_you' })`);
+    await waitFor(`new URLSearchParams(location.search).get('filter') === 'needs_you' && Boolean(document.querySelector('${activeClear('tasks')}'))`, 'tasks needs_you filter pill visible');
+    await assertNoDockedFilterBox('tasks-needs-you');
+    await clickSel(activeClear('tasks'));
+    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${activePill('tasks')}')`, 'one-tap active-filter pill clears tasks filter');
 
     // 5c. Agents + Settings round-trip @ 443x862 (active query chip + ?status=attention + Clear, zero docked box).
     await ev(`window.__impWorkbench.navigateView('agents', { q: 'alpha-sentinel' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')) && (document.querySelector('.swarm-agents-list')?.items?.length ?? 0) === 1`, 'agents filtered to 1');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]')) && (document.querySelector('.swarm-agents-list')?.items?.length ?? 0) === 1`, 'agents filtered to 1');
     await assertNoDockedFilterBox('agents-filtered');
-    assert.deepEqual(await triggerState('toggle-agent-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('agents'), { visible: true, expanded: 'false', controls: null });
     await ev(`window.__impWorkbench.navigateView('settings', { modified: '1' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="search-settings"]')) && new URLSearchParams(location.search).get('modified') === '1'`, 'settings modified=1');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]')) && new URLSearchParams(location.search).get('modified') === '1' && Boolean(document.querySelector('${activePill('settings')}'))`, 'settings modified=1 pill visible');
     await assertNoDockedFilterBox('settings-modified');
     await clickSel(navBtn('swarm.agents_pet'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')) && new URLSearchParams(location.search).get('q') === 'alpha-sentinel'`, 'returned to agents with persisted q');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]')) && new URLSearchParams(location.search).get('q') === 'alpha-sentinel'`, 'returned to agents with persisted q');
     await assertNoDockedFilterBox('agents-tab-return');
-    assert.deepEqual(await triggerState('toggle-agent-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'alpha-sentinel'`, 'agents reopen shows active query chip');
+    assert.deepEqual(await pillState('agents'), { visible: true, expanded: 'false', controls: null });
+    await clickSel(activeEdit('agents'));
+    await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'alpha-sentinel'`, 'agents reopen shows active query chip');
     await assertOverlayGeometry('agents-query-443', true);
     await shot('agents_query_443x862.png');
-    await clickChip('#imp-wb-page-search [data-action="clear-page-filters"]');
-    await waitFor(`!new URLSearchParams(location.search).get('q') && !document.querySelector('#imp-wb-page-search') && (document.querySelector('.swarm-agents-list')?.items?.length ?? 0) >= 26`, 'agents query cleared & overlay dismissed');
+    await clickChip(`${PS} [data-action="clear-page-filters"]`);
+    await waitFor(`!new URLSearchParams(location.search).get('q') && !document.querySelector('${PS}') && (document.querySelector('.swarm-agents-list')?.items?.length ?? 0) >= 26`, 'agents query cleared & overlay dismissed');
     await assertNoDockedFilterBox('agents-after-clear-closed');
-    assert.deepEqual(await triggerState('toggle-agent-filter'), { indicator: false, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('agents'), { visible: false, expanded: null, controls: null });
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents&status=attention` });
-    await waitFor(`Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"] [data-part="action-indicator"]')?.hidden === false && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 'agents ?status=attention deep link');
+    await waitFor(`Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && Boolean(document.querySelector('${activeEdit('agents')}')) && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 'agents ?status=attention deep link');
     await assertNoDockedFilterBox('agents-deeplink-attention');
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search[open][mode="search"] [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'status:attention'`, 'agents status:attention chip');
-    await ev(`document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]').click()`);
-    await waitFor(`!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`, 'agents status:attention cleared, dismissed & focus restored');
+    await clickSel(activeEdit('agents'));
+    await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'status:attention'`, 'agents status:attention chip');
+    await ev(`document.querySelector('${PS} [data-action="clear-page-filters"]').click()`);
+    await waitFor(`!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('${PS}') && !document.querySelector('${activePill('agents')}')`, 'agents status:attention cleared & dismissed');
     await assertNoDockedFilterBox('agents-attention-cleared');
     await clickSel(navBtn('settings'));
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="search-settings"]')) && new URLSearchParams(location.search).get('modified') === '1'`, 'settings round-trip preserves modified=1');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]')) && new URLSearchParams(location.search).get('modified') === '1' && Boolean(document.querySelector('${activePill('settings')}'))`, 'settings round-trip preserves modified=1');
     await assertNoDockedFilterBox('settings-tab-return');
 
     // 5d. Cold deep-link /?filter=unread (plus reload) and combined ?filter=unread&q= query-chip removal.
     await cdp.send('Page.navigate', { url: `${baseUrl}/?filter=unread` });
-    await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]') && document.querySelector('#pane-feed imp-filter-box')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'cold deep-link /?filter=unread ready');
-    await waitFor(`document.querySelector('#pane-topbar [data-action="toggle-chat-filter"] [data-part="action-indicator"]')?.hidden === false`, 'deep-link indicator lit');
+    await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-feed imp-filter-box')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'cold deep-link /?filter=unread ready');
+    await waitFor(`Boolean(document.querySelector('${activeEdit('chat')}'))`, 'deep-link active-filter pill visible');
     await assertNoDockedFilterBox('chat-deeplink-unread');
-    assert.deepEqual(await triggerState('toggle-chat-filter'), { indicator: true, expanded: 'false', active: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: ${JSON.stringify(rootMsgId)} })`);
     await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(rootMsgId)}`, 'mobile thread opened');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]')) && !new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread'`, 'returned from mobile thread');
+    await waitFor(`!new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread' && Boolean(document.querySelector('${activeEdit('chat')}'))`, 'returned from mobile thread');
     await assertNoDockedFilterBox('chat-thread-return');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'Zephyr' })`);
     await waitFor(`document.querySelector('#pane-feed imp-filter-box')?.value === 'Zephyr'`, 'combined filter+q synced');
     await assertNoDockedFilterBox('chat-combined-filter-q');
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'Zephyr'`, 'chat query chip visible');
-    await clickChip('#imp-wb-page-search [data-action="clear-page-query"]');
-    await waitFor(`!new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('filter') === 'unread' && !document.querySelector('#imp-wb-page-search [data-part="page-filter-query"]')`, 'query chip clears q while preserving filter=unread');
+    await clickSel(activeEdit('chat'));
+    await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'Zephyr'`, 'chat query chip visible');
+    await clickChip(`${PS} [data-action="clear-page-query"]`);
+    await waitFor(`!new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('filter') === 'unread' && !document.querySelector('${PS} [data-part="page-filter-query"]')`, 'query chip clears q while preserving filter=unread');
     await assertNoDockedFilterBox('chat-after-query-chip-clear', true);
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'chat overlay closed');
+    await waitFor(`!document.querySelector('${PS}')`, 'chat overlay closed');
     // Filtered empty-state Clear button stays functional after reading the lone unread thread.
     await waitFor(`Boolean(document.querySelector('#pane-feed imp-state-card:not([hidden]) imp-button:not([hidden])'))`, 'chat filtered empty-state Clear visible');
     await clickSel('#pane-feed imp-state-card:not([hidden]) imp-button:not([hidden])');
-    await waitFor(`!new URLSearchParams(location.search).get('filter') && document.querySelector('#pane-topbar [data-action="toggle-chat-filter"] [data-part="action-indicator"]')?.hidden === true`, 'empty-state Clear resets filter & indicator');
+    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${activePill('chat')}')`, 'empty-state Clear resets filter & pill');
     await assertNoDockedFilterBox('chat-after-empty-clear');
 
     assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
@@ -889,7 +921,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       tags: readonly string[] = ['message'],
     ) => [
       mkMsg(id, author, body, ts, { reply_to: rootId, thread_id: rootId, ...extra }, tags),
-      { PutEdge: { src: id, kind: 'reply_to', dst: `node:${rootId}` } },
+      { PutEdge: { src: id, kind: 'replies_to', dst: `node:${rootId}` } },
     ];
 
     const ops: unknown[] = [
@@ -916,107 +948,87 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     ];
     await postJson('/api/commit', { ops });
 
-    // 1. Desktop split @ 1440x900: channel topbar search and thread header search stay strictly separate.
+    // 1. Desktop split @ 1440x900: zero search buttons; omnibox ? defaults to targeted thread with [Thread]/[Chat] scope chips.
     await setVp(1440, 900, 1, false);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root' })`);
     await waitFor(
-      `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"] .swarm-thread-search:not([hidden])') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
-      'desktop thread A ready with search button',
+      `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
+      'desktop thread A ready',
     );
+    await assertNoSearchButtons('thread-1440');
     await ev(`document.querySelector('#pane-thread imp-feed').jumpToLatest();`);
     await waitFor(`Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-a-tail"]'))`, 'desktop thread A scrolled to tail');
-    const ensureChatSearchIcon = async (): Promise<void> => {
-      await ev(`
-        const btn = document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]');
-        if (btn && btn.querySelector('imp-icon')?.name === 'filter') {
-          const fb = document.querySelector('#pane-feed imp-filter-box');
-          document.querySelector('#pane-feed').dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
-            bubbles: true,
-            detail: { view: 'chat', actions: [{ id: 'filter', icon: 'search', action: 'toggle-chat-filter', ariaLabel: 'Filter messages', controls: fb?.id, pressed: false, expanded: false, onActivate: () => {} }] },
-          }));
-        }
-      `);
-    };
-    await ensureChatSearchIcon();
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="chat"] [role="option"]'))`, 'desktop channel search open');
+
+    // Switch to Chat scope chip inside split view -> indexes main feed strictly without thread replies.
+    await openPageSearch('thread');
+    await clickSel(`${PS} [data-part="page-search-scope"][data-scope-id="chat"]`);
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="chat"] [role="option"][data-page-item]'))`, 'desktop channel scope open');
     await setSearchQuery('ZephyrChatSentinel');
-    assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 1, 'channel search indexes main feed');
+    assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 1, 'channel search indexes main feed');
     for (const leak of ['TailAlphaSentinel', 'OtherThreadBetaSentinel']) {
       await setSearchQuery(leak);
-      assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, `channel search excludes ${leak}`);
+      assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, `channel search excludes ${leak}`);
     }
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && window.__impWorkbench.params.peek().thread === 'msg-th-a-root'`, 'Escape closes channel search without closing thread');
+    await waitFor(`!document.querySelector('${PS}') && window.__impWorkbench.params.peek().thread === 'msg-th-a-root'`, 'Escape closes channel search without closing thread');
 
-    // Open thread-scoped search from #pane-thread header.
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"][data-search-view="thread"] [role="option"]'))`, 'desktop thread search open');
+    // Reopen omnibox ? -> targets open thread automatically (omnibox targetKind === 'thread').
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, 'desktop thread search open');
     await assertOverlayGeometry('thread-1440', false);
     const deskState = await ev<Record<string, unknown>>(`
-      const box = document.querySelector('#imp-wb-page-search');
-      const btn = document.querySelector('#pane-thread .swarm-thread-search');
-      const hdr = document.querySelector('#pane-thread .swarm-thread-header').getBoundingClientRect();
-      const pane = document.querySelector('#pane-thread').getBoundingClientRect();
+      const box = document.querySelector('${PS}');
       const bar = box.querySelector('[data-part="bar"]').getBoundingClientRect();
+      const pop = box.querySelector('[data-part="popup"]').getBoundingClientRect();
       const inp = box.inputElement;
       const list = box.querySelector('[data-part="list"]');
-      const ids = [...box.querySelectorAll('[role="option"]')].map((e) => e.dataset.itemId || '');
+      const pageIds = [...box.querySelectorAll('[role="option"][data-page-item]')].map((e) => e.dataset.itemId || '');
+      const scopes = [...box.querySelectorAll('[data-part="page-search-scope"]')].map((b) => b.dataset.scopeId + ':' + b.getAttribute('aria-pressed'));
       return {
         focused: document.activeElement === inp,
-        btnExpanded: btn.getAttribute('aria-expanded'),
-        btnControls: btn.getAttribute('aria-controls'),
-        btnHasPopup: btn.getAttribute('aria-haspopup'),
         inpRole: inp.getAttribute('role'),
         listRole: list.getAttribute('role'),
         controlsMatch: inp.getAttribute('aria-controls') === list.id,
-        filtersHidden: box.querySelector('[data-part="filters"]').hidden,
-        hasPageFilters: Boolean(box.querySelector('[data-part="page-filters"]')),
-        belowHeader: bar.top >= hdr.bottom - 0.5,
-        withinPane: bar.left >= pane.left - 0.5 && bar.right <= pane.right + 0.5,
-        allThread: ids.length > 0 && ids.every((id) => id.startsWith('thread:msg-th-a-')),
+        scopes,
+        hasChannelShortcuts: box.querySelectorAll('[data-shortcut-id]').length > 0,
+        aboveBar: pop.bottom <= bar.top + 0.5,
+        allThread: pageIds.length > 0 && pageIds.every((id) => id.startsWith('thread:msg-th-a-')),
         dockTarget: document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.targetKind ?? '',
-        topFilterExpanded: document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]')?.getAttribute('aria-expanded'),
       };
     `);
     assert.deepEqual(deskState, {
       focused: true,
-      btnExpanded: 'true',
-      btnControls: 'imp-wb-page-search',
-      btnHasPopup: 'dialog',
       inpRole: 'combobox',
       listRole: 'listbox',
       controlsMatch: true,
-      filtersHidden: true,
-      hasPageFilters: false,
-      belowHeader: true,
-      withinPane: true,
+      scopes: ['thread:true', 'chat:false'],
+      hasChannelShortcuts: false,
+      aboveBar: true,
       allThread: true,
       dockTarget: 'thread',
-      topFilterExpanded: 'false',
     });
     await shot('thread_open_1440x900.png');
 
-    // Strict active-thread-only indexing: zero leakage from main feed, sibling thread, other views, or global commands.
+    // Strict active-thread-only page-item indexing: zero leakage from main feed, sibling thread, other views, or global commands.
     for (const leak of ['ZephyrChatSentinel', 'RootBetaSentinel', 'OtherThreadBetaSentinel', 'QuartzLiveTask', 'warm-paper', 'omega-offscreen', '/theme']) {
       await setSearchQuery(leak);
-      const res = await ev<{ count: number; empty: string }>(`
-        const box = document.querySelector('#imp-wb-page-search');
-        return { count: box.querySelectorAll('[role="option"]').length, empty: box.querySelector('[data-part="empty"]')?.textContent ?? '' };
-      `);
-      assert.equal(res.count, 0, `no ${leak} leak in thread A search`);
-      assert.equal(res.empty, 'No matches in this thread');
+      assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, `no ${leak} page-item leak in thread A search`);
     }
+    await setSearchQuery('zzzz-no-thread-match-999');
+    assert.deepEqual(await ev<{ count: number; empty: string }>(`
+      const box = document.querySelector('${PS}');
+      return { count: box.querySelectorAll('[role="option"]').length, empty: box.querySelector('[data-part="empty"]')?.textContent ?? '' };
+    `), { count: 0, empty: 'No matches in this thread' });
 
     // Matches root, author, attachment name/mime, and code identifier (including off-screen replies).
     await setSearchQuery('RootAlphaSentinel');
-    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('#imp-wb-page-search [role="option"]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-root']);
+    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('${PS} [role="option"][data-page-item]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-root']);
     await setSearchQuery('lyra-scribe');
-    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('#imp-wb-page-search [role="option"]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-r02', 'thread:msg-th-a-r01']);
+    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('${PS} [role="option"][data-page-item]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-r02', 'thread:msg-th-a-r01']);
     await setSearchQuery('telemetry-trace.json');
-    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('#imp-wb-page-search [role="option"]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-att']);
+    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('${PS} [role="option"][data-page-item]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-att']);
     await setSearchQuery('application/json');
-    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('#imp-wb-page-search [role="option"]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-att']);
+    assert.deepEqual(await ev<string[]>(`[...document.querySelectorAll('${PS} [role="option"][data-page-item]')].map((e) => e.dataset.itemId)`), ['thread:msg-th-a-att']);
 
     // Verify target reply is off-screen, then jump via ArrowDown/ArrowUp/ArrowDown + Enter.
     const r01Offscreen = await ev<boolean>(`
@@ -1026,17 +1038,17 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `);
     assert.equal(r01Offscreen, true, 'msg-th-a-r01 starts off-screen above thread viewport');
     await setSearchQuery('fn_indigo_42');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 2`, 'two code-identifier matches');
-    const firstMatch = await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`);
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 2`, 'two code-identifier matches');
+    const firstMatch = await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`);
     await pressKey('ArrowDown', 'ArrowDown', 40);
-    const secondMatch = await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`);
+    const secondMatch = await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`);
     assert.notEqual(secondMatch, firstMatch, 'ArrowDown moves selection');
     await pressKey('ArrowUp', 'ArrowUp', 38);
-    assert.equal(await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]').dataset.itemId`), firstMatch, 'ArrowUp restores selection');
+    assert.equal(await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]').dataset.itemId`), firstMatch, 'ArrowUp restores selection');
     if (firstMatch !== 'thread:msg-th-a-r01') await pressKey('ArrowDown', 'ArrowDown', 40);
     await pressKey('Enter', 'Enter', 13);
     await waitFor(`(() => {
-      if (document.querySelector('#imp-wb-page-search')) return false;
+      if (document.querySelector('${PS}')) return false;
       const el = document.querySelector('#pane-thread article[data-message-id="msg-th-a-r01"][data-imp-search-highlight]');
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -1046,32 +1058,31 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     })()`, 'off-screen reply scrolled with clearance, focused, and highlighted');
 
     // Pointer click on a collapsed audit-cluster reply expands the cluster and highlights the matched row.
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"]'))`, 'reopen for audit cluster');
+    await openPageSearch('thread');
     await setSearchQuery('AuditClusterHiddenOne');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'collapsed audit reply indexed');
-    await clickSel('#imp-wb-page-search [role="option"]');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1`, 'collapsed audit reply indexed');
+    await clickSel(`${PS} [role="option"][data-page-item]`);
     await waitFor(`(() => {
-      if (document.querySelector('#imp-wb-page-search')) return false;
+      if (document.querySelector('${PS}')) return false;
       const cl = document.querySelector('#pane-thread .swarm-audit-cluster[aria-expanded="true"]');
       const row = document.querySelector('#pane-thread [data-message-id="msg-th-a-aud1"][data-imp-search-highlight]');
       return Boolean(cl && row && row.contains(document.activeElement));
     })()`, 'collapsed audit cluster expanded, focused, and highlighted');
 
     // Live reply arrival updates results reactively while preserving existing option DOM nodes (preserveDom).
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-item-id="thread:msg-th-a-tail"]'))`, 'reopen for live reply');
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-item-id="thread:msg-th-a-tail"]'))`, 'reopen for live reply');
     await ev(`
-      const row = document.querySelector('#imp-wb-page-search [data-item-id="thread:msg-th-a-tail"]');
+      const row = document.querySelector('${PS} [data-item-id="thread:msg-th-a-tail"]');
       window.__psTailRow = row;
       window.__psTailChild = row?.firstElementChild;
     `);
     await postJson('/api/commit', {
       ops: mkReply('msg-th-a-live', 'msg-th-a-root', 'agent:lyra-scribe', 'LiveThreadPulse streamed in', base + 80_000),
     });
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-item-id="thread:msg-th-a-live"]'))`, 'live reply appears reactively');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-item-id="thread:msg-th-a-live"]'))`, 'live reply appears reactively');
     const livePreserved = await ev<boolean>(`
-      const row = document.querySelector('#imp-wb-page-search [data-item-id="thread:msg-th-a-tail"]');
+      const row = document.querySelector('${PS} [data-item-id="thread:msg-th-a-tail"]');
       const ok = Boolean(row && row === window.__psTailRow && row.firstElementChild === window.__psTailChild);
       delete window.__psTailRow;
       delete window.__psTailChild;
@@ -1079,76 +1090,64 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `);
     assert.equal(livePreserved, true, 'existing thread search option row & child preserved on live reply');
 
-    // [data-imp-preserve-overlays] (Feedback) + Escape restores focus to .swarm-thread-search without closing thread.
+    // [data-imp-preserve-overlays] (Feedback) + Escape closes thread search without closing thread.
     await clickSel('#imp-wb-feedback-btn');
     await waitFor(`Boolean(document.querySelector('#workbench-feedback-dialog')?.open)`, 'feedback opened over thread search');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"]'))`), true, 'thread search preserved on Feedback');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS}[data-search-view="thread"]'))`), true, 'thread search preserved on Feedback');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#workbench-feedback-dialog')?.open`, 'feedback closed');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"]'))`), true, 'thread search stays open');
+    await waitFor(`!document.querySelector('#workbench-feedback-dialog')?.open && !document.querySelector('#workbench-feedback-dialog dialog[open]') && !document.querySelector('${OMNI}')?.closest('[inert]')`, 'feedback closed');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS}[data-search-view="thread"]'))`), true, 'thread search stays open');
     await pressKey('Escape', 'Escape', 27);
     await waitFor(
-      `!document.querySelector('#imp-wb-page-search') && window.__impWorkbench.params.peek().thread === 'msg-th-a-root' && document.activeElement === document.querySelector('#pane-thread .swarm-thread-search') && document.querySelector('#pane-thread .swarm-thread-search')?.getAttribute('aria-expanded') === 'false'`,
-      'Escape closes thread search, keeps thread open, and restores focus',
+      `!document.querySelector('${PS}') && window.__impWorkbench.params.peek().thread === 'msg-th-a-root' && document.querySelector('${OMNI}')?.value === ''`,
+      'Escape closes thread search and keeps thread open',
     );
 
-    // Re-tap trigger closes without reopening; outside click on channel feed closes; thread switch & close dismiss.
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for re-tap');
-    await clickSel('#pane-thread .swarm-thread-search');
-    await ev('await new Promise((r) => setTimeout(r, 80));');
-    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search')`), true, 're-tap closes without reopening');
-
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for outside click');
+    // Outside click on channel feed closes; thread switch & close dismiss without clobbering separate thread draft.
+    await clickSel(`${OMNI} [data-part="input"]`);
+    await cdp.send('Input.insertText', { text: 'thread-a-draft' });
+    await openPageSearch('thread');
     await clickAt(40, 200);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'outside click dismisses thread search');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === 'thread-a-draft'`, 'outside click dismisses thread search & keeps draft');
 
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for thread switch');
+    await openPageSearch('thread');
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-b-root' })`);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-b-r1"]'))`, 'switching thread dismisses overlay');
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"] [data-item-id="thread:msg-th-b-r1"]'))`, 'thread B search indexes thread B');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-b-r1"]'))`, 'switching thread dismisses page search');
+    assert.equal(await ev<string>(`document.querySelector('${OMNI}').value`), '', 'thread B draft stays empty');
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [data-item-id="thread:msg-th-b-r1"]'))`, 'thread B search indexes thread B');
     await setSearchQuery('TailAlphaSentinel');
-    assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, 'no thread A leak in thread B');
+    assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, 'no thread A page-item leak in thread B');
     await ev(`window.__impWorkbench.closeThread()`);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && !window.__impWorkbench.params.peek().thread`, 'closing thread dismisses overlay');
+    await waitFor(`!document.querySelector('${PS}') && !window.__impWorkbench.params.peek().thread`, 'closing thread dismisses page search');
 
     // 2. Mobile/compact @ 443x862 (with soft-keyboard inset) & 375x812 + active channel filter (zero filter-chip leak).
     await setVp(443, 862, 2, true);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root', filter: 'unread' })`);
     await waitFor(
-      `Boolean(document.querySelector('#pane-topbar [data-action="search-thread"]') && document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
-      'mobile thread A ready with topbar search',
+      `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
+      'mobile thread A ready',
     );
+    assert.equal(await ev<string>(`document.querySelector('${OMNI}').value`), 'thread-a-draft', 'thread A draft preserved across search & thread switch');
+    await assertNoSearchButtons('thread-443');
     await ev(`document.querySelector('#pane-thread imp-feed').jumpToLatest();`);
     await waitFor(`Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-a-live"]'))`, 'mobile thread A scrolled to live reply');
-    const mobChrome = await ev<{ hdrHidden: boolean; hasChatFilter: boolean; w: number; h: number; actionIds: string[]; overlap: boolean; tbOv: number }>(`
+    const mobChrome = await ev<{ hdrHidden: boolean; actionIds: string[]; tbOv: number }>(`
       const hdr = document.querySelector('#pane-thread .swarm-thread-header');
-      const btn = document.querySelector('#pane-topbar [data-action="search-thread"]');
-      const br = btn.getBoundingClientRect();
-      const title = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
       const tb = document.querySelector('#pane-topbar');
       return {
         hdrHidden: Boolean(hdr?.hidden || hdr?.getBoundingClientRect().height === 0),
-        hasChatFilter: Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]')),
-        w: br.width, h: br.height,
         actionIds: [...document.querySelectorAll('#pane-topbar .imp-wb-view-action-btn')].map((b) => b.dataset.viewActionId || ''),
-        overlap: title.right > br.left + 0.5,
         tbOv: tb.scrollWidth - tb.clientWidth,
       };
     `);
     assert.equal(mobChrome.hdrHidden, true, 'mobile hides redundant .swarm-thread-header');
-    assert.equal(mobChrome.hasChatFilter, false, 'mobile thread hides channel filter trigger');
-    assert.deepEqual(mobChrome.actionIds, ['search-thread']);
-    assert.ok(mobChrome.w >= 44 && mobChrome.h >= 44, `mobile search trigger <44px: ${mobChrome.w}x${mobChrome.h}`);
-    assert.equal(mobChrome.overlap, false, 'mobile breadcrumb does not overlap search trigger');
+    assert.deepEqual(mobChrome.actionIds, [], 'mobile thread exposes zero topbar search buttons');
     assert.ok(mobChrome.tbOv <= 0, `mobile topbar overflow ${mobChrome.tbOv}`);
 
-    await clickSel('#pane-topbar [data-action="search-thread"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"] [role="option"]'))`, 'mobile thread search open');
-    assert.equal(await ev<boolean>(`Boolean(document.querySelector('#imp-wb-page-search [data-part="page-filters"]'))`), false, 'no channel filter chips leaked on mobile thread');
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, 'mobile thread search open');
+    assert.equal(await ev<boolean>(`Boolean(document.querySelector('${PS} [data-part="page-filters"]'))`), false, 'no channel filter chips leaked on mobile thread');
     await assertOverlayGeometry('thread-443', true);
     await shot('thread_open_443x862.png');
 
@@ -1157,16 +1156,17 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`document.documentElement.style.removeProperty('--imp-inset-kb');`);
 
     await setVp(375, 812, 2, true);
+    await assertNoSearchButtons('thread-375');
     await assertOverlayGeometry('thread-375', true);
     for (const leak of ['ZephyrChatSentinel', 'OtherThreadBetaSentinel']) {
       await setSearchQuery(leak);
-      assert.equal(await ev<number>(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length`), 0, `mobile thread excludes ${leak}`);
+      assert.equal(await ev<number>(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length`), 0, `mobile thread excludes ${leak}`);
     }
     await setSearchQuery('RootAlphaSentinel');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'mobile root indexed');
-    await clickSel('#imp-wb-page-search [role="option"]');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"][data-page-item]').length === 1`, 'mobile root indexed');
+    await clickSel(`${PS} [role="option"][data-page-item]`);
     await waitFor(`(() => {
-      if (document.querySelector('#imp-wb-page-search')) return false;
+      if (document.querySelector('${PS}')) return false;
       const el = document.querySelector('#pane-thread article[data-message-id="msg-th-a-root"][data-imp-search-highlight]');
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -1174,27 +1174,23 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       const bot = document.querySelector('#pane-bottombar').getBoundingClientRect();
       return r.top >= tb.bottom - 1 && r.bottom <= bot.top + 1 && el.contains(document.activeElement);
     })()`, 'mobile root reply jumped with topbar/bottombar clearance, focused, and highlighted');
+    assert.equal(await ev<string>(`document.querySelector('${OMNI}').value`), 'thread-a-draft', 'selecting result restores thread draft');
 
     // View switch dismisses mobile thread search.
-    await clickSel('#pane-topbar [data-action="search-thread"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'open for view switch');
+    await openPageSearch('thread');
     await ev(`window.__impWorkbench.navigateView('settings')`);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, 'view switch dismisses thread search');
+    await waitFor(`!document.querySelector('${PS}')`, 'view switch dismisses thread search');
 
-    // 3. Tablet drawer @ 768x1024: thread pane header search trigger is >=44px and opens cleanly.
+    // 3. Tablet drawer @ 768x1024: zero pane-header search button; omnibox ? opens thread search cleanly with scope chips.
     await setVp(768, 1024, 2, true);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root', filter: '' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread-header:not([hidden]) .swarm-thread-search:not([hidden])'))`, '768 drawer thread search ready');
-    const drawerBtn = await ev<{ w: number; h: number }>(`
-      const r = document.querySelector('#pane-thread .swarm-thread-search').getBoundingClientRect();
-      return { w: r.width, h: r.height };
-    `);
-    assert.ok(drawerBtn.w >= 44 && drawerBtn.h >= 44, `768 drawer search trigger <44px: ${drawerBtn.w}x${drawerBtn.h}`);
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"] [role="option"]'))`, '768 drawer thread search open');
+    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread-header:not([hidden])'))`, '768 drawer thread header ready');
+    await assertNoSearchButtons('thread-768');
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, '768 drawer thread search open');
     await assertOverlayGeometry('thread-768', true);
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('#imp-wb-page-search')`, '768 drawer search closed');
+    await waitFor(`!document.querySelector('${PS}')`, '768 drawer search closed');
 
     assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
   });
@@ -1205,13 +1201,13 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2, windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
     };
     const clickClearChip = async (): Promise<void> => {
-      await ev(`document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })`);
-      await clickSel('#imp-wb-page-search [data-action="clear-page-filters"]');
+      await ev(`document.querySelector('${PS} [data-action="clear-page-filters"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' })`);
+      await clickSel(`${PS} [data-action="clear-page-filters"]`);
     };
     const assertApplyGeometry = async (tag: string, mobile: boolean, maxBottom?: number): Promise<void> => {
       await assertOverlayGeometry(tag, mobile, maxBottom);
       const ab = await ev<{ h: number; vis: boolean; tabNums: boolean }>(`
-        const b = document.querySelector('#imp-wb-page-search [data-part="apply-filter"]');
+        const b = document.querySelector('${PS} [data-part="apply-filter"]');
         const c = b?.querySelector('.imp-wb-page-search-apply-count');
         return {
           vis: Boolean(b && !b.hidden),
@@ -1324,22 +1320,21 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       return Boolean(it && (it.tags ?? []).includes('unread') && (it.tags ?? []).includes('waiting:me'));
     })()`, 'unread + waiting chat msg hydrated');
 
-    // 1. Chat @ 1440x900: `#` autocomplete, tabular-nums, no secret/cross-page/global leak, `# ` stays <p>.
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'chat search open');
+    // 1. Chat @ 1440x900: `?#` autocomplete, tabular-nums, no secret/cross-page/global leak, `?# ` stays <p>.
+    await openPageSearch('chat');
     await setSearchQuery('# ');
-    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search [data-part="input"] h1')`), true, '# + space must not create h1 in search mode');
+    assert.equal(await ev<boolean>(`!document.querySelector('${PS} [data-part="input"] h1')`), true, '# + space must not create h1 in search mode');
 
     await setSearchQuery('#');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-tag="unread"]'))`, '#unread option visible');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-tag="unread"]'))`, '#unread option visible');
     const collectAllTagOptions = async (): Promise<{ tags: string[]; hasCmd: boolean; listH: number; firstMounted: number }> =>
       ev<{ tags: string[]; hasCmd: boolean; listH: number; firstMounted: number }>(`
-        const list = document.querySelector('#imp-wb-page-search [data-part="list"]');
+        const list = document.querySelector('${PS} [data-part="list"]');
         const seen = new Set();
         let hasCmd = false;
         const scan = () => {
-          for (const o of document.querySelectorAll('#imp-wb-page-search [data-tag-option]')) seen.add(o.dataset.tag);
-          for (const o of document.querySelectorAll('#imp-wb-page-search [role="option"]')) {
+          for (const o of document.querySelectorAll('${PS} [data-tag-option]')) seen.add(o.dataset.tag);
+          for (const o of document.querySelectorAll('${PS} [role="option"]')) {
             if ((o.dataset.itemId || '').startsWith('cmd:')) hasCmd = true;
           }
         };
@@ -1358,7 +1353,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
         return { tags: [...seen], hasCmd, listH, firstMounted };
       `);
     const chatTagMeta = await ev<{ unreadCount: string; tabNums: boolean }>(`
-      const u = document.querySelector('#imp-wb-page-search [data-tag="unread"] .imp-omnibox-cat');
+      const u = document.querySelector('${PS} [data-tag="unread"] .imp-omnibox-cat');
       return {
         unreadCount: u?.textContent ?? '',
         tabNums: Boolean(u && getComputedStyle(u).fontVariantNumeric.includes('tabular-nums')),
@@ -1378,35 +1373,35 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Plain `unread` surfaces `#unread` alongside literal match without hijacking initial selection.
     await setSearchQuery('unread');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-tag="unread"]') && document.querySelector('#imp-wb-page-search [data-item-id="feed:0:msg-tag-lit"]'))`, 'plain unread shows tag + literal');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-tag="unread"]') && document.querySelector('${PS} [data-item-id="feed:0:msg-tag-lit"]'))`, 'plain unread shows tag + literal');
     assert.equal(
-      await ev<string>(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]')?.dataset.itemId ?? ''`),
+      await ev<string>(`document.querySelector('${PS} [role="option"][aria-selected="true"]')?.dataset.itemId ?? ''`),
       'feed:0:msg-tag-lit',
       'literal match stays initially selected on plain unread query',
     );
-    assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search [data-item-id="feed:0:msg-tag-emerald"]')`), true, 'derived unread does not pollute literal text matches');
+    assert.equal(await ev<boolean>(`!document.querySelector('${PS} [data-item-id="feed:0:msg-tag-emerald"]')`), true, 'derived unread does not pollute literal text matches');
 
     // Select `#unread` by keyboard (ArrowUp + Enter), stack `#ui` + `layout`, verify highlight & AND narrowing.
     await pressKey('ArrowUp', 'ArrowUp', 38);
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`document.querySelector('#imp-wb-page-search')?.value === '#unread '`, '#unread inserted with trailing space');
+    await waitFor(`document.querySelector('${PS}')?.value === '?#unread '`, '#unread inserted with trailing space');
     await cdp.send('Input.insertText', { text: '#ui' });
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-tag="ui"]'))`, '#ui completion visible');
-    await clickSel('#imp-wb-page-search [data-tag="ui"]');
-    await waitFor(`document.querySelector('#imp-wb-page-search')?.value === '#unread #ui '`, '#ui stacked');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-tag="ui"]'))`, '#ui completion visible');
+    await clickSel(`${PS} [data-tag="ui"]`);
+    await waitFor(`document.querySelector('${PS}')?.value === '?#unread #ui '`, '#ui stacked');
     // Whole-token Backspace: first deletes trailing space, second deletes `ui` back to `#`.
     await pressKey('Backspace', 'Backspace', 8);
-    assert.equal(await ev<string>(`document.querySelector('#imp-wb-page-search').value`), '#unread #ui');
+    assert.equal(await ev<string>(`document.querySelector('${PS}').value`), '?#unread #ui');
     await pressKey('Backspace', 'Backspace', 8);
-    assert.equal(await ev<string>(`document.querySelector('#imp-wb-page-search').value`), '#unread #');
+    assert.equal(await ev<string>(`document.querySelector('${PS}').value`), '?#unread #');
     // Re-stack `#ui` via Tab + `layout`.
     await cdp.send('Input.insertText', { text: 'ui' });
-    await waitFor(`document.querySelector('#imp-wb-page-search [role="option"][aria-selected="true"]')?.dataset.tag === 'ui'`, '#ui active');
+    await waitFor(`document.querySelector('${PS} [role="option"][aria-selected="true"]')?.dataset.tag === 'ui'`, '#ui active');
     await pressKey('Tab', 'Tab', 9);
     await cdp.send('Input.insertText', { text: 'layout' });
-    await waitFor(`document.querySelector('#imp-wb-page-search')?.value === '#unread #ui layout'`, 'composed query ready');
+    await waitFor(`document.querySelector('${PS}')?.value === '?#unread #ui layout'`, 'composed query ready');
     const composed = await ev<{ ids: string[]; hlSize: number; hasAttr: boolean }>(`
-      const box = document.querySelector('#imp-wb-page-search');
+      const box = document.querySelector('${PS}');
       return {
         ids: [...box.querySelectorAll('[role="option"]:not([data-tag-option])')].map((o) => o.dataset.itemId),
         hlSize: CSS.highlights?.get('imp-search-tag')?.size ?? 0,
@@ -1421,19 +1416,18 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Narrow-to-jump via Enter focuses & highlights matched message.
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('#pane-feed [data-key="msg-tag-emerald"] [data-imp-search-highlight], #pane-feed [data-key="msg-tag-emerald"][data-imp-search-highlight]'))`, 'narrow-to-jump highlighted unread msg');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-feed [data-key="msg-tag-emerald"] [data-imp-search-highlight], #pane-feed [data-key="msg-tag-emerald"][data-imp-search-highlight]'))`, 'narrow-to-jump highlighted unread msg');
 
-    // Apply `#unread #ui` to Chat via Ctrl+Enter; verify URL, indicator, hidden <imp-filter-box>, live SSE preserveDom, and Clear dismiss.
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'chat search reopened for apply');
+    // Apply `#unread #ui` to Chat via Ctrl+Enter; verify URL, active-filter pill, hidden <imp-filter-box>, live SSE preserveDom, and Clear dismiss.
+    await openPageSearch('chat');
     await setSearchQuery('#unread #ui ');
     await pressModEnter();
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && new URLSearchParams(location.search).get('q') === '#unread #ui'`, 'chat filter applied to URL');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && new URLSearchParams(location.search).get('q') === '#unread #ui'`, 'chat filter applied to URL');
     await waitFor(`(document.querySelector('#pane-feed imp-feed')?.items ?? []).length === 1 && document.querySelector('#pane-feed imp-feed').items[0].key === 'msg-tag-emerald'`, 'chat feed filtered to #unread #ui');
     assert.deepEqual(await ev<{ barHidden: boolean; fbOpen: boolean; ind: boolean }>(`return {
       barHidden: Boolean(document.querySelector('.swarm-feed-bar')?.hidden),
       fbOpen: Boolean(document.querySelector('#pane-feed imp-filter-box')?.open),
-      ind: document.querySelector('#pane-topbar [data-action="toggle-chat-filter"] [data-part="action-indicator"]')?.hidden === false,
+      ind: Boolean(document.querySelector('${activePill('chat')}')),
     };`), { barHidden: true, fbOpen: false, ind: true });
 
     // Live SSE update while filtered appends matching message and preserves existing row DOM.
@@ -1451,19 +1445,19 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     assert.equal(await ev<boolean>(`Boolean(window.__psKeepRow && window.__psKeepRow === (document.querySelector('#pane-feed [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-feed [data-key="msg-tag-emerald"]')))`), true, 'existing filtered feed row preserved');
 
     // Reopen Chat search -> Clear dismisses and keeps legacy filter bar hidden.
-    await clickSel('#pane-topbar [data-action="toggle-chat-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-query"]'))`, 'active query chip shown');
+    await clickSel(activeEdit('chat'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-query"]'))`, 'active query chip shown');
     await clickClearChip();
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && !new URLSearchParams(location.search).get('q')`, 'chat Clear cleared URL & dismissed');
+    await waitFor(`!document.querySelector('${PS}') && !new URLSearchParams(location.search).get('q') && !document.querySelector('${activePill('chat')}')`, 'chat Clear cleared URL & dismissed');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.swarm-feed-bar')?.hidden)`), true, 'chat filter bar stays hidden after Clear');
 
-    // 2. Thread view (via task-217 .swarm-thread-search & mobile topbar): # autocomplete, jump, apply, indicator, Clear dismiss.
+    // 2. Thread view (via docked omnibox ? on desktop & mobile): # autocomplete, jump, apply, active-filter pill, Clear dismiss.
     await ev(`window.__impWorkbench.openThread('msg-tag-lit')`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread-search:not([hidden])') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r1'))`, 'thread replies hydrated');
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"] [role="option"]'))`, 'thread search open');
+    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r1'))`, 'thread replies hydrated');
+    await openPageSearch('thread');
+    await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, 'thread search open');
     await setSearchQuery('#');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-tag="perf"]'))`, 'thread #perf visible');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-tag="perf"]'))`, 'thread #perf visible');
     const threadTagScan = await collectAllTagOptions();
     assert.equal(threadTagScan.hasCmd, false, 'zero global commands leaked in thread');
     for (const want of ['perf', 'docs', 'mention', 'root', 'unread']) {
@@ -1473,38 +1467,36 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       assert.equal(threadTagScan.tags.includes(banned), false, `thread leaked #${banned}`);
     }
     await setSearchQuery('#perf #mention ');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1 && Boolean(document.querySelector('#imp-wb-page-search [data-item-id="thread:msg-tag-r1"]'))`, 'thread narrowed to r1');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"]').length === 1 && Boolean(document.querySelector('${PS} [data-item-id="thread:msg-tag-r1"]'))`, 'thread narrowed to r1');
     await assertApplyGeometry('thread-tags-1440', false);
     await shot('thread_tags_1440x900.png');
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('#pane-thread [data-message-id="msg-tag-r1"][data-imp-search-highlight]'))`, 'thread narrow-to-jump highlighted r1');
-    await clickSel('#pane-thread .swarm-thread-search');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open][data-search-view="thread"]'))`, 'thread search reopened for apply');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-thread [data-message-id="msg-tag-r1"][data-imp-search-highlight]'))`, 'thread narrow-to-jump highlighted r1');
+    await openPageSearch('thread');
     await setSearchQuery('#perf #mention ');
-    await clickSel('#imp-wb-page-search [data-part="apply-filter"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && document.querySelector('#pane-thread .swarm-thread')?.dataset.filterActive === 'true'`, 'thread filter applied');
+    await clickSel(`${PS} [data-part="apply-filter"]`);
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('#pane-thread .swarm-thread')?.dataset.filterActive === 'true' && Boolean(document.querySelector('${activePill('thread')}'))`, 'thread filter applied');
     assert.deepEqual(
       await ev<string[]>(`(document.querySelector('#pane-thread imp-feed')?.items ?? []).map((r) => r.key)`),
       ['root:msg-tag-lit', 'divider:msg-tag-lit', 'msg-tag-r1'],
     );
-    // Switch to mobile 443x862 to confirm persisted thread filter lights topbar indicator, then Clear & dismiss.
+    // Switch to mobile 443x862 to confirm persisted thread filter shows active-filter pill, then Clear & dismiss.
     await setVp(443, 862, 2, true);
-    await waitFor(`document.querySelector('#pane-topbar [data-action="search-thread"] [data-part="action-indicator"]')?.hidden === false`, 'mobile thread topbar indicator lit');
-    await clickSel('#pane-topbar [data-action="search-thread"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-query"]') && document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'thread active query + Clear chip shown');
+    await waitFor(`Boolean(document.querySelector('${activeEdit('thread')}'))`, 'mobile thread active-filter pill visible');
+    await clickSel(activeEdit('thread'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-query"]') && document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'thread active query + Clear chip shown');
     await clickClearChip();
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r2')`, 'thread Clear restored r2 & dismissed');
-    assert.equal(await ev<boolean>(`document.querySelector('#pane-topbar [data-action="search-thread"] [data-part="action-indicator"]')?.hidden === true`), true, 'mobile thread topbar indicator cleared');
+    await waitFor(`!document.querySelector('${PS}') && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r2')`, 'thread Clear restored r2 & dismissed');
+    assert.equal(await ev<boolean>(`!document.querySelector('${activePill('thread')}')`), true, 'mobile thread active-filter pill cleared');
     await ev(`window.__impWorkbench.closeThread()`);
 
     // 3. Tasks @ 443x862 (incl. soft-KB inset) & 375x812: #waiting:me + #priority:1 + #ui, apply & Clear dismiss.
     await setVp(443, 862, 2, true);
     await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global', status: 'all', q: '' })`);
     await waitFor(`Boolean(document.querySelector('#pane-tasks article[data-task-id="task-tag-1"]'))`, 'tagged task rendered');
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'tasks search open');
+    await openPageSearch('tasks');
     await setSearchQuery('#waiting:me #priority:1 ');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1 && document.querySelector('#imp-wb-page-search [data-item-id="item:task-tag-1"]')`, 'tasks narrowed by #waiting:me #priority:1');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"]').length === 1 && document.querySelector('${PS} [data-item-id="item:task-tag-1"]')`, 'tasks narrowed by #waiting:me #priority:1');
     await assertApplyGeometry('tasks-tags-443', true);
     await shot('tasks_tags_443x862.png');
     await ev(`document.documentElement.style.setProperty('--imp-inset-kb', '320px'); document.querySelector('#shell').measure(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
@@ -1514,45 +1506,86 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setVp(375, 812, 2, true);
     await assertApplyGeometry('tasks-tags-375', true);
     await shot('tasks_tags_375x812.png');
-    await clickSel('#imp-wb-page-search [data-part="apply-filter"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && new URLSearchParams(location.search).get('q') === '#waiting:me #priority:1'`, 'tasks filter applied');
+    await clickSel(`${PS} [data-part="apply-filter"]`);
+    await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('q') === '#waiting:me #priority:1'`, 'tasks filter applied');
     await waitFor(`document.querySelectorAll('#pane-tasks article[data-task-id]').length === 1`, 'tasks board filtered');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.imp-tasks-filter-bar')?.hidden)`), true, 'tasks filter bar stays hidden');
-    await clickSel('#pane-topbar [data-action="toggle-task-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'tasks Clear chip visible');
+    await clickSel(activeEdit('tasks'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'tasks Clear chip visible');
     await clickClearChip();
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && !new URLSearchParams(location.search).get('q')`, 'tasks Clear dismissed');
+    await waitFor(`!document.querySelector('${PS}') && !new URLSearchParams(location.search).get('q')`, 'tasks Clear dismissed');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.imp-tasks-filter-bar')?.hidden)`), true, 'tasks filter bar stays hidden after Clear');
 
     // 4. Agents @ 443x862: #attention #rust autocomplete, no secret/chat leak, apply & Clear dismiss.
     // Note: test 1 scrolled the virtualized roster down to omega-offscreen, so rust-blocked starts off-screen at index 0.
     await setVp(443, 862, 2, true);
     await ev(`window.__impWorkbench.navigateView('agents')`);
-    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]') && (document.querySelector('.swarm-agents-list')?.items ?? []).some((r) => r.nodeId === 'agent:rust-blocked'))`, 'blocked agent in roster');
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search[open]'))`, 'agents search open');
+    await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]') && (document.querySelector('.swarm-agents-list')?.items ?? []).some((r) => r.nodeId === 'agent:rust-blocked'))`, 'blocked agent in roster');
+    await openPageSearch('agents');
     await setSearchQuery('#');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-tag-option]'))`, 'agent tag options visible');
+    await waitFor(`Boolean(document.querySelector('${PS} [data-tag-option]'))`, 'agent tag options visible');
     const agentTagScan = await collectAllTagOptions();
     const agentTags = agentTagScan.tags;
     assert.equal(agentTagScan.hasCmd, false, 'zero global commands leaked on agents');
     assert.equal(agentTags.includes('attention') && agentTags.includes('rust') && agentTags.includes('idle'), true, `agent tags: ${JSON.stringify(agentTags)}`);
     assert.equal(agentTags.includes('secret:agentkey') || agentTags.includes('unread'), false, 'no secret or chat #unread leak on agents');
     await setSearchQuery('#attention #rust ');
-    await waitFor(`document.querySelectorAll('#imp-wb-page-search [role="option"]').length === 1`, 'agents narrowed to rust-blocked');
+    await waitFor(`document.querySelectorAll('${PS} [role="option"]').length === 1`, 'agents narrowed to rust-blocked');
     await assertApplyGeometry('agents-tags-443', true);
     await shot('agents_tags_443x862.png');
-    await clickSel('#imp-wb-page-search [data-part="apply-filter"]');
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && new URLSearchParams(location.search).get('q') === '#attention #rust'`, 'agents filter applied');
+    await clickSel(`${PS} [data-part="apply-filter"]`);
+    await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('q') === '#attention #rust'`, 'agents filter applied');
     await waitFor(`(document.querySelector('.swarm-agents-list')?.items?.length ?? 0) === 1`, 'agents roster filtered');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.swarm-agents-tools')?.hidden)`), true, 'agents filter bar stays hidden');
-    await clickSel('#pane-topbar [data-action="toggle-agent-filter"]');
-    await waitFor(`Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`, 'agents Clear chip visible');
+    await clickSel(activeEdit('agents'));
+    await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'agents Clear chip visible');
     await assertOverlayGeometry('agents-reopen-443', true);
     await shot('agents_reopen_443x862.png');
     await clickClearChip();
-    await waitFor(`!document.querySelector('#imp-wb-page-search') && !new URLSearchParams(location.search).get('q')`, 'agents Clear dismissed');
+    await waitFor(`!document.querySelector('${PS}') && !new URLSearchParams(location.search).get('q')`, 'agents Clear dismissed');
     assert.equal(await ev<boolean>(`Boolean(document.querySelector('.swarm-agents-tools')?.hidden)`), true, 'agents filter bar stays hidden after Clear');
+
+    // 5. All-view audit (chat, thread, tasks, agents, flywheel, quota, settings) @ 375x812, 443x862, 1440x900:
+    //    zero dedicated search buttons, 0px overflow, and reachable omnibox ? (including Flywheel & Quota).
+    for (const vp of [
+      { w: 375, h: 812, dpr: 2, mobile: true },
+      { w: 443, h: 862, dpr: 2, mobile: true },
+      { w: 1440, h: 900, dpr: 1, mobile: false },
+    ]) {
+      await setVp(vp.w, vp.h, vp.dpr, vp.mobile);
+      for (const entry of [
+        { view: 'chat', params: { thread: '' }, searchView: 'chat' },
+        { view: 'chat', params: { thread: 'msg-tag-lit' }, searchView: 'thread' },
+        { view: 'tasks', params: { tab: 'global' }, searchView: 'tasks' },
+        { view: 'agents', params: {}, searchView: 'agents' },
+        { view: 'flywheel', params: {}, searchView: 'flywheel' },
+        { view: 'quota', params: {}, searchView: 'quota' },
+        { view: 'settings', params: { modified: '' }, searchView: 'settings' },
+      ]) {
+        const tag = `audit-${entry.searchView}-${vp.w}`;
+        await ev(`window.__impWorkbench.navigateView(${JSON.stringify(entry.view)}, ${JSON.stringify(entry.params)})`);
+        await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === ${JSON.stringify(entry.view)}`, `${tag} view ready`);
+        await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+        await assertNoSearchButtons(tag);
+        const geo = await ev<{ docOv: number; tbOv: number; omniVis: boolean }>(`
+          const tb = document.querySelector('#pane-topbar');
+          const inp = document.querySelector('${OMNI} [data-part="input"]')?.getBoundingClientRect();
+          return {
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            tbOv: tb ? tb.scrollWidth - tb.clientWidth : 0,
+            omniVis: Boolean(inp && inp.width > 0 && inp.height > 0),
+          };
+        `);
+        assert.ok(geo.docOv <= 0 && geo.tbOv <= 0 && geo.omniVis, `${tag}: ${JSON.stringify(geo)}`);
+        if (entry.searchView === 'flywheel' || entry.searchView === 'quota') {
+          await openPageSearch(entry.searchView);
+          await assertOverlayGeometry(tag, vp.mobile);
+          await shot(`${entry.searchView}_open_${vp.w}x${vp.h}.png`);
+          await pressKey('Escape', 'Escape', 27);
+          await waitFor(`!document.querySelector('${PS}')`, `${tag} closed`);
+        }
+      }
+    }
 
     assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
   });

@@ -157,6 +157,7 @@ pub const METHOD_STORE_COMPLETE_OP: &str = "store/complete_op";
 pub const METHOD_STORE_FAIL_OP_UNKNOWN: &str = "store/fail_op_unknown";
 pub const METHOD_STORE_OP_STATUS: &str = "store/op_status";
 pub const METHOD_STORE_PRUNE_EVENTS: &str = "store/prune_events";
+pub const METHOD_STORE_ACTIVE_NODES_PAGE: &str = "store/active_nodes_page";
 pub const METHOD_STORE_TAGGED_PAGE: &str = "store/tagged_page";
 pub const METHOD_STORE_INCOMING_TREE: &str = "store/incoming_tree";
 
@@ -239,6 +240,14 @@ pub struct StoreEnsureTableParams {
 pub struct StoreReadParams {
     pub store_id: String,
     pub req: StoreRead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreActiveNodesPageParams {
+    pub store_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -465,6 +474,9 @@ pub fn store_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<StoreEnsureTableParams, StoreOkResult>(METHOD_STORE_ENSURE_TABLE),
         MethodSpec::rpc::<StoreDropTableParams, StoreDropTableResult>(METHOD_STORE_DROP_TABLE),
         MethodSpec::rpc::<StoreReadParams, StoreReadResult>(METHOD_STORE_READ),
+        MethodSpec::rpc::<StoreActiveNodesPageParams, Vec<crate::Node>>(
+            METHOD_STORE_ACTIVE_NODES_PAGE,
+        ),
         MethodSpec::rpc::<StoreTaggedPageParams, TaggedPageResult>(METHOD_STORE_TAGGED_PAGE),
         MethodSpec::rpc::<StoreIncomingTreeParams, IncomingTreeResult>(METHOD_STORE_INCOMING_TREE),
         MethodSpec::rpc::<StoreTryReadTableParams, StoreTryReadTableResult>(
@@ -535,10 +547,11 @@ mod tests {
     #[test]
     fn store_method_specs_validate_and_roundtrip_commit_errors() {
         let specs = methods();
-        assert_eq!(specs.len(), 22);
+        assert_eq!(specs.len(), 23);
         for spec in &specs {
             spec.validate().unwrap_or_else(|e| panic!("invalid MethodSpec {}: {e}", spec.method));
         }
+        assert!(specs.iter().any(|s| s.method == METHOD_STORE_ACTIVE_NODES_PAGE));
         assert!(specs.iter().any(|s| s.method == METHOD_STORE_SIMULATE_SCRATCH));
         assert!(specs.iter().any(|s| s.method == METHOD_STORE_FILE_ACTION));
         assert!(specs.iter().any(|s| s.method == METHOD_STORE_RESERVE_OP));

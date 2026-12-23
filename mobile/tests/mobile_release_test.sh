@@ -1,0 +1,672 @@
+#!/usr/bin/env bash
+# Hermetic tests for mobile/scripts/release_meta.py,
+# mobile/scripts/build_android.sh, and .github/workflows/{ios,android}.yml.
+#
+# Compatible with stock macOS Bash 3.2+ and Linux Bash. Never modifies the
+# workspace, host git config, or real GITHUB_OUTPUT / GITHUB_STEP_SUMMARY.
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+RELEASE_META="${REPO_ROOT}/mobile/scripts/release_meta.py"
+BUILD_ANDROID="${REPO_ROOT}/mobile/scripts/build_android.sh"
+PYTHON_BIN="${PYTHON3_BIN:-python3}"
+
+TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
+mkdir -p "${TMP_BASE}"
+WORK_DIR="$(mktemp -d "${TMP_BASE}/imp-mobile-release-test.XXXXXX")"
+WORK_DIR="$(cd -P -- "${WORK_DIR}" && pwd)"
+cleanup() {
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT INT TERM
+
+unset GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_ENV GH_TOKEN
+unset VERSION_NAME VERSION_CODE IMP_ANDROID_APPLICATION_ID OUTPUT_DIR
+unset ANDROID_KEYSTORE_PATH ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD
+unset ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  printf '  [PASS] %s\n' "$1"
+}
+
+fail() {
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  printf '  [FAIL] %s: %s\n' "$1" "$2" >&2
+}
+
+assert_eq() {
+  local label="$1" expected="$2" actual="$3"
+  if [[ "${actual}" == "${expected}" ]]; then
+    pass "${label}"
+  else
+    fail "${label}" "expected '${expected}', got '${actual}'"
+  fi
+}
+
+assert_contains() {
+  local label="$1" needle="$2" haystack="$3"
+  case "${haystack}" in
+    *"${needle}"*) pass "${label}" ;;
+    *) fail "${label}" "missing '${needle}' in output: ${haystack}" ;;
+  esac
+}
+
+assert_not_contains() {
+  local label="$1" needle="$2" haystack="$3"
+  case "${haystack}" in
+    *"${needle}"*) fail "${label}" "unexpected '${needle}' in output: ${haystack}" ;;
+    *) pass "${label}" ;;
+  esac
+}
+
+json_get() {
+  local payload="$1" expr="$2"
+  "${PYTHON_BIN}" - "${payload}" "${expr}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+val = d[sys.argv[2]]
+if isinstance(val, bool):
+    print("true" if val else "false")
+elif isinstance(val, list):
+    print(",".join(str(x) for x in val))
+elif val is None:
+    print("")
+else:
+    print(val)
+PY
+}
+
+init_git_repo() {
+  local dir="$1"
+  mkdir -p "${dir}"
+  git -C "${dir}" init -q
+  git -C "${dir}" symbolic-ref HEAD refs/heads/main
+  git -C "${dir}" config user.name "Test User"
+  git -C "${dir}" config user.email "test@example.com"
+}
+
+write_cargo() {
+  local dir="$1" ver="$2"
+  cat > "${dir}/Cargo.toml" <<EOF
+[workspace]
+resolver = "2"
+members = ["core"]
+
+[workspace.package]
+version = "${ver}"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1" }
+EOF
+}
+
+write_ios_cfg() {
+  local dir="$1" ver="$2" extra="${3:-}"
+  mkdir -p "${dir}/mobile/ios/Config"
+  cat > "${dir}/mobile/ios/Config/Signing.xcconfig" <<EOF
+IMP_BUNDLE_IDENTIFIER = is.suo.impromptu
+MARKETING_VERSION = ${ver}
+CURRENT_PROJECT_VERSION = 1
+${extra}
+EOF
+}
+
+write_gradle_props() {
+  local dir="$1" ver="$2" extra="${3:-}"
+  mkdir -p "${dir}/mobile/android"
+  cat > "${dir}/mobile/android/gradle.properties" <<EOF
+# Android release properties
+VERSION_NAME=${ver}
+org.gradle.jvmargs=-Xmx2g
+${extra}
+EOF
+}
+
+echo "=== [mobile_release_test] release_meta.py ==="
+
+# 1. Live repo lockstep check.
+live_ver="$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${REPO_ROOT}")"
+assert_eq "live repo cargo == ios version" "${live_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${REPO_ROOT}" --source ios)"
+assert_eq "live repo cargo == android version" "${live_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${REPO_ROOT}" --source android)"
+
+# 2. Monotonic next-version rules and invalid semver rejection.
+for spec in \
+  "0.0.1||0.0.1" \
+  "0.0.1|0.0.4|0.0.5" \
+  "0.1.0|0.0.5|0.1.0" \
+  "0.1.0|0.1.0|0.1.1" \
+  "0.1.2|0.1.2|0.1.3" \
+  "0.1.5|0.1.2|0.1.5" \
+  "1.0.0|0.9.9|1.0.0" \
+  "0.0.9|0.1.0|0.1.1"; do
+  IFS='|' read -r src base want <<<"${spec}"
+  got="$("${PYTHON_BIN}" "${RELEASE_META}" next-version --source "${src}" --base "${base}")"
+  assert_eq "next-version src=${src} base=${base:-none}" "${want}" "${got}"
+done
+
+for bad in "01.0.0" "0.1" "0.1.0-rc.1" "v0.1.0" "0.1.0 " ""; do
+  rc=0
+  "${PYTHON_BIN}" "${RELEASE_META}" next-version --source "${bad}" >/dev/null 2>&1 || rc=$?
+  assert_eq "next-version rejects '${bad}'" "1" "${rc}"
+done
+
+# 3. check-sync and read-version drift/duplicate/CRLF handling.
+SYNC_DIR="${WORK_DIR}/sync_repo"
+mkdir -p "${SYNC_DIR}"
+write_cargo "${SYNC_DIR}" "0.2.3"
+write_ios_cfg "${SYNC_DIR}" "0.2.3"
+write_gradle_props "${SYNC_DIR}" "0.2.3"
+assert_eq "check-sync matches all three files" "0.2.3" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${SYNC_DIR}")"
+
+write_ios_cfg "${SYNC_DIR}" "0.2.4"
+rc=0
+out="$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${SYNC_DIR}" 2>&1)" || rc=$?
+assert_eq "check-sync rejects iOS drift" "1" "${rc}"
+assert_contains "check-sync names MARKETING_VERSION" "MARKETING_VERSION" "${out}"
+
+write_ios_cfg "${SYNC_DIR}" "0.2.3"
+write_gradle_props "${SYNC_DIR}" "0.2.0"
+rc=0
+out="$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${SYNC_DIR}" --source android 2>&1)" || rc=$?
+assert_eq "read-version android rejects drift" "1" "${rc}"
+assert_contains "read-version android names VERSION_NAME" "VERSION_NAME" "${out}"
+
+printf 'VERSION_NAME=0.2.3\nVERSION_NAME=0.2.3\n' > "${SYNC_DIR}/mobile/android/gradle.properties"
+rc=0
+"${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${SYNC_DIR}" >/dev/null 2>&1 || rc=$?
+assert_eq "check-sync rejects duplicate VERSION_NAME" "1" "${rc}"
+
+# 4. stamp-export: bootstrap, bump, CRLF preservation, zero-diff restore, higher-source preserve, mode change.
+STAMP_DIR="${WORK_DIR}/stamp_repo"
+init_git_repo "${STAMP_DIR}"
+mkdir -p "${STAMP_DIR}/core/src"
+write_cargo "${STAMP_DIR}" "0.0.1"
+write_ios_cfg "${STAMP_DIR}" "0.0.1"
+mkdir -p "${STAMP_DIR}/mobile/android"
+printf 'VERSION_NAME=0.0.1\r\norg.gradle.parallel=true\r\n' > "${STAMP_DIR}/mobile/android/gradle.properties"
+printf 'pub fn a() {}\n' > "${STAMP_DIR}/core/src/lib.rs"
+
+res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
+assert_eq "bootstrap action" "bootstrap" "$(json_get "${res}" action)"
+assert_eq "bootstrap version" "0.0.1" "$(json_get "${res}" version)"
+assert_eq "bootstrap mobile_targets" "android,ios" "$(json_get "${res}" mobile_targets)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c1"
+c1="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+
+# Non-mobile edit bumps to 0.0.2, syncs all 3 files, preserves CRLF, reports empty mobile_targets.
+printf 'pub fn b() {}\n' > "${STAMP_DIR}/core/src/lib.rs"
+res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
+assert_eq "non-mobile bump action" "bump" "$(json_get "${res}" action)"
+assert_eq "non-mobile bump version" "0.0.2" "$(json_get "${res}" version)"
+assert_eq "non-mobile bump mobile_targets empty" "" "$(json_get "${res}" mobile_targets)"
+assert_eq "CRLF preserved in gradle.properties" "ok" \
+  "$("${PYTHON_BIN}" -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); print("ok" if b==b"VERSION_NAME=0.0.2\r\norg.gradle.parallel=true\r\n" else repr(b))' "${STAMP_DIR}/mobile/android/gradle.properties")"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c2"
+c2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+
+# Re-exporting unbumped 0.0.1 with no substantive diff restores 0.0.2 as strict noop.
+write_cargo "${STAMP_DIR}" "0.0.1"
+write_ios_cfg "${STAMP_DIR}" "0.0.1"
+printf 'VERSION_NAME=0.0.1\r\norg.gradle.parallel=true\r\n' > "${STAMP_DIR}/mobile/android/gradle.properties"
+res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
+assert_eq "zero-diff action" "noop" "$(json_get "${res}" action)"
+assert_eq "zero-diff version" "0.0.2" "$(json_get "${res}" version)"
+assert_eq "zero-diff tree clean vs HEAD" "" "$(git -C "${STAMP_DIR}" status --porcelain)"
+
+# Explicit higher source version (0.1.0) with only version fields edited preserves 0.1.0.
+write_cargo "${STAMP_DIR}" "0.1.0"
+write_ios_cfg "${STAMP_DIR}" "0.1.0"
+printf 'VERSION_NAME=0.1.0\r\norg.gradle.parallel=true\r\n' > "${STAMP_DIR}/mobile/android/gradle.properties"
+res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
+assert_eq "higher source action" "preserve" "$(json_get "${res}" action)"
+assert_eq "higher source version" "0.1.0" "$(json_get "${res}" version)"
+assert_eq "higher source mobile_targets empty" "" "$(json_get "${res}" mobile_targets)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c3"
+c3="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+
+# File mode change on Signing.xcconfig is substantive.
+chmod +x "${STAMP_DIR}/mobile/ios/Config/Signing.xcconfig"
+res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
+assert_eq "mode change bumps" "0.1.1" "$(json_get "${res}" version)"
+assert_eq "mode change targets ios" "ios" "$(json_get "${res}" mobile_targets)"
+git -C "${STAMP_DIR}" reset -q --hard HEAD
+
+# 5. detect-changes: lockstep ignore, non-lockstep, paths, multi-commit, zero-SHA, force-push fetch & fallback.
+gh_out="${WORK_DIR}/detect.out"
+: > "${gh_out}"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c1}" --after "${c2}" --github-output "${gh_out}")"
+assert_eq "detect ignores lockstep version bump on core change (ios)" "false" "$(json_get "${det}" ios_touched)"
+assert_eq "detect ignores lockstep version bump on core change (android)" "false" "$(json_get "${det}" android_touched)"
+assert_eq "detect mode range" "range" "$(json_get "${det}" mode)"
+assert_contains "detect github_output ios_touched=false" "ios_touched=false" "$(cat "${gh_out}")"
+assert_contains "detect github_output has_gradlew=false" "has_gradlew=false" "$(cat "${gh_out}")"
+
+det_same="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c3}" --after "${c3}")"
+assert_eq "detect before==after empty" "empty" "$(json_get "${det_same}" mode)"
+assert_eq "detect before==after targets" "" "$(json_get "${det_same}" mobile_targets)"
+
+# Non-lockstep Signing.xcconfig version edit counts as substantive iOS change.
+write_ios_cfg "${STAMP_DIR}" "0.9.9"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c_drift"
+c_drift="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c3}" --after "${c_drift}")"
+assert_eq "detect non-lockstep Signing.xcconfig edit" "ios" "$(json_get "${det}" mobile_targets)"
+git -C "${STAMP_DIR}" reset -q --hard "${c3}"
+
+# Substantive Signing.xcconfig edit (alongside lockstep version) counts as iOS.
+write_ios_cfg "${STAMP_DIR}" "0.1.0" "IPHONEOS_DEPLOYMENT_TARGET = 18.0"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c_xc"
+c_xc="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c3}" --after "${c_xc}")"
+assert_eq "detect substantive Signing.xcconfig edit" "ios" "$(json_get "${det}" mobile_targets)"
+git -C "${STAMP_DIR}" reset -q --hard "${c3}"
+
+# Path matrix + multi-commit range.
+prev="${c3}"
+for case_spec in \
+  "plugins/store/src/lib.rs|" \
+  "plugins/workbench/ui/topbar.ts|" \
+  "ui/src/server.rs|" \
+  "ui/tests/invariants.test.ts|" \
+  "mobile/README.md|" \
+  "mobile/tests/zone_a.test.ts|" \
+  "mobile/ios/App/Main.swift|ios" \
+  ".github/workflows/ios.yml|ios" \
+  "mobile/android/app/Main.kt|android" \
+  ".github/workflows/android.yml|android" \
+  "mobile/src/app.ts|android,ios" \
+  "mobile/scripts/sync_web.sh|android,ios" \
+  "mobile/scripts/sync_theme.py|android,ios" \
+  "mobile/tsconfig.json|android,ios" \
+  "ui/theme/theme.ts|android,ios" \
+  "ui/theme/themes/terminal-one-dark.css|android,ios" \
+  "ui/components/button.ts|android,ios" \
+  "ui/core/format.ts|android,ios" \
+  "ui/scripts/build_frontend.sh|android,ios"; do
+  IFS='|' read -r rel want <<<"${case_spec}"
+  mkdir -p "$(dirname "${STAMP_DIR}/${rel}")"
+  printf 'touch %s\n' "${rel}" > "${STAMP_DIR}/${rel}"
+  git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "touch ${rel}"
+  cur="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+  det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${prev}" --after "${cur}")"
+  assert_eq "detect path ${rel}" "${want}" "$(json_get "${det}" mobile_targets)"
+  prev="${cur}"
+done
+
+# Multi-commit: iOS commit followed by core-only commit still reports ios.
+printf 'ios2\n' > "${STAMP_DIR}/mobile/ios/App/Main.swift"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "ios2"
+printf 'core2\n' > "${STAMP_DIR}/core/src/lib.rs"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "core2"
+c_multi="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${prev}" --after "${c_multi}")"
+assert_eq "detect multi-commit ios+core" "ios" "$(json_get "${det}" mobile_targets)"
+
+# Lockstep APP_VERSION (discovery.ts) + defaultAppVersion (Constants.swift): stamped on export,
+# ignored when version-only, and caught on drift.
+mkdir -p "${STAMP_DIR}/mobile/src" "${STAMP_DIR}/mobile/ios/Sources/ImpromptuIOSCore"
+cur_cargo_ver="$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${STAMP_DIR}" --source cargo)"
+printf "export const APP_VERSION = '%s';\nexport const APP_MIN_PROTO = 1;\n" "${cur_cargo_ver}" \
+  > "${STAMP_DIR}/mobile/src/discovery.ts"
+printf 'public enum ImpromptuConstants {\n    public static let defaultAppVersion = "%s"\n}\n' "${cur_cargo_ver}" \
+  > "${STAMP_DIR}/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
+assert_eq "check-sync passes with discovery.ts + Constants.swift" "${cur_cargo_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${STAMP_DIR}")"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "seed discovery + Constants"
+c_appv_base="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+
+# Non-mobile commit stamps APP_VERSION + defaultAppVersion in lockstep without firing mobile CI.
+printf 'core3\n' > "${STAMP_DIR}/core/src/lib.rs"
+res_appv="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+next_appv="$(json_get "${res_appv}" version)"
+assert_eq "non-mobile stamp skips mobile_targets with discovery+Constants" "" "$(json_get "${res_appv}" mobile_targets)"
+assert_contains "discovery.ts stamped to next version" "APP_VERSION = '${next_appv}'" "$(cat "${STAMP_DIR}/mobile/src/discovery.ts")"
+assert_contains "Constants.swift stamped to next version" "defaultAppVersion = \"${next_appv}\"" "$(cat "${STAMP_DIR}/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift")"
+assert_eq "post-stamp check-sync matches all 5 version files" "${next_appv}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${STAMP_DIR}")"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "bump ${next_appv}"
+c_appv_next="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_appv="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_appv_base}" --after "${c_appv_next}")"
+assert_eq "detect ignores lockstep discovery.ts + Constants.swift bump" "" "$(json_get "${det_appv}" mobile_targets)"
+
+# Drift in discovery.ts fails check-sync cleanly.
+printf "export const APP_VERSION = '9.9.9';\n" > "${STAMP_DIR}/mobile/src/discovery.ts"
+rc=0
+err="$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${STAMP_DIR}" 2>&1)" || rc=$?
+assert_eq "check-sync rejects APP_VERSION drift" "1" "${rc}"
+assert_contains "check-sync names APP_VERSION" "APP_VERSION" "${err}"
+git -C "${STAMP_DIR}" reset -q --hard "${c_multi}"
+
+# Verify bootstrap_testflight.sh --dry-run uses repo lockstep version by default (no stale 0.0.1 override)
+# and forwards explicit --version when requested.
+if command -v openssl >/dev/null 2>&1; then
+  BOOT_KEY="${STAMP_DIR}/../AuthKey_AB12CD34EF.p8"
+  openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -out "${BOOT_KEY}" 2>/dev/null
+  chmod 600 "${BOOT_KEY}"
+  boot_default="$(bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+    --team A1B2C3D4E5 --key-id AB12CD34EF --issuer-id 11111111-2222-3333-4444-555555555555 \
+    --key-path "${BOOT_KEY}" --dry-run)"
+  assert_contains "bootstrap default uses lockstep version" "gh workflow run ios.yml --repo danielsuo/impromptu -f upload_testflight=true" "${boot_default}"
+  if [[ "${boot_default}" == *"marketing_version="* ]]; then
+    fail "bootstrap default must omit -f marketing_version= override so bumped main version wins"
+  else
+    pass "bootstrap default omits stale marketing_version override"
+  fi
+  boot_explicit="$(bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+    --team A1B2C3D4E5 --key-id AB12CD34EF --issuer-id 11111111-2222-3333-4444-555555555555 \
+    --key-path "${BOOT_KEY}" --version 0.2.0 --dry-run)"
+  assert_contains "bootstrap explicit --version forwards marketing_version" "-f marketing_version=0.2.0" "${boot_explicit}"
+  rm -f "${BOOT_KEY}"
+fi
+
+# Zero-SHA and missing-before fallbacks.
+zero_sha="0000000000000000000000000000000000000000"
+dead_sha="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${zero_sha}" --after "${c_multi}")"
+assert_eq "detect zero-sha mode" "fallback-zero-sha" "$(json_get "${det}" mode)"
+assert_eq "detect zero-sha targets" "android,ios" "$(json_get "${det}" mobile_targets)"
+
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${dead_sha}" --after "${c_multi}" --forced true)"
+assert_eq "detect missing force-push mode" "fallback-force-push" "$(json_get "${det}" mode)"
+assert_eq "detect missing force-push targets" "android,ios" "$(json_get "${det}" mobile_targets)"
+
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${dead_sha}" --after "${c_multi}" --forced false)"
+assert_eq "detect missing before mode" "fallback-missing-before" "$(json_get "${det}" mode)"
+
+# Force-push with --fetch-missing-before against a bare origin allowing SHA fetch.
+FP_REMOTE="${WORK_DIR}/fp.git"
+git init -q --bare "${FP_REMOTE}"
+git --git-dir="${FP_REMOTE}" config uploadpack.allowAnySHA1InWant true
+git -C "${STAMP_DIR}" remote add origin "${FP_REMOTE}"
+git -C "${STAMP_DIR}" push -q origin "${c_multi}:refs/heads/main"
+printf 'core-only-force\n' > "${STAMP_DIR}/core/src/lib.rs"
+git -C "${STAMP_DIR}" add -A
+fp_tree="$(git -C "${STAMP_DIR}" write-tree)"
+fp_root="$(git -C "${STAMP_DIR}" commit-tree "${fp_tree}" -m "clean-slate")"
+git -C "${STAMP_DIR}" push -q --force origin "${fp_root}:refs/heads/main"
+FP_CLONE="${WORK_DIR}/fp_clone"
+git clone -q --branch main "${FP_REMOTE}" "${FP_CLONE}"
+det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${FP_CLONE}" --before "${c_multi}" --after "${fp_root}" --forced true --fetch-missing-before)"
+assert_eq "detect force-push fetched before mode" "force-range" "$(json_get "${det}" mode)"
+assert_eq "detect force-push core-only targets empty" "" "$(json_get "${det}" mobile_targets)"
+
+echo "=== [mobile_release_test] build_android.sh ==="
+
+AND_ROOT="${WORK_DIR}/android_repo"
+mkdir -p "${AND_ROOT}/mobile/www"
+write_cargo "${AND_ROOT}" "0.0.7"
+
+# 6. Missing index.html and symlink inside mobile/www fail closed.
+rc=0
+out="$(bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync 2>&1)" || rc=$?
+assert_eq "missing mobile/www/index.html fails" "1" "${rc}"
+assert_contains "missing index diagnostic" "mobile/www/index.html" "${out}"
+
+printf '<!doctype html><title>Zone A</title>\n' > "${AND_ROOT}/mobile/www/index.html"
+ln -s "${AND_ROOT}/Cargo.toml" "${AND_ROOT}/mobile/www/leak.link"
+rc=0
+out="$(bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync 2>&1)" || rc=$?
+assert_eq "symlink in mobile/www fails" "1" "${rc}"
+assert_contains "symlink diagnostic" "symbolic links" "${out}"
+rm -f "${AND_ROOT}/mobile/www/leak.link"
+
+# 7. Pre-project (no gradlew): clean skip with summary and outputs.
+and_out="${WORK_DIR}/and_pre.out"
+and_sum="${WORK_DIR}/and_pre.summary"
+: > "${and_out}"
+: > "${and_sum}"
+out="$(VERSION_CODE=42 GITHUB_STEP_SUMMARY="${and_sum}" bash "${BUILD_ANDROID}" \
+  --root "${AND_ROOT}" --skip-web-sync --github-output "${and_out}" 2>&1)"
+assert_contains "pre-project notice" "mobile/android/gradlew has not landed yet" "${out}"
+assert_contains "pre-project has_gradlew=false" "has_gradlew=false" "$(cat "${and_out}")"
+assert_contains "pre-project built=false" "built=false" "$(cat "${and_out}")"
+assert_contains "pre-project version_name=0.0.7" "version_name=0.0.7" "$(cat "${and_out}")"
+assert_contains "pre-project version_code=42" "version_code=42" "$(cat "${and_out}")"
+assert_contains "pre-project summary skipped" "**skipped**" "$(cat "${and_sum}")"
+
+# 8. Invalid VERSION_NAME, VERSION_CODE, IMP_ANDROID_APPLICATION_ID fail closed.
+for bad_env in "VERSION_NAME=0.1" "VERSION_CODE=0" "VERSION_CODE=2100000001" "VERSION_CODE=abc" "IMP_ANDROID_APPLICATION_ID=bad"; do
+  rc=0
+  env "${bad_env}" bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync >/dev/null 2>&1 || rc=$?
+  assert_eq "build_android rejects ${bad_env}" "1" "${rc}"
+done
+
+# 9. Broken symlink and non-executable gradlew fail closed.
+mkdir -p "${AND_ROOT}/mobile/android"
+ln -s "${AND_ROOT}/nonexistent" "${AND_ROOT}/mobile/android/gradlew"
+rc=0
+bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync >/dev/null 2>&1 || rc=$?
+assert_eq "broken symlink gradlew fails" "1" "${rc}"
+rm -f "${AND_ROOT}/mobile/android/gradlew"
+
+printf '#!/usr/bin/env bash\nexit 0\n' > "${AND_ROOT}/mobile/android/gradlew"
+chmod 0644 "${AND_ROOT}/mobile/android/gradlew"
+rc=0
+bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync >/dev/null 2>&1 || rc=$?
+assert_eq "non-executable gradlew fails" "1" "${rc}"
+
+# 10. Post-project executable gradlew stub: unsigned, --dry-run, signed (zero secrets in argv), failure modes.
+write_gradle_props "${AND_ROOT}" "0.0.7"
+cat > "${AND_ROOT}/mobile/android/gradlew" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" > "${STUB_GRADLE_ARGV}"
+{
+  printf 'VERSION_NAME=%s\n' "${VERSION_NAME:-}"
+  printf 'VERSION_CODE=%s\n' "${VERSION_CODE:-}"
+  printf 'IMP_MOBILE_WWW_DIR=%s\n' "${IMP_MOBILE_WWW_DIR:-}"
+  printf 'IMP_SKIP_WEB_SYNC=%s\n' "${IMP_SKIP_WEB_SYNC:-}"
+  printf 'KS_B64_SET=%s\n' "${ANDROID_KEYSTORE_BASE64+yes}"
+  printf 'KS_PATH=%s\n' "${ANDROID_KEYSTORE_PATH:-}"
+  printf 'KS_PASS=%s\n' "${ANDROID_KEYSTORE_PASSWORD:-}"
+  printf 'KEY_ALIAS=%s\n' "${ANDROID_KEY_ALIAS:-}"
+  printf 'KEY_PASS=%s\n' "${ANDROID_KEY_PASSWORD:-}"
+  if [[ -n "${ANDROID_KEYSTORE_PATH:-}" ]]; then
+    python3 -c 'import os,stat,sys; p=sys.argv[1]; print("KS_MODE=%o" % stat.S_IMODE(os.stat(p).st_mode)); print("KS_DATA=" + open(p).read().strip())' "${ANDROID_KEYSTORE_PATH}"
+  fi
+} > "${STUB_GRADLE_ENV}"
+rm -rf app/build/outputs
+case "${STUB_ARTIFACT_MODE:-unsigned}" in
+  unsigned)
+    mkdir -p app/build/outputs/apk/release app/build/outputs/bundle/release
+    printf 'apk\n' > app/build/outputs/apk/release/app-release-unsigned.apk
+    printf 'aab\n' > app/build/outputs/bundle/release/app-release.aab
+    ;;
+  signed)
+    mkdir -p app/build/outputs/apk/prodRelease app/build/outputs/bundle/prodRelease
+    printf 'apk\n' > app/build/outputs/apk/prodRelease/app-prod-release.apk
+    printf 'aab\n' > app/build/outputs/bundle/prodRelease/app-prod-release.aab
+    ;;
+  multi_aab)
+    mkdir -p app/build/outputs/apk/release app/build/outputs/bundle/release
+    printf 'apk\n' > app/build/outputs/apk/release/app-release.apk
+    printf 'aab1\n' > app/build/outputs/bundle/release/a.aab
+    printf 'aab2\n' > app/build/outputs/bundle/release/b.aab
+    ;;
+  missing_aab)
+    mkdir -p app/build/outputs/apk/release
+    printf 'apk\n' > app/build/outputs/apk/release/app-release.apk
+    ;;
+esac
+EOF
+chmod 0755 "${AND_ROOT}/mobile/android/gradlew"
+
+g_argv="${WORK_DIR}/gradle.argv"
+g_env="${WORK_DIR}/gradle.env"
+rm -f "${g_argv}" "${g_env}"
+out="$(STUB_GRADLE_ARGV="${g_argv}" STUB_GRADLE_ENV="${g_env}" VERSION_CODE=15 \
+  bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --dry-run 2>&1)"
+assert_contains "dry-run message" "Dry-run validation passed" "${out}"
+if [[ ! -e "${g_argv}" ]]; then
+  pass "dry-run does not invoke gradlew"
+else
+  fail "dry-run does not invoke gradlew" "gradlew was invoked"
+fi
+
+and_post="${WORK_DIR}/and_post.out"
+: > "${and_post}"
+STUB_GRADLE_ARGV="${g_argv}" STUB_GRADLE_ENV="${g_env}" STUB_ARTIFACT_MODE=unsigned \
+  VERSION_CODE=15 IMP_ANDROID_APPLICATION_ID=is.suo.impromptu \
+  bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync \
+  --output-dir "${WORK_DIR}/out_unsigned" --github-output "${and_post}" >/dev/null
+assert_eq "unsigned gradlew argv" \
+  "--no-daemon test assembleRelease bundleRelease -PVERSION_NAME=0.0.7 -PVERSION_CODE=15 -PIMP_ANDROID_APPLICATION_ID=is.suo.impromptu" \
+  "$(cat "${g_argv}")"
+assert_contains "unsigned built=true" "built=true" "$(cat "${and_post}")"
+assert_contains "unsigned signed=false" "signed=false" "$(cat "${and_post}")"
+assert_contains "unsigned IMP_MOBILE_WWW_DIR" "IMP_MOBILE_WWW_DIR=${AND_ROOT}/mobile/www" "$(cat "${g_env}")"
+
+rc=0
+STUB_GRADLE_ARGV="${g_argv}" STUB_GRADLE_ENV="${g_env}" STUB_ARTIFACT_MODE=missing_aab \
+  bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --output-dir "${WORK_DIR}/out_miss" >/dev/null 2>&1 || rc=$?
+assert_eq "missing AAB fails closed" "1" "${rc}"
+
+rc=0
+bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --require-signing >/dev/null 2>&1 || rc=$?
+assert_eq "--require-signing rejects missing secrets" "1" "${rc}"
+
+rc=0
+ANDROID_KEY_ALIAS="upload" bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync >/dev/null 2>&1 || rc=$?
+assert_eq "partial signing config fails closed" "1" "${rc}"
+
+rc=0
+ANDROID_KEYSTORE_BASE64="not!valid!b64" ANDROID_KEYSTORE_PASSWORD="pw1" \
+  ANDROID_KEY_ALIAS="upload" ANDROID_KEY_PASSWORD="pw2" \
+  bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --require-signing >/dev/null 2>&1 || rc=$?
+assert_eq "invalid keystore base64 fails closed" "1" "${rc}"
+
+KS_B64="$("${PYTHON_BIN}" -c 'import base64; print(base64.b64encode(b"fixture-keystore").decode())')"
+and_signed="${WORK_DIR}/and_signed.out"
+: > "${and_signed}"
+SWARM_TMP_ROOT="${WORK_DIR}" STUB_GRADLE_ARGV="${g_argv}" STUB_GRADLE_ENV="${g_env}" \
+  STUB_ARTIFACT_MODE=signed VERSION_CODE=16 \
+  ANDROID_KEYSTORE_BASE64="${KS_B64}" ANDROID_KEYSTORE_PASSWORD="ks-secret-value" \
+  ANDROID_KEY_ALIAS="upload-alias" ANDROID_KEY_PASSWORD="key-secret-value" \
+  bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --skip-tests --require-signing \
+  --output-dir "${WORK_DIR}/out_signed" --github-output "${and_signed}" >/dev/null
+assert_eq "signed --skip-tests argv" \
+  "--no-daemon assembleRelease bundleRelease -PVERSION_NAME=0.0.7 -PVERSION_CODE=16" \
+  "$(cat "${g_argv}")"
+assert_not_contains "keystore password not in argv" "ks-secret-value" "$(cat "${g_argv}")"
+assert_not_contains "key password not in argv" "key-secret-value" "$(cat "${g_argv}")"
+assert_contains "keystore mode 0600" "KS_MODE=600" "$(cat "${g_env}")"
+assert_contains "keystore decoded" "KS_DATA=fixture-keystore" "$(cat "${g_env}")"
+assert_contains "keystore base64 unset in child" "KS_B64_SET=" "$(cat "${g_env}")"
+assert_not_contains "keystore base64 not yes" "KS_B64_SET=yes" "$(cat "${g_env}")"
+assert_contains "signed output true" "signed=true" "$(cat "${and_signed}")"
+assert_contains "signed aab_path" "aab_path=${WORK_DIR}/out_signed/app-prod-release.aab" "$(cat "${and_signed}")"
+
+for bad_mode in unsigned multi_aab; do
+  rc=0
+  SWARM_TMP_ROOT="${WORK_DIR}" STUB_GRADLE_ARGV="${g_argv}" STUB_GRADLE_ENV="${g_env}" \
+    STUB_ARTIFACT_MODE="${bad_mode}" VERSION_CODE=16 \
+    ANDROID_KEYSTORE_BASE64="${KS_B64}" ANDROID_KEYSTORE_PASSWORD="pw1" \
+    ANDROID_KEY_ALIAS="upload" ANDROID_KEY_PASSWORD="pw2" \
+    bash "${BUILD_ANDROID}" --root "${AND_ROOT}" --skip-web-sync --require-signing \
+    --output-dir "${WORK_DIR}/out_${bad_mode}" >/dev/null 2>&1 || rc=$?
+  assert_eq "signed build rejects ${bad_mode}" "1" "${rc}"
+done
+
+stray="$(ls -d "${WORK_DIR}"/impromptu-android-sign.* 2>/dev/null || true)"
+assert_eq "no stray signing temp dirs" "" "${stray}"
+
+echo "=== [mobile_release_test] .github/workflows/{ios,android}.yml ==="
+
+YAML_PY=""
+for py_cand in "${PYTHON_BIN}" /usr/bin/python3; do
+  if command -v "${py_cand}" >/dev/null 2>&1 && "${py_cand}" -c 'import yaml' >/dev/null 2>&1; then
+    YAML_PY="${py_cand}"
+    break
+  fi
+done
+if [[ -n "${YAML_PY}" ]]; then
+  "${YAML_PY}" - "${REPO_ROOT}/.github/workflows/ios.yml" "${REPO_ROOT}/.github/workflows/android.yml" <<'PY'
+import pathlib, re, subprocess, sys, yaml
+
+sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+specs = [
+    (pathlib.Path(sys.argv[1]), "testflight", "ios_touched"),
+    (pathlib.Path(sys.argv[2]), "play-internal", "android_touched"),
+]
+for path, rel_job, touched in specs:
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), f"{path}: root must be mapping"
+    triggers = doc.get("on", doc.get(True))
+    assert set(triggers.keys()) == {"push", "pull_request", "workflow_dispatch"}, triggers.keys()
+    assert triggers["push"] == {"branches": ["main"], "tags": ["mobile-v*"]}, triggers["push"]
+    assert doc["permissions"] == {"contents": "read"}, doc["permissions"]
+    assert doc["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "github.run_id" in doc["concurrency"]["group"]
+    jobs = doc["jobs"]
+    assert {"changes", "build-and-test", rel_job} <= set(jobs.keys())
+    for jname, job in jobs.items():
+        assert job["permissions"] == {"contents": "read"}, f"{path}:{jname}"
+        if jname in ("build-and-test", rel_job):
+            assert job["concurrency"]["cancel-in-progress"] is False, f"{path}:{jname}"
+            assert f"needs.changes.outputs.{touched} == 'true'" in job["if"], f"{path}:{jname}"
+        for idx, step in enumerate(job.get("steps", [])):
+            if "uses" in step:
+                assert sha_re.fullmatch(step["uses"]), f"{path}:{jname}[{idx}] {step['uses']}"
+                if step["uses"].startswith("actions/checkout@"):
+                    assert step.get("with", {}).get("persist-credentials") is False
+            if "run" in step:
+                script = step["run"]
+                assert "${{" not in script, f"{path}:{jname}[{idx}] inline expression"
+                proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+                assert proc.returncode == 0, f"{path}:{jname}[{idx}] bash -n: {proc.stderr}"
+    assert "has_gradlew == 'true'" in jobs[rel_job]["if"] or rel_job == "testflight"
+PY
+  pass "ios.yml and android.yml YAML schema, triggers, SHA pins, permissions, concurrency, and bash -n"
+else
+  "${PYTHON_BIN}" - "${REPO_ROOT}/.github/workflows/ios.yml" "${REPO_ROOT}/.github/workflows/android.yml" <<'PY'
+import pathlib, re, subprocess, sys
+sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+for raw_p in sys.argv[1:]:
+    p = pathlib.Path(raw_p)
+    lines = p.read_text(encoding="utf-8").splitlines()
+    in_run, run_ind, buf = False, 0, []
+    def flush():
+        if not buf:
+            return
+        non_empty = [len(x) - len(x.lstrip(" ")) for x in buf if x.strip()]
+        base = min(non_empty) if non_empty else 0
+        script = "\n".join(x[base:] if len(x) >= base else "" for x in buf) + "\n"
+        assert "${{" not in script, f"{p}: inline expression in run block"
+        proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        assert proc.returncode == 0, f"{p}: bash -n failed: {proc.stderr}"
+        buf.clear()
+    for ln, raw in enumerate(lines, 1):
+        s = raw.strip()
+        ind = len(raw) - len(raw.lstrip(" "))
+        if in_run:
+            if s and ind <= run_ind:
+                flush()
+                in_run = False
+            else:
+                buf.append(raw)
+                continue
+        mu = re.match(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)", raw)
+        if mu:
+            assert sha_re.fullmatch(mu.group(1)), f"{p}:{ln}: unpinned {mu.group(1)}"
+        mr = re.match(r"^\s*(?:-\s+)?run:\s*(\|[+-]?|>[+-]?)\s*$", raw)
+        if mr:
+            in_run, run_ind = True, ind
+    flush()
+PY
+  pass "ios.yml and android.yml SHA pins, zero inline \${{}}, and bash -n (PyYAML unavailable)"
+fi
+
+echo "=== [mobile_release_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
+if (( FAIL_COUNT > 0 )); then
+  exit 1
+fi

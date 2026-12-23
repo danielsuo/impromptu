@@ -84,6 +84,17 @@ updated: 2026-12-22
 
 # Sample Spec
 EOF
+  # Referenced by copied ui/scripts/build_frontend.sh (docs-dead-paths).
+  cat > "${dest}/specs/offline.md" <<'EOF'
+---
+title: Offline Spec
+status: active
+summary: Minimal offline fixture spec.
+updated: 2026-12-22
+---
+
+# Offline Spec
+EOF
   cat > "${dest}/specs/README.md" <<'EOF'
 # Specs
 
@@ -101,7 +112,9 @@ EOF
 
 ### `active`
 
-*None yet.*
+| Spec | Summary | Updated |
+|---|---|---|
+| [`offline.md`](offline.md) | Minimal offline fixture spec. | 2026-12-22 |
 
 ### `landed`
 

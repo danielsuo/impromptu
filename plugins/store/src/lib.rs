@@ -32,7 +32,8 @@ pub use adapter::{
     parse_store_override, parse_store_uri_scheme, parse_stores_value,
     resolve_configured_store_path, resolve_configured_store_target, AttachedStore, CoreStoreSection,
     ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
-    StoreConfig, StoreHandle, StorePluginSection, DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_SCOPE,
+    GraphSchemaMode, StoreConfig, StoreHandle, StorePluginSection, resolve_store_schema_mode,
+    DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_SCOPE,
     STORE_BACKEND_ENV_TARGET,
 };
 pub use backend::{
@@ -74,13 +75,15 @@ pub use hooks::{
 };
 pub use memory::{in_memory_store, MemoryBackend, MemoryStoreOpener};
 pub use orm::{
-    is_builtin_store_table, validate_node_kind, validate_non_empty_edge_kind, validate_sql_ident,
-    ActorHandleKind, ColDef, ColSpec, ColType, DeletedRowRef, EdgeBackfillReport, EdgeBackfillRule,
-    EdgeKind, EdgeSchema, FieldType, Filter, FilterOp, FromSqlVal, GRAPH_KIND_PATTERN,
-    GraphSchemaProvider, GraphSchemaRegistry, IndexDef, IndexSpec, MAX_GRAPH_KIND_LEN, NodeKind,
-    NodeSchema, OrderBy,
-    RowData, SqlVal, StoreRecord, TableQuery, TableRowResult, TableSchema, TableSpec, TypedEdge,
-    TypedEdgeRecord, TypedNode, VersionedNode, VersionedRow,
+    is_builtin_store_table, is_known_node_kind_tag, namespace_sibling_kind_tag,
+    register_known_node_kinds, validate_node_kind, validate_non_empty_edge_kind,
+    validate_sql_ident, ActorHandleKind, ColDef, ColSpec, ColType, DeletedRowRef,
+    EdgeBackfillReport, EdgeBackfillRule, EdgeKind, EdgeSchema, FieldType, Filter, FilterOp,
+    FromSqlVal, GRAPH_KIND_PATTERN, GraphSchemaProvider, GraphSchemaRegistry,
+    GraphValidationIssue, GraphValidationReport, IndexDef, IndexSpec, MAX_GRAPH_KIND_LEN,
+    NodeKind, NodeSchema, OrderBy, RowData, SqlVal, StoreRecord, TOPIC_TAG_PREFIX, TableQuery,
+    TableRowResult, TableSchema, TableSpec, TypedEdge, TypedEdgeRecord, TypedNode, VersionedNode,
+    VersionedRow,
 };
 pub use plugin_bridge::{
     ensure_plugin_tables, exec_store_table_rpc, extract_store_table_and_write, row_to_json,
@@ -117,9 +120,13 @@ pub use rpc_server::SqliteStoreOpener;
 pub use rpc_server::{
     build_authoritative_store, build_authoritative_store_for_session, build_store_registry,
     build_store_registry_with_auth, connect_in_process_authenticated_for_test,
-    connect_in_process_for_test, run_stdio_store_server, run_unix_store_server,
+    connect_in_process_for_test, run_io_store_server_with_env,
+    run_io_store_server_with_env_and_init, run_stdio_store_server,
+    run_stdio_store_server_with_init,
+    run_unix_store_server, run_unix_store_server_with_init,
     run_unix_store_server_with_opts, MemoryStoreServerOpener, OpenedStore, SessionReadPolicy,
-    SharedStoreOpener, StoreServerAuth, StoreServerOpener, StoreSessionAuth, UnixStoreServerOpts,
+    SharedStoreOpener, StoreInitFn, StoreServerAuth, StoreServerOpener, StoreSessionAuth,
+    UnixStoreServerOpts,
     STORE_AUTH_SCOPE_ENV,
 };
 pub use scratch::{

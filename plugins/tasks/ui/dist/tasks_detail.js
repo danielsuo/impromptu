@@ -3,15 +3,18 @@
 // `tasks.detail` widget + shared HTTP/reactive task mutation runtime (`specs/tasks.md` §§7.3, 7.4, 10.1 M2.2).
 // Zero cross-plugin imports; uses `@imp/core/*`, `@imp/components/*`, and `./tasks_model.js`.
 import { getDefaultImpClient } from '@imp/core/client.js';
+import { isSafeUrl } from '@imp/core/format.js';
 import { effect, signal } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
+import '@imp/components/drawer.js';
 import { defineIcon } from '@imp/components/icon.js';
 import { appendMarkdownInline, defineMarkdown } from '@imp/components/markdown.js';
 import { defineSelect } from '@imp/components/select.js';
 import { defineStateCard } from '@imp/components/state_card.js';
-import { collectTaskProfileContext, formatTaskMarkdownList, hasTaskBlockMarkdown, isContainerTask, isTerminalStatus, isWaitingOnYouTask, normalizeHumanHandle, normalizeTaskInlineMarkdown, normalizeTaskMarkdown, parseTaskDetailResponse, resolveTaskPrincipals, resolveTaskProfileTarget, resolveWaitingEntryKind, splitTaskMentionSpans, stripAgentPrincipal, taskPrincipalKey, taskProfileHref, taskProfileRoute, } from './tasks_model.js';
-import { TaskApiError, applyTaskDetailOutboxOverlay, createOfflineStateCard, getTasksOfflineCache, hasUnackedTaskCreate, isTaskNetworkError, isTasksOutboxState, outboxStatusBadge, peekTasksOutbox, requestTaskDetail, requestTaskJson, submitTaskDecide, submitTaskProposalResolve, submitTaskUpdate, tasksDetailCacheKey, } from './tasks_offline.js';
+import { DEFAULT_TASK_DEFER_MS, TASKS_LIST_PATH, TASKS_PROPOSAL_RESOLVE_PREFIX, collectTaskProfileContext, formatBlockedByTasks, formatTaskCompactDuration, formatUnblocksTasks, formatTaskMarkdownList, hasTaskBlockMarkdown, isContainerTask, isTerminalStatus, isWaitingOnYouTask, normalizeHumanHandle, normalizeTaskInlineMarkdown, normalizeTaskMarkdown, doneTaskResolutionKind, normalizeTaskRefId, normalizeTaskResolutionBadge, taskResolutionLabel, parseTaskDetailResponse, resolveTaskAttention, resolveTaskBlocker, resolveTaskPrincipals, resolveTaskProfileTarget, resolveTaskStallDiagnosis, resolveWaitingEntryKind, splitTaskMentionSpans, stripAgentPrincipal, taskPrincipalKey, taskProfileHref, taskProfileRoute, unresolvedPrereqsOf, viewerWaitTargetsOf, } from './tasks_model.js';
+import { TaskApiError, applyTaskDetailOutboxOverlay, buildTaskRetryUpdate, buildTaskUnblockUpdate, createOfflineStateCard, getTasksOfflineCache, hasUnackedTaskCreate, isTaskNetworkError, isTasksOutboxState, outboxStatusBadge, peekTasksOutbox, requestTaskDetail, requestTaskJson, submitTaskDecide, submitTaskProposalResolve, submitTaskUpdate, tasksDetailCacheKey, } from './tasks_offline.js';
+import { ATTENTION_BUCKET_META, dagStatusGlyph } from './tasks_views.js';
 export const TASKS_DETAIL_WIDGET = 'tasks.detail';
 export const TASKS_DETAIL_MANIFEST = Object.freeze({
     schemaVersion: 1,
@@ -30,9 +33,10 @@ export const TASKS_DETAIL_MANIFEST = Object.freeze({
 });
 /** Shared reactive epoch bumped on every UI-driven task mutation so board + detail + badge stay in lockstep. */
 export const tasksMutationEpoch = signal(0);
-let mountedDetailWidgets = 0;
+/** Reactive count of mounted non-standalone `tasks.detail` panes (prevents duplicate inline drawers). */
+export const mountedDetailCount = signal(0);
 export function hasMountedDetailWidget() {
-    return mountedDetailWidgets > 0;
+    return mountedDetailCount.peek() > 0;
 }
 export function bumpTasksMutationEpoch(host) {
     tasksMutationEpoch.value = tasksMutationEpoch.peek() + 1;
@@ -63,6 +67,21 @@ export function statusTone(status) {
         case 'todo':
         default:
             return 'neutral';
+    }
+}
+export function blockerTone(category) {
+    switch (category) {
+        case 'failure':
+            return 'danger';
+        case 'waiting':
+            return 'warn';
+        case 'dependency':
+            return 'info';
+        case 'parked':
+            return 'neutral';
+        case 'other':
+        default:
+            return 'danger';
     }
 }
 export function statusLabel(status) {
@@ -151,12 +170,28 @@ function sortedEdgeEnds(edges, end) {
         .map((e) => (end === 'src' ? e.src : e.dst))
         .filter((v) => typeof v === 'string' && v.trim().length > 0);
 }
+function actorKindSig(items) {
+    if (items.length === 0)
+        return '';
+    const parts = [];
+    for (const a of items) {
+        if (a.deleted)
+            continue;
+        const isH = Boolean(a.tags?.includes('human')) || /^human:/i.test(a.id);
+        const isA = !isH && (Boolean(a.tags?.includes('agent')) || /^agent:/i.test(a.id));
+        if (isH || isA)
+            parts.push(`${isH ? 'h' : 'a'}:${a.id}`);
+    }
+    parts.sort();
+    return parts.join('\0');
+}
 /** Reads live Store task bodies, `working_on`/`assigned_to`/`review_by` edges, and actor kinds without cross-plugin imports. */
 export function createTaskStoreOverlayReader(ctx, host, sig, onChange) {
     const hostState = host?.state;
     const ctxState = ctx.state;
     const state = hostState && (hostState.node || hostState.edges || hostState.query) ? hostState : (ctxState ?? hostState);
     let actors = [];
+    let lastActorSig = '';
     let tasksStarted = false;
     let actorsStarted = false;
     const stops = [];
@@ -168,8 +203,8 @@ export function createTaskStoreOverlayReader(ctx, host, sig, onChange) {
             let ready = false;
             stops.push(effect(() => {
                 const res = q.value;
-                onItems?.(res.items);
-                if (ready && !sig.aborted)
+                const changed = onItems ? onItems(res.items) !== false : true;
+                if (ready && changed && !sig.aborted)
                     onChange();
             }));
             ready = true;
@@ -190,6 +225,11 @@ export function createTaskStoreOverlayReader(ctx, host, sig, onChange) {
                 actorsStarted = true;
                 startQuery({ kind: 'nodes', anyTags: ['actor', 'agent'] }, (items) => {
                     actors = items;
+                    const nextSig = actorKindSig(items);
+                    if (nextSig === lastActorSig)
+                        return false;
+                    lastActorSig = nextSig;
+                    return true;
                 });
             }
         },
@@ -289,6 +329,7 @@ export function collectTaskProbeHandles(task, principals, out) {
     addTextProbeHandles(task.active_form, out);
     addTextProbeHandles(task.blocked_reason, out);
     addTextProbeHandles(task.parked_reason, out);
+    addTextProbeHandles(task.blocker?.summary, out);
     addTextProbeHandles(task.resolution, out);
     addTextProbeHandles(task.decision?.question, out);
     for (const ac of task.acceptance ?? [])
@@ -507,6 +548,69 @@ export function createTaskPrincipalBadge(doc, raw, opts, tone = 'info', variant 
     a.setAttribute('data-tone', tone);
     a.setAttribute('data-variant', variant);
     a.title = text;
+    return a;
+}
+/** Renders a restrained resolution badge (`Superseded`, `Already shipped`, `Duplicate`) for `status:done` tasks. */
+export function createTaskResolutionBadge(doc, task, opts) {
+    const target = normalizeTaskRefId(task.superseded_by);
+    const kind = opts?.allowNonDone
+        ? (normalizeTaskResolutionBadge(task.resolution) ?? (target ? 'superseded' : null))
+        : doneTaskResolutionKind(task);
+    if (!kind)
+        return null;
+    const label = taskResolutionLabel(kind);
+    if (!target) {
+        const b = createBadgeEl(doc, label, 'neutral', 'outline');
+        b.className = 'imp-tasks-resolution-badge';
+        b.setAttribute('data-resolution', kind);
+        b.title = label;
+        return b;
+    }
+    const text = `${label} → ${target}`;
+    const a = doc.createElement('a');
+    a.className = 'imp-tasks-resolution-badge imp-tasks-resolution-link';
+    a.setAttribute('href', `/?view=tasks&task=${encodeURIComponent(target)}`);
+    a.setAttribute('data-resolution', kind);
+    a.setAttribute('data-superseded-by', target);
+    a.setAttribute('aria-label', `${label} — open replacement task ${target}`);
+    a.title = `${label} by ${target}`;
+    a.textContent = text;
+    isolatedLinkSet.add(a);
+    const lo = opts?.signal ? { signal: opts.signal } : undefined;
+    const stop = (ev) => {
+        ev.stopPropagation();
+    };
+    const open = () => {
+        if (!opts?.onOpenTask)
+            return false;
+        opts.onOpenTask(target);
+        return true;
+    };
+    a.addEventListener('pointerdown', stop, lo);
+    a.addEventListener('pointerup', stop, lo);
+    a.addEventListener('dblclick', stop, lo);
+    a.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (!isModifiedEvent(ev) && open())
+            ev.preventDefault();
+    }, lo);
+    a.addEventListener('keydown', (ev) => {
+        if (!isActivationKey(ev))
+            return;
+        ev.stopPropagation();
+        if (ev.key === 'Enter' && isModifiedEvent(ev))
+            return;
+        if (open())
+            ev.preventDefault();
+        else if (ev.key === ' ') {
+            ev.preventDefault();
+            a.click?.();
+        }
+    }, lo);
+    a.addEventListener('keyup', (ev) => {
+        if (isActivationKey(ev))
+            ev.stopPropagation();
+    }, lo);
     return a;
 }
 /** Renders a `Waiting on ...` pill, linking agents to `&agent=`, humans to `&human=`, and leaving role/external inert. */
@@ -907,8 +1011,12 @@ export function createBtnEl(doc, label, opts = {}) {
     }
     if (opts.className)
         btn.className = opts.className;
+    if (opts.loading)
+        btn.loading = true;
     if (opts.disabled)
         btn.disabled = true;
+    if (opts.action)
+        btn.dataset['action'] = opts.action;
     if (opts.title)
         btn.title = opts.title;
     if (opts.onClick) {
@@ -916,6 +1024,128 @@ export function createBtnEl(doc, label, opts = {}) {
         btn.addEventListener('imp-action', opts.onClick);
     }
     return btn;
+}
+/** Renders the shared plain-English diagnosis block for stalled/failed board cards and detail banners. */
+export function renderTaskStallBox(doc, diag, mdOpts, opts = {}) {
+    const box = doc.createElement('div');
+    box.className = 'imp-tasks-stall';
+    box.dataset['part'] = 'stall-box';
+    box.dataset['tone'] = diag.tone;
+    box.dataset['stallKind'] = diag.kind;
+    if (opts.embedded)
+        box.dataset['embedded'] = 'true';
+    const headline = doc.createElement('div');
+    headline.className = 'imp-tasks-stall-headline';
+    headline.dataset['part'] = 'stall-headline';
+    headline.textContent = diag.headline;
+    box.appendChild(headline);
+    const rows = doc.createElement('div');
+    rows.className = 'imp-tasks-stall-rows';
+    const addRow = (part, label, fill, mono = false) => {
+        const row = doc.createElement('div');
+        row.className = 'imp-tasks-stall-row';
+        row.dataset['part'] = part;
+        const key = doc.createElement('span');
+        key.className = 'imp-tasks-stall-key';
+        key.textContent = `${label}:`;
+        const val = doc.createElement('span');
+        val.className = mono ? 'imp-tasks-stall-val is-mono' : 'imp-tasks-stall-val';
+        fill(val);
+        row.append(key, makeTextNode(doc, ' '), val);
+        rows.appendChild(row);
+    };
+    if (diag.cause && diag.causeLabel) {
+        addRow('stall-cause', diag.causeLabel, (val) => { val.textContent = diag.cause; });
+    }
+    if (diag.conflicts) {
+        addRow('stall-conflicts', 'Conflicts', (val) => { val.textContent = diag.conflicts; }, true);
+    }
+    if (diag.actor && diag.actorStatusText) {
+        addRow('stall-actor', diag.actorRole, (val) => {
+            if (diag.actorState)
+                val.dataset['actorState'] = diag.actorState;
+            val.append(createTaskPrincipalNode(doc, diag.actor, mdOpts), makeTextNode(doc, ` \u2014 ${diag.actorStatusText}`));
+        });
+    }
+    if (diag.progress) {
+        addRow('stall-progress', 'Progress', (val) => { setTaskInlineMarkdown(val, diag.progress, mdOpts); });
+    }
+    if (rows.childNodes.length > 0)
+        box.appendChild(rows);
+    const guide = doc.createElement('p');
+    guide.className = 'imp-tasks-stall-guide';
+    guide.dataset['part'] = 'stall-guidance';
+    guide.textContent = diag.guidance;
+    box.appendChild(guide);
+    if (opts.showDetail && diag.detail) {
+        const det = doc.createElement('details');
+        det.className = 'imp-tasks-blocker-details';
+        det.dataset['part'] = 'stall-details';
+        det.open = Boolean(opts.keepDetailOpen);
+        const sum = doc.createElement('summary');
+        sum.textContent = 'Full error & context';
+        const pre = doc.createElement('pre');
+        pre.className = 'imp-tasks-blocker-pre';
+        pre.textContent = diag.detail;
+        det.append(sum, pre);
+        box.appendChild(det);
+    }
+    return box;
+}
+/** Appends contextual 1-tap stalled/failed actions ordered around `diag.primaryAction`. */
+export function appendTaskStallActions(doc, row, diag, opts) {
+    const order = diag.primaryAction === 'defer'
+        ? ['defer', 'inspect', 'unblock', 'retry', 'park']
+        : diag.primaryAction === 'inspect'
+            ? ['inspect', 'unblock', 'retry', 'defer', 'park']
+            : diag.primaryAction === 'unblock'
+                ? ['unblock', 'retry', 'inspect', 'park', 'defer']
+                : ['retry', 'unblock', 'inspect', 'park', 'defer'];
+    for (const act of order) {
+        if (act === 'retry' && !diag.canRetry)
+            continue;
+        if (act === 'unblock' && !diag.canUnblock)
+            continue;
+        if (act === 'inspect' && !opts.onInspect)
+            continue;
+        const isPrimary = act === diag.primaryAction;
+        const variant = isPrimary
+            ? 'primary'
+            : act === 'inspect'
+                ? 'outline'
+                : act === 'retry' || act === 'unblock' || (act === 'defer' && !opts.onInspect)
+                    ? 'secondary'
+                    : 'ghost';
+        const label = act === 'retry' ? 'Retry'
+            : act === 'unblock' ? 'Unblock'
+                : act === 'inspect' ? 'Details'
+                    : act === 'park' ? 'Park'
+                        : opts.deferLabel;
+        const title = act === 'retry'
+            ? (diag.actorState === 'working'
+                ? 'Requeue task as Todo (a worker is still running)'
+                : 'Requeue task as Todo for another attempt')
+            : act === 'unblock'
+                ? 'Return task to In progress'
+                : act === 'inspect'
+                    ? 'Open full task context, errors, and thread'
+                    : act === 'park'
+                        ? 'Hold task as parked and remove from Needs You'
+                        : `Snooze from Needs You for ${opts.deferDuration}`;
+        const onClick = act === 'retry' ? opts.onRetry
+            : act === 'unblock' ? opts.onUnblock
+                : act === 'inspect' ? opts.onInspect
+                    : act === 'park' ? opts.onPark
+                        : opts.onDefer;
+        const btn = createBtnEl(doc, label, {
+            variant,
+            disabled: act === 'inspect' ? false : opts.disabled,
+            title,
+            onClick,
+        });
+        btn.dataset['action'] = act;
+        row.appendChild(btn);
+    }
 }
 export async function postTaskJson(client, method, path, payload, storeId, signal) {
     return requestTaskJson(client, method, path, payload, storeId, signal);
@@ -944,21 +1174,34 @@ export async function submitTaskDecisionOrUnblock(client, task, answer, storeId,
         });
     }
     else {
+        const shouldResume = task.status === 'blocked' || task.status === 'needs_decision';
         await submitTaskUpdate({
             client,
             ...(outbox !== undefined ? { outbox } : {}),
             taskId: task.id,
             input: {
                 expected_version: task.version,
-                status: 'in_progress',
-                comment: trimmed,
+                ...(shouldResume ? { status: 'in_progress' } : {}),
+                reply: trimmed,
             },
             ...(storeId !== undefined ? { storeId } : {}),
             ...(signal ? { signal } : {}),
         });
     }
 }
+export async function deferTask(client, task, deferMs, storeId, signal) {
+    const windowMs = Number.isFinite(deferMs) && deferMs >= 60_000 ? Math.floor(deferMs) : DEFAULT_TASK_DEFER_MS;
+    await postTaskJson(client, 'PATCH', `${TASKS_LIST_PATH}/${encodeURIComponent(task.id)}`, { expected_version: task.version, deferred_until_ms: Date.now() + windowMs }, storeId, signal);
+}
 export async function resolveTaskProposal(client, proposalId, action, storeId, title, signal, opts) {
+    if (action === 'defer') {
+        await postTaskJson(client, 'POST', `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(proposalId)}/resolve`, {
+            action,
+            ...(opts?.expectedVersion !== undefined ? { expected_version: opts.expectedVersion } : {}),
+            ...(typeof opts?.deferredUntilMs === 'number' ? { deferred_until_ms: opts.deferredUntilMs } : {}),
+        }, storeId, signal);
+        return;
+    }
     await submitTaskProposalResolve({
         client,
         ...(opts?.outbox !== undefined ? { outbox: opts.outbox } : {}),
@@ -973,6 +1216,15 @@ export async function resolveTaskProposal(client, proposalId, action, storeId, t
         ...(signal ? { signal } : {}),
     });
 }
+function detailDrawerMode(win) {
+    if (!win)
+        return 'docked';
+    if (win.innerWidth < 768)
+        return 'sheet';
+    if (win.innerWidth < 1120)
+        return 'overlay';
+    return 'docked';
+}
 export function mountTasksDetail(root, ctx, host, options) {
     ensureTasksComponents();
     const doc = root.ownerDocument;
@@ -984,7 +1236,17 @@ export function mountTasksDetail(root, ctx, host, options) {
     const getCache = () => getTasksOfflineCache(host?.offlineCache);
     const getStoreId = () => syncSig?.peek().storeId;
     const isOffline = () => syncSig?.peek().phase === 'offline';
-    const getViewer = () => host?.getViewerUserName?.();
+    const getViewer = () => {
+        const fromHost = host?.getViewerUserName?.();
+        if (fromHost)
+            return fromHost;
+        const selfId = ctx.params.peek()['selfId'];
+        return typeof selfId === 'string' && selfId.trim() ? selfId.trim() : undefined;
+    };
+    const getDeferMs = () => {
+        const raw = host?.getSetting?.('plugins.tasks.sla.default_defer_ms');
+        return typeof raw === 'number' && Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_TASK_DEFER_MS;
+    };
     const updateTask = (taskId, input) => {
         const storeId = getStoreId();
         return submitTaskUpdate({
@@ -997,15 +1259,18 @@ export function mountTasksDetail(root, ctx, host, options) {
         });
     };
     if (!options?.isStandaloneDrawer) {
-        mountedDetailWidgets += 1;
+        mountedDetailCount.value = mountedDetailCount.peek() + 1;
     }
-    const navigateParams = (patch) => {
+    const navigateRoute = (args) => {
         if (host?.navigate) {
-            host.navigate({ view: 'tasks', ...patch });
+            host.navigate(args);
         }
         else {
-            void ctx.dispatch('workbench.navigate', { view: 'tasks', ...patch });
+            void ctx.dispatch('workbench.navigate', args);
         }
+    };
+    const navigateParams = (patch) => {
+        navigateRoute({ view: 'tasks', ...patch });
     };
     const closeDetail = () => {
         if (options?.onClose)
@@ -1013,12 +1278,35 @@ export function mountTasksDetail(root, ctx, host, options) {
         else
             navigateParams({ task: '' });
     };
+    // List-detail `<imp-drawer side="end" pin="docked">` keeps `.imp-tasks-detail` as the single
+    // bounded scroller inside Workbench's split/drawer-trail/nav-stack pane (zero double scrim/scroll).
+    const drawer = doc.createElement('imp-drawer');
+    drawer.className = 'imp-tasks-detail-drawer';
+    drawer.setAttribute('side', 'end');
+    drawer.setAttribute('pin', 'docked');
+    drawer.setAttribute('dismissible', 'true');
+    drawer.setAttribute('aria-label', 'Task detail drawer');
+    drawer.dataset['drawerMode'] = detailDrawerMode(doc.defaultView);
+    drawer.setAttribute('open', '');
+    drawer.addEventListener('imp-close', () => {
+        if (!sig.aborted && currentTaskId)
+            closeDetail();
+    }, { signal: sig });
+    if (doc.defaultView) {
+        const win = doc.defaultView;
+        win.addEventListener('resize', () => {
+            const m = detailDrawerMode(win);
+            if (drawer.dataset['drawerMode'] !== m)
+                drawer.dataset['drawerMode'] = m;
+        }, { signal: sig });
+    }
     const shell = doc.createElement('section');
     shell.className = 'imp-tasks-detail';
     shell.setAttribute('aria-label', 'Task detail');
     shell.setAttribute('data-part', 'scroll');
     shell.tabIndex = 0;
-    root.replaceChildren(shell);
+    drawer.appendChild(shell);
+    root.replaceChildren(drawer);
     const rawInitTask = ctx.params.peek()['task'];
     let currentTaskId = typeof rawInitTask === 'string' ? rawInitTask.trim() : '';
     let baseDetail = null;
@@ -1038,6 +1326,9 @@ export function mountTasksDetail(root, ctx, host, options) {
     let lastRenderKey = '';
     let renderedTaskId = '';
     let deferredRender = false;
+    let editingTitle = false;
+    let showFullThread = false;
+    let replyMode = 'reply';
     let currentProfileCtx = {};
     let ageEls = [];
     let mdCache = new Map();
@@ -1115,6 +1406,30 @@ export function mountTasksDetail(root, ctx, host, options) {
         else {
             currentProfileCtx = { viewerHandle: viewer };
         }
+        const detailOverlayBody = detail ? (storeReader.readOverlay(detail.task.id)?.body ?? null) : null;
+        const deferMs = getDeferMs();
+        const deferDur = formatTaskCompactDuration(deferMs);
+        const deferLabel = `Defer ${deferDur}`;
+        const detailBlocker = detail
+            ? resolveTaskBlocker(detail.task, {
+                viewerHandle: viewer,
+                includeDetail: true,
+                overlayBody: detailOverlayBody,
+            })
+            : null;
+        const detailAtt = detail
+            ? resolveTaskAttention(detail.task, {
+                ...(viewer ? { viewerHandle: viewer } : {}),
+                unblocksCount: detail.readiness_unblocks_count || detail.task.unblocks_count || 0,
+            })
+            : null;
+        const detailStall = detail && detailAtt?.reason === 'stalled'
+            ? resolveTaskStallDiagnosis(detail.task, detailAtt, {
+                deferMs,
+                includeDetail: true,
+                overlayBody: detailOverlayBody,
+            })
+            : null;
         const renderKey = JSON.stringify([
             currentTaskId,
             loading && !detail,
@@ -1122,9 +1437,15 @@ export function mountTasksDetail(root, ctx, host, options) {
             pendingStatus,
             errorMsg,
             mutating,
+            editingTitle,
+            showFullThread,
+            replyMode,
             viewer ?? '',
             profileSig,
             principals,
+            detailBlocker,
+            detailStall,
+            deferLabel,
             detail,
         ]);
         if (renderKey === lastRenderKey) {
@@ -1158,6 +1479,14 @@ export function mountTasksDetail(root, ctx, host, options) {
         const prevScrollTop = sameTask ? (shell.scrollTop || 0) : 0;
         const prevHist = sameTask ? shell.querySelector('.imp-tasks-collapsible') : null;
         const keepHistOpen = Boolean(prevHist?.open);
+        const prevBlockerDet = sameTask
+            ? shell.querySelector('.imp-tasks-detail-blocker')?.querySelector('.imp-tasks-blocker-details')
+            : null;
+        const keepBlockerOpen = Boolean(prevBlockerDet?.open);
+        const prevStallDet = sameTask
+            ? shell.querySelector('[data-part="stall-details"]')
+            : null;
+        const keepStallOpen = Boolean(prevStallDet?.open);
         const activeEl = sameTask && detail ? doc.activeElement : null;
         const focusedSel = activeEl && statusSel.contains(activeEl)
             ? statusSel
@@ -1223,6 +1552,9 @@ export function mountTasksDetail(root, ctx, host, options) {
             return;
         }
         const t = detail.task;
+        const att = detailAtt;
+        const viewerWaits = viewerWaitTargetsOf(t, viewer);
+        const patchTask = (payload) => postTaskJson(client, 'PATCH', `${TASKS_LIST_PATH}/${encodeURIComponent(t.id)}`, { expected_version: t.version, ...payload }, getStoreId(), sig);
         // Header
         const head = doc.createElement('header');
         head.className = 'imp-tasks-detail-head';
@@ -1231,9 +1563,26 @@ export function mountTasksDetail(root, ctx, host, options) {
         const idEl = doc.createElement('code');
         idEl.className = 'imp-tasks-id';
         idEl.textContent = t.id;
+        idEl.title = 'Click to copy task ID';
+        idEl.addEventListener('click', () => {
+            void doc.defaultView?.navigator?.clipboard?.writeText?.(t.id).catch(() => { });
+        });
         const badges = doc.createElement('div');
         badges.className = 'imp-tasks-badges';
-        badges.append(createBadgeEl(doc, statusLabel(t.status), statusTone(t.status)), createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'));
+        badges.append(createBadgeEl(doc, statusLabel(t.status), statusTone(t.status)));
+        const headResBadge = createTaskResolutionBadge(doc, t, {
+            onOpenTask: (taskId) => navigateParams({ task: taskId }),
+            signal: sig,
+        });
+        if (headResBadge)
+            badges.append(headResBadge);
+        badges.append(createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'));
+        if (att) {
+            const bm = ATTENTION_BUCKET_META[att.reason];
+            const ab = createBadgeEl(doc, bm.label, bm.tone);
+            ab.dataset['part'] = 'attention-badge';
+            badges.append(ab);
+        }
         if (isContainerTask(t)) {
             badges.append(createBadgeEl(doc, 'Container', 'info', 'outline'));
         }
@@ -1246,18 +1595,65 @@ export function mountTasksDetail(root, ctx, host, options) {
             title: 'Close detail (Escape)',
             onClick: closeDetail,
         });
+        closeBtn.dataset['action'] = 'close-detail';
         headTop.append(idEl, badges, closeBtn);
-        const titleEl = doc.createElement('h2');
-        titleEl.className = 'imp-tasks-detail-title';
-        setTaskInlineMarkdown(titleEl, t.title, mdOpts);
-        head.append(headTop, titleEl);
+        if (detail.ancestors.length > 0) {
+            const crumbs = doc.createElement('nav');
+            crumbs.className = 'imp-tasks-breadcrumbs';
+            crumbs.setAttribute('aria-label', 'Workstream');
+            [...detail.ancestors].reverse().forEach((anc, idx) => {
+                if (idx > 0)
+                    crumbs.appendChild(makeTextNode(doc, ' / '));
+                crumbs.appendChild(createTaskMarkdownTitleEl(doc, anc.title || anc.id, 'imp-tasks-crumb-btn', () => navigateParams({ tab: 'explore', focus: anc.id }), mdOpts));
+            });
+            head.append(headTop, crumbs);
+        }
+        else {
+            head.appendChild(headTop);
+        }
+        if (editingTitle) {
+            const tf = doc.createElement('form');
+            tf.className = 'imp-tasks-reply-form';
+            const ti = doc.createElement('input');
+            ti.type = 'text';
+            ti.className = 'imp-tasks-input';
+            ti.value = t.title;
+            ti.setAttribute('aria-label', 'Edit task title');
+            ti.disabled = mutating;
+            tf.addEventListener('submit', (ev) => {
+                ev.preventDefault();
+                const nextTitle = ti.value.trim();
+                editingTitle = false;
+                if (!nextTitle || nextTitle === t.title) {
+                    render();
+                    return;
+                }
+                void runMutation(() => patchTask({ title: nextTitle }));
+            });
+            tf.append(ti, createBtnEl(doc, 'Save', { variant: 'primary', disabled: mutating, onClick: () => tf.requestSubmit() }), createBtnEl(doc, 'Cancel', { variant: 'ghost', disabled: mutating, onClick: () => { editingTitle = false; render(); } }));
+            head.appendChild(tf);
+        }
+        else {
+            const titleEl = doc.createElement('h2');
+            titleEl.className = 'imp-tasks-detail-title';
+            titleEl.title = 'Double-click to edit title';
+            setTaskInlineMarkdown(titleEl, t.title, mdOpts);
+            titleEl.addEventListener('dblclick', () => {
+                if (mutating)
+                    return;
+                editingTitle = true;
+                render();
+                shell.querySelector('input[aria-label="Edit task title"]')?.focus({ preventScroll: true });
+            });
+            head.appendChild(titleEl);
+        }
         if (errorMsg) {
             const warn = doc.createElement('div');
             warn.className = 'imp-tasks-inline-error';
             warn.textContent = errorMsg;
             head.appendChild(warn);
         }
-        // Inline controls bar (status, priority, drill-in)
+        // Inline controls & context-sensitive quick actions
         const controls = doc.createElement('div');
         controls.className = 'imp-tasks-detail-controls';
         statusSel.disabled = mutating;
@@ -1265,26 +1661,131 @@ export function mountTasksDetail(root, ctx, host, options) {
         prioSel.disabled = mutating;
         prioSel.value = String(t.priority);
         controls.append(statusSel, prioSel);
-        if (isContainerTask(t)) {
-            controls.append(createBtnEl(doc, 'Drill in', {
+        if (att?.reason === 'review') {
+            controls.append(createBtnEl(doc, 'Approve', { variant: 'primary', disabled: mutating, onClick: () => void runMutation(() => patchTask({ verdict: 'approve' })) }), createBtnEl(doc, 'Request changes', {
                 variant: 'outline',
-                onClick: () => navigateParams({ tab: 'global', focus: t.id, task: '' }),
+                disabled: mutating,
+                onClick: () => {
+                    replyMode = 'changes';
+                    render();
+                    shell.querySelector('[data-part="decision-reply"]')?.focus({ preventScroll: true });
+                },
             }));
         }
+        else if (att?.reason === 'triage') {
+            const rmWait = viewerWaits.length > 0 ? { waiting_on: { remove: viewerWaits, reason: 'cleared' } } : {};
+            controls.append(createBtnEl(doc, 'Accept', { variant: 'primary', disabled: mutating, onClick: () => void runMutation(() => patchTask({ remove_tags: ['triage'], ...rmWait })) }), createBtnEl(doc, 'Reject', { variant: 'danger', disabled: mutating, onClick: () => void runMutation(() => patchTask({ status: 'archived', resolution: 'wontfix', remove_tags: ['triage'], ...rmWait })) }));
+        }
+        if (att && !detailStall) {
+            controls.append(createBtnEl(doc, deferLabel, {
+                variant: 'ghost',
+                disabled: mutating,
+                title: `Snooze from Needs You for ${deferDur}`,
+                onClick: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig)),
+            }));
+        }
+        if (viewerWaits.length > 0) {
+            controls.append(createBtnEl(doc, 'Clear wait', {
+                variant: 'ghost',
+                disabled: mutating,
+                onClick: () => void runMutation(() => patchTask({ waiting_on: { remove: viewerWaits, reason: 'cleared' } })),
+            }));
+        }
+        controls.append(createBtnEl(doc, 'Focus in Explore', {
+            variant: 'outline',
+            onClick: () => navigateParams({ tab: 'explore', focus: t.id }),
+        }));
         head.appendChild(controls);
         const body = doc.createElement('div');
         body.className = 'imp-tasks-detail-body';
-        // Decision / waiting action box
-        if (t.decision || isWaitingOnYouTask(t, viewer)) {
+        const unresolvedPrereqs = unresolvedPrereqsOf(t, new Map());
+        const unresolvedCount = Math.max(unresolvedPrereqs.length, detailBlocker?.dependency_count ?? 0);
+        // Top-of-detail blocker explanation + expandable full error/context
+        if (detailBlocker) {
+            const tone = blockerTone(detailBlocker.category);
+            const blkCard = doc.createElement('section');
+            blkCard.className = 'imp-tasks-detail-blocker';
+            blkCard.setAttribute('data-category', detailBlocker.category);
+            blkCard.setAttribute('data-tone', tone);
+            const blkHead = doc.createElement('div');
+            blkHead.className = 'imp-tasks-detail-blocker-head';
+            const blkTitle = doc.createElement('span');
+            blkTitle.className = 'imp-tasks-section-label';
+            blkTitle.textContent = t.status === 'blocked' ? 'Why blocked' : 'Prerequisite gate';
+            blkHead.append(blkTitle, createBadgeEl(doc, detailBlocker.label, tone, 'outline'));
+            if (detailBlocker.circuit_open) {
+                blkHead.append(createBadgeEl(doc, 'Circuit open', 'danger', 'outline'));
+            }
+            if (unresolvedCount > 0 && detailBlocker.category !== 'dependency') {
+                blkHead.append(createBadgeEl(doc, formatBlockedByTasks(unresolvedCount), 'info', 'outline'));
+            }
+            const blkSum = doc.createElement('p');
+            blkSum.className = 'imp-tasks-detail-blocker-summary';
+            setTaskInlineMarkdown(blkSum, detailBlocker.summary, mdOpts);
+            blkCard.append(blkHead, blkSum);
+            if (detailBlocker.detail) {
+                const det = doc.createElement('details');
+                det.className = 'imp-tasks-blocker-details';
+                det.open = keepBlockerOpen;
+                const sum = doc.createElement('summary');
+                sum.textContent = detailBlocker.category === 'failure' ? 'Full error & context' : 'Full blocker details';
+                const pre = doc.createElement('pre');
+                pre.className = 'imp-tasks-blocker-pre';
+                pre.textContent = detailBlocker.detail;
+                det.append(sum, pre);
+                blkCard.appendChild(det);
+            }
+            body.appendChild(blkCard);
+        }
+        // Needs You / decision / waiting action banner
+        const waitingOnViewer = isWaitingOnYouTask(t, viewer);
+        if (t.decision || waitingOnViewer || att) {
             const decCard = doc.createElement('section');
             decCard.className = 'imp-tasks-detail-decision';
+            if (att)
+                decCard.dataset['attentionReason'] = att.reason;
+            if (detailStall && !t.decision)
+                decCard.dataset['tone'] = detailStall.tone;
+            const decHead = doc.createElement('div');
+            decHead.className = 'imp-tasks-section-head';
             const decTitle = doc.createElement('div');
             decTitle.className = 'imp-tasks-section-label';
-            decTitle.textContent = t.decision ? 'Decision needed' : 'Waiting on you';
-            const decQ = doc.createElement('div');
-            decQ.className = 'imp-tasks-decision-question';
-            mountCachedMd('decision', decQ, t.decision?.question || t.blocked_reason || t.parked_reason || t.summary || 'Reply to unblock this task.');
-            decCard.append(decTitle, decQ);
+            decTitle.textContent = t.decision
+                ? 'Decision needed'
+                : att
+                    ? ATTENTION_BUCKET_META[att.reason].label
+                    : 'Waiting on you';
+            decHead.appendChild(decTitle);
+            const blast = Math.max(att?.unblocks_count ?? 0, detail.readiness_unblocks_count);
+            if (blast > 0) {
+                decHead.appendChild(createBadgeEl(doc, `unblocks ${blast} task${blast === 1 ? '' : 's'}`, 'warn', 'outline'));
+            }
+            decCard.appendChild(decHead);
+            if (detailStall && !t.decision) {
+                decCard.appendChild(renderTaskStallBox(doc, detailStall, mdOpts, {
+                    embedded: true,
+                    showDetail: !detailBlocker?.detail,
+                    keepDetailOpen: keepStallOpen,
+                }));
+                const stallRow = doc.createElement('div');
+                stallRow.className = 'imp-tasks-options-row';
+                appendTaskStallActions(doc, stallRow, detailStall, {
+                    deferLabel,
+                    deferDuration: deferDur,
+                    disabled: mutating,
+                    onRetry: () => void runMutation(() => updateTask(t.id, buildTaskRetryUpdate(t.version))),
+                    onUnblock: () => void runMutation(() => updateTask(t.id, buildTaskUnblockUpdate(t.version))),
+                    onPark: () => void runMutation(() => patchTask({ status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] })),
+                    onDefer: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig)),
+                });
+                decCard.appendChild(stallRow);
+            }
+            else {
+                const decQ = doc.createElement('div');
+                decQ.className = 'imp-tasks-decision-question';
+                mountCachedMd('decision', decQ, t.decision?.question || att?.ask || t.blocked_reason || t.parked_reason || detailBlocker?.summary || t.summary || 'Reply to unblock this task.');
+                decCard.appendChild(decQ);
+            }
             if (t.decision?.requested_by) {
                 const decMeta = doc.createElement('div');
                 decMeta.className = 'imp-tasks-decision-meta';
@@ -1307,28 +1808,116 @@ export function mountTasksDetail(root, ctx, host, options) {
                 }
                 decCard.appendChild(optsRow);
             }
-            const replyForm = doc.createElement('form');
-            replyForm.className = 'imp-tasks-reply-form';
-            const replyInput = doc.createElement('input');
-            replyInput.type = 'text';
-            replyInput.className = 'imp-tasks-input';
-            replyInput.placeholder = 'Write answer or unblock note…';
-            replyInput.disabled = mutating;
-            const replyBtn = createBtnEl(doc, 'Reply', {
-                variant: 'secondary',
-                disabled: mutating,
-                onClick: () => replyForm.requestSubmit(),
-            });
-            replyForm.addEventListener('submit', (ev) => {
-                ev.preventDefault();
-                const val = replyInput.value.trim();
-                if (!val)
-                    return;
-                void runMutation(() => submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState));
-            });
-            replyForm.append(replyInput, replyBtn);
-            decCard.appendChild(replyForm);
+            if (!detailStall || t.decision || waitingOnViewer) {
+                const isChanges = replyMode === 'changes' && att?.reason === 'review';
+                const replyForm = doc.createElement('form');
+                replyForm.className = 'imp-tasks-reply-form';
+                const replyInput = doc.createElement('input');
+                replyInput.type = 'text';
+                replyInput.className = 'imp-tasks-input';
+                replyInput.dataset['part'] = 'decision-reply';
+                replyInput.placeholder = isChanges ? 'Note for requested changes…' : 'Write answer or unblock note…';
+                replyInput.disabled = mutating;
+                const replyBtn = createBtnEl(doc, isChanges ? 'Send changes' : 'Reply', {
+                    variant: 'secondary',
+                    disabled: mutating,
+                    onClick: () => replyForm.requestSubmit(),
+                });
+                replyForm.addEventListener('submit', (ev) => {
+                    ev.preventDefault();
+                    const val = replyInput.value.trim();
+                    if (!val)
+                        return;
+                    if (isChanges) {
+                        replyMode = 'reply';
+                        void runMutation(() => patchTask({ verdict: 'changes', reply: val }));
+                    }
+                    else {
+                        void runMutation(() => submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState));
+                    }
+                });
+                replyForm.append(replyInput, replyBtn);
+                decCard.appendChild(replyForm);
+            }
             body.appendChild(decCard);
+        }
+        // Change / PR & diff card (§7.4 item 3)
+        const ch = t.change;
+        const revHist = detail.review_history ?? [];
+        if (ch || revHist.length > 0) {
+            const chSec = doc.createElement('section');
+            chSec.className = 'imp-tasks-change-card';
+            chSec.dataset['part'] = 'change-card';
+            const chHead = doc.createElement('div');
+            chHead.className = 'imp-tasks-section-head';
+            const chLbl = doc.createElement('h3');
+            chLbl.className = 'imp-tasks-section-label';
+            chLbl.textContent = 'Change & diff';
+            chHead.appendChild(chLbl);
+            if (ch?.state)
+                chHead.appendChild(createBadgeEl(doc, ch.state, ch.promoted_rev ? 'ok' : 'info'));
+            chSec.appendChild(chHead);
+            const chMeta = doc.createElement('div');
+            chMeta.className = 'imp-tasks-chip-row';
+            const changeRef = ch?.submitted_change ?? ch?.pending_change ?? ch?.promoted_rev ?? null;
+            if (changeRef) {
+                const refEl = doc.createElement('code');
+                refEl.className = 'imp-tasks-id';
+                refEl.textContent = changeRef;
+                chMeta.appendChild(refEl);
+            }
+            if (ch?.diff_stat) {
+                const ds = ch.diff_stat;
+                const filesNote = typeof ds.files === 'number' ? ` · ${ds.files} file${ds.files === 1 ? '' : 's'}` : '';
+                chMeta.appendChild(createBadgeEl(doc, `+${ds.additions}/-${ds.deletions}${filesNote}`, 'neutral', 'outline'));
+            }
+            if (ch?.batch_tier)
+                chMeta.appendChild(createBadgeEl(doc, ch.batch_tier, 'neutral', 'outline'));
+            if (ch?.peel_count && ch.peel_count > 0) {
+                chMeta.appendChild(createBadgeEl(doc, `peeled ${ch.peel_count}x`, 'danger', 'outline'));
+            }
+            if (t.review) {
+                const q = t.review.required_approvals > 1 ? ` · ${t.review.approvals}/${t.review.required_approvals}` : '';
+                chMeta.appendChild(createBadgeEl(doc, `r${t.review.round}${q}`, 'info', 'outline'));
+            }
+            if (changeRef) {
+                const diffHref = `/?view=diff&change=${encodeURIComponent(changeRef)}`;
+                const diffA = doc.createElement('a');
+                diffA.className = 'imp-tasks-ext-link';
+                diffA.setAttribute('href', diffHref);
+                diffA.textContent = 'Open diff';
+                diffA.addEventListener('click', (ev) => {
+                    if (isModifiedEvent(ev))
+                        return;
+                    ev.preventDefault();
+                    navigateRoute({ view: 'diff', change: changeRef });
+                });
+                chMeta.appendChild(diffA);
+            }
+            if (ch?.review_url && isSafeUrl(ch.review_url)) {
+                const revA = doc.createElement('a');
+                revA.className = 'imp-tasks-ext-link';
+                revA.setAttribute('href', ch.review_url);
+                revA.setAttribute('target', '_blank');
+                revA.setAttribute('rel', 'noopener noreferrer');
+                revA.textContent = 'Open review';
+                chMeta.appendChild(revA);
+            }
+            if (chMeta.childNodes.length > 0)
+                chSec.appendChild(chMeta);
+            if (ch && ch.conflict_files.length > 0) {
+                const cf = doc.createElement('div');
+                cf.className = 'imp-tasks-history-row';
+                cf.textContent = `Conflicts: ${ch.conflict_files.join(', ')}`;
+                chSec.appendChild(cf);
+            }
+            for (const rv of revHist.slice(-5)) {
+                const rr = doc.createElement('div');
+                rr.className = 'imp-tasks-history-row';
+                rr.append(createTaskPrincipalNode(doc, rv.reviewer, mdOpts), makeTextNode(doc, ` · ${rv.verdict}${rv.comment ? ` — ${rv.comment}` : ''}`));
+                chSec.appendChild(rr);
+            }
+            body.appendChild(chSec);
         }
         // Metadata + summary + description
         const metaGrid = doc.createElement('div');
@@ -1373,22 +1962,45 @@ export function mountTasksDetail(root, ctx, host, options) {
         }
         if (t.channel)
             addMeta('Channel', `#${t.channel}`);
-        if (t.active_form)
-            addMeta('Active', (vv) => { setTaskInlineMarkdown(vv, t.active_form, mdOpts); });
+        if (t.active_form) {
+            addMeta(t.status === 'blocked' || detailStall ? 'Last active' : 'Active', (vv) => { setTaskInlineMarkdown(vv, t.active_form, mdOpts); });
+        }
         if (t.blocked_reason)
             addMeta('Blocked', (vv) => { setTaskInlineMarkdown(vv, t.blocked_reason, mdOpts); });
-        if (t.parked_reason && t.parked_reason !== t.blocked_reason) {
+        const parkedIsRawError = Boolean(t.parked_reason && (detailBlocker?.detail || detailStall?.detail) && (t.parked_reason === t.last_promote_error
+            || t.parked_reason === t.last_canary_error
+            || t.parked_reason === t.last_submit_error
+            || t.parked_reason === t.last_dispatch_error));
+        if (t.parked_reason && t.parked_reason !== t.blocked_reason && !parkedIsRawError) {
             addMeta('Parked', (vv) => { setTaskInlineMarkdown(vv, t.parked_reason, mdOpts); });
         }
-        if (t.resolution)
-            addMeta('Resolution', (vv) => { setTaskInlineMarkdown(vv, t.resolution, mdOpts); });
+        const metaResKind = normalizeTaskResolutionBadge(t.resolution);
+        const metaSupersededBy = normalizeTaskRefId(t.superseded_by);
+        if (t.resolution || metaSupersededBy) {
+            addMeta('Resolution', (vv) => {
+                if (metaResKind || (!t.resolution && metaSupersededBy)) {
+                    const badge = createTaskResolutionBadge(doc, t, {
+                        onOpenTask: (taskId) => navigateParams({ task: taskId }),
+                        signal: sig,
+                        allowNonDone: true,
+                    });
+                    if (badge)
+                        vv.appendChild(badge);
+                }
+                else if (t.resolution) {
+                    setTaskInlineMarkdown(vv, t.resolution, mdOpts);
+                }
+            });
+        }
         if (t.updated_at > 0) {
             const ageVal = addMeta('Updated', formatRelativeAge(t.updated_at));
             ageEls.push({ el: ageVal, ts: t.updated_at });
         }
         if (t.tags.length > 0)
             addMeta('Tags', t.tags.join(', '));
-        addMeta('Readiness', detail.readiness_ready ? 'Ready' : 'Waiting on prerequisites');
+        addMeta('Readiness', detail.readiness_ready
+            ? 'Ready'
+            : (unresolvedCount > 0 ? formatBlockedByTasks(unresolvedCount) : 'Waiting on prerequisites'));
         if (detail.readiness_unblocks_count > 0) {
             addMeta('Unblocks', `${detail.readiness_unblocks_count} task${detail.readiness_unblocks_count === 1 ? '' : 's'}`);
         }
@@ -1455,20 +2067,24 @@ export function mountTasksDetail(root, ctx, host, options) {
             sSec.append(h, list);
             body.appendChild(sSec);
         }
-        // Parent & Children
+        // Typed edges: Parent & Subtasks (subtask_of / child_of)
         if (detail.ancestors.length > 0 || detail.children.length > 0) {
             const hierSec = doc.createElement('section');
             hierSec.className = 'imp-tasks-detail-section';
+            hierSec.dataset['edgeGroup'] = 'hierarchy';
             const h = doc.createElement('h3');
             h.className = 'imp-tasks-section-label';
-            h.textContent = 'Hierarchy';
+            const childDone = detail.children.filter((c) => c.status === 'done').length;
+            const childTotal = detail.children.filter((c) => c.status !== 'archived').length;
+            h.textContent = detail.children.length > 0 ? `Hierarchy · ${childDone}/${childTotal} done` : 'Hierarchy';
             hierSec.appendChild(h);
             if (detail.ancestors.length > 0) {
                 const parent = detail.ancestors[0];
                 const pRow = doc.createElement('div');
                 pRow.className = 'imp-tasks-link-row';
                 const pBtn = createTaskMarkdownTitleEl(doc, `Parent: ${normalizeTaskInlineMarkdown(parent.title)}`, 'imp-tasks-link-btn', () => navigateParams({ task: parent.id }), mdOpts);
-                const unparentBtn = createBtnEl(doc, 'Unparent', {
+                const isAutoGrouped = t.tags.some((tag) => tag.toLowerCase() === 'auto_grouped');
+                const unparentBtn = createBtnEl(doc, isAutoGrouped ? 'Ungroup' : 'Unparent', {
                     variant: 'ghost',
                     disabled: mutating,
                     onClick: () => {
@@ -1485,19 +2101,36 @@ export function mountTasksDetail(root, ctx, host, options) {
                     const cRow = doc.createElement('div');
                     cRow.className = 'imp-tasks-link-row';
                     const cBtn = createTaskMarkdownTitleEl(doc, c.title, 'imp-tasks-link-btn', () => navigateParams({ task: c.id }), mdOpts);
-                    cRow.append(cBtn, createBadgeEl(doc, statusLabel(c.status), statusTone(c.status)));
+                    cRow.append(cBtn, createBadgeEl(doc, `${dagStatusGlyph(c.status, null).glyph} ${statusLabel(c.status)}`, statusTone(c.status)));
+                    const cb = c.status === 'blocked' ? resolveTaskBlocker(c, { viewerHandle: viewer }) : null;
+                    if (cb) {
+                        const note = doc.createElement('span');
+                        note.className = 'imp-tasks-frontier-active';
+                        note.title = cb.summary;
+                        setTaskInlineMarkdown(note, cb.summary, mdOpts);
+                        cRow.appendChild(note);
+                    }
                     cList.appendChild(cRow);
+                    const childResBadge = createTaskResolutionBadge(doc, c, {
+                        onOpenTask: (taskId) => navigateParams({ task: taskId }),
+                        signal: sig,
+                    });
+                    if (childResBadge)
+                        cRow.append(childResBadge);
                 }
                 hierSec.appendChild(cList);
             }
             body.appendChild(hierSec);
         }
-        // Prerequisites (depends_on)
+        // Typed edges: Depends on (normalized depends_on / blocks)
         const depSec = doc.createElement('section');
         depSec.className = 'imp-tasks-detail-section';
+        depSec.dataset['edgeGroup'] = 'depends_on';
         const depH = doc.createElement('h3');
         depH.className = 'imp-tasks-section-label';
-        depH.textContent = 'Prerequisites';
+        depH.textContent = unresolvedCount > 0
+            ? `Depends on · ${formatBlockedByTasks(unresolvedCount)}`
+            : 'Depends on';
         depSec.appendChild(depH);
         if (t.prerequisites.length > 0) {
             for (const p of t.prerequisites) {
@@ -1545,13 +2178,65 @@ export function mountTasksDetail(root, ctx, host, options) {
         addDepForm.append(addDepInput, addDepBtn);
         depSec.appendChild(addDepForm);
         body.appendChild(depSec);
-        // Origins (with deleted-origin stub handling)
+        const appendEdgeList = (group, label, entries) => {
+            if (entries.length === 0)
+                return;
+            const sec = doc.createElement('section');
+            sec.className = 'imp-tasks-detail-section';
+            sec.dataset['edgeGroup'] = group;
+            const h = doc.createElement('h3');
+            h.className = 'imp-tasks-section-label';
+            h.textContent = group === 'unblocks' ? formatUnblocksTasks(entries.length) : `${label} (${entries.length})`;
+            sec.appendChild(h);
+            for (const e of entries) {
+                const row = doc.createElement('div');
+                row.className = 'imp-tasks-link-row';
+                if (e.exists && !e.deleted) {
+                    row.append(createTaskMarkdownTitleEl(doc, e.title || e.id, 'imp-tasks-link-btn', () => navigateParams({ task: e.id }), mdOpts), createBadgeEl(doc, e.status ? `${dagStatusGlyph(e.status, null).glyph} ${statusLabel(e.status)}` : e.id, e.status ? statusTone(e.status) : 'neutral'));
+                }
+                else {
+                    const stub = doc.createElement('span');
+                    stub.className = 'imp-tasks-stub';
+                    stub.textContent = e.stub || `Unavailable (${e.id})`;
+                    row.appendChild(stub);
+                }
+                sec.appendChild(row);
+            }
+            body.appendChild(sec);
+        };
+        const edges = detail.edges ?? t.edges ?? null;
+        const unblockEntries = detail.unblocks && detail.unblocks.length > 0
+            ? detail.unblocks
+            : (edges?.unblocks ?? []).map((id) => ({ id, exists: true, title: id, status: null }));
+        appendEdgeList('unblocks', 'Unblocks', unblockEntries);
+        const relatedEntries = detail.related && detail.related.length > 0
+            ? detail.related
+            : detail.relates_to.map((id) => ({ id, exists: true, title: id, status: null }));
+        appendEdgeList('relates_to', 'Relates to', relatedEntries);
+        if (edges && (edges.assigned_to.length > 0 || edges.review_by.length > 0)) {
+            const actSec = doc.createElement('section');
+            actSec.className = 'imp-tasks-detail-section';
+            actSec.dataset['edgeGroup'] = 'actors';
+            const ah = doc.createElement('h3');
+            ah.className = 'imp-tasks-section-label';
+            ah.textContent = 'Actor edges';
+            const row = doc.createElement('div');
+            row.className = 'imp-tasks-chip-row';
+            for (const a of edges.assigned_to)
+                row.appendChild(createTaskPrincipalBadge(doc, a, mdOpts));
+            for (const r of edges.review_by)
+                row.appendChild(createTaskPrincipalBadge(doc, r, mdOpts));
+            actSec.append(ah, row);
+            body.appendChild(actSec);
+        }
+        // Derived from (origins with deleted-origin stub handling)
         if (t.origins.length > 0) {
             const oSec = doc.createElement('section');
             oSec.className = 'imp-tasks-detail-section';
+            oSec.dataset['edgeGroup'] = 'derived_from';
             const oh = doc.createElement('h3');
             oh.className = 'imp-tasks-section-label';
-            oh.textContent = 'Origins';
+            oh.textContent = 'Derived from';
             oSec.appendChild(oh);
             for (const o of t.origins) {
                 const row = doc.createElement('div');
@@ -1566,6 +2251,21 @@ export function mountTasksDetail(root, ctx, host, options) {
                         auth.append(makeTextNode(doc, ' · '), createTaskPrincipalNode(doc, o.author, mdOpts));
                         title.appendChild(auth);
                     }
+                    if (o.thread_id || o.channel) {
+                        const chName = o.channel ?? t.channel ?? 'main';
+                        const thId = o.thread_id ?? o.id;
+                        const link = doc.createElement('a');
+                        link.className = 'imp-tasks-ext-link';
+                        link.setAttribute('href', `/?view=chat&channel=${encodeURIComponent(chName)}&thread=${encodeURIComponent(thId)}`);
+                        link.textContent = 'Open in Chat';
+                        link.addEventListener('click', (ev) => {
+                            if (isModifiedEvent(ev))
+                                return;
+                            ev.preventDefault();
+                            navigateRoute({ view: 'chat', channel: chName, thread: thId });
+                        });
+                        title.append(makeTextNode(doc, ' · '), link);
+                    }
                     row.appendChild(title);
                     if (o.text) {
                         const snippet = doc.createElement('div');
@@ -1577,12 +2277,79 @@ export function mountTasksDetail(root, ctx, host, options) {
                 else {
                     const stub = doc.createElement('span');
                     stub.className = 'imp-tasks-stub';
-                    stub.textContent = o.stub || (o.deleted ? `Deleted origin (${o.handle})` : `Origin unavailable (${o.handle})`);
+                    stub.textContent = o.stub || (o.deleted ? `Origin message deleted (${o.handle})` : `Origin unavailable (${o.handle})`);
                     row.appendChild(stub);
                 }
                 oSec.appendChild(row);
             }
             body.appendChild(oSec);
+        }
+        // Inline shared thread (§7.4 item 5)
+        const threadMsgs = detail.thread ?? [];
+        const threadId = detail.thread_id ?? t.discussion_thread_id ?? t.thread_id ?? null;
+        if (threadMsgs.length > 0 || threadId) {
+            const thSec = doc.createElement('section');
+            thSec.className = 'imp-tasks-detail-section imp-tasks-thread';
+            thSec.dataset['part'] = 'thread';
+            const scoped = threadMsgs.filter((m) => !m.node_id || m.node_id === t.id || m.id === t.origin_message_id || m.id === threadId);
+            const shown = showFullThread || scoped.length === threadMsgs.length ? threadMsgs : scoped;
+            const thHead = doc.createElement('div');
+            thHead.className = 'imp-tasks-section-head';
+            const thLbl = doc.createElement('h3');
+            thLbl.className = 'imp-tasks-section-label';
+            thLbl.textContent = `Thread (${shown.length})`;
+            const thActs = doc.createElement('div');
+            thActs.className = 'imp-tasks-chip-row';
+            if (scoped.length < threadMsgs.length) {
+                thActs.appendChild(createBtnEl(doc, showFullThread ? 'Scope to task' : `Show full thread (${threadMsgs.length})`, {
+                    variant: 'ghost',
+                    onClick: () => { showFullThread = !showFullThread; render(); },
+                }));
+            }
+            if (threadId) {
+                thActs.appendChild(createBtnEl(doc, 'Open in Chat', {
+                    variant: 'ghost',
+                    onClick: () => navigateRoute({ view: 'chat', channel: t.channel ?? 'main', thread: threadId }),
+                }));
+            }
+            thHead.append(thLbl, thActs);
+            thSec.appendChild(thHead);
+            for (const msg of shown) {
+                const mRow = doc.createElement('div');
+                mRow.className = 'imp-tasks-thread-msg';
+                mRow.dataset['msgId'] = msg.id;
+                const mHead = doc.createElement('div');
+                mHead.className = 'imp-tasks-thread-msg-head';
+                const age = doc.createElement('span');
+                age.className = 'imp-tasks-age';
+                age.textContent = formatRelativeAge(msg.created_at);
+                if (msg.created_at > 0)
+                    ageEls.push({ el: age, ts: msg.created_at });
+                mHead.append(createTaskPrincipalNode(doc, msg.author, mdOpts), age);
+                const mBody = doc.createElement('div');
+                mBody.className = 'imp-tasks-thread-msg-body';
+                mountCachedMd(`thread:${msg.id}`, mBody, msg.body);
+                mRow.append(mHead, mBody);
+                thSec.appendChild(mRow);
+            }
+            const thForm = doc.createElement('form');
+            thForm.className = 'imp-tasks-reply-form';
+            const thInput = doc.createElement('input');
+            thInput.type = 'text';
+            thInput.className = 'imp-tasks-input';
+            thInput.placeholder = 'Reply on task thread…';
+            thInput.setAttribute('aria-label', 'Reply on task thread');
+            thInput.disabled = mutating;
+            thForm.addEventListener('submit', (ev) => {
+                ev.preventDefault();
+                const val = thInput.value.trim();
+                if (!val)
+                    return;
+                void runMutation(() => patchTask({ reply: val }));
+            });
+            thForm.append(thInput, createBtnEl(doc, 'Send', { variant: 'secondary', disabled: mutating, onClick: () => thForm.requestSubmit() }));
+            thSec.appendChild(thForm);
+            body.appendChild(thSec);
         }
         // Decision history + timeline
         if ((t.decision_history && t.decision_history.length > 0) || detail.timeline.length > 0) {
@@ -1763,6 +2530,7 @@ export function mountTasksDetail(root, ctx, host, options) {
             render();
         }
     };
+    let lastEpoch = tasksMutationEpoch.peek();
     const runMutation = async (fn) => {
         if (mutating || sig.aborted)
             return;
@@ -1774,6 +2542,8 @@ export function mountTasksDetail(root, ctx, host, options) {
             if (sig.aborted)
                 return;
             mutating = false;
+            render();
+            lastEpoch = tasksMutationEpoch.peek() + 1;
             bumpTasksMutationEpoch(host);
             await load();
         }
@@ -1794,11 +2564,13 @@ export function mountTasksDetail(root, ctx, host, options) {
             pendingStatus = null;
             offlineUncached = false;
             notFound = false;
+            editingTitle = false;
+            showFullThread = false;
+            replyMode = 'reply';
             shell.scrollTop = 0;
             void load();
         }
     });
-    let lastEpoch = tasksMutationEpoch.peek();
     const stopEpoch = effect(() => {
         const ep = tasksMutationEpoch.value;
         if (ep === lastEpoch)
@@ -1877,9 +2649,13 @@ export function mountTasksDetail(root, ctx, host, options) {
         }
     };
     shell.addEventListener('keydown', onKeyDown, { signal: sig });
+    let disposed = false;
     const dispose = () => {
+        if (disposed)
+            return;
+        disposed = true;
         if (!options?.isStandaloneDrawer) {
-            mountedDetailWidgets = Math.max(0, mountedDetailWidgets - 1);
+            mountedDetailCount.value = Math.max(0, mountedDetailCount.peek() - 1);
         }
         unsubParams();
         stopEpoch();
@@ -1890,7 +2666,7 @@ export function mountTasksDetail(root, ctx, host, options) {
             clearTimeout(seqTimer);
         reqAc?.abort();
         ac.abort();
-        shell.remove();
+        drawer.remove();
     };
     sig.addEventListener('abort', dispose, { once: true });
     void load();

@@ -294,6 +294,103 @@ fn g8_legacy_ui_manifest_key_fails_ratchet() {
 }
 
 #[test]
+fn g8_validates_ui_blocks_and_rejects_legacy_ui_widgets() {
+    let dir = build_clean_fixture();
+    let alpha_manifest = dir.path().join("plugins/alpha/plugin.toml");
+    let mut alpha_body = fs::read_to_string(&alpha_manifest).unwrap();
+    alpha_body.push_str(
+        r#"
+[ui]
+entry = "ui/dist/index.js"
+
+[[ui.pages]]
+id = "alpha"
+title = "Alpha"
+widget = "alpha.panel"
+
+[[ui.blocks]]
+kind = "alpha.panel"
+title = "Alpha Panel"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "state.read"]
+reads = ["*"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane"]
+offline = "interactive"
+entry = "ui/dist/index.js"
+"#,
+    );
+    write(&alpha_manifest, &alpha_body);
+    let clean = check(dir.path());
+    assert_eq!(
+        clean.status,
+        HealthStatus::Pass,
+        "valid [[ui.blocks]] + [[ui.pages]] must pass G8: {:?}",
+        clean.violations
+    );
+    assert_eq!(metric(&clean, "ui_manifest_drift"), 0);
+
+    // Legacy [ui].widgets string array and invalid [[ui.blocks]] must fail G8.
+    let beta_manifest = dir.path().join("plugins/beta/plugin.toml");
+    let beta_orig = fs::read_to_string(&beta_manifest).unwrap();
+    write(
+        &beta_manifest,
+        &format!(
+            "{beta_orig}\n[ui]\nwidgets = [\"beta.card\"]\n\n[[ui.blocks]]\nkind = \"alpha.stolen\"\ntitle = \"Bad\"\n"
+        ),
+    );
+    let rep = check(dir.path());
+    assert_eq!(rep.status, HealthStatus::Fail);
+    assert_eq!(metric(&rep, "ui_manifest_drift"), 2, "{:?}", rep.violations);
+    assert!(rep
+        .violations
+        .iter()
+        .any(|v| v.gate_id == "G8" && v.summary.contains("legacy_ui_widgets")));
+    assert!(rep
+        .violations
+        .iter()
+        .any(|v| v.gate_id == "G8" && v.summary.contains("unowned_kind_prefix")));
+
+    // Legacy [[ui.widgets]] table array must also fail G8.
+    write(
+        &beta_manifest,
+        &format!(
+            "{beta_orig}\n[ui]\nentry = \"ui/dist/index.js\"\n\n[[ui.widgets]]\nid = \"beta.card\"\nkind = \"beta.card\"\n"
+        ),
+    );
+    let rep_tbl = check(dir.path());
+    assert_eq!(rep_tbl.status, HealthStatus::Fail);
+    assert_eq!(metric(&rep_tbl, "ui_manifest_drift"), 1);
+    assert!(rep_tbl
+        .violations
+        .iter()
+        .any(|v| v.gate_id == "G8" && v.summary.contains("legacy_ui_widgets")));
+
+    // Cross-plugin duplicate block kind (via `-` -> `_` normalized prefix) fails G8.
+    let beta_dup = beta_orig.replace("name = \"beta\"", "name = \"alpha\"");
+    write(
+        &beta_manifest,
+        &format!(
+            "{beta_dup}\n[ui]\n\n[[ui.blocks]]\nkind = \"alpha.panel\"\ntitle = \"Dup\"\n"
+        ),
+    );
+    let rep_dup = check(dir.path());
+    assert_eq!(rep_dup.status, HealthStatus::Fail);
+    assert_eq!(metric(&rep_dup, "ui_manifest_drift"), 1, "{:?}", rep_dup.violations);
+    assert!(rep_dup
+        .violations
+        .iter()
+        .any(|v| v.gate_id == "G8" && v.summary.contains("duplicate [[ui.blocks]] kind `alpha.panel`")));
+}
+
+#[test]
 fn g9_unbundled_dead_plugin_crate_and_orphan_mod_fail_ratchet() {
     let dir = build_clean_fixture();
     write(

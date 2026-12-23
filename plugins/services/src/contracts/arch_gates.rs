@@ -1218,13 +1218,26 @@ pub(super) fn check_g8_ui_manifests(
     counts: &mut BTreeMap<&'static str, u64>,
     violations: &mut Vec<HealthViolation>,
 ) {
+    let mut block_owners: BTreeMap<String, String> = BTreeMap::new();
     for p in plugins {
-        if p.layer != "oss" {
-            continue;
-        }
+        let is_oss = p.layer == "oss";
         let mpath = format!("{}/plugin.toml", p.rel_dir);
         let ui_sec = p.arch_meta.ui.as_ref().and_then(|v| v.as_table());
-        if p.has_ui_dir && ui_sec.is_none() {
+        if p.arch_meta.ui.is_some() && ui_sec.is_none() {
+            inc(counts, "ui_manifest_drift");
+            push_violation(
+                violations,
+                ViolationInput {
+                    gate_id: "G8",
+                    severity: HealthSeverity::Error,
+                    path: mpath.clone(),
+                    line: None,
+                    subject: "invalid_ui_section",
+                    summary: format!("[ui] in {mpath} must be a TOML table"),
+                    detail: "Declare `[ui]` as a TOML table with canonical `[[ui.blocks]]` entries.",
+                },
+            );
+        } else if is_oss && p.has_ui_dir && ui_sec.is_none() {
             inc(counts, "ui_manifest_drift");
             push_violation(
                     violations,
@@ -1240,6 +1253,74 @@ pub(super) fn check_g8_ui_manifests(
                 );
         }
         if let Some(tbl) = ui_sec {
+            let plugin_name = p
+                .manifest
+                .as_ref()
+                .and_then(|m| m.name.as_deref())
+                .unwrap_or(&p.dir_name);
+            let ring = if p.arch_meta.distribution.as_deref() == Some("external-only") {
+                crate::blocks::TrustRing::Ring2
+            } else if is_oss {
+                crate::blocks::TrustRing::Ring1a
+            } else {
+                crate::blocks::TrustRing::Ring1b
+            };
+            match crate::blocks::parse_ui_blocks_from_ui_table(plugin_name, tbl, ring) {
+                Ok(decls) => {
+                    for decl in decls {
+                        if let Some(prev) = block_owners.get(&decl.kind) {
+                            inc(counts, "ui_manifest_drift");
+                            push_violation(
+                                violations,
+                                ViolationInput {
+                                    gate_id: "G8",
+                                    severity: HealthSeverity::Error,
+                                    path: mpath.clone(),
+                                    line: None,
+                                    subject: &format!("dup_ui_block:{}", decl.kind),
+                                    summary: format!(
+                                        "duplicate [[ui.blocks]] kind `{}` in {mpath} (also declared in {prev})",
+                                        decl.kind
+                                    ),
+                                    detail: "Each [[ui.blocks]] kind must be owned by a single plugin manifest.",
+                                },
+                            );
+                        } else {
+                            block_owners.insert(decl.kind, mpath.clone());
+                        }
+                    }
+                }
+                Err(errs) => {
+                    for err in errs {
+                        let subject = if err.code == "legacy_ui_widgets" {
+                            "legacy_ui_key:widgets".to_string()
+                        } else {
+                            format!("ui_block:{}:{}", err.code, err.path)
+                        };
+                        let detail = if err.code == "legacy_ui_widgets" {
+                            "Migrate legacy [ui].widgets / [[ui.widgets]] to canonical [[ui.blocks]] (specs/blocks.md §7.1)."
+                        } else {
+                            "Fix [[ui.blocks]] declaration to satisfy specs/blocks.md §§3.2, 6.1, and 7.1."
+                        };
+                        inc(counts, "ui_manifest_drift");
+                        push_violation(
+                            violations,
+                            ViolationInput {
+                                gate_id: "G8",
+                                severity: HealthSeverity::Error,
+                                path: mpath.clone(),
+                                line: None,
+                                subject: &subject,
+                                summary: format!("{mpath}: {err}"),
+                                detail,
+                            },
+                        );
+                    }
+                }
+            }
+            if !is_oss {
+                continue;
+            }
             for legacy in ["stylesheets", "omnibox_providers"] {
                 if tbl.contains_key(legacy) {
                     inc(counts, "ui_manifest_drift");

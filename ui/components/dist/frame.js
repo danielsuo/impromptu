@@ -3,1078 +3,929 @@
 // <imp-frame> — blob-free HTTP-CSP opaque sandbox, private MessageChannel & SEP-1865 MCP Apps host (ui/SPEC.md §7.2.6, §7.3 #100).
 import { createImpClient, getDefaultImpClient } from '../core/client.js';
 import { MAX_SCHEMA_DEPTH, defaultDispatcher, mintClientOpId, validateJsonSchema } from '../core/dispatch.js';
-import { can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability, requestConfirm } from '../core/doors.js';
+import { can, canRead, canWrite, isReadOnlyCapability, requestConfirm } from '../core/doors.js';
 import { MAX_STATE_BYTES, attachDrivable } from '../core/drivable.js';
 import { cycleFocusRegion, ensureFocusVisible, isElementInert, isElementVisible, resolvePaneId } from '../core/focus.js';
-import { isPlainObject, isProtoKey, isValidCapability, utf8 } from '../core/mount.js';
+import { checkCapabilities, freezeManifest, isPlainObject as isO, isProtoKey as isPK, isValidCapability as isVC, utf8 } from '../core/mount.js';
 import { attachPress } from '../core/press.js';
-import { DEFAULT_FRAME_BURST, DEFAULT_FRAME_MAX_BYTES, DEFAULT_FRAME_RATE, createFrameChannel } from '../core/transports/frame.js';
+import { ESCAPE_FOCUS_DIRS, FRAME_CHORDS, FRAME_READ_KINDS, bindFramePort, createFrameChannel } from '../core/transports/frame.js';
 import { MAX_FRAME_DIRECT_TOOLS, MAX_FRAME_TOOLS, sanitizeToolDescription } from '../core/webmcp/registry.js';
 import { THEME_TOKEN_NAMES, onThemeChange, resolveTheme } from '../theme/index.js';
-export const IMP_FRAME_TAG = 'imp-frame', MCP_APPS_PROTOCOL_VERSION = '2026-01-26';
-export const MIN_FRAME_HEIGHT = 48, DEFAULT_FRAME_MAX_HEIGHT = 640, FRAME_RESIZE_INTERVAL_MS = 100;
-const frz = Object.freeze, isA = Array.isArray;
+export const IMP_FRAME_TAG = 'imp-frame', MCP_APPS_PROTOCOL_VERSION = '2026-01-26', MIN_FRAME_HEIGHT = 48, DEFAULT_FRAME_MAX_HEIGHT = 640, FRAME_RESIZE_INTERVAL_MS = 100;
+let frz = Object.freeze, isA = Array.isArray, jS = JSON.stringify, mkS = (s) => new Set(s.split(' ')), U, fSeq = 0;
 export const DEFAULT_FRAME_CAPABILITIES = frz({ capabilities: frz([]), tainted: true });
-const Host = typeof HTMLElement !== 'undefined' ? HTMLElement : class {
-};
-const ESC_DIRS = new Set(['prev', 'next', 'region']);
-const SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
-const SCHEMA_KEYS = new Set(['type', 'description', 'properties', 'required', 'enum', 'items', 'minimum', 'maximum', 'maxLength', 'maxItems', 'additionalProperties']);
-const DOOR_RANK = { read: 0, 'two-way': 1, 'one-way': 2 };
-const TOOL_SEG_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/, FRAME_CAP_PATH_RE = /^\/api\/frame\/[0-9a-f]{32}$/, NONCE_RE = /^[0-9a-f]{32,128}$/;
-const EMPTY_SCHEMA = frz({ type: 'object', additionalProperties: false });
-const NON_COLOR_FALLBACK = { '--imp-measure': '68ch', '--imp-border-width': '1px', '--imp-radius-sm': '6px', '--imp-radius-md': '8px', '--imp-radius-lg': '12px', '--imp-ease-standard': 'cubic-bezier(0.2, 0, 0, 1)', '--imp-ease-spring': 'cubic-bezier(0.32, 0.72, 0, 1)' };
-const TAB_SEL = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),summary,[contenteditable]:not([contenteditable="false"]),[tabindex]';
-const UPGRADE = ['title', 'srcHtml', 'srcModule', 'srcUrl', 'protocol', 'capabilities', 'maxHeight', 'hostBridge'];
-const READ_KINDS = new Set(['nodes', 'table', 'node', 'table_get', 'edges', 'tag_counts', 'sync_meta', 'snapshot']);
-const NODE_OPS = new Set(['PutNode', 'PatchNode', 'DeleteNode', 'AddTags', 'RemoveTags']), TABLE_OPS = new Set(['TablePut', 'TablePatch', 'TableDelete']);
-let frameSeq = 0;
-const maxDoor = (a, b) => (DOOR_RANK[a] >= DOOR_RANK[b] ? a : b);
-const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-const isStr = (v) => typeof v === 'string';
-const isNonEmpty = (v) => isStr(v) && v.length > 0;
-const errMsg = (e, fb) => (e instanceof Error ? e.message : fb);
-const subAbort = (parent) => { const c = new AbortController(); parent.addEventListener('abort', () => c.abort(), { once: true, signal: c.signal }); return c; };
-const failRes = (code, message) => ({ ok: false, code, message, clientOpId: mintClientOpId() });
-const cleanText = (s, max = 200) => s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
+let Host = globalThis.HTMLElement ?? class {
+}, ST = mkS('object array string number integer boolean null'), SK = mkS('type description properties required enum items minimum maximum maxLength maxItems additionalProperties'), NO = mkS('PutNode PatchNode DeleteNode AddTags RemoveTags'), TO = mkS('TablePut TablePatch TableDelete'), ND = mkS('put_node patch_node delete_node set_tags'), DR = { read: 0, 'two-way': 1, 'one-way': 2 }, EMPTY = frz({ type: 'object', additionalProperties: false }), FB = { '--imp-measure': '68ch', '--imp-border-width': '1px', '--imp-radius-sm': '6px', '--imp-radius-md': '8px', '--imp-radius-lg': '12px', '--imp-ease-standard': 'cubic-bezier(0.2, 0, 0, 1)', '--imp-ease-spring': 'cubic-bezier(0.32, 0.72, 0, 1)' }, TAB = 'a[href],button,input:not([type="hidden"]),select,textarea,summary,[contenteditable]:not([contenteditable="false"]),[tabindex]', SA = { 'src-html': '_sh', 'src-module': '_sm', 'src-url': '_su' }, isN = (v) => typeof v === 'number' && Number.isFinite(v), isS = (v) => typeof v === 'string', isB = (v) => typeof v === 'boolean', isNE = (v) => isS(v) && !!v, isSeq = (v) => Number.isSafeInteger(v) && v >= 0, isPr = (v) => v === 'imp' || v === 'mcp-apps', okSc = (s) => isNE(s) && !isPK(s), okSt = (s, m) => !s.startsWith('local:') && canRead(s, m), hasRd = (m) => !!(m.reads?.some((s) => okSt(s, m)) || m.capabilities.some((c) => c.startsWith('state.read:') && okSt(c.slice(11), m))), okRs = (rs, m) => rs ? !!rs.length && rs.every((s) => okSt(s, m)) : hasRd(m), isAct = (s) => s !== 'empty' && s !== 'fault', jLen = (v) => utf8.encode(jS(v)).byteLength, maxD = (a, b) => DR[a] >= DR[b] ? a : b, eMsg = (e, fb = 'Failed') => e instanceof Error ? e.message : fb, minH = (v) => Math.max(48, Math.round(v)), toMh = (v) => v === 'fill' ? 'fill' : isN(v) ? minH(v) : 640, subAc = (p) => { let c = new AbortController(); p.addEventListener('abort', () => c.abort(), { once: true, signal: c.signal }); return c; }, dropAc = (m, k) => { let c = m.get(k); return !!c && (m.delete(k), c.abort(), true); }, foc = (el) => { el.focus({ preventScroll: true }); ensureFocusVisible(el); }, okFn = (fn) => { try {
+    return fn() === true;
+}
+catch {
+    return false;
+} }, fail = (code, message) => ({ ok: false, code, message, clientOpId: mintClientOpId() }), clean = (s, n = 200) => s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
     .replace(/!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])/g, '$1').replace(/(?:https?|javascript|data|vbscript|blob|file|ui):[^\s)>]*/gi, '')
-    .replace(/(^|\s)\/\/[^\s)>]*/g, '$1').replace(/\s+/g, ' ').trim().slice(0, max);
-function ctEq(a, b) {
+    .replace(/(^|\s)\/\/[^\s)>]*/g, '$1').replace(/\s+/g, ' ').trim().slice(0, n), ctEq = (a, b) => {
     if (a.length !== b.length)
         return false;
     let d = 0;
     for (let i = 0; i < a.length; i++)
         d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    return d === 0;
-}
-export const resolveFrameProtocol = (explicit, srcUrl) => explicit === 'imp' || explicit === 'mcp-apps' ? explicit : srcUrl?.trimStart().startsWith('ui://') ? 'mcp-apps' : 'imp';
-export const clampFrameHeight = (raw, maxHeight, fallback = MIN_FRAME_HEIGHT) => Math.min(Math.max(MIN_FRAME_HEIGHT, isNum(maxHeight) ? Math.round(maxHeight) : DEFAULT_FRAME_MAX_HEIGHT), Math.max(MIN_FRAME_HEIGHT, Math.round(isNum(raw) ? raw : fallback)));
-export const sanitizeFrameToolDescription = (raw, door) => sanitizeToolDescription(cleanText(raw, 200), door);
-function sanitizeSchema(raw, depth = 0) {
-    if (depth > MAX_SCHEMA_DEPTH)
+    return !d;
+}, dScope = (op) => {
+    const k = op.kind, s = ND.has(k) ? 'nodes' : k === 'put_edge' || k === 'delete_edge' ? 'edges'
+        : k === 'table_put' ? op.row?.table : k === 'table_patch' || k === 'table_delete' ? op.table : k === 'emit_event' ? op.eventKind : '';
+    return okSc(s) ? s : '';
+}, thBase = (t) => ({
+    colorScheme: t.scheme, contrast: t.contrast, density: t.density, textScale: t.textScale,
+    motionScale: t.motionScale, reducedMotion: t.reducedMotion, forcedColors: t.forcedColors,
+});
+export const resolveFrameProtocol = (explicit, srcUrl) => isPr(explicit) ? explicit : srcUrl?.trimStart().startsWith('ui://') ? 'mcp-apps' : 'imp';
+export const clampFrameHeight = (raw, maxHeight, fallback = MIN_FRAME_HEIGHT) => Math.min(isN(maxHeight) ? minH(maxHeight) : 640, minH(isN(raw) ? raw : fallback));
+export const sanitizeFrameToolDescription = (raw, door) => sanitizeToolDescription(clean(raw), door);
+function sanSch(raw, d = 0) {
+    if (d > MAX_SCHEMA_DEPTH)
         return `schema depth > ${MAX_SCHEMA_DEPTH}`;
-    if (!isPlainObject(raw))
+    if (!isO(raw))
         return 'invalid schema';
-    const out = {};
-    for (const k of Object.keys(raw)) {
-        const v = raw[k];
-        if (isProtoKey(k) || !SCHEMA_KEYS.has(k))
-            return 'invalid schema key';
+    let o = {};
+    for (let k of Object.keys(raw)) {
+        let v = raw[k], b = 'invalid ' + k;
+        if (isPK(k) || !SK.has(k))
+            return b;
         if (k === 'type') {
-            if (!isStr(v) || !SCHEMA_TYPES.has(v))
-                return 'invalid type';
-            out[k] = v;
+            if (!isS(v) || !ST.has(v))
+                return b;
         }
         else if (k === 'description') {
-            if (!isStr(v))
-                return 'invalid description';
-            out[k] = cleanText(v, 200);
+            if (!isS(v))
+                return b;
+            v = clean(v);
         }
         else if (k === 'additionalProperties') {
-            if (typeof v !== 'boolean')
-                return 'invalid additionalProperties';
-            out[k] = v;
+            if (!isB(v))
+                return b;
         }
         else if (k === 'required') {
-            if (!isA(v) || v.some((r) => !isStr(r) || isProtoKey(r)))
-                return 'invalid required';
-            out[k] = frz([...v]);
+            if (!isA(v) || v.some((r) => !isS(r) || isPK(r)))
+                return b;
+            v = frz([...v]);
         }
         else if (k === 'enum') {
-            if (!isA(v) || v.some((x) => !isStr(x) && typeof x !== 'boolean' && !isNum(x)))
-                return 'invalid enum';
-            out[k] = frz([...v]);
+            if (!isA(v) || v.some((x) => !isS(x) && !isB(x) && !isN(x)))
+                return b;
+            v = frz([...v]);
         }
         else if (k === 'properties') {
-            if (!isPlainObject(v))
-                return 'invalid properties';
-            const p = {};
-            for (const pk of Object.keys(v)) {
-                if (isProtoKey(pk))
-                    return 'invalid key';
-                const s = sanitizeSchema(v[pk], depth + 1);
-                if (isStr(s))
+            if (!isO(v))
+                return b;
+            let p = {};
+            for (let pk of Object.keys(v)) {
+                if (isPK(pk))
+                    return b;
+                let s = sanSch(v[pk], d + 1);
+                if (isS(s))
                     return s;
                 p[pk] = s;
             }
-            out[k] = frz(p);
+            v = frz(p);
         }
         else if (k === 'items') {
-            const s = sanitizeSchema(v, depth + 1);
-            if (isStr(s))
-                return s;
-            out[k] = s;
+            v = sanSch(v, d + 1);
+            if (isS(v))
+                return v;
         }
-        else {
-            if (!isNum(v))
-                return 'invalid bound';
-            out[k] = v;
-        }
+        else if (!isN(v))
+            return b;
+        o[k] = v;
     }
-    return frz(out);
+    return frz(o);
 }
-export const validateFrameToolSchema = (raw, depth = 0) => { const r = sanitizeSchema(raw, depth); return isStr(r) ? r : null; };
-function collectReadScopes(q, top, out) {
-    if (!isPlainObject(q) || !isStr(q['kind']) || !READ_KINDS.has(q['kind']))
+export const validateFrameToolSchema = (raw, depth = 0) => { let r = sanSch(raw, depth); return isS(r) ? r : null; };
+function rdScopes(q, top, out) {
+    if (!isO(q) || !isS(q.kind) || !FRAME_READ_KINDS.has(q.kind))
         return false;
-    const k = q['kind'];
+    let k = q.kind;
     if (k === 'snapshot')
-        return top && isA(q['reads']) && q['reads'].length > 0 && q['reads'].every((c) => collectReadScopes(c, false, out));
-    if (k === 'table' || k === 'table_get') {
-        if (!isNonEmpty(q['table']) || isProtoKey(q['table']) || (k === 'table_get' && !isStr(q['pk']) && !isNum(q['pk'])))
-            return false;
-        out.push(q['table']);
-        return true;
-    }
-    if ((k === 'node' && !isNonEmpty(q['id'])) || (k === 'edges' && (!isNonEmpty(q['nodeId']) || (q['dir'] !== 'out' && q['dir'] !== 'in'))))
-        return false;
-    out.push(k);
-    return true;
+        return top && isA(q.reads) && !!q.reads.length && q.reads.every((c) => rdScopes(c, false, out));
+    if (k === 'table' || k === 'table_get')
+        return okSc(q.table) && (k === 'table' || isS(q.pk) || isN(q.pk)) && (out.push(q.table), true);
+    return !(k === 'node' && !isNE(q.id)) && !(k === 'edges' && (!isNE(q.nodeId) || (q.dir !== 'out' && q.dir !== 'in'))) && (out.push(k), true);
 }
-function singleVariantScope(obj, isPre) {
-    if (!isPlainObject(obj))
+function varScope(o, pre) {
+    let ks = isO(o) ? Object.keys(o) : [], k = ks.length === 1 ? ks[0] : '', v = k ? o[k] : 0;
+    if (!isO(v))
         return '';
-    const keys = Object.keys(obj), k = keys.length === 1 ? keys[0] : '', v = k ? obj[k] : undefined;
-    if (!isPlainObject(v))
-        return '';
-    const s = isPre ? (k === 'TableVersion' ? v['table'] : k === 'NodeVersion' ? 'nodes' : k === 'EdgeExists' ? 'edges' : '')
-        : TABLE_OPS.has(k) ? v['table'] : k === 'EmitEvent' ? v['kind'] : NODE_OPS.has(k) ? 'nodes' : k === 'PutEdge' || k === 'DeleteEdge' ? 'edges' : '';
-    return isNonEmpty(s) && !isProtoKey(s) ? s : '';
+    let s = pre ? (k === 'TableVersion' ? v.table : k === 'NodeVersion' ? 'nodes' : k === 'EdgeExists' ? 'edges' : '')
+        : TO.has(k) ? v.table : k === 'EmitEvent' ? v.kind : NO.has(k) ? 'nodes' : k === 'PutEdge' || k === 'DeleteEdge' ? 'edges' : '';
+    return okSc(s) ? s : '';
 }
-function verifyInbound(root, cap) {
-    const allowNan = isPlainObject(root) && root['v'] === 1 && root['type'] === 'frame.resize', seen = new Set();
-    let bytes = 0;
-    const addStr = (s, pad) => (bytes += pad, s.length <= cap - bytes && (bytes += utf8.encode(s).byteLength) <= cap);
-    const walk = (v, d, key) => {
-        if (d > 24)
-            return 'max_depth';
-        if (typeof v === 'number')
-            return !Number.isFinite(v) && !(allowNan && d === 1 && key === 'height') ? 'non_finite' : (bytes += 8) > cap ? 'max_bytes' : null;
-        if (v == null || typeof v === 'boolean')
-            return (bytes += 8) > cap ? 'max_bytes' : null;
-        if (isStr(v))
-            return addStr(v, 2) ? null : 'max_bytes';
-        if (typeof v !== 'object')
-            return 'non_cloneable';
-        if (typeof SharedArrayBuffer === 'function' && (v instanceof SharedArrayBuffer || (ArrayBuffer.isView(v) && v.buffer instanceof SharedArrayBuffer)))
-            return 'shared_buffer';
-        if (v instanceof ArrayBuffer || ArrayBuffer.isView(v))
-            return (bytes += ArrayBuffer.isView(v) ? v.buffer.byteLength : v.byteLength) > cap ? 'max_bytes' : null;
-        if (seen.has(v))
-            return 'cycle';
-        if (!isA(v) && !isPlainObject(v))
-            return 'non_plain';
-        if ((bytes += 2) > cap)
-            return 'max_bytes';
-        seen.add(v);
-        if (isA(v)) {
-            for (const x of v) {
-                const e = walk(x, d + 1, '');
-                if (e)
-                    return e;
-            }
-        }
-        else
-            for (const k of Object.keys(v)) {
-                if (isProtoKey(k))
-                    return 'forbidden_key';
-                if (!addStr(k, 3))
-                    return 'max_bytes';
-                const e = walk(v[k], d + 1, k);
-                if (e)
-                    return e;
-            }
-        seen.delete(v);
+export function filterFrameSyncEvent(ev, m, storeId, scopes) {
+    if (!okRs(scopes, m))
         return null;
-    };
-    return walk(root, 0, '');
+    if (ev.kind === 'status')
+        return ev;
+    if (ev.storeId !== storeId)
+        return null;
+    if (ev.kind === 'hello') {
+        if (!ev.stores || canRead('sync_meta', m))
+            return ev;
+        let { stores: _s, ...r } = ev;
+        return r;
+    }
+    if (ev.kind !== 'delta')
+        return ev;
+    let ops = ev.ops.filter((op) => { let s = dScope(op); return !!s && (!scopes || scopes.includes(s)) && okSt(s, m); });
+    return !ops.length ? null : ops.length === ev.ops.length ? ev : { kind: 'delta', storeId, txSeq: ev.txSeq, lastSeq: ev.lastSeq, ops };
 }
 export function buildThemeBridgePayload(t, target) {
-    const doc = target?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
-    const root = doc?.documentElement ?? null, cs = root && doc?.defaultView ? doc.defaultView.getComputedStyle(root) : null;
-    const tokens = {}, cols = t.colors;
-    for (const n of THEME_TOKEN_NAMES) {
-        tokens[n] = cols[n] ?? (cs?.getPropertyValue(n).trim() || (n === '--imp-font-sans' ? t.fontSans : n === '--imp-font-mono' ? t.fontMono : NON_COLOR_FALLBACK[n] ?? 'none'));
-    }
-    let dir = null;
+    let doc = target?.ownerDocument ?? globalThis.document, root = doc?.documentElement ?? null, cs = root && doc?.defaultView ? doc.defaultView.getComputedStyle(root) : null, tokens = {}, cols = t.colors, dir = null;
+    for (let n of THEME_TOKEN_NAMES)
+        tokens[n] = cols[n] ?? (cs?.getPropertyValue(n).trim() || (n === '--imp-font-sans' ? t.fontSans : n === '--imp-font-mono' ? t.fontMono : FB[n] ?? 'none'));
     for (let el = target ?? root; el; el = el.parentElement) {
-        const d = el.getAttribute('dir');
+        let d = el.getAttribute('dir');
         if (d === 'rtl' || d === 'ltr') {
             dir = d;
             break;
         }
     }
-    return frz({
-        id: t.id, scheme: t.scheme, colorScheme: t.scheme, contrast: t.contrast, density: t.density, textScale: t.textScale,
-        motionScale: t.motionScale, reducedMotion: t.reducedMotion, forcedColors: t.forcedColors,
-        dir: dir ?? (cs?.direction === 'rtl' ? 'rtl' : 'ltr'), tokens: frz(tokens),
-    });
+    return frz({ id: t.id, scheme: t.scheme, ...thBase(t), dir: dir ?? (cs?.direction === 'rtl' ? 'rtl' : 'ltr'), tokens: frz(tokens) });
 }
 export const buildMcpHostContext = (p, maxHeight) => ({
-    theme: p.scheme, colorScheme: p.scheme, contrast: p.contrast, density: p.density, textScale: p.textScale,
-    motionScale: p.motionScale, reducedMotion: p.reducedMotion, forcedColors: p.forcedColors, dir: p.dir,
-    displayMode: maxHeight === 'fill' ? 'fullscreen' : 'inline',
-    ...(isNum(maxHeight) ? { containerDimensions: { maxHeight } } : {}),
-    styles: { variables: p.tokens },
+    theme: p.scheme, ...thBase(p), dir: p.dir, displayMode: maxHeight === 'fill' ? 'fullscreen' : 'inline',
+    ...(isN(maxHeight) && { containerDimensions: { maxHeight } }), styles: { variables: p.tokens },
 });
 export const createHttpFrameMinter = (o = {}) => async (req, signal) => {
-    const r = await (o.client ?? (o.fetch ? createImpClient({ fetch: o.fetch }) : getDefaultImpClient())).fetch(o.endpoint ?? '/api/frame', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(req), signal });
+    let r = await (o.client ?? (o.fetch ? createImpClient({ fetch: o.fetch }) : getDefaultImpClient())).fetch(o.endpoint ?? '/api/frame', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: jS(req), signal });
     if (!r.ok)
         throw new Error(`Frame mint failed (${r.status})`);
-    const d = await r.json();
-    if (!isPlainObject(d) || !isStr(d['url']) || !isStr(d['initNonce']))
+    let d = await r.json();
+    if (!isO(d) || !isS(d.url) || !isS(d.initNonce))
         throw new Error('Invalid frame mint payload');
-    return { url: d['url'], initNonce: d['initNonce'] };
+    return { url: d.url, initNonce: d.initNonce };
 };
-let defaultMinter = createHttpFrameMinter();
-export const setDefaultFrameMinter = (minter) => { const prev = defaultMinter; defaultMinter = minter; return prev; };
-function validateMintedUrl(raw, href, bu = '') {
-    const b = new URL(href), u = new URL(raw.trim(), href), p = u.pathname, bp = bu ? new URL(bu, href).pathname.replace(/\/+$/, '') : '';
-    if (!/^https?:$/.test(u.protocol) || u.origin !== b.origin || !FRAME_CAP_PATH_RE.test(bp ? (p.startsWith(bp + '/') ? p.slice(bp.length) : '') : p) || u.search || u.hash)
+let defMinter = createHttpFrameMinter();
+export const setDefaultFrameMinter = (minter) => { let p = defMinter; defMinter = minter; return p; };
+function okMintUrl(raw, href, bu = '') {
+    let b = new URL(href), u = new URL(raw.trim(), href), p = u.pathname, bp = bu ? new URL(bu, href).pathname.replace(/\/+$/, '') : '';
+    if (!/^https?:$/.test(u.protocol) || u.origin !== b.origin || !/^\/api\/frame\/[0-9a-f]{32}$/.test(bp ? (p.startsWith(bp + '/') ? p.slice(bp.length) : '') : p) || u.search || u.hash)
         throw new Error('Invalid frame cap URL');
     return p;
 }
 export class ImpFrame extends Host {
     static observedAttributes = ['title', 'src-html', 'src-module', 'src-url', 'protocol', 'max-height', 'dir'];
-    _fid = `f${++frameSeq}`;
-    _title = '';
-    _fault = '';
-    _ts = '';
-    _sh;
-    _sm;
-    _su;
-    _pr;
-    _bridge;
-    _caps = DEFAULT_FRAME_CAPABILITIES;
-    _mh = DEFAULT_FRAME_MAX_HEIGHT;
-    _status = 'empty';
-    _height = 160;
+    _id = `f${++fSeq}`;
+    _ti = '';
+    _fl = '';
+    _cp = DEFAULT_FRAME_CAPABILITIES;
+    _mh = 640;
+    _st = 'empty';
+    _h = 160;
     _lra = -1e9;
-    _callSeq = 0;
-    _rt;
-    _ph = 0;
-    _mcpInit = false;
-    _refl = false;
-    _routing = false;
-    _inFrame = false;
-    _ac = null;
-    _genAc = null;
-    _toolsAc = null;
-    _mo = null;
-    _port = null;
-    _iframe = null;
-    _be = null;
-    _ae = null;
-    _vp = null;
-    _emptyEl = null;
-    _faultEl = null;
-    _fd = null;
-    _rb = null;
-    _drv = null;
-    _tools = [];
+    _cs = 0;
+    _tl = [];
     _tsp = [];
-    _gs;
-    _local = new Map();
+    _loc = new Map();
+    _ops = new Set();
+    _inf = new Map();
+    _sub = new Map();
     _pc = new Map();
-    get frameId() { return this._fid; }
-    get status() { return this._status; }
-    get height() { return this._height; }
-    get faultReason() { return this._fault; }
-    get iframeElement() { return this._iframe; }
-    get projectedTools() { return this._tools; }
-    get title() { return this._title || (this.getAttribute('title') ?? ''); }
-    set title(v) { this._title = v ?? ''; if (this.hasAttribute('title'))
-        this._setAttr('title', null); if (this._iframe)
-        this._iframe.title = this._label(); this._drv?.bumpEpoch(); }
+    get frameId() { return this._id; }
+    get status() { return this._st; }
+    get height() { return this._h; }
+    get faultReason() { return this._fl; }
+    get iframeElement() { return this._if ?? null; }
+    get projectedTools() { return this._tl; }
+    get title() { return this._ti || (this.getAttribute('title') ?? ''); }
+    set title(v) { this._ti = v ?? ''; if (this.hasAttribute('title'))
+        this._sa('title', null); if (this._if)
+        this._if.title = this._lbl(); this._dv?.bumpEpoch(); }
     get srcHtml() { return this._sh; }
-    set srcHtml(v) { if (this._sh !== v) {
-        this._sh = v;
-        if (this._ac)
-            this._boot();
-    } }
+    set srcHtml(v) { this._ss('_sh', v); }
     get srcModule() { return this._sm; }
-    set srcModule(v) { if (this._sm !== v) {
-        this._sm = v;
-        if (this._ac)
-            this._boot();
-    } }
+    set srcModule(v) { this._ss('_sm', v); }
     get srcUrl() { return this._su; }
-    set srcUrl(v) { if (this._su !== v) {
-        this._su = v;
-        if (this._ac)
-            this._boot();
-    } }
+    set srcUrl(v) { this._ss('_su', v); }
     get protocol() { return resolveFrameProtocol(this._pr, this._su); }
-    set protocol(v) { const n = v === 'imp' || v === 'mcp-apps' ? v : undefined; if (this._pr !== n) {
+    set protocol(v) { let n = isPr(v) ? v : U; if (this._pr !== n) {
         this._pr = n;
-        this._setAttr('protocol', n ?? null);
+        this._sa('protocol', n ?? null);
         if (this._ac)
             this._boot();
     } }
-    get capabilities() { return this._caps; }
+    get capabilities() { return this._cp; }
     set capabilities(v) {
-        this._caps = v && isPlainObject(v) && isA(v.capabilities) && v.capabilities.every(isValidCapability)
-            ? frz({ capabilities: frz([...v.capabilities]), ...(isA(v.reads) ? { reads: frz(v.reads.filter(isStr)) } : {}), ...(isA(v.writes) ? { writes: frz(v.writes.filter(isStr)) } : {}), tainted: Boolean(v.tainted) })
+        this._cp = isO(v) && isA(v.capabilities) && v.capabilities.every(isVC)
+            ? freezeManifest({ capabilities: v.capabilities, ...(isA(v.reads) && { reads: v.reads.filter(isS) }), ...(isA(v.writes) && { writes: v.writes.filter(isS) }), tainted: !!v.tainted })
             : DEFAULT_FRAME_CAPABILITIES;
-        this._setAttr('data-tainted', this._effCaps().tainted ? 'true' : null);
-        this._drv?.bumpEpoch();
+        this._sa('data-tainted', this._cp.tainted ? 'true' : null);
+        this._dv?.bumpEpoch();
     }
     get maxHeight() { return this._mh; }
     set maxHeight(v) {
-        const n = v === 'fill' ? 'fill' : isNum(v) ? Math.max(MIN_FRAME_HEIGHT, Math.round(v)) : DEFAULT_FRAME_MAX_HEIGHT;
+        let n = toMh(v);
         if (this._mh !== n) {
             this._mh = n;
-            this._setAttr('max-height', String(n));
-            this._applyLayout();
-            this._drv?.bumpEpoch();
+            this._sa('max-height', String(n));
+            this._lay();
+            this._dv?.bumpEpoch();
         }
     }
-    get hostBridge() { return this._bridge; }
-    set hostBridge(v) { this._bridge = v; }
+    get hostBridge() { return this._br; }
+    set hostBridge(v) { this._br = v; }
     connectedCallback() {
-        const rec = this;
-        for (const k of UPGRADE)
-            if (Object.prototype.hasOwnProperty.call(rec, k)) {
-                const v = rec[k];
+        let s = this, rec = s, MO = globalThis.MutationObserver;
+        for (let k of 'title srcHtml srcModule srcUrl protocol capabilities maxHeight hostBridge'.split(' '))
+            if (Object.hasOwn(rec, k)) {
+                let v = rec[k];
                 delete rec[k];
                 rec[k] = v;
             }
-        for (const a of ImpFrame.observedAttributes)
-            if (this.hasAttribute(a))
-                this._syncAttr(a, this.getAttribute(a), false);
-        this._ac?.abort();
-        const ac = (this._ac = new AbortController());
-        this._ensureDom(ac.signal);
-        this._setAttr('data-tainted', this._effCaps().tainted ? 'true' : null);
-        this._applyLayout();
-        onThemeChange(() => this._pushTheme(), { signal: ac.signal });
-        if (typeof MutationObserver === 'function') {
-            this._mo?.disconnect();
-            this._mo = new MutationObserver(() => this._pushTheme());
-            this._mo.observe(this.ownerDocument.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-scheme', 'data-contrast', 'data-motion', 'dir', 'style'] });
+        for (let a of ImpFrame.observedAttributes)
+            if (s.hasAttribute(a))
+                s._sy(a, s.getAttribute(a), false);
+        s._ac?.abort();
+        let signal = (s._ac = new AbortController()).signal;
+        s._dom(signal);
+        s._sa('data-tainted', s._cp.tainted ? 'true' : null);
+        s._lay();
+        onThemeChange(() => s._pt(), { signal });
+        if (MO) {
+            s._mo?.disconnect();
+            (s._mo = new MO(() => s._pt())).observe(s.ownerDocument.documentElement, { attributes: true, attributeFilter: 'data-theme data-scheme data-contrast data-motion dir style'.split(' ') });
         }
-        this._drv = attachDrivable(this, {
-            kind: 'frame', label: () => this._label(), tainted: () => Boolean(this._effCaps().tainted),
-            state: () => ({ frameId: this._fid, protocol: this.protocol, status: this._status, height: this._height, maxHeight: this._mh, tainted: Boolean(this._effCaps().tainted), toolCount: this._tools.length, ...(this._fault ? { fault: this._fault } : {}), ...(this._gs ? { guestState: this._gs } : {}) }),
-            commands: [{ id: 'frame.reload', title: 'Reload frame', description: 'Reloads the sandboxed frame with a fresh nonce and channel', door: 'two-way', capabilities: ['ui.navigate'], run: () => (this.reload(), true) }],
-        }, { signal: ac.signal });
-        this._boot();
+        s._dv = attachDrivable(s, {
+            kind: 'frame', label: () => s._lbl(), tainted: () => !!s._cp.tainted,
+            state: () => ({ frameId: s._id, protocol: s.protocol, status: s._st, height: s._h, maxHeight: s._mh, tainted: !!s._cp.tainted, toolCount: s._tl.length, ...(s._fl && { fault: s._fl }), ...(s._gs && { guestState: s._gs }) }),
+            commands: [{ id: 'frame.reload', title: 'Reload frame', description: 'Reloads the sandboxed frame with a fresh nonce and channel', door: 'two-way', capabilities: ['ui.navigate'], run: () => (s.reload(), true) }],
+        }, { signal });
+        s._boot();
     }
     connectedMoveCallback() { }
-    disconnectedCallback() { this._td(); this._local.clear(); this._mo?.disconnect(); this._mo = null; this._ac?.abort(); this._ac = null; this._drv = null; }
-    attributeChangedCallback(name, prev, next) { if (prev !== next && !this._refl) {
-        this._syncAttr(name, next, Boolean(this._ac));
-        this._drv?.bumpEpoch();
+    disconnectedCallback() { let s = this; s._td(); s._loc.clear(); s._mo?.disconnect(); s._ac?.abort(); s._mo = s._ac = s._dv = null; }
+    attributeChangedCallback(n, p, v) { if (p !== v && !this._rf) {
+        this._sy(n, v, !!this._ac);
+        this._dv?.bumpEpoch();
     } }
     reload() { if (this._ac) {
-        this._fid = `f${++frameSeq}`;
+        this._id = `f${++fSeq}`;
         this._boot();
     } }
-    sendSync(event) { return this._post({ v: 1, type: 'host.sync', event }); }
+    sendSync(event, subId) { return this._post({ type: 'host.sync', event, ...(subId !== U && { subId }) }); }
+    sendParams(params) { return this._post({ type: 'host.params', params }); }
+    sendAvailability(availability) { return this._post({ type: 'host.availability', availability }); }
     async callTool(name, args = {}, signal) {
-        const pfx = `pane_${this._fid}_`, tool = this._tools.find((t) => t.name === name || t.name === `${pfx}${name}`);
-        if (!tool)
-            return failRes('E_NOT_FOUND', name);
-        const bad = validateJsonSchema(tool.inputSchema, args);
+        let s = this, t = s._tl.find((x) => x.name === name || x.name === `pane_${s._id}_${name}`);
+        if (!t)
+            return fail('E_NOT_FOUND', name);
+        let bad = validateJsonSchema(t.inputSchema, args);
         if (bad)
-            return failRes('E_INVALID_ARGS', bad);
-        if (this._effCaps().tainted && tool.door !== 'read')
-            return failRes('E_CAP_DENIED', tool.name);
-        if (tool.door === 'one-way') {
+            return fail('E_INVALID_ARGS', bad);
+        if (s._cp.tainted && t.door !== 'read')
+            return fail('E_CAP_DENIED', t.name);
+        if (t.door === 'one-way') {
             let ok = false;
             try {
-                ok = await this._confirmOneWay(tool, signal);
+                ok = await s._cfm(t, signal);
             }
-            catch (err) {
-                return failRes('E_HANDLER_FAILED', errMsg(err, 'Confirm failed'));
+            catch (e) {
+                return fail('E_HANDLER_FAILED', eMsg(e));
             }
             if (!ok || signal?.aborted)
-                return failRes('E_CANCELLED', tool.name);
-            if (this._effCaps().tainted)
-                return failRes('E_CAP_DENIED', tool.name);
+                return fail('E_CANCELLED', t.name);
+            if (s._cp.tainted)
+                return fail('E_CAP_DENIED', t.name);
         }
         try {
-            return { ok: true, value: await this._invokeGuestTool(tool.rawName, args, signal), clientOpId: mintClientOpId(), outcome: 'applied' };
+            return { ok: true, value: await s._inv(t.rawName, args, signal), clientOpId: mintClientOpId(), outcome: 'applied' };
         }
-        catch (err) {
-            return failRes('E_HANDLER_FAILED', errMsg(err, 'Tool failed'));
+        catch (e) {
+            return fail('E_HANDLER_FAILED', eMsg(e));
         }
     }
-    _label() { return this._title.trim() || this.getAttribute('aria-label')?.trim() || 'Sandboxed frame'; }
-    _effCaps() { return clampTaintedManifest(this._caps); }
-    _setAttr(k, v) { this._refl = true; if (v === null)
-        this.removeAttribute(k);
-    else
-        this.setAttribute(k, v); this._refl = false; }
-    _syncAttr(name, next, live) {
-        if (name === 'title' && next !== null) {
-            this._title = next;
-            this._setAttr('title', null);
-            if (this._iframe)
-                this._iframe.title = this._label();
+    _ss(k, v) { if (this[k] !== v) {
+        this[k] = v;
+        if (this._ac)
+            this._boot();
+    } }
+    _lbl() { return this._ti.trim() || this.getAttribute('aria-label')?.trim() || 'Sandboxed frame'; }
+    _th() { return buildThemeBridgePayload(resolveTheme(this), this); }
+    _sa(k, v) { this._rf = true; v === null ? this.removeAttribute(k) : this.setAttribute(k, v); this._rf = false; }
+    _sy(n, v, live) {
+        let s = this, sk = SA[n];
+        if (n === 'title' && v !== null) {
+            s._ti = v;
+            s._sa('title', null);
+            if (s._if)
+                s._if.title = s._lbl();
         }
-        else if (name === 'src-html' && (live || this._sh === undefined)) {
-            this._sh = next ?? undefined;
+        else if (sk && (live || s[sk] === U)) {
+            s[sk] = v ?? U;
             if (live)
-                this._boot();
+                s._boot();
         }
-        else if (name === 'src-module' && (live || this._sm === undefined)) {
-            this._sm = next ?? undefined;
+        else if (n === 'protocol' && (live || s._pr === U)) {
+            s._pr = isPr(v) ? v : U;
             if (live)
-                this._boot();
+                s._boot();
         }
-        else if (name === 'src-url' && (live || this._su === undefined)) {
-            this._su = next ?? undefined;
+        else if (n === 'max-height') {
+            s._mh = toMh(v === 'fill' ? v : v?.trim() ? Number(v) : NaN);
             if (live)
-                this._boot();
+                s._lay();
         }
-        else if (name === 'protocol' && (live || this._pr === undefined)) {
-            this._pr = next === 'imp' || next === 'mcp-apps' ? next : undefined;
-            if (live)
-                this._boot();
-        }
-        else if (name === 'max-height') {
-            const n = next !== null && next.trim() !== '' ? Number(next) : NaN;
-            this._mh = next === 'fill' ? 'fill' : Number.isFinite(n) ? Math.max(MIN_FRAME_HEIGHT, Math.round(n)) : DEFAULT_FRAME_MAX_HEIGHT;
-            if (live)
-                this._applyLayout();
-        }
-        else if (name === 'dir' && live)
-            this._pushTheme();
+        else if (n === 'dir' && live)
+            s._pt();
     }
-    _ensureDom(signal) {
-        if (!this._vp) {
-            const doc = this.ownerDocument;
-            const mk = (tag, part, text) => {
-                const el = doc.createElement(tag);
-                el.dataset['part'] = part;
-                if (text)
-                    el.textContent = text;
+    _dom(signal) {
+        let s = this, doc = s.ownerDocument, o = { signal };
+        if (!s._vp) {
+            let mk = (t, p, tx) => {
+                let el = doc.createElement(t);
+                el.dataset.part = p;
+                if (tx)
+                    el.textContent = tx;
                 return el;
-            };
-            const mkSen = (part) => { const s = mk('span', part); s.dataset['focusSentinel'] = ''; s.setAttribute('aria-hidden', 'true'); s.tabIndex = -1; return s; };
-            [this._be, this._ae] = [mkSen('sentinel-before'), mkSen('sentinel-after')];
-            this._vp = mk('div', 'viewport');
-            this._vp.hidden = true;
-            this._emptyEl = mk('div', 'empty', 'No frame content');
-            this._faultEl = mk('div', 'fault');
-            this._faultEl.setAttribute('role', 'alert');
-            this._faultEl.hidden = true;
-            const body = mk('div', 'fault-body');
-            body.append(mk('p', 'fault-title', 'Frame isolated'), (this._fd = mk('p', 'fault-detail')));
-            this._rb = mk('button', 'reload', 'Reload');
-            this._rb.type = 'button';
-            this._faultEl.append(body, this._rb);
-            this.replaceChildren(this._be, this._vp, this._emptyEl, this._faultEl, this._ae);
+            }, sen = (p) => { let el = mk('span', p); el.dataset.focusSentinel = ''; el.setAttribute('aria-hidden', 'true'); el.tabIndex = -1; return el; }, body = mk('div', 'fault-body');
+            [s._be, s._ae] = [sen('sentinel-before'), sen('sentinel-after')];
+            (s._vp = mk('div', 'viewport')).hidden = true;
+            s._ee = mk('div', 'empty', 'No frame content');
+            (s._fe = mk('div', 'fault')).setAttribute('role', 'alert');
+            s._fe.hidden = true;
+            body.append(mk('p', 'fault-title', 'Frame isolated'), (s._fd = mk('p', 'fault-detail')));
+            (s._rb = mk('button', 'reload', 'Reload')).type = 'button';
+            s._fe.append(body, s._rb);
+            s.replaceChildren(s._be, s._vp, s._ee, s._fe, s._ae);
         }
-        attachPress(this._rb, { onPress: () => this.reload(), signal });
-        this._be.addEventListener('focus', () => this._esc('prev'), { signal });
-        this._ae.addEventListener('focus', () => this._esc('next'), { signal });
-        this.ownerDocument.addEventListener('focusin', (e) => { if (e.target instanceof Node && !this.contains(e.target))
-            this._setIn(false); }, { signal });
-        this.ownerDocument.defaultView?.addEventListener('blur', () => { if (this._iframe && this.ownerDocument.activeElement === this._iframe)
-            this._setIn(true); }, { signal });
-        this.addEventListener('keydown', (e) => {
-            if (!this._iframe || this.ownerDocument.activeElement !== this._iframe || e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey)
+        attachPress(s._rb, { onPress: () => s.reload(), signal });
+        s._be.addEventListener('focus', () => s._esc('prev'), o);
+        s._ae.addEventListener('focus', () => s._esc('next'), o);
+        doc.addEventListener('focusin', (e) => { if (e.target instanceof Node && !s.contains(e.target))
+            s._si(false); }, o);
+        doc.defaultView?.addEventListener('blur', () => { if (s._if && doc.activeElement === s._if)
+            s._si(true); }, o);
+        s.addEventListener('keydown', (e) => {
+            if (!s._if || doc.activeElement !== s._if || e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.altKey)
                 return;
-            if (e.key === 'F6') {
-                e.preventDefault();
-                e.stopPropagation();
-                this._esc(e.shiftKey ? 'prev' : 'region');
-            }
-            else if (e.key === 'Escape' && !e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                this._esc('prev');
-            }
-            else if (e.key === 'Tab') {
-                e.preventDefault();
-                this._esc(e.shiftKey ? 'prev' : 'next');
-            }
-        }, { signal });
+            let k = e.key, kl = k.toLowerCase(), go = (d, c) => { e.preventDefault(); if (c)
+                e.stopPropagation(); s._esc(d, c); };
+            if (e.ctrlKey !== e.metaKey && e.shiftKey && (kl === 'p' || kl === 'f'))
+                go('prev', `Mod+Shift+${kl}`);
+            else if (e.ctrlKey || e.metaKey)
+                return;
+            else if (k === 'F6')
+                go(e.shiftKey ? 'prev' : 'region', e.shiftKey ? 'Shift+F6' : 'F6');
+            else if (k === 'Escape' && !e.shiftKey)
+                go('prev', 'Escape');
+            else if (k === 'Tab')
+                go(e.shiftKey ? 'prev' : 'next');
+        }, o);
     }
-    _applyLayout() {
-        this.toggleAttribute('data-fill', this._mh === 'fill');
-        if (this._mh === 'fill')
-            this.style.removeProperty('--_frame-h');
-        else {
-            this._height = clampFrameHeight(this._height, this._mh);
-            this.style.setProperty('--_frame-h', `${this._height}px`);
+    _lay() {
+        let s = this, f = s._mh === 'fill';
+        s.toggleAttribute('data-fill', f);
+        f ? s.style.removeProperty('--_frame-h') : s.style.setProperty('--_frame-h', `${s._h = clampFrameHeight(s._h, s._mh)}px`);
+    }
+    _setSt(n, fl = '') {
+        let s = this, a = isAct(n);
+        [s._st, s._fl, s.dataset.state] = [n, fl, n];
+        if (s._vp) {
+            s._vp.hidden = !a;
+            s._ee.hidden = n !== 'empty';
+            s._fe.hidden = n !== 'fault';
+            s._fd.textContent = fl;
         }
+        s._si(a && s._in);
+        s._dv?.bumpEpoch();
     }
-    _setStatus(next, fault = '') {
-        [this._status, this._fault, this.dataset['state']] = [next, fault, next];
-        const active = next === 'loading' || next === 'connected' || next === 'ready';
-        if (this._vp)
-            this._vp.hidden = !active;
-        if (this._emptyEl)
-            this._emptyEl.hidden = next !== 'empty';
-        if (this._faultEl)
-            this._faultEl.hidden = next !== 'fault';
-        if (this._fd)
-            this._fd.textContent = fault;
-        this._setIn(active && this._inFrame);
-        this._drv?.bumpEpoch();
-    }
-    _setIn(v) {
-        this._inFrame = v;
-        const ti = v && (this._status === 'loading' || this._status === 'connected' || this._status === 'ready') ? 0 : -1;
+    _si(v) {
+        this._in = v;
         if (this._be)
-            this._be.tabIndex = ti;
-        if (this._ae)
-            this._ae.tabIndex = ti;
+            this._be.tabIndex = this._ae.tabIndex = v && isAct(this._st) ? 0 : -1;
     }
     _td() {
-        clearTimeout(this._rt);
-        this._rt = undefined;
-        this._toolsAc?.abort();
-        this._toolsAc = null;
-        this._tools = [];
-        this._tsp = [];
-        this._gs = undefined;
-        this._mcpInit = false;
-        this._ts = '';
-        this._setIn(false);
-        for (const [, rej, clr] of this._pc.values()) {
+        let s = this, ep = s._ep;
+        clearTimeout(s._rt);
+        s._ta?.abort();
+        s._rt = s._gs = s._ts = s._nc = U;
+        s._tl = [];
+        s._tsp = [];
+        s._mi = false;
+        s._ta = s._ep = null;
+        s._si(false);
+        for (let [, no, clr] of s._pc.values()) {
             clr();
-            rej(new Error('Frame disconnected'));
+            no(new Error('Frame disconnected'));
         }
-        this._pc.clear();
-        if (this._port) {
-            this._port.onmessage = this._port.onmessageerror = null;
+        for (let m of [s._sub, s._inf]) {
+            for (let c of m.values())
+                c.abort();
+            m.clear();
+        }
+        s._pc.clear();
+        s._ops.clear();
+        ep?.close();
+        s._ga?.abort();
+        s._ga = null;
+        if (s._if) {
             try {
-                this._port.close();
+                s._if.src = 'about:blank';
             }
             catch { /* ignore */ }
-            this._port = null;
-        }
-        this._genAc?.abort();
-        this._genAc = null;
-        if (this._iframe) {
-            try {
-                this._iframe.src = 'about:blank';
-            }
-            catch { /* ignore */ }
-            this._iframe.remove();
-            this._iframe = null;
+            s._if.remove();
+            s._if = null;
         }
     }
     _boot() {
-        this._td();
-        this._lra = -1e9;
-        if (this._sh === undefined && this._sm === undefined && !this._su?.trim()) {
-            this._setStatus('empty');
-            return;
-        }
-        const gac = (this._genAc = new AbortController()), protocol = (this.dataset['protocol'] = this.protocol);
-        this._setStatus('loading');
-        void this._start(protocol, gac);
+        let s = this;
+        s._td();
+        s._lra = -1e9;
+        if (s._sh === U && s._sm === U && !s._su?.trim())
+            return s._setSt('empty');
+        let sig = (s._ga = new AbortController()).signal, pr = (s.dataset.protocol = s.protocol);
+        s._setSt('loading');
+        void s._start(pr, sig);
     }
-    async _start(protocol, gac) {
-        const sig = gac.signal;
+    async _start(protocol, sig) {
+        let s = this;
         try {
-            let [srcHtml, srcModule, srcUrl] = [this._sh, this._sm, this._su?.trim() || undefined];
+            let [srcHtml, srcModule, srcUrl] = [s._sh, s._sm, s._su?.trim() || U], br = s._br;
             if (srcUrl?.startsWith('ui://')) {
-                if (!this._bridge?.resolveUiUrl)
-                    throw new Error('No ui:// bundle resolver configured');
-                const r = await this._bridge.resolveUiUrl(srcUrl, sig);
+                if (!br?.resolveUiUrl)
+                    throw new Error('No ui:// resolver');
+                let r = await br.resolveUiUrl(srcUrl, sig);
                 [srcHtml, srcModule, srcUrl] = [r.srcHtml ?? srcHtml, r.srcModule ?? srcModule, r.srcUrl];
+                if (sig.aborted)
+                    return;
             }
+            br = s._br;
+            let cl = br?.client, mt = await (br?.minter ?? (cl ? createHttpFrameMinter({ client: cl }) : defMinter))({ title: s._lbl(), protocol, ...(srcHtml !== U && { srcHtml }), ...(srcModule !== U && { srcModule }), ...(srcUrl !== U && { srcUrl }) }, sig);
             if (sig.aborted)
                 return;
-            const br = this._bridge, cl = br?.client, minted = await (br?.minter ?? (cl ? createHttpFrameMinter({ client: cl }) : defaultMinter))({ title: this._label(), protocol, ...(srcHtml !== undefined && { srcHtml }), ...(srcModule !== undefined && { srcModule }), ...(srcUrl !== undefined && { srcUrl }) }, sig);
-            if (sig.aborted)
+            if (!/^[0-9a-f]{32,128}$/.test(mt.initNonce))
+                throw new Error('Invalid initNonce');
+            let doc = s.ownerDocument, path = okMintUrl(mt.url, doc.location.href, cl?.baseUrl), win = doc.defaultView;
+            if (!win || !s._vp)
                 return;
-            if (!NONCE_RE.test(minted.initNonce))
-                throw new Error('initNonce must be >= 128-bit lowercase hex');
-            const safePath = validateMintedUrl(minted.url, this.ownerDocument.location.href, cl?.baseUrl), win = this.ownerDocument.defaultView;
-            if (!win || !this._vp)
-                return;
-            const iframe = (this._iframe = this.ownerDocument.createElement('iframe'));
-            iframe.dataset['part'] = 'iframe';
-            iframe.title = this._label();
-            iframe.setAttribute('sandbox', 'allow-scripts');
-            iframe.setAttribute('referrerpolicy', 'no-referrer');
-            iframe.addEventListener('focus', () => this._setIn(true), { signal: sig });
-            let handshaken = false;
-            const helloAc = subAbort(sig);
+            let fr = (s._if = doc.createElement('iframe')), done = false, hac = subAc(sig);
+            fr.dataset.part = 'iframe';
+            fr.title = s._lbl();
+            fr.setAttribute('sandbox', 'allow-scripts');
+            fr.setAttribute('referrerpolicy', 'no-referrer');
+            fr.addEventListener('focus', () => s._si(true), { signal: sig });
             win.addEventListener('message', (ev) => {
-                if (handshaken || sig.aborted || !iframe.contentWindow || ev.source !== iframe.contentWindow || ev.origin !== 'null')
+                let d = ev.data;
+                if (done || sig.aborted || !fr.contentWindow || ev.source !== fr.contentWindow || ev.origin !== 'null'
+                    || !isO(d) || d.v !== 1 || d.type !== 'frame.hello' || !isS(d.initNonce) || !ctEq(d.initNonce, mt.initNonce))
                     return;
-                const d = ev.data;
-                if (!isPlainObject(d) || d['v'] !== 1 || d['type'] !== 'frame.hello' || !isStr(d['initNonce']) || !ctEq(d['initNonce'], minted.initNonce))
-                    return;
-                handshaken = true;
-                helloAc.abort();
-                const ch = createFrameChannel(), theme = buildThemeBridgePayload(resolveTheme(this), this);
-                this._ts = JSON.stringify(theme);
-                this._bindPort(ch.port1, protocol, gac);
+                done = true;
+                hac.abort();
+                let ch = createFrameChannel(), theme = s._th();
+                s._ts = jS(theme);
+                s._nc = mt.initNonce;
+                let ep = (s._ep = bindFramePort(ch.port1, { allowJsonRpc: protocol === 'mcp-apps', allowResizeNan: true, onViolation: (r) => { if (!sig.aborted && s._ep === ep)
+                        s._q(r); } }, (m) => {
+                    if (!sig.aborted && s._ep === ep)
+                        void (m.jsonrpc === '2.0' ? s._onMcp(m, sig) : s._onMsg(m, sig));
+                }));
                 try {
-                    iframe.contentWindow.postMessage({ v: 1, type: 'host.init', initNonce: minted.initNonce, frameId: this._fid, protocol, theme, capabilities: this._effCaps() }, '*', [ch.port2]);
-                    this._setStatus('connected');
+                    fr.contentWindow.postMessage({ v: 1, type: 'host.init', initNonce: mt.initNonce, frameId: s._id, protocol, theme, capabilities: s._cp }, '*', [ch.port2]);
+                    s._setSt('connected');
                 }
                 catch {
                     try {
                         ch.port2.close();
                     }
                     catch { /* ignore */ }
-                    this._quar('handshake_failed');
+                    s._q('handshake_failed');
                 }
-            }, { signal: helloAc.signal });
-            this._vp.replaceChildren(iframe);
-            iframe.src = safePath;
+            }, { signal: hac.signal });
+            s._vp.replaceChildren(fr);
+            fr.src = path;
         }
-        catch (err) {
+        catch (e) {
             if (!sig.aborted)
-                this._quar(cleanText(errMsg(err, 'boot_failed'), 160));
+                s._q(eMsg(e, 'boot_failed'));
         }
     }
-    _bindPort(port, protocol, gac) {
-        this._port = port;
-        let tokens = DEFAULT_FRAME_BURST, lastAt = performance.now();
-        port.onmessageerror = () => { if (!gac.signal.aborted)
-            this._quar('message_error'); };
-        port.onmessage = (ev) => {
-            if (gac.signal.aborted || this._port !== port)
-                return;
-            const now = performance.now();
-            tokens = Math.min(DEFAULT_FRAME_BURST, tokens + Math.max(0, now - lastAt) * (DEFAULT_FRAME_RATE / 1_000));
-            lastAt = now;
-            if (tokens < 1) {
-                this._quar('rate_limit');
-                return;
-            }
-            tokens -= 1;
-            const bad = verifyInbound(ev.data, DEFAULT_FRAME_MAX_BYTES);
-            if (bad) {
-                this._quar(bad);
-                return;
-            }
-            if (!isPlainObject(ev.data)) {
-                this._quar('bad_envelope');
-                return;
-            }
-            if (ev.data['jsonrpc'] === '2.0') {
-                if (protocol !== 'mcp-apps')
-                    this._quar('protocol_mismatch');
-                else
-                    void this._onMcpMsg(ev.data, gac.signal);
-            }
-            else if (ev.data['v'] === 1 && typeof ev.data['type'] === 'string')
-                void this._onBridgeMsg(ev.data, gac.signal);
-            else
-                this._quar('bad_envelope');
-        };
-        port.start();
-    }
-    _quar(reason) {
-        const detail = cleanText(reason, 160) || 'policy_violation', fid = this._fid;
-        const restore = this._inFrame || (this._iframe !== null && this.ownerDocument.activeElement === this._iframe);
+    _foc() { return this._in || (!!this._if && this.ownerDocument.activeElement === this._if); }
+    _q(r) {
+        let detail = clean(r, 160) || 'policy_violation', frameId = this._id, back = this._foc();
         this._td();
-        this._setStatus('fault', `Sandbox stopped (${detail})`);
-        if (restore && this._rb) {
-            this._rb.focus({ preventScroll: true });
-            ensureFocusVisible(this._rb);
-        }
-        this._emit('imp-error', { frameId: fid, code: 'E_FRAME_QUARANTINED', detail });
+        this._setSt('fault', `Sandbox stopped (${detail})`);
+        if (back && this._rb)
+            foc(this._rb);
+        this._emit('imp-error', { frameId, code: 'E_FRAME_QUARANTINED', detail });
     }
     _emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { bubbles: true, composed: true, detail })); }
-    _markReady() { if (this._status === 'connected' || this._status === 'loading') {
-        this._setStatus('ready');
-        this._emit('imp-ready', { frameId: this._fid, protocol: this.protocol });
+    _rdy() { if (this._st === 'connected' || this._st === 'loading') {
+        this._setSt('ready');
+        this._emit('imp-ready', { frameId: this._id, protocol: this.protocol });
     } }
-    _post(msg) {
-        if (!this._port || verifyInbound(msg, DEFAULT_FRAME_MAX_BYTES))
-            return false;
-        try {
-            this._port.postMessage(msg);
-            return true;
-        }
-        catch {
-            return false;
-        }
+    _post(m) { return !!this._ep && !this._ep.send(m); }
+    _rE(reqId, code, msg = code) { this._post({ type: 'host.rpc_result', reqId, ok: false, error: { code, message: clean(msg) } }); }
+    _rO(reqId, data) { if (!this._post({ type: 'host.rpc_result', reqId, ok: true, data }))
+        this._rE(reqId, 'E_OVERSIZE'); }
+    _pt() {
+        let s = this;
+        if (!s._ep)
+            return;
+        let p = s._th(), k = jS(p);
+        if (k === s._ts)
+            return;
+        s._ts = k;
+        s._post(s.protocol === 'mcp-apps' && s._mi ? { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: buildMcpHostContext(p, s._mh) } : { type: 'host.theme', theme: p });
     }
-    _rErr(reqId, code, message = code) { this._post({ v: 1, type: 'host.rpc_result', reqId, ok: false, error: { code, message: cleanText(message, 200) } }); }
-    _replyOk(reqId, data) { if (!this._post({ v: 1, type: 'host.rpc_result', reqId, ok: true, data }))
-        this._rErr(reqId, 'E_OVERSIZE', 'Response exceeds 64 KiB'); }
-    _pushTheme() {
-        if (!this._port)
+    _rsz(h) {
+        let s = this;
+        if (s._mh === 'fill')
             return;
-        const payload = buildThemeBridgePayload(resolveTheme(this), this), sig = JSON.stringify(payload);
-        if (sig === this._ts)
-            return;
-        this._ts = sig;
-        this._post(this.protocol === 'mcp-apps' && this._mcpInit ? { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: buildMcpHostContext(payload, this._mh) } : { v: 1, type: 'host.theme', theme: payload });
-    }
-    _applyResize(h) {
-        if (this._mh === 'fill')
-            return;
-        const now = performance.now();
-        const w = this._lra + FRAME_RESIZE_INTERVAL_MS - now;
+        let now = performance.now(), w = s._lra + 100 - now;
         if (w > 0) {
-            this._ph = h;
-            this._rt ??= setTimeout(() => { this._rt = undefined; if (this._ac)
-                this._applyResize(this._ph); }, w + 1);
+            s._ph = h;
+            s._rt ??= setTimeout(() => { s._rt = U; if (s._ac)
+                s._rsz(s._ph); }, w + 1);
             return;
         }
-        clearTimeout(this._rt);
-        this._rt = undefined;
-        [this._lra, this._height] = [now, clampFrameHeight(h, this._mh, this._height)];
-        this.style.setProperty('--_frame-h', `${this._height}px`);
-        this._emit('imp-resize', { frameId: this._fid, height: this._height });
-        this._drv?.bumpEpoch();
+        clearTimeout(s._rt);
+        s._rt = U;
+        [s._lra, s._h] = [now, clampFrameHeight(h, s._mh, s._h)];
+        s.style.setProperty('--_frame-h', `${s._h}px`);
+        this._emit('imp-resize', { frameId: s._id, height: s._h });
+        s._dv?.bumpEpoch();
     }
-    async _onBridgeMsg(m, signal) {
-        const t = m['type'];
-        if (t === 'frame.ready')
-            this._markReady();
-        else if (t === 'frame.resize' && typeof m['height'] === 'number')
-            this._applyResize(m['height']);
-        else if (t === 'frame.escape_focus' && isStr(m['dir']) && ESC_DIRS.has(m['dir'])) {
-            if (this._inFrame || (this._iframe !== null && this.ownerDocument.activeElement === this._iframe))
-                this._esc(m['dir']);
+    async _rpc(id, p, fn) {
+        let s = this;
+        if (s._inf.has(id))
+            return s._q('duplicate_id');
+        if (s._inf.size >= 64)
+            return s._rE(id, 'E_BUSY');
+        let ac = subAc(p);
+        s._inf.set(id, ac);
+        try {
+            await fn(ac.signal);
         }
-        else if (t === 'frame.error' && isStr(m['detail']))
-            this._emit('imp-error', { frameId: this._fid, code: 'E_GUEST_ERROR', detail: cleanText(m['detail'], 200) });
-        else if (t === 'frame.tool_result' && isStr(m['callId']) && typeof m['ok'] === 'boolean') {
-            const hit = this._pc.get(m['callId']);
-            if (hit) {
-                this._pc.delete(m['callId']);
-                hit[2]();
-                if (m['ok'])
-                    hit[0](m['value']);
-                else
-                    hit[1](new Error(isStr(m['error']) ? cleanText(m['error'], 200) : 'Tool failed'));
+        catch (e) {
+            if (!ac.signal.aborted)
+                s._rE(id, 'E_HANDLER_FAILED', eMsg(e));
+        }
+        finally {
+            if (s._inf.get(id) === ac)
+                dropAc(s._inf, id);
+        }
+    }
+    async _onMsg(m, sig) {
+        let s = this, t = m.type, id = m.reqId;
+        if (t === 'frame.ready')
+            s._rdy();
+        else if (t === 'frame.resize' && typeof m.height === 'number')
+            s._rsz(m.height);
+        else if (t === 'frame.cancel' && isS(id))
+            dropAc(s._inf, id);
+        else if (t === 'frame.escape_focus' && isS(m.dir) && ESCAPE_FOCUS_DIRS.has(m.dir)) {
+            let ch = m.chord;
+            if ((ch === U || (isS(ch) && FRAME_CHORDS.has(ch) && isS(m.nonce) && s._nc && ctEq(m.nonce, s._nc))) && s._foc())
+                s._esc(m.dir, ch);
+        }
+        else if (t === 'frame.error' && isS(m.detail))
+            this._emit('imp-error', { frameId: s._id, code: 'E_GUEST_ERROR', detail: clean(m.detail) });
+        else if (t === 'frame.tool_result' && isS(m.callId) && isB(m.ok)) {
+            let h = s._pc.get(m.callId);
+            if (h) {
+                s._pc.delete(m.callId);
+                h[2]();
+                m.ok ? h[0](m.value) : h[1](new Error(isS(m.error) ? clean(m.error) : 'Failed'));
             }
         }
         else if (t === 'frame.tools') {
-            const reqId = isStr(m['reqId']) ? m['reqId'] : undefined, res = this._registerGuestTools(m['tools'], m['state'], signal);
-            if (reqId) {
-                if (res.ok)
-                    this._replyOk(reqId, { registered: res.names });
-                else
-                    this._rErr(reqId, res.code, res.message);
-            }
-            if (!res.ok)
-                this._emit('imp-error', { frameId: this._fid, code: res.code, detail: res.message });
+            let r = s._reg(m.tools, m.state, sig);
+            if (isS(id))
+                r.ok ? s._rO(id, { registered: r.names }) : s._rE(id, r.code, r.message);
+            if (!r.ok)
+                this._emit('imp-error', { frameId: s._id, code: r.code, detail: r.message });
         }
-        else if (t === 'frame.dispatch' && isStr(m['reqId']) && isStr(m['command'])) {
-            if (m['args'] !== undefined && !isPlainObject(m['args'])) {
-                this._rErr(m['reqId'], 'E_INVALID_ARGS', 'args must be an object');
-                return;
-            }
-            const out = await this._runCommand(m['command'], m['args'] ?? {}, signal);
-            if (!signal.aborted) {
-                if (out.ok)
-                    this._replyOk(m['reqId'], out.value);
-                else
-                    this._rErr(m['reqId'], out.code, out.message);
-            }
+        else if (t === 'frame.dispatch' && isS(id) && isS(m.command)) {
+            if (m.args !== U && !isO(m.args))
+                return s._rE(id, 'E_INVALID_ARGS');
+            await s._rpc(id, sig, async (a) => {
+                let o = await s._cmd(m.command, m.args ?? {}, a);
+                if (!a.aborted)
+                    o.ok ? s._rO(id, o.value) : s._rE(id, o.code, o.message);
+            });
         }
-        else if (t === 'frame.state' && isStr(m['reqId']) && isStr(m['method']))
-            await this._handleState(m['reqId'], m['method'], m['payload'], signal);
-        else
-            this._quar(t === 'frame.confirm' ? 'forbidden_confirm' : 'unknown_type');
-    }
-    _registerGuestTools(rawTools, rawState, signal) {
-        if (!isA(rawTools))
-            return { ok: false, code: 'E_INVALID_SCHEMA', message: 'tools must be an array' };
-        if (rawTools.length > MAX_FRAME_TOOLS)
-            return { ok: false, code: 'E_FRAME_TOOL_LIMIT', message: `max ${MAX_FRAME_TOOLS} tools` };
-        if (rawState !== undefined && (!isPlainObject(rawState) || utf8.encode(JSON.stringify(rawState)).byteLength > MAX_STATE_BYTES))
-            return { ok: false, code: 'E_INVALID_SCHEMA', message: 'invalid guest state' };
-        const seen = new Set(), projected = [], specs = [], fid = this._fid;
-        for (let i = 0; i < rawTools.length; i++) {
-            const d = rawTools[i];
-            if (!isPlainObject(d) || !isStr(d['name']) || isProtoKey(d['name']) || !TOOL_SEG_RE.test(d['name']) || seen.has(d['name']))
-                return { ok: false, code: 'E_INVALID_TOOL_NAME', message: 'invalid tool name' };
-            const rawName = d['name'], rawDoor = d['door'] ?? 'read', rawCaps = d['capabilities'], rawSchema = d['argsSchema'] ?? d['inputSchema'];
-            if (!isStr(d['description']) || (d['title'] !== undefined && !isStr(d['title'])) || (rawDoor !== 'read' && rawDoor !== 'two-way' && rawDoor !== 'one-way') ||
-                (rawCaps !== undefined && (!isA(rawCaps) || !rawCaps.every(isValidCapability))))
-                return { ok: false, code: 'E_INVALID_SCHEMA', message: `invalid tool '${rawName}'` };
-            const schema = rawSchema !== undefined ? sanitizeSchema(rawSchema, 0) : EMPTY_SCHEMA;
-            if (isStr(schema))
-                return { ok: false, code: 'E_INVALID_SCHEMA', message: schema };
-            const reqCaps = rawCaps ?? [];
-            let floor = reqCaps.some((c) => c === 'agent.spawn' || c === 'shell') || d['destructiveHint'] === true
-                ? 'one-way' : !reqCaps.every(isReadOnlyCapability) || d['readOnlyHint'] === false ? 'two-way' : 'read';
-            const hf = typeof this._bridge?.toolDoorFloor === 'function' ? this._bridge.toolDoorFloor(d) : this._bridge?.toolDoorFloor;
-            if (hf)
-                floor = maxDoor(floor, hf);
-            const door = maxDoor(rawDoor, floor), caps = reqCaps.length ? frz([...reqCaps]) : frz([door === 'read' ? 'ui.read' : 'plugin.action']);
-            const title = cleanText(isStr(d['title']) ? d['title'] : rawName, 80) || rawName, cleanDesc = cleanText(d['description'], 180) || rawName;
-            seen.add(rawName);
-            projected.push(frz({ name: `pane_${fid}_${rawName}`, rawName, title, description: sanitizeToolDescription(cleanDesc, door), door, capabilities: caps, inputSchema: schema, direct: i < MAX_FRAME_DIRECT_TOOLS }));
-            specs.push({ name: rawName, title, description: cleanDesc, door, doorFloor: floor, capabilities: caps, argsSchema: schema, ...(typeof d['idempotent'] === 'boolean' ? { idempotent: d['idempotent'] } : {}), run: (a, s) => this._invokeGuestTool(rawName, a, s) });
+        else if (t === 'frame.open' && isS(id)) {
+            if (!isO(m.intent))
+                return s._rE(id, 'E_INVALID_ARGS');
+            if (!can('ui.navigate', s._cp))
+                return s._rE(id, 'E_CAP_DENIED');
+            let fn = s._br?.onOpen;
+            if (!fn)
+                return s._rE(id, 'E_NO_OPENER');
+            await s._rpc(id, sig, async (a) => { let v = await fn(m.intent, a); if (!a.aborted)
+                s._rO(id, v ?? null); });
         }
-        const prevSpecs = this._tsp, tac = (this._toolsAc?.abort(), this._toolsAc = null, subAbort(signal));
-        if (this._bridge?.webmcp) {
+        else if (t === 'frame.selection' && (id === U || isS(id))) {
+            let sel = m.selection, no = (c, msg = c) => { if (id !== U)
+                s._rE(id, c, msg); };
+            if (!isA(sel) || !sel.every((x) => isO(x) && isNE(x.ref) && isNE(x.kind) && (x.mime === U || isS(x.mime)) && (x.label === U || isS(x.label))))
+                return no('E_INVALID_ARGS');
+            if (!can('ui.select', s._cp))
+                return no('E_CAP_DENIED');
+            if (jLen(sel) > 4_096)
+                return no('E_OVERSIZE');
             try {
-                this._bridge.webmcp.registerFrameTools(this, fid, specs, tac.signal);
+                await s._br?.onSelection?.(sel);
+                if (!sig.aborted) {
+                    this._emit('imp-selection', { frameId: s._id, selection: sel });
+                    if (id !== U)
+                        s._rO(id, true);
+                }
             }
-            catch (err) {
+            catch (e) {
+                if (!sig.aborted)
+                    no('E_HANDLER_FAILED', eMsg(e));
+            }
+        }
+        else if (t === 'frame.state' && isS(id) && isS(m.method))
+            await s._rpc(id, sig, (a) => s._state(id, m.method, m.payload, a, sig));
+        else
+            s._q('unknown_type');
+    }
+    _reg(rt, rs, sig) {
+        let s = this, no = (code, message = code) => ({ ok: false, code, message });
+        if (!isA(rt))
+            return no('E_INVALID_SCHEMA');
+        if (rt.length > MAX_FRAME_TOOLS)
+            return no('E_FRAME_TOOL_LIMIT');
+        if (rs !== U && (!isO(rs) || jLen(rs) > MAX_STATE_BYTES))
+            return no('E_INVALID_SCHEMA');
+        let seen = new Set(), proj = [], specs = [], fid = s._id, df = s._br?.toolDoorFloor;
+        for (let i = 0; i < rt.length; i++) {
+            let d = rt[i];
+            if (!isO(d) || !okSc(d.name) || !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(d.name) || seen.has(d.name))
+                return no('E_INVALID_TOOL_NAME');
+            let rn = d.name, rd = d.door ?? 'read', rc = d.capabilities, rsc = d.argsSchema ?? d.inputSchema;
+            if (!isS(d.description) || (d.title !== U && !isS(d.title)) || !isS(rd) || !Object.hasOwn(DR, rd) || (rc !== U && (!isA(rc) || !rc.every(isVC))))
+                return no('E_INVALID_SCHEMA', rn);
+            let sch = rsc !== U ? sanSch(rsc) : EMPTY;
+            if (isS(sch))
+                return no('E_INVALID_SCHEMA', sch);
+            let req = rc ?? [], fl = req.some((c) => c === 'agent.spawn' || c === 'shell') || d.destructiveHint === true
+                ? 'one-way' : !req.every(isReadOnlyCapability) || d.readOnlyHint === false ? 'two-way' : 'read', hf = typeof df === 'function' ? df(d) : df;
+            if (hf)
+                fl = maxD(fl, hf);
+            let door = maxD(rd, fl), capabilities = frz(req.length ? [...req] : [door === 'read' ? 'ui.read' : 'plugin.action']), title = clean(isS(d.title) ? d.title : rn, 80) || rn, desc = clean(d.description, 180) || rn;
+            seen.add(rn);
+            proj.push(frz({ name: `pane_${fid}_${rn}`, rawName: rn, title, description: sanitizeToolDescription(desc, door), door, capabilities, inputSchema: sch, direct: i < MAX_FRAME_DIRECT_TOOLS }));
+            specs.push({ name: rn, title, description: desc, door, doorFloor: fl, capabilities, argsSchema: sch, ...(isB(d.idempotent) && { idempotent: d.idempotent }), run: (a, sg) => s._inv(rn, a, sg) });
+        }
+        let prev = s._tsp, wm = s._br?.webmcp, tac = (s._ta?.abort(), s._ta = null, subAc(sig));
+        if (wm)
+            try {
+                wm.registerFrameTools(s, fid, specs, tac.signal);
+            }
+            catch (e) {
                 tac.abort();
-                if (prevSpecs.length && !signal.aborted) {
-                    const rac = subAbort(signal);
+                if (prev.length && !sig.aborted) {
+                    let rac = subAc(sig);
                     try {
-                        this._bridge.webmcp.registerFrameTools(this, fid, prevSpecs, rac.signal);
-                        this._toolsAc = rac;
+                        wm.registerFrameTools(s, fid, prev, rac.signal);
+                        s._ta = rac;
                     }
                     catch {
                         rac.abort();
                     }
                 }
-                const code = isStr(err?.code) ? err.code : 'E_INVALID_SCHEMA';
-                return { ok: false, code, message: errMsg(err, 'tool registration failed') };
+                let c = e?.code;
+                return no(isS(c) ? c : 'E_INVALID_SCHEMA', eMsg(e));
             }
-        }
-        [this._toolsAc, this._tsp, this._tools] = [tac, specs, frz(projected)];
-        if (rawState !== undefined)
-            this._gs = rawState;
-        this._drv?.bumpEpoch();
-        return { ok: true, names: projected.map((p) => p.name) };
+        [s._ta, s._tsp, s._tl] = [tac, specs, frz(proj)];
+        if (rs !== U)
+            s._gs = rs;
+        s._dv?.bumpEpoch();
+        return { ok: true, names: proj.map((p) => p.name) };
     }
-    _invokeGuestTool(rawName, args, signal) {
-        if (!this._port || signal?.aborted || this._pc.size >= 64)
-            return Promise.reject(new Error('Frame unavailable'));
-        const callId = `c${++this._callSeq}`, ms = this._bridge?.toolTimeoutMs ?? 10_000;
-        return new Promise((res, rej) => {
-            const onAbort = () => { if (this._pc.delete(callId)) {
-                clearTimeout(tm);
-                rej(new Error('Aborted'));
-            } };
-            const tm = setTimeout(() => { if (this._pc.delete(callId)) {
-                signal?.removeEventListener('abort', onAbort);
-                rej(new Error('Tool call timed out'));
-            } }, ms);
-            const clr = () => { clearTimeout(tm); signal?.removeEventListener('abort', onAbort); };
-            this._pc.set(callId, [res, rej, clr]);
-            signal?.addEventListener('abort', onAbort, { once: true });
-            if (!this._post({ v: 1, type: 'host.tool_call', callId, name: rawName, args })) {
-                this._pc.delete(callId);
+    _inv(name, args, sig) {
+        let s = this;
+        if (!s._ep || sig?.aborted || s._pc.size >= 64)
+            return Promise.reject(new Error('Unavailable'));
+        let callId = `c${++s._cs}`;
+        return new Promise((ok, no) => {
+            let clr = () => { clearTimeout(tm); sig?.removeEventListener('abort', ab); }, die = (m) => { if (s._pc.delete(callId)) {
                 clr();
-                rej(new Error('Post failed'));
-            }
+                no(new Error(m));
+            } }, ab = () => die('Aborted'), tm = setTimeout(() => die('Timed out'), s._br?.toolTimeoutMs ?? 10_000);
+            s._pc.set(callId, [ok, no, clr]);
+            sig?.addEventListener('abort', ab, { once: true });
+            if (!s._post({ type: 'host.tool_call', callId, name, args }))
+                die('Failed');
         });
     }
-    async _confirmOneWay(tool, signal) {
-        if (this._effCaps().tainted)
+    _ui(run) { return this._br?.requestUserInteraction ? this._br.requestUserInteraction(run) : run(); }
+    async _cfm(t, sig) {
+        let s = this;
+        if (s._cp.tainted)
             return false;
-        const ac = new AbortController(), actor = `Sandbox ${this._fid}`, relay = () => ac.abort();
-        signal?.addEventListener('abort', relay, { once: true });
-        const intent = frz({ commandId: tool.name, title: tool.title, summary: tool.description, target: actor, actionLabel: 'Allow', tone: 'warn', capabilities: tool.capabilities, caller: frz({ source: 'frame', actorLabel: actor, paneId: resolvePaneId(this) ?? this._fid, tainted: false }) });
-        const ask = () => (this._bridge?.confirm ? this._bridge.confirm(intent, ac.signal) : requestConfirm(intent, ac.signal));
+        let ac = sig ? subAc(sig) : new AbortController(), actor = `Sandbox ${s._id}`, intent = frz({ commandId: t.name, title: t.title, summary: t.description, target: actor, actionLabel: 'Allow', tone: 'warn', capabilities: t.capabilities, caller: frz({ source: 'frame', actorLabel: actor, paneId: resolvePaneId(s) ?? s._id, tainted: false }) });
         try {
-            return this._bridge?.requestUserInteraction ? await this._bridge.requestUserInteraction(ask) : await ask();
+            return await s._ui(() => (s._br?.confirm ?? requestConfirm)(intent, ac.signal));
         }
         finally {
-            signal?.removeEventListener('abort', relay);
+            ac.abort();
         }
     }
-    async _runCommand(command, args, signal) {
-        const disp = this._bridge?.dispatcher ?? defaultDispatcher, eff = this._effCaps();
-        if (!this._caps.capabilities.length)
-            return failRes('E_CAP_DENIED', command);
-        const hit = disp.resolveCommand(command, this);
+    async _cmd(cmd, args, signal) {
+        let s = this, disp = s._br?.dispatcher ?? defaultDispatcher, cp = s._cp;
+        if (!cp.capabilities.length)
+            return fail('E_CAP_DENIED', cmd);
+        let hit = disp.resolveCommand(cmd, s);
         if (!hit)
-            return failRes('E_NOT_FOUND', command);
-        const rawNoTaint = { ...this._caps, tainted: false };
-        if (hit.spec.capabilities.some((c) => !can(c, rawNoTaint)) || (eff.tainted && (hit.spec.door !== 'read' || hit.spec.capabilities.some((c) => !isReadOnlyCapability(c)))))
-            return failRes('E_CAP_DENIED', command);
-        const run = () => disp.dispatch(command, args, { source: 'frame', actorLabel: `Sandbox ${this._fid}`, target: this, paneId: resolvePaneId(this) ?? this._fid, manifest: eff, signal });
-        return hit.spec.door === 'one-way' && this._bridge?.requestUserInteraction ? this._bridge.requestUserInteraction(run) : run();
+            return fail('E_NOT_FOUND', cmd);
+        if (checkCapabilities(cp, hit.spec.capabilities, hit.spec.door))
+            return fail('E_CAP_DENIED', cmd);
+        let run = () => disp.dispatch(cmd, args, { source: 'frame', actorLabel: `Sandbox ${s._id}`, target: s, paneId: resolvePaneId(s) ?? s._id, manifest: cp, signal });
+        return hit.spec.door === 'one-way' ? s._ui(run) : run();
     }
-    async _handleState(reqId, method, payload, signal) {
-        if (!isPlainObject(payload)) {
-            this._rErr(reqId, 'E_INVALID_ARGS');
-            return;
+    async _state(id, md, p, sig, gSig) {
+        let s = this, er = (c) => s._rE(id, c), done = (d) => { if (!sig.aborted)
+            s._rO(id, d); };
+        if (!isO(p))
+            return er('E_INVALID_ARGS');
+        let cp = s._cp, br = s._br, tr = br?.transport, sid = isNE(p.storeId) ? p.storeId : 'default', sc = p.scope;
+        if (sc !== U && !okSc(sc))
+            return er('E_INVALID_ARGS');
+        let ss = sc !== U ? [sc] : [];
+        if (md === 'read') {
+            let q = isO(p.query) ? p.query : p;
+            if (!rdScopes(q, true, ss) || ss.length > 65)
+                return er('E_INVALID_ARGS');
+            if (!ss.length || ss.some((x) => !canRead(x, cp)))
+                return er('E_CAP_DENIED');
+            return tr ? done(await tr.read(sid, q, sig)) : er('E_NOT_FOUND');
         }
-        const eff = this._effCaps(), tr = this._bridge?.transport, storeId = isNonEmpty(payload['storeId']) ? payload['storeId'] : 'default', sc = payload['scope'];
-        try {
-            if (method === 'read') {
-                const q = isPlainObject(payload['query']) ? payload['query'] : payload, rs = isNonEmpty(sc) ? [sc] : [];
-                if ((sc !== undefined && !isNonEmpty(sc)) || !collectReadScopes(q, true, rs) || rs.length > 65) {
-                    this._rErr(reqId, 'E_INVALID_ARGS');
-                    return;
-                }
-                if (!rs.length || rs.some((s) => !canRead(s, eff))) {
-                    this._rErr(reqId, 'E_CAP_DENIED');
-                    return;
-                }
-                if (!tr) {
-                    this._rErr(reqId, 'E_NOT_FOUND');
-                    return;
-                }
-                const data = await tr.read(storeId, q, signal);
-                if (!signal.aborted)
-                    this._replyOk(reqId, data);
+        if (md === 'commit') {
+            let ops = p.ops ?? [], pre = p.preconditions ?? [];
+            if (!isA(ops) || !isA(pre))
+                return er('E_INVALID_ARGS');
+            for (let o of ops) {
+                let x = varScope(o, false);
+                if (!x)
+                    return er('E_INVALID_ARGS');
+                ss.push(x);
             }
-            else if (method === 'commit') {
-                const rawOps = payload['ops'] ?? [], rawPre = payload['preconditions'] ?? [], scopes = isNonEmpty(sc) ? [sc] : [];
-                if ((sc !== undefined && !isNonEmpty(sc)) || !isA(rawOps) || !isA(rawPre)) {
-                    this._rErr(reqId, 'E_INVALID_ARGS');
-                    return;
-                }
-                for (const op of rawOps) {
-                    const s = singleVariantScope(op, false);
-                    if (!s) {
-                        this._rErr(reqId, 'E_INVALID_ARGS');
-                        return;
-                    }
-                    scopes.push(s);
-                }
-                for (const pre of rawPre) {
-                    const s = singleVariantScope(pre, true);
-                    if (!s) {
-                        this._rErr(reqId, 'E_INVALID_ARGS');
-                        return;
-                    }
-                    if (!canRead(s, eff)) {
-                        this._rErr(reqId, 'E_CAP_DENIED');
-                        return;
-                    }
-                }
-                if (!scopes.length || scopes.some((s) => !canWrite(s, eff))) {
-                    this._rErr(reqId, 'E_CAP_DENIED');
-                    return;
-                }
-                if (!tr) {
-                    this._rErr(reqId, 'E_NOT_FOUND');
-                    return;
-                }
-                const data = await tr.commit({ storeId, clientOpId: isNonEmpty(payload['clientOpId']) ? payload['clientOpId'] : mintClientOpId(), ops: rawOps, preconditions: rawPre }, signal);
-                if (!signal.aborted)
-                    this._replyOk(reqId, data);
+            for (let o of pre) {
+                let x = varScope(o, true);
+                if (!x)
+                    return er('E_INVALID_ARGS');
+                if (!canRead(x, cp))
+                    return er('E_CAP_DENIED');
             }
-            else if (method === 'local') {
-                const op = payload['op'], key = payload['key'];
-                if ((op !== 'get' && op !== 'set') || !isNonEmpty(key) || key.length > 128 || isProtoKey(key)) {
-                    this._rErr(reqId, 'E_INVALID_ARGS');
-                    return;
-                }
-                if (op === 'get') {
-                    if (!canRead(`local:${key}`, eff))
-                        this._rErr(reqId, 'E_CAP_DENIED');
-                    else
-                        this._replyOk(reqId, (this._bridge?.localState ? this._bridge.localState.get(key) : this._local.get(key)) ?? null);
-                }
-                else if (!canWrite(`local:${key}`, eff))
-                    this._rErr(reqId, 'E_CAP_DENIED');
-                else {
-                    const v = (payload['value'] ?? null);
-                    if (utf8.encode(JSON.stringify(v)).byteLength > MAX_STATE_BYTES || (!this._bridge?.localState && !this._local.has(key) && this._local.size >= 64)) {
-                        this._rErr(reqId, 'E_OVERSIZE');
-                        return;
-                    }
-                    if (this._bridge?.localState)
-                        this._bridge.localState.set(key, v);
-                    else
-                        this._local.set(key, v);
-                    this._replyOk(reqId, true);
-                }
-            }
-            else
-                this._rErr(reqId, 'E_INVALID_ARGS');
+            if (!ss.length || ss.some((x) => !canWrite(x, cp)))
+                return er('E_CAP_DENIED');
+            if (!tr)
+                return er('E_NOT_FOUND');
+            let clientOpId = isNE(p.clientOpId) ? p.clientOpId : mintClientOpId();
+            if (s._ops.size >= 256)
+                s._ops.delete(s._ops.values().next().value);
+            s._ops.add(`${sid}\0${clientOpId}`);
+            return done(await tr.commit({ storeId: sid, clientOpId, ops: ops, preconditions: pre }, sig));
         }
-        catch (err) {
-            if (!signal.aborted)
-                this._rErr(reqId, 'E_HANDLER_FAILED', errMsg(err, 'State error'));
+        if (md === 'probeOp') {
+            let opId = p.clientOpId;
+            if (!isNE(opId) || opId.length > 128)
+                return er('E_INVALID_ARGS');
+            let rd = (sc === U || okSt(sc, cp)) && (canRead('ops', cp) || canRead('sync_meta', cp) || (hasRd(cp) && (s._ops.has(`${sid}\0${opId}`) || !!br?.canProbe)));
+            if (!rd || (br?.canProbe && !okFn(() => br.canProbe(sid, opId))))
+                return er('E_CAP_DENIED');
+            return tr?.probeOp ? done(await tr.probeOp(sid, opId, sig)) : er('E_NOT_FOUND');
         }
+        if (md === 'sub') {
+            let subId = p.subId ?? id, seq = p.sinceSeq, rsc = p.scopes, cur = { storeId: sid, sinceSeq: seq };
+            if (!isNE(subId) || subId.length > 128 || !isSeq(seq) || (rsc !== U && (!isA(rsc) || !rsc.length || rsc.length > 64 || !rsc.every(okSc))))
+                return er('E_INVALID_ARGS');
+            for (let k of ['storeUid', 'storeEpoch', 'schemaVersion']) {
+                let v = p[k];
+                if (v === U)
+                    continue;
+                if (v !== null && !(k === 'schemaVersion' ? isSeq(v) : isS(v)))
+                    return er('E_INVALID_ARGS');
+                cur[k] = v;
+            }
+            let rs = sc !== U || rsc !== U ? [...ss, ...(rsc ?? [])] : U, c = cur;
+            if (!okRs(rs, cp) || (br?.canSubscribe && !okFn(() => br.canSubscribe(c))))
+                return er('E_CAP_DENIED');
+            if (s._sub.has(subId))
+                return er('E_INVALID_ARGS');
+            if (s._sub.size >= 64)
+                return er('E_BUSY');
+            if (!tr)
+                return er('E_NOT_FOUND');
+            let sac = subAc(gSig);
+            s._sub.set(subId, sac);
+            try {
+                tr.connect(c, (raw) => {
+                    if (s._sub.get(subId) !== sac || sac.signal.aborted)
+                        return;
+                    let v = filterFrameSyncEvent(raw, s._cp, sid, rs);
+                    if (v && s._br?.filterEvent)
+                        try {
+                            v = s._br.filterEvent(v, c);
+                        }
+                        catch {
+                            return;
+                        }
+                    if (v && !s.sendSync(v, subId) && s._ep && !s._ep.closed) {
+                        if (v.kind === 'delta')
+                            s.sendSync({ kind: 'resync', storeId: sid, reason: 'gap_exceeded', headSeq: v.lastSeq }, subId);
+                        else if (v.kind === 'status')
+                            s.sendSync({ kind: 'status', state: v.state }, subId);
+                    }
+                }, sac.signal);
+            }
+            catch (e) {
+                dropAc(s._sub, subId);
+                throw e;
+            }
+            return done({ subId });
+        }
+        if (md === 'unsub')
+            return isNE(p.subId) ? s._rO(id, dropAc(s._sub, p.subId)) : er('E_INVALID_ARGS');
+        if (md === 'local') {
+            let op = p.op, k = p.key, ls = br?.localState ?? s._loc;
+            if ((op !== 'get' && op !== 'set') || !okSc(k) || k.length > 128)
+                return er('E_INVALID_ARGS');
+            if (op === 'get')
+                return canRead(`local:${k}`, cp) ? s._rO(id, ls.get(k) ?? null) : er('E_CAP_DENIED');
+            if (!canWrite(`local:${k}`, cp))
+                return er('E_CAP_DENIED');
+            let v = (p.value ?? null);
+            if (jLen(v) > MAX_STATE_BYTES || (!br?.localState && !s._loc.has(k) && s._loc.size >= 64))
+                return er('E_OVERSIZE');
+            ls.set(k, v);
+            return s._rO(id, true);
+        }
+        er('E_INVALID_ARGS');
     }
-    async _onMcpMsg(m, signal) {
-        const id = isStr(m['id']) || isNum(m['id']) ? m['id'] : undefined;
-        const method = isStr(m['method']) ? m['method'] : '', params = m['params'] === undefined ? {} : isPlainObject(m['params']) ? m['params'] : null;
-        const err = (code, msg, c) => { if (id !== undefined)
-            this._post({ jsonrpc: '2.0', id, error: { code, message: cleanText(msg, 200), ...(c ? { data: { code: c } } : {}) } }); };
-        const okTool = (v) => {
-            if (id !== undefined && !this._post({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(v ?? null) }], ...(isPlainObject(v) ? { structuredContent: v } : {}), isError: false } }))
-                err(-32000, 'Response exceeds 64 KiB', 'E_OVERSIZE');
-        };
-        if (!method || params === null) {
-            err(-32600, 'Invalid Request');
-            return;
+    async _onMcp(m, sig) {
+        let s = this, id = isS(m.id) || isN(m.id) ? m.id : U, md = isS(m.method) ? m.method : '', pr = m.params === U ? {} : isO(m.params) ? m.params : null, rep = (result) => id === U || s._post({ jsonrpc: '2.0', id, result }), err = (code, msg, c) => { if (id !== U)
+            s._post({ jsonrpc: '2.0', id, error: { code, message: clean(msg), ...(c && { data: { code: c } }) } }); }, okT = (v) => { if (!rep({ content: [{ type: 'text', text: jS(v ?? null) }], ...(isO(v) && { structuredContent: v }), isError: false }))
+            err(-32000, 'E_OVERSIZE', 'E_OVERSIZE'); };
+        if (!md || !pr)
+            return err(-32600, 'Invalid Request');
+        if (md === 'ui/initialize') {
+            let th = s._th();
+            [s._mi, s._ts] = [true, jS(th)];
+            rep({ protocolVersion: MCP_APPS_PROTOCOL_VERSION, hostInfo: { name: IMP_FRAME_TAG, version: '2.0.0' }, hostCapabilities: { serverTools: {}, logging: {} }, hostContext: buildMcpHostContext(th, s._mh) });
         }
-        if (method === 'ui/initialize') {
-            const theme = buildThemeBridgePayload(resolveTheme(this), this);
-            [this._mcpInit, this._ts] = [true, JSON.stringify(theme)];
-            if (id !== undefined)
-                this._post({ jsonrpc: '2.0', id, result: { protocolVersion: MCP_APPS_PROTOCOL_VERSION, hostInfo: { name: 'imp-frame', version: '2.0.0' }, hostCapabilities: { serverTools: {}, logging: {} }, hostContext: buildMcpHostContext(theme, this._mh) } });
-        }
-        else if (method === 'ui/notifications/initialized')
-            this._markReady();
-        else if (method === 'ui/notifications/size-changed' && typeof params['height'] === 'number')
-            this._applyResize(params['height']);
-        else if (method === 'notifications/message' || method === 'ui/message') {
-            if (id !== undefined)
-                this._post({ jsonrpc: '2.0', id, result: {} });
-        }
-        else if (method === 'tools/call') {
-            const name = params['name'], args = params['arguments'] === undefined ? {} : isPlainObject(params['arguments']) ? params['arguments'] : null;
-            if (!isNonEmpty(name) || isProtoKey(name) || args === null) {
-                err(-32602, 'Invalid tool params', 'E_INVALID_ARGS');
-                return;
-            }
-            if (this._bridge?.mcpCallTool) {
-                if (!can(`plugin.action:${name}`, this._effCaps())) {
-                    err(-32001, `Capability denied for '${name}'`, 'E_CAP_DENIED');
-                    return;
-                }
+        else if (md === 'ui/notifications/initialized')
+            s._rdy();
+        else if (md === 'ui/notifications/size-changed' && typeof pr.height === 'number')
+            s._rsz(pr.height);
+        else if (md === 'notifications/message' || md === 'ui/message')
+            rep({});
+        else if (md === 'tools/call') {
+            let n = pr.name, a = pr.arguments === U ? {} : isO(pr.arguments) ? pr.arguments : null;
+            if (!okSc(n) || !a)
+                return err(-32602, 'E_INVALID_ARGS', 'E_INVALID_ARGS');
+            if (s._br?.mcpCallTool) {
+                if (!can(`plugin.action:${n}`, s._cp))
+                    return err(-32001, 'E_CAP_DENIED', 'E_CAP_DENIED');
                 try {
-                    const v = await this._bridge.mcpCallTool(name, args, signal);
-                    if (!signal.aborted)
-                        okTool(v);
+                    let v = await s._br.mcpCallTool(n, a, sig);
+                    if (!sig.aborted)
+                        okT(v);
                 }
                 catch (e) {
-                    if (!signal.aborted)
-                        err(-32000, errMsg(e, 'Tool failed'), 'E_HANDLER_FAILED');
+                    if (!sig.aborted)
+                        err(-32000, eMsg(e), 'E_HANDLER_FAILED');
                 }
             }
             else {
-                const res = await this._runCommand(name, args, signal);
-                if (!signal.aborted) {
-                    if (res.ok)
-                        okTool(res.value);
-                    else
-                        err(-32001, res.message, res.code);
-                }
+                let r = await s._cmd(n, a, sig);
+                if (!sig.aborted)
+                    r.ok ? okT(r.value) : err(-32001, r.message, r.code);
             }
         }
         else
-            err(-32601, `Method not found: ${method}`);
+            err(-32601, `Method not found: ${md}`);
     }
-    _esc(dir) {
-        if (this._routing)
+    _esc(dir, chord) {
+        let s = this;
+        if (s._rg)
             return;
-        this._routing = true;
-        this._setIn(false);
+        s._rg = true;
+        s._si(false);
         try {
-            const doc = this.ownerDocument;
-            if (dir === 'region') {
-                const r = cycleFocusRegion(1, doc);
-                if (r && !this.contains(r))
-                    return;
-            }
-            const list = Array.from(doc.querySelectorAll(TAB_SEL)).filter((el) => !this.contains(el) && !el.hasAttribute('data-focus-sentinel') && el.tabIndex >= 0 && !el.disabled && !isElementInert(el) && isElementVisible(el));
-            let target;
-            if (dir === 'prev') {
-                for (let i = list.length - 1; i >= 0; i--)
-                    if (this.compareDocumentPosition(list[i]) & Node.DOCUMENT_POSITION_PRECEDING) {
-                        target = list[i];
-                        break;
-                    }
-                target ??= list[list.length - 1];
-            }
-            else
-                target = list.find((el) => Boolean(this.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) ?? list[0];
-            if (target) {
-                target.focus({ preventScroll: true });
-                ensureFocusVisible(target);
+            let doc = s.ownerDocument, r = dir === 'region' ? cycleFocusRegion(1, doc) : null;
+            if (!r || s.contains(r)) {
+                let list = [...doc.querySelectorAll(TAB)].filter((el) => !s.contains(el) && !el.hasAttribute('data-focus-sentinel') && el.tabIndex >= 0 && !el.disabled && !isElementInert(el) && isElementVisible(el)), ord = dir === 'prev' ? list.reverse() : list, bit = dir === 'prev' ? 2 : 4, tgt = ord.find((el) => s.compareDocumentPosition(el) & bit) ?? ord[0];
+                if (tgt)
+                    foc(tgt);
             }
         }
         finally {
-            this._routing = false;
+            s._rg = false;
         }
+        if (chord)
+            this._emit('imp-frame-chord', { frameId: s._id, chord, dir });
     }
 }
-if (typeof customElements !== 'undefined' && !customElements.get(IMP_FRAME_TAG))
+if (globalThis.customElements && !customElements.get(IMP_FRAME_TAG))
     customElements.define(IMP_FRAME_TAG, ImpFrame);

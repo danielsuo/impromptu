@@ -5,6 +5,13 @@ use crate::contract::{
     EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START, SHELL_CONSUMED_EVENTS,
     TOOL_RUN_SHELL_COMMAND,
 };
+use crate::net_access::{
+    classify_network_blocked_line, net_grant_covers_target, NetworkBlockedKind,
+    NET_BLOCKED_MANDATORY_MARKER, SAFE_SHELL_NETWORK_BLOCKED_PREFIX, TOOL_REQUEST_TOOL_ACCESS,
+};
+use crate::net_hosts::{
+    has_network_error_signature, is_networked_cli_invocation, parse_host_target, sample_head_tail,
+};
 use crate::shell_guard::{split_shell_segments, strip_cmd_wrappers};
 use impromptu_core::plugin::EmitMsg;
 use impromptu_core::{Context, Event, Func, Output};
@@ -17,6 +24,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 const PROBES: &[&str] = &["test", "[", "[[", "grep", "rg", "pgrep", "diff", "cmp"];
+const LOOP_BREAKER_SAMPLE_CHARS: usize = 2_048;
+const MAX_NET_BLOCKED_DETAIL_CHARS: usize = 512;
 
 pub const LOOP_BREAKER_NAME: &str = "loop_breaker";
 pub const STATE_SHELL_LOOP_BREAKER: &str = "shell.loop_breaker";
@@ -40,6 +49,8 @@ pub struct LoopBreakerState {
     pub denial_streak: u32,
     pub turn_denials: u32,
     pub evasion_streak: u32,
+    pub net_blocked_streak: u32,
+    pub net_blocked_turn_denials: u32,
     pub target_fail_streaks: BTreeMap<String, u32>,
     pub denial_targets: BTreeMap<String, u32>,
     pub tripped: bool,
@@ -329,15 +340,43 @@ impl LoopBreakerState {
         let (res, pending) =
             (&td.result, self.pending.remove(&td.result.id).unwrap_or_default());
         let (ok_s, err_s) = (res.output.as_deref().ok(), res.output.as_ref().err().map(String::as_str));
+        let raw_sample = sample_head_tail(err_s.or(ok_s).unwrap_or(""), LOOP_BREAKER_SAMPLE_CHARS);
+        let net_blocked = (res.name == cfg.shell_tool_name)
+            .then(|| classify_network_blocked_line(&raw_sample))
+            .flatten();
         let code =
             ok_s.and_then(|o| o.strip_prefix("exit_code:")?.lines().next()?.trim().parse::<i32>().ok());
-        let sh_fail =
-            res.name == cfg.shell_tool_name && code.is_some_and(|c| c != 0 && !(pending.probe && c == 1));
+        let sh_fail = res.name == cfg.shell_tool_name
+            && code.is_some_and(|c| c != 0 && (!(pending.probe && c == 1) || net_blocked.is_some()));
         if td.ok && err_s.is_none() && !sh_fail {
+            let aod_outcome = (res.name == TOOL_REQUEST_TOOL_ACCESS)
+                .then(|| ok_s.and_then(parse_aod_tool_outcome))
+                .flatten();
             self.last_sig = None;
             self.streak = 0;
             self.denial_streak = 0;
             self.evasion_streak = 0;
+            match aod_outcome {
+                Some(AodToolOutcome::Pending) => {
+                    // Keep `net_blocked_streak` and `turn_denials` intact so retrying a blocked
+                    // host while approval is still pending cannot bypass the breaker.
+                }
+                Some(AodToolOutcome::Granted { net_target }) => {
+                    self.net_blocked_streak = 0;
+                    if let Some(pat) = net_target.as_deref() {
+                        self.turn_denials =
+                            self.turn_denials.saturating_sub(self.net_blocked_turn_denials);
+                        self.net_blocked_turn_denials = 0;
+                        self.denial_targets.retain(|k, _| {
+                            !parse_host_target(k, true, false)
+                                .is_some_and(|h| net_grant_covers_target(pat, &h))
+                        });
+                    }
+                }
+                None => {
+                    self.net_blocked_streak = 0;
+                }
+            }
             if pending.probe {
                 for target in &pending.targets {
                     self.target_fail_streaks.remove(target);
@@ -358,20 +397,29 @@ impl LoopBreakerState {
         self.last_sig = Some(sig);
 
         let max_streak = cfg.max_streak.max(1);
-        let is_denial = is_policy_denial(err_s, td.ok, ok_s, &err);
+        let is_denial = net_blocked.is_some() || is_policy_denial(err_s, td.ok, &raw_sample, &err);
         if is_denial {
             self.denial_streak += 1;
             self.turn_denials += 1;
         } else {
             self.denial_streak = 0;
         }
+        if let Some((kind, _)) = net_blocked {
+            self.net_blocked_streak += 1;
+            if kind == NetworkBlockedKind::Escalatable {
+                self.net_blocked_turn_denials += 1;
+            }
+        } else {
+            self.net_blocked_streak = 0;
+        }
 
-        let evasion_hit = pending.proxy_or_evasion
+        let evasion_hit = net_blocked.is_some()
+            || pending.proxy_or_evasion
             || (pending.net_cli
                 && (self.turn_denials > 0
                     || self.evasion_streak > 0
                     || is_denial
-                    || is_network_unreachable_output(ok_s, err_s)))
+                    || is_network_unreachable_sample(&raw_sample)))
             || (pending.inline_exec && (self.turn_denials > 0 || is_denial));
         if evasion_hit {
             self.evasion_streak += 1;
@@ -396,7 +444,24 @@ impl LoopBreakerState {
         }
 
         let max_turn_denials = max_streak.saturating_add(1);
-        let trip_reason = if self.streak >= max_streak {
+        let any_trip = self.net_blocked_streak >= max_streak
+            || self.streak >= max_streak
+            || self.denial_streak >= max_streak
+            || self.turn_denials >= max_turn_denials
+            || self.evasion_streak >= max_streak
+            || tripped_target.is_some();
+        let trip_reason = if let (true, Some((kind, line))) = (any_trip, net_blocked) {
+            let count = self
+                .net_blocked_streak
+                .max(self.streak)
+                .max(if self.turn_denials >= max_turn_denials {
+                    self.turn_denials
+                } else {
+                    self.denial_streak.max(self.evasion_streak)
+                })
+                .max(tripped_target.as_ref().map_or(0, |(_, c)| *c));
+            Some(format_net_blocked_trip_reason(&res.name, kind, count, line))
+        } else if self.streak >= max_streak {
             Some(format!("{} failed {} consecutive times: {err}", res.name, self.streak))
         } else if self.denial_streak >= max_streak {
             Some(format!(
@@ -450,7 +515,53 @@ impl LoopBreakerState {
     }
 }
 
-fn is_policy_denial(err_s: Option<&str>, ok: bool, ok_s: Option<&str>, err: &str) -> bool {
+enum AodToolOutcome {
+    Granted { net_target: Option<String> },
+    Pending,
+}
+
+fn parse_aod_tool_outcome(raw: &str) -> Option<AodToolOutcome> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    match val.get("status").and_then(Value::as_str)? {
+        "granted" => {
+            let net_target = val
+                .get("scope")
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().strip_prefix("net:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(AodToolOutcome::Granted { net_target })
+        }
+        "pending_human_approval" => Some(AodToolOutcome::Pending),
+        _ => None,
+    }
+}
+
+fn format_net_blocked_trip_reason(
+    tool: &str,
+    kind: NetworkBlockedKind,
+    count: u32,
+    line: &str,
+) -> String {
+    let detail: String = line.chars().take(MAX_NET_BLOCKED_DETAIL_CHARS).collect();
+    match kind {
+        NetworkBlockedKind::Escalatable => format!(
+            "{tool} blocked by safe_shell network isolation ({count} repeated failures without escalation): call {TOOL_REQUEST_TOOL_ACCESS}(tool=\"{TOOL_RUN_SHELL_COMMAND}\", action=\"net\", ...) and wait for approval before retrying, or stop and report the blocker. {detail}"
+        ),
+        NetworkBlockedKind::Denied => format!(
+            "{tool} blocked by explicit network deny grant ({count} repeated failures): stop retrying, do not call {TOOL_REQUEST_TOOL_ACCESS} for the denied host, and adapt or report the blocker. {detail}"
+        ),
+        NetworkBlockedKind::Mandatory => format!(
+            "{tool} blocked by mandatory safe_shell network isolation ({count} repeated failures, {NET_BLOCKED_MANDATORY_MARKER}): stop retrying, do not call {TOOL_REQUEST_TOOL_ACCESS}, and adapt or report the blocker. {detail}"
+        ),
+        NetworkBlockedKind::NoLiteralHost => format!(
+            "{tool} blocked by safe_shell network isolation ({count} repeated failures, no literal target host): stop retrying without an explicit literal target host/URL, or report the blocker. {detail}"
+        ),
+    }
+}
+
+fn is_policy_denial(err_s: Option<&str>, ok: bool, sample: &str, err: &str) -> bool {
     if err_s.is_some() || !ok {
         let low = err.to_ascii_lowercase();
         return low.contains("blocked by")
@@ -470,7 +581,6 @@ fn is_policy_denial(err_s: Option<&str>, ok: bool, ok_s: Option<&str>, err: &str
     // When `td.ok && err_s.is_none()`, the command executed and exited non-zero; require
     // concrete policy or OS kernel/shell denial markers rather than loose test-output words like
     // `"forbidden"` or `"unauthorized"`.
-    let sample: String = ok_s.unwrap_or(err).chars().take(2048).collect();
     let low = sample.to_ascii_lowercase();
     low.contains("safe_shell:")
         || low.contains("safe_fs:")
@@ -485,21 +595,30 @@ fn is_policy_denial(err_s: Option<&str>, ok: bool, ok_s: Option<&str>, err: &str
         || low.contains(": access is denied")
 }
 
-fn is_network_unreachable_output(ok_s: Option<&str>, err_s: Option<&str>) -> bool {
-    let raw = err_s.or(ok_s).unwrap_or("");
-    let sample: String = raw.chars().take(2048).collect();
+fn is_network_unreachable_sample(sample: &str) -> bool {
     let low = sample.to_ascii_lowercase();
-    low.contains("network is unreachable")
-        || low.contains("could not resolve host")
-        || low.contains("temporary failure in name resolution")
-        || low.contains("name or service not known")
-        || low.contains("no route to host")
-        || low.contains("network unreachable")
-        || low.contains("connection refused")
+    low.contains(SAFE_SHELL_NETWORK_BLOCKED_PREFIX) || has_network_error_signature(&low)
 }
 
 fn base_cmd_name(tok: &str) -> &str {
     tok.trim_matches(['\'', '"']).rsplit('/').next().unwrap_or(tok)
+}
+
+fn first_cli_subcommand<'a>(cmd: &str, args: &[&'a str]) -> &'a str {
+    let mut i = 0usize;
+    while let Some(&raw) = args.get(i) {
+        let t = raw.trim_matches(['\'', '"']);
+        if cmd == "git" && matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') || (cmd == "cargo" && t.starts_with('+')) {
+            i += 1;
+            continue;
+        }
+        return base_cmd_name(t);
+    }
+    ""
 }
 
 fn classify_evasion_call(cfg: &LoopBreaker, tc: &ToolCall, segs: &[&str]) -> (bool, bool, bool) {
@@ -533,11 +652,8 @@ fn classify_evasion_call(cfg: &LoopBreaker, tc: &ToolCall, segs: &[&str]) -> (bo
         {
             pkg_proxy = true;
         }
-        if matches!(
-            cmd,
-            "curl" | "wget" | "nc" | "ncat" | "netcat" | "socat" | "ssh" | "scp" | "sftp"
-                | "rsync" | "telnet" | "ftp"
-        ) {
+        let net_sub = first_cli_subcommand(cmd, &toks[1..]);
+        if is_networked_cli_invocation(cmd, net_sub) {
             net_cli = true;
         }
         if (matches!(cmd, "python" | "python3" | "sh" | "bash" | "zsh" | "dash")

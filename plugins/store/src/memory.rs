@@ -1442,6 +1442,21 @@ impl StoreBackend for MemoryBackend {
         Ok(Some(Arc::clone(entry) as Arc<dyn StoreBackend>))
     }
 
+    fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        use std::ops::Bound;
+        let cap = limit.clamp(1, 5000);
+        let st = lock_or_recover(&self.state);
+        let iter = match after_id {
+            Some(c) => st.nodes.range::<str, _>((Bound::Excluded(c), Bound::Unbounded)),
+            None => st.nodes.range::<str, _>((Bound::Unbounded, Bound::Unbounded)),
+        };
+        Ok(iter.filter(|(_, n)| !n.deleted).map(|(_, n)| n.clone()).take(cap).collect())
+    }
+
     fn drop_table(&self, table: &str) -> Result<bool, String> {
         let clean = crate::backend::validate_droppable_table(table)?;
         let mut st = lock_or_recover(&self.state);

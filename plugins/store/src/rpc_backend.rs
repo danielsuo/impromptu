@@ -5,8 +5,9 @@
 //! runtimes.
 
 use crate::backend::{
-    default_query_incoming_tree, default_query_tagged_page, validate_sibling_filename, CommitError,
-    CommitMeta, CommitOp, CommitResult, Handle, IncomingTreeQuery, IncomingTreeResult,
+    default_active_nodes_page, default_query_incoming_tree, default_query_tagged_page,
+    validate_sibling_filename, CommitError,
+    CommitMeta, CommitOp, CommitResult, Handle, IncomingTreeQuery, IncomingTreeResult, Node,
     OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreBackend, StoreEvent,
     StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TaggedPageQuery,
     TaggedPageResult,
@@ -30,13 +31,15 @@ use crate::rpc::{
     StoreFailOpUnknownParams, StoreFileActionParams, StoreIncomingTreeParams, StoreOpStatusParams,
     StoreOpStatusResult, StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams,
     StoreOpenSiblingResult, StorePruneEventsParams, StorePruneEventsResult, StoreReadParams,
-    StoreReserveOpParams, StoreSimulateScratchParams, StoreTaggedPageParams,
+    StoreActiveNodesPageParams, StoreReserveOpParams, StoreSimulateScratchParams,
+    StoreTaggedPageParams,
     StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded, StoreWatchParams,
     METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP, METHOD_STORE_DROP_TABLE,
     METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN, METHOD_STORE_FILE_ACTION,
     METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING,
     METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
-    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE,
+    METHOD_STORE_ACTIVE_NODES_PAGE, METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TAGGED_PAGE,
+    METHOD_STORE_TRY_READ_TABLE,
     METHOD_STORE_WATCH, RPC_VERSION,
 };
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
@@ -208,6 +211,10 @@ enum DriverCmd {
     PruneEvents {
         params: StorePruneEventsParams,
         reply: std_mpsc::SyncSender<Result<u64, String>>,
+    },
+    ActiveNodesPage {
+        params: StoreActiveNodesPageParams,
+        reply: std_mpsc::SyncSender<Result<Option<Vec<Node>>, String>>,
     },
     TaggedPage {
         params: StoreTaggedPageParams,
@@ -858,6 +865,11 @@ impl RpcStoreOpener {
             };
             return Some((resolved, args));
         }
+        if matches!(kind, StoreBackendKind::Sqlite) {
+            if let Some(cmd) = crate::daemon::registered_store_daemon_command() {
+                return Some(cmd);
+            }
+        }
         let cargo_key = format!("CARGO_BIN_EXE_{bin_name}");
         if let Some(p) = std::env::var_os(&cargo_key)
             .filter(|v| !v.is_empty())
@@ -910,6 +922,10 @@ impl RpcStoreOpener {
                 } else if scheme_low == "noop" {
                     return Ok(Store::noop());
                 } else {
+                    let canonical_scheme = match StoreBackendKind::parse(&scheme_low) {
+                        Ok(StoreBackendKind::Plugin(s)) => s,
+                        _ => scheme_low.clone(),
+                    };
                     let kind = match self.cfg.resolve_backend() {
                         Ok(StoreBackendKind::Plugin(pname)) => {
                             let p_scheme = pname
@@ -917,20 +933,20 @@ impl RpcStoreOpener {
                                 .or_else(|| pname.strip_suffix("-store"))
                                 .unwrap_or(&pname)
                                 .to_ascii_lowercase();
-                            if p_scheme == scheme_low {
+                            if p_scheme == canonical_scheme {
                                 StoreBackendKind::Plugin(pname)
                             } else {
-                                StoreBackendKind::Plugin(scheme_low)
+                                StoreBackendKind::Plugin(canonical_scheme.clone())
                             }
                         }
-                        _ => StoreBackendKind::Plugin(scheme_low),
+                        _ => StoreBackendKind::Plugin(canonical_scheme.clone()),
                     };
-                    let sec = self.cfg.plugin_section(scheme);
+                    let sec = self.cfg.plugin_section(&canonical_scheme);
                     let eff_scope = scope
                         .and_then(|s| opt_trimmed(Some(s)))
                         .or_else(|| sec.as_ref().and_then(|s| opt_trimmed(s.scope.as_deref())))
                         .or_else(|| {
-                            let up = scheme.to_ascii_uppercase().replace('-', "_");
+                            let up = canonical_scheme.to_ascii_uppercase().replace('-', "_");
                             std::env::var(format!("IMP_{up}_SCOPE"))
                                 .ok()
                                 .and_then(|v| opt_trimmed(Some(&v)))
@@ -1313,6 +1329,22 @@ impl StoreBackend for RpcStoreBackend {
             req,
         };
         self.roundtrip(|reply| DriverCmd::Read { params, reply })
+    }
+
+    fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        let params = StoreActiveNodesPageParams {
+            store_id: self.store_id.clone(),
+            after_id: after_id.map(str::to_string),
+            limit,
+        };
+        match self.roundtrip(|reply| DriverCmd::ActiveNodesPage { params, reply })? {
+            Some(res) => Ok(res),
+            None => default_active_nodes_page(self, after_id, limit),
+        }
     }
 
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
@@ -2165,6 +2197,31 @@ async fn driver_loop(
                                 })
                                 .await;
                             let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::ActiveNodesPage { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let after_id = params.after_id.clone();
+                            let limit = params.limit;
+                            let res: Result<Vec<Node>, RpcError> = call_store_with_reconnect(
+                                &c,
+                                &logical_id,
+                                METHOD_STORE_ACTIVE_NODES_PAGE,
+                                |rid| StoreActiveNodesPageParams {
+                                    store_id: rid.to_string(),
+                                    after_id: after_id.clone(),
+                                    limit,
+                                },
+                            )
+                            .await;
+                            let out = match res {
+                                Ok(v) => Ok(Some(v)),
+                                Err(e) if e.code == RpcErrorCode::MethodNotFound.code() => Ok(None),
+                                Err(e) => Err(e.message),
+                            };
+                            let _ = reply.send(out);
                         });
                     }
                     DriverCmd::TaggedPage { params, reply } => {

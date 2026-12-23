@@ -22,10 +22,27 @@ pub struct RuntimeGrantQuery<'a> {
 /// Callback returning `true` when an active human-approved runtime grant permits the tool call.
 pub type RuntimeAllowFn = Arc<dyn Fn(&RuntimeGrantQuery<'_>) -> bool + Send + Sync>;
 
+pub(crate) const ANTI_CIRCUMVENTION_PREFIX: &str = "[tool_policy] action blocked (";
+pub(crate) const ANTI_CIRCUMVENTION_SUFFIX: &str = "): do NOT attempt to circumvent this restriction via shell wrappers, alternative paths, symlinks, or indirect tools; proceed within your granted scope or call request_tool_access.";
+const ANTI_CIRCUMVENTION_HARD_SUFFIX: &str = "): do NOT attempt to circumvent this restriction via shell wrappers, alternative paths, symlinks, or indirect tools, and do NOT re-request the same denied target without new human instruction; adapt within your granted scope or report the blocker.";
+
 pub fn anti_circumvention_denial(reason: &str) -> String {
-    format!(
-        "[tool_policy] action blocked ({reason}): do NOT attempt to circumvent this restriction via shell wrappers, alternative paths, symlinks, or indirect tools; proceed within your granted scope or call request_tool_access."
-    )
+    format!("{ANTI_CIRCUMVENTION_PREFIX}{reason}{ANTI_CIRCUMVENTION_SUFFIX}")
+}
+
+/// Non-self-referential anti-circumvention denial for refused `request_tool_access` escalations
+/// (human deny, explicit `Deny` grant, `deny_resources`, tainted turn, or Tier-3 refusal).
+pub fn anti_circumvention_hard_denial(reason: &str) -> String {
+    if reason.starts_with(ANTI_CIRCUMVENTION_PREFIX)
+        && reason.ends_with(ANTI_CIRCUMVENTION_HARD_SUFFIX)
+    {
+        return reason.to_string();
+    }
+    let inner = reason
+        .strip_prefix(ANTI_CIRCUMVENTION_PREFIX)
+        .and_then(|s| s.strip_suffix(ANTI_CIRCUMVENTION_SUFFIX))
+        .unwrap_or(reason);
+    format!("{ANTI_CIRCUMVENTION_PREFIX}{inner}{ANTI_CIRCUMVENTION_HARD_SUFFIX}")
 }
 
 /// Strictly parses a [`DoorClass`] name (`read`, `two_way`/`twoway`, `one_way`/`oneway`,
@@ -89,7 +106,6 @@ pub const DEFAULT_DEFERRED_TOOL_PATTERNS: &[&str] = &[
     "store_branch_lineage",
     "store_react",
     "node_merge",
-    "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
     "agent_upsert",
@@ -156,7 +172,7 @@ impl RoleToolPolicyConfig {
         match role.trim().to_ascii_lowercase().as_str() {
             "chat" => Self {
                 max_door: Some(DoorClass::TwoWay),
-                deny: s(&["run_shell_command", "node_delete", "edge_delete"]),
+                deny: s(&["run_shell_command", "node_delete", "edge_delete", "store_migrate"]),
                 require_one_way_confirmation: Some(true),
                 ..Self::default()
             },

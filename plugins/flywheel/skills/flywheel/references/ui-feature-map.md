@@ -62,7 +62,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     (`<imp-error-boundary>`), `ui/components/confirm_gate.ts`
     (`<imp-confirm-gate>`), `ui/components/kpi.ts` (`<imp-kpi>`),
     `ui/components/list.ts` (`<imp-list>`), `ui/components/row.ts`
-    (`<imp-row>`), `ui/components/table.ts` (`<imp-table>`),
+    (`<imp-row>`), `ui/components/row_helpers.ts`, `ui/components/table.ts`
+    (`<imp-table>`),
     `ui/components/meter.ts` (`<imp-meter>`), `ui/components/progress.ts`
     (`<imp-progress>`), `ui/components/spinner.ts` (`<imp-spinner>`),
     `ui/components/skeleton.ts` (`<imp-skeleton>`), `ui/components/plot.ts`
@@ -89,28 +90,37 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `feedback.{ts,css}`, `settings.{ts,css}`, `layouts/default.layout.json`) —
     Canonical Workbench shell at `/`: 6-view deck (`chat`, `tasks`, `flywheel`,
     `quota`, `agents`, `settings`), collapsible `0 px` thread & task detail
-    panes, topbar status slots, bottombar
-    omnibox/back/chat/tasks/agents/flywheel/quota/feedback/settings strip,
+    panes, topbar status slots (zero per-page search buttons), bottombar
+    omnibox/back/chat/tasks/agents/flywheel/quota/feedback/settings strip
+    (including `?`/`>`/`#`/`/`/`@` omnibox triggers with `workbench.omnibox.go`,
+    view-scoped `workbench.omnibox.tags` with split `[data-part="tag-scopes"]`
+    chips, and unified omnibox `?` page-scoped search: shortcut chips, `#tag`
+    filtering, apply/clear, split-scope chips, and a `0 px`-when-inactive
+    `[data-part="active-filters"]` pill strip),
     secret-masked feedback capture, and rolled-up TOML/provenance Settings.
--   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`, `flywheel.css`,
-    `tests/flywheel.test.ts`, `tests/flywheel_cdp.test.ts`) — Flywheel
+-   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`,
+    `flywheel_health_render.ts`, `flywheel.css`, `tests/flywheel.test.ts`,
+    `tests/flywheel_health.test.ts`, `tests/flywheel_cdp.test.ts`) — Flywheel
     bottom-nav/rail slot (`order: 35`, `icon: 'pinwheel'`) and
     `flywheel.dashboard` (`/?view=flywheel`): async fetch/SSE controller
-    (`index.ts`) paired with pure synchronous keyed DOM renderer
-    (`flywheel_render.ts`), backed by SWR hot-path handlers
-    `ui/src/api_flywheel_hot.rs`, `ui/src/api_flywheel_health_hot.rs`,
-    `plugins/flywheel/src/triage_hot.rs`, and background indexer
+    (`index.ts`) paired with pure synchronous keyed DOM renderers
+    (`flywheel_render.ts`, `flywheel_health_render.ts`), backed by SWR hot-path
+    handlers `ui/src/api_flywheel_hot.rs` and
+    `ui/src/api_flywheel_health_hot.rs`, plus background indexer
     `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs` (5-stage Pipeline
     Status, executor/source/window filters, synced `<imp-plot>` queueing
     pressure & landing throughput charts, stage dwell funnel, Project Health
     Scorecard `/api/flywheel/health` & `/api/flywheel/health/run`, lane health,
-    paginated triage queue, and queue items).
+    and queue items; pending human triage bindings stay backed by
+    `plugins/flywheel/src/triage.rs` / `plugins/flywheel/src/triage_hot.rs` and
+    surface in `Tasks` `Needs You -> Triage`).
 -   `plugins/tasks/ui/` (`index.ts`) — Tasks bottom-nav/rail slot (`order: 30`,
     `icon: 'target'`), `[plugins.tasks.badge]` 6-preset (`needs_decision` /
     `attention` / `active` / `open` / `custom` / `none`) numeric
     `ChromeIndicator.count` + `cap` watcher consuming `GET /api/tasks/summary`
     (`TaskBadgeSummary`, `?store_id=`-aware) with graceful `404` pre-M1.4
-    fallback.
+    fallback, plus opt-in `tasks.omnibox.go` (`>`) slices and top-level
+    container workstreams.
 -   `plugins/models/ui/` (`index.ts`, `quota.{ts,css}`, `quota_drawer.ts`,
     `quota_guardrails.ts`, `quota_model.ts`, `quota_pill.ts`, `quota_query.ts`,
     `quota_schema.ts`, `quota_slots.ts`) — Model catalog, live quota buckets,
@@ -120,9 +130,12 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     registered dictation targets such as Feedback), and `/api/transcribe`
     fallback.
 -   `plugins/swarm/ui/` (`index.ts`, `agents.{ts,css}`, `agent_detail.ts`,
+    `agent_detail_rows.ts`,
     `agents_pet.{ts,css}`, `bus.ts`, `feed.{ts,css}`, `graph.ts`,
     `message_body.ts`, `mood.ts`, `thread.{ts,css}`, `tokens.ts`) —
-    Channels/threads feed, live agent roster, deep-linkable Agent Detail page,
+    Channels/threads feed (`>`-prefixed channel drawer and opt-in
+    `swarm.omnibox.go` channel/agent targets), live agent roster, deep-linkable
+    Agent Detail page,
     companion pet status pill, and interactive SVG plugin dependency graph.
 
 ## 4. Static PWA Assets & Runtime Skills (`ui/static/`, `ui/skills/`)

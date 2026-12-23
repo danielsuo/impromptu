@@ -12,9 +12,13 @@ use crate::api_artifacts::{
 };
 use crate::api_attachments::{
     handle_get_attachment_source_items, handle_get_attachment_sources,
-    handle_post_attachment_source_attach, handle_post_attachment_source_upload,
+    handle_get_recent_attachments, handle_post_attachment_source_attach,
+    handle_post_attachment_source_upload,
 };
-use crate::api_blobs::{handle_get_blob, handle_post_blob, MAX_BLOB_BODY_LIMIT};
+use crate::api_blobs::{
+    handle_get_blob, handle_head_blob, handle_post_blob, MAX_BLOB_BODY_LIMIT,
+    MAX_RPC_ATTACHMENT_BODY_LIMIT,
+};
 use crate::api_friction::{
     handle_get_friction, handle_post_friction_crystallize, handle_post_friction_dismiss,
 };
@@ -489,6 +493,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/api/flywheel/health", get(handle_get_flywheel_health))
         .route("/api/flywheel/health/run", post(handle_post_flywheel_health_run))
+        .merge(crate::diff_rpc::diff_routes())
         .route("/api/commit", post(handle_post_commit))
         .route("/api/read", post(handle_post_read))
         .route("/api/ops/{client_op_id}", get(handle_get_op_status))
@@ -539,7 +544,8 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/blobs",
             post(handle_post_blob).layer(DefaultBodyLimit::max(MAX_BLOB_BODY_LIMIT)),
         )
-        .route("/api/blobs/{id}", get(handle_get_blob))
+        .route("/api/blobs/{id}", get(handle_get_blob).head(handle_head_blob))
+        .route("/api/attachments/recent", get(handle_get_recent_attachments))
         .route("/api/attachments/sources", get(handle_get_attachment_sources))
         .route(
             "/api/attachments/sources/{plugin}/{id}/items",
@@ -552,7 +558,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/attachments/sources/{plugin}/{id}/upload",
             post(handle_post_attachment_source_upload)
-                .layer(DefaultBodyLimit::max(MAX_BLOB_BODY_LIMIT)),
+                .layer(DefaultBodyLimit::max(MAX_RPC_ATTACHMENT_BODY_LIMIT)),
         )
         .route(
             "/api/artifacts",
@@ -868,7 +874,7 @@ async fn handle_delete_node(
     .await
 }
 
-fn map_waiting_err(err: WaitingError) -> ApiErr {
+pub(crate) fn map_waiting_err(err: WaitingError) -> ApiErr {
     match err {
         WaitingError::Invalid(m) => ApiErr::bad(m),
         WaitingError::NotFound(m) => ApiErr::not_found(m),
@@ -966,6 +972,7 @@ async fn handle_post_reply_route(
     let sid = extract_store_id_param(&q, None)?;
     let boot_id = s.boot_id.clone();
     let presence = std::sync::Arc::clone(&s.presence);
+    let req_human = crate::resolve_request_human_user(&s.cfg, &headers);
     run_json_for_store(&s, sid.as_deref(), move |_, m| {
         let req_hash = client_op_id.as_ref().map(|_| reply_payload_hash(&m.store_id, &req));
         let ctx = ReservedOpCtx {
@@ -978,6 +985,11 @@ async fn handle_post_reply_route(
         };
         Ok(run_reserved_op_sync(&ctx, || {
             let out = reply_in_store(&m.store, &caller, req)?;
+            if caller.is_human() {
+                if let Err(e) = impromptu_swarm::resolve_human_reply_waits_in_store(&m.store, &caller, &out.message, &[req_human.as_str()]) {
+                    eprintln!("[ui] resolve_human_reply_waits (/api/reply): {e}");
+                }
+            }
             let seq = out.event.seq;
             let conversation_message = ConversationMessage::from_node(&out.message);
             let body = json!({
@@ -1960,6 +1972,7 @@ async fn handle_post_commit(
     let touches_obs = commit_ops_touch_observatory(&ops);
     let target_store_path = target.store_path.clone();
     let meta = CommitMeta { client_op_id, ..Default::default() };
+    let req_human = crate::auth::extract_request_human_user(&headers);
     let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
         let commit_res = if touches_read_markers {
             impromptu_swarm::commit_with_monotonic_read_markers(
@@ -1970,6 +1983,14 @@ async fn handle_post_commit(
         };
         match commit_res {
             Ok(res) => {
+                if caller_is_human && !res.deduped {
+                    let extra: Vec<&str> = req_human.as_deref().into_iter().collect();
+                    for n in &res.nodes {
+                        if let Err(e) = impromptu_swarm::resolve_human_reply_waits_in_store(&m.store, &caller, n, &extra) {
+                            eprintln!("[ui] resolve_human_reply_waits (/api/commit): {e}");
+                        }
+                    }
+                }
                 let body = serde_json::to_value(res).map_err(|e| e.to_string())?;
                 Ok((StatusCode::OK, body))
             }

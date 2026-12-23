@@ -30,8 +30,12 @@ Design**'s pre-code intent & native-first discipline.
     direction, UI copy, semantic HTML, ARIA/keyboard/focus, forms, URL state,
     `Intl.*`, virtualization, media CLS, and `file:line` compliance audits.
 -   **Don't use `web-ui-design` for**:
+    -   Impromptu View Classes & View Instances, dashboard encoding rules, Store
+        data modeling, `ViewSpec` / `UiDocument` validation, or class/instance
+        lifecycle -> load **`views`** (`ui/skills/views/SKILL.md`, paired with
+        **`ui-construct`** for live SSE build choreography).
     -   Impromptu `.layout.json` layouts, splits, Workbench panes / `[[widgets]]`
-        wiring, selection sync, or `ViewSpec` APIs -> load **`create-layout`**
+        wiring, or cross-pane layout chrome -> load **`create-layout`**
         (`ui/skills/create-layout/SKILL.md`).
     -   Reusable widget archetypes (reconciled tables, multi-segment SVG charts,
         `<select>`/trees, split detail panes) -> load **`ui-widgets`**

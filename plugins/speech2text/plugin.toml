@@ -104,7 +104,6 @@ description = "Maximum duration of a single dictation or recording session."
 [ui]
 entry = "ui/dist/index.js"
 styles = ["ui/speech2text.css"]
-widgets = ["speech2text.mic"]
 
 [ui.capabilities]
 capabilities = [
@@ -112,6 +111,29 @@ capabilities = [
   "state.read:config",
 ]
 reads = ["config"]
+
+[[ui.blocks]]
+kind = "speech2text.mic"
+title = "Speech to Text"
+description = "Omnibox microphone toggle for streaming Speech-to-Text dictation."
+icon = "mic"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "state.read:config",
+]
+reads = ["config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "online_only"
+entry = "ui/dist/index.js"
 
 [[ui.commands]]
 id = "speech2text.toggle"

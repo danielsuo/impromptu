@@ -267,15 +267,75 @@ allow_in_subagent = true
 [ui]
 entry = "ui/dist/index.js"
 styles = ["ui/quota.css"]
-widgets = [
-  "models.quota_pill",
-  "models.quota",
-]
 providers = ["models.omnibox.models"]
 route = "?view=quota"
 
 [ui.omnibox]
 enabled = true
+
+[[ui.blocks]]
+kind = "models.quota_pill"
+title = "Quota"
+description = "Icon-only cap-proximity quota dial (or active [models].quota_dial plugin metric) with hover summary popover."
+icon = "gauge"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:agents",
+  "state.read:agent",
+  "state.read:actor",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "agent", "actor", "config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome", "glance"]
+offline = "snapshot"
+entry = "ui/dist/quota_pill.js"
+
+[[ui.blocks]]
+kind = "models.quota"
+title = "Quota"
+description = "Unified model and shared-slot quota, guardrail, reset-countdown, verified-429, and freshness view."
+icon = "gauge"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:agents",
+  "state.read:agent",
+  "state.read:actor",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "agent", "actor", "config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/quota.js"
 
 [ui.capabilities]
 capabilities = [
@@ -291,14 +351,99 @@ capabilities = [
 ]
 reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "config"]
 
-[[ui.chrome]]
+[[ui.pages]]
 id = "quota"
-region = "bottom-nav"
-order = 50
+title = "Quota"
+description = "Open model & shared-slot Quota, guardrails & telemetry view."
 icon = "gauge"
 aria_label = "Quota"
-widget = "models.quota_pill"
-view = "quota"
+nav = "primary"
+nav_order = 50
+nav_widget = "models.quota_pill"
+default_priority = 50
+mode = "module"
+layout = "pane"
+widget = "models.quota"
+params = ["tab", "window", "scope", "focus", "pool", "model", "q"]
+filter_params = ["window"]
+keep_inactive_filters = true
+unwind_params = ["focus", "pool", "model"]
+slash = "quota"
+slash_arg_param = "tab"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Quota"
+placeholder = "Search quota on this page…"
+icon = "gauge"
+
+[ui.pages.offline]
+node_tag_tiers = [["channel", "actor", "agent"]]
+row_table_tiers = [["models", "quota_profiles", "quota_snapshots", "usage_events"]]
+row_budget_pct = 75
+edge_budget_pct = 5
+
+[[ui.pages.aliases]]
+id = "guardrails"
+params = { tab = "guardrails" }
+title = "Guardrails"
+description = "Open shared-slot Guardrails, policy bounds & telemetry."
+icon = "shield-alert"
+slash = "guardrails"
+slash_arg_param = "focus"
+omnibox = true
+
+[[ui.pages.aliases]]
+id = "slots"
+params = { tab = "slots" }
+title = "Quota: Slots"
+description = "Open shared-slot capacity & utilization view."
+icon = "gauge"
+slash = "slots"
+slash_arg_param = "focus"
+omnibox = true
+
+[[ui.pages.aliases]]
+id = "models"
+params = { tab = "models" }
+title = "Quota: Models"
+description = "Open per-model catalog & endpoints view."
+icon = "gauge"
+slash = "models"
+omnibox = true
+
+[[ui.layouts]]
+id = "quota"
+title = "Quota"
+description = "Open model & provider Quota view."
+command = "workbench.view.quota"
+icon = "gauge"
+
+[[ui.layouts]]
+id = "slots"
+title = "Quota: Slots"
+description = "Open shared-slot capacity & utilization view."
+command = "workbench.view.quota"
+args = { tab = "slots" }
+icon = "gauge"
+
+[[ui.layouts]]
+id = "models"
+title = "Quota: Models"
+description = "Open per-model catalog & endpoints view."
+command = "workbench.view.quota"
+args = { tab = "models" }
+icon = "gauge"
+
+[[ui.layouts]]
+id = "guardrails"
+title = "Guardrails"
+description = "Open shared-slot Guardrails, policy bounds & telemetry."
+command = "workbench.view.quota"
+args = { tab = "guardrails" }
+icon = "shield-alert"
 
 [[ui.commands]]
 id = "models.quota.open"

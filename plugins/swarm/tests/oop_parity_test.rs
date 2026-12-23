@@ -196,30 +196,19 @@ async fn oop_binary_enforces_vetoes_and_applies_follow_up_transitions_over_jsonr
         next.tags
     );
 
-    // 4. AttentionCap duplicate open `idea` veto over OOP stdio.
-    st.node_put(
-        &lead,
-        NodePutReq {
-            id: Some("idea-a".into()),
-            tags: vec!["idea".into(), "scope:oop".into()],
-            body: json!({"title": "Unify wave 3 coordination"}),
-            expected_version: None,
-        },
-    )
-    .unwrap();
-    assert!(
+    // 4. AttentionCap no longer vetoes open `idea` commits over OOP stdio.
+    for id in ["idea-a", "idea-b"] {
         st.node_put(
-            &rev,
+            &lead,
             NodePutReq {
-                id: Some("idea-b".into()),
+                id: Some(id.into()),
                 tags: vec!["idea".into(), "scope:oop".into()],
-                body: json!({"title": "  unify WAVE 3 coordination! "}),
+                body: json!({"title": "Unify wave 3 coordination"}),
                 expected_version: None,
             },
         )
-        .is_err(),
-        "OOP AttentionCap must veto duplicate open idea"
-    );
+        .unwrap();
+    }
 
     let evs = st.events_since(0, None).unwrap();
     assert!(evs.iter().any(|e| e.kind == EVENT_TASK_APPROVED), "{evs:?}");
@@ -509,13 +498,13 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
     let raw = include_str!("../plugin.toml");
     let (spec, _) = parse_plugin_manifest_str("swarm", std::path::Path::new("."), raw, None)
         .expect("parse swarm plugin.toml [[groups]]");
-    assert_eq!(spec.groups.len(), 11);
+    assert_eq!(spec.groups.len(), 10);
     assert_eq!(
         spec.groups
             .iter()
             .filter(|g| g.effective_scope(spec.scope.as_deref()) == "store")
             .count(),
-        8
+        7
     );
     assert_eq!(
         spec.groups
@@ -642,7 +631,7 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
     use impromptu_swarm::{fork_conversation, ForkReq, SWARM_DOMAIN_TOOL_NAMES};
     use std::time::Duration;
 
-    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 16 domain tools.
+    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 13 domain tools.
     let mut store_ctx = Context::new();
     StoreRouter::new(Store::noop(), Caller::new("agent")).register(&mut store_ctx);
     let store_tools: Vec<String> = store_ctx.funcs.into_iter().map(|f| f.name).collect();
@@ -840,6 +829,27 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
         call_res.text.as_deref().unwrap_or("").contains("hello from oop swarm"),
         "store_reply output: {call_res:?}"
     );
+
+    let mig_res: ToolCallResult = serde_json::from_value(
+        peer.call(
+            METHOD_TOOLS_CALL,
+            serde_json::to_value(ToolCallParams {
+                name: "store_migrate".into(),
+                args: json!({}),
+                turn: 1,
+            })
+            .unwrap(),
+            to,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let mig_json: serde_json::Value =
+        serde_json::from_str(mig_res.text.as_deref().unwrap_or("")).unwrap();
+    assert_eq!(mig_json["dry_run"], json!(true));
+    assert_eq!(mig_json["writes"], json!(0));
 
     let ready_res: ToolCallResult = serde_json::from_value(
         peer.call(

@@ -1,6 +1,8 @@
 // Tier 2 device-only Zone A InstanceRegistry v1 (specs/mobile-native.md §3.5).
 // Strictly excludes Tier 1 secrets and keys every entry by client UUIDv4 pairing_id.
 
+import {DEFAULT_COLOR_SCHEME} from '@imp/theme';
+
 import {
   type DiscoveryHandshake,
   isValidInstanceId,
@@ -287,7 +289,7 @@ function parseSavedInstance(raw: unknown, index: number): SavedInstance {
 
 export function createDefaultPrefs(): RegistryPrefs {
   return Object.freeze({
-    theme: 'system',
+    theme: DEFAULT_COLOR_SCHEME,
     biometric_lock: false,
     auto_open_last_instance: true,
   });

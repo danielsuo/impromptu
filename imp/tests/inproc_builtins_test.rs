@@ -83,7 +83,7 @@ done
 #[tokio::test] // allow_core_test
 async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 23);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 24);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -113,9 +113,10 @@ async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids(
     assert!(!agent_names.is_empty(), "expected agent-scoped OSS built-ins");
     agent_exec.prepare().await.expect("prepare all agent-scoped OSS built-ins in-process");
     for name in &agent_names {
-        if name == "store" {
+        if name == "store" || name == "postgres_store" {
             // `ExecPlugins::prepare` skips spawning store-backend plugins; `store` is opened
-            // in-process through `RpcStoreOpener` in step 3 below.
+            // in-process through `RpcStoreOpener` in step 3 below (and `postgres_store` speaks the
+            // same in-process `store/*` contract when `[store] backend = "postgres"` is chosen).
             assert_eq!(agent_exec.is_plugin_inproc(name), None);
             continue;
         }
@@ -178,6 +179,7 @@ async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids(
     let mut covered: BTreeSet<String> = agent_names.into_iter().collect();
     covered.extend(store_names);
     covered.insert("store".into());
+    covered.insert("postgres_store".into());
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         assert!(covered.contains(name), "OSS built-in `{name}` was not exercised: {covered:?}");
     }
@@ -311,7 +313,7 @@ grant_manifest = true
                 &owner,
                 NodePutReq {
                     id: Some("vault:k1".into()),
-                    tags: vec!["kind:vault".into()],
+                    tags: vec!["note".into(), "kind:vault".into()],
                     body: json!({"secret": "top"}),
                     expected_version: None,
                 },
@@ -322,13 +324,28 @@ grant_manifest = true
                 &worker,
                 NodePutReq {
                     id: Some("vault:k2".into()),
-                    tags: vec!["kind:vault".into()],
+                    tags: vec!["note".into(), "kind:vault".into()],
                     body: json!({}),
                     expected_version: None,
                 },
             )
             .expect_err("in-process rbac must veto worker write to protected kind:vault");
         assert!(!veto.is_empty());
+
+        // 1b. Strict `GraphSchemaRegistry` enforcement is active by default on `imp store --listen`:
+        //     unregistered node kinds and untyped edges are rejected before commit.
+        let unreg_err = store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("unreg:1".into()),
+                    tags: vec!["unregistered_kind".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .expect_err("strict GraphSchemaRegistry must reject unregistered node kinds");
+        assert!(unreg_err.contains("registered node kind"), "unexpected error: {unreg_err}");
 
         // 2. `swarm` store.commit.before veto: `task_dag` rejects a `depends_on` self-loop.
         store
@@ -376,7 +393,7 @@ grant_manifest = true
                 &[
                     CommitOp::PutNode {
                         id: Some("tasks:dag_epoch".into()),
-                        tags: vec!["state".into()],
+                        tags: vec!["state".into(), "task_dag_epoch".into()],
                         owner: owner.principal.clone(),
                         body: json!({"epoch": 1}),
                     },
@@ -397,7 +414,11 @@ grant_manifest = true
                 &owner,
                 NodePutReq {
                     id: Some("fb-inproc-1".into()),
-                    tags: vec![FEEDBACK_NODE_KIND.into(), "status:open".into()],
+                    tags: vec![
+                        FEEDBACK_NODE_KIND.into(),
+                        impromptu_feedback::FEEDBACK_RECORD_NODE_KIND.into(),
+                        "status:open".into(),
+                    ],
                     body: json!({
                         "title": "Legend overlaps axis",
                         "body": "Clipped on narrow viewport",
@@ -718,4 +739,873 @@ async fn default_oss_tool_diet_prunes_schema_bytes_and_preserves_deterministic_p
     );
 
     exec.shutdown().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn graph_schema_strict_enforcement_warn_override_and_idempotent_legacy_backfill() {
+    use impromptu_store::{
+        resolve_store_schema_mode, GraphSchemaMode, Handle, NodePutReq, RpcStoreOpener,
+        StoreConfig, StoreOpener, StoreTarget,
+    };
+
+    // 1. Default schema mode is `strict`; explicit `warn` works; unknown modes fail closed.
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(GraphSchemaMode::default(), GraphSchemaMode::Strict);
+    assert_eq!(resolve_store_schema_mode(None).unwrap(), GraphSchemaMode::Strict);
+
+    let warn_cfg = tmp.path().join("warn.toml");
+    std::fs::write(&warn_cfg, "[store]\nschema_mode = \"warn\"\n").unwrap();
+    assert_eq!(resolve_store_schema_mode(Some(&warn_cfg)).unwrap(), GraphSchemaMode::Warn);
+
+    let bad_cfg = tmp.path().join("bad.toml");
+    std::fs::write(&bad_cfg, "[store]\nschema_mode = \"permissive\"\n").unwrap();
+    assert!(StoreConfig::load_from_path(Some(&bad_cfg)).is_err());
+
+    // 2. Seed an un-enforced SQLite DB with all legacy node/edge shapes seen on pre-W5 stores,
+    //    including legacy `goal`, `step_of`, and `fork_receipt` rows that must remain intact.
+    let db_path = tmp.path().join("legacy.db");
+    let legacy_reply_edge = concat!("reply", "_to");
+    let legacy_promotes_edge = concat!("promo", "tes");
+    let legacy_blocked_edge = concat!("blocked", "_by");
+    {
+        let raw = RpcStoreOpener::from_config_path(Some(&warn_cfg))
+            .unwrap()
+            .open(&StoreTarget::Sqlite(db_path.clone()))
+            .unwrap();
+        let owner = Caller::new("human:owner");
+        raw.commit_as(
+            &owner,
+            &[],
+            &[
+                // Dual-kind tasks carrying colliding primary-kind topic tags.
+                CommitOp::PutNode {
+                    id: Some("task-dual-msg".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:done".into(),
+                        "message".into(),
+                        "channel:main".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Dual message tag", "status": "done"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-dual-dec".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:blocked".into(),
+                        "decision".into(),
+                        "review".into(),
+                        "inbox".into(),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Multi colliding tags", "status": "blocked"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-dep-target".into()),
+                    tags: vec!["task".into(), "status:done".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Prereq", "status": "done"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-deleted-fb".into()),
+                    tags: vec!["task".into(), "status:todo".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Soft-deleted promoted task", "status": "todo"}),
+                },
+                // Standalone `["feedback"]` (no `"message"`) vs channel `["message", "feedback"]`.
+                CommitOp::PutNode {
+                    id: Some("fb-standalone-1".into()),
+                    tags: vec!["feedback".into(), "status:triaged".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Standalone feedback", "body": "Fix clip", "status": "triaged"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("fb-standalone-2".into()),
+                    tags: vec!["feedback".into(), "status:open".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Deleted target feedback", "status": "open"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-channel-fb".into()),
+                    tags: vec!["message".into(), "feedback".into(), "channel:main".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Channel feedback post", "created_at": 1_797_740_000_000.0_f64}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-reply-1".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Thread reply", "created_at": 1_797_740_001_000_i64}),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-reply-2".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"body": "Legacy reply_to", "created_at": 1_797_740_002_000_i64}),
+                },
+                CommitOp::PutNode {
+                    id: Some("branch-1".into()),
+                    tags: vec!["branch".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Forked branch"}),
+                },
+                // Legacy singleton state counters missing `task_seq` / `task_dag_epoch`.
+                CommitOp::PutNode {
+                    id: Some("swarm:task_seq".into()),
+                    tags: vec!["state".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"max_seq": 42}),
+                },
+                CommitOp::PutNode {
+                    id: Some("tasks:dag_epoch".into()),
+                    tags: vec!["state".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"epoch": 7}),
+                },
+                // Preserved legacy `goal` + `fork_receipt` nodes and `step_of` edge.
+                CommitOp::PutNode {
+                    id: Some("goal-1".into()),
+                    tags: vec!["goal".into(), "status:active".into(), "channel:main".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"title": "Legacy goal", "summary": "Keep readable"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("receipt-1".into()),
+                    tags: vec!["fork_receipt".into(), "fork_receipt:consumed".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({"task_id": "task-dual-msg", "summary": "Completed"}),
+                },
+                // Legacy edges to migrate + legacy `step_of` edge to preserve verbatim.
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "msg-reply-1".into(),
+                    dst: Handle::Node("msg-channel-fb".into()),
+                    kind: None,
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "msg-reply-2".into(),
+                    dst: Handle::Node("msg-channel-fb".into()),
+                    kind: Some(legacy_reply_edge.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "msg-reply-1".into(),
+                    dst: Handle::Node("task-dual-msg".into()),
+                    kind: None,
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "msg-reply-1".into(),
+                    dst: Handle::Agent("w1".into()),
+                    kind: None,
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "branch-1".into(),
+                    dst: Handle::Node("msg-channel-fb".into()),
+                    kind: None,
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "fb-standalone-1".into(),
+                    dst: Handle::Node("task-dep-target".into()),
+                    kind: Some(legacy_promotes_edge.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "fb-standalone-2".into(),
+                    dst: Handle::Node("task-deleted-fb".into()),
+                    kind: Some(legacy_promotes_edge.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "task-dual-dec".into(),
+                    dst: Handle::Node("task-dep-target".into()),
+                    kind: Some(legacy_blocked_edge.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "task-dual-msg".into(),
+                    dst: Handle::Node("goal-1".into()),
+                    kind: Some("step_of".into()),
+                },
+            ],
+        )
+        .unwrap();
+        raw.node_delete(&owner, "task-deleted-fb", None).unwrap();
+    }
+
+    let imp = option_env!("CARGO_BIN_EXE_imp")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| find_runfile("imp"));
+    let run_cli = |extra: &[&str]| -> std::process::Output {
+        let mut cmd = std::process::Command::new(&imp);
+        cmd.env("IMP_STORE_DAEMON_COMMAND", &imp)
+            .env("HOME", tmp.path())
+            .arg("--store")
+            .arg(&db_path)
+            .args(extra);
+        cmd.output().unwrap()
+    };
+
+    // Pre-backfill `--check` must fail closed and report both node and edge violations.
+    let pre = run_cli(&["inspect", "graph-schema", "--check", "--json"]);
+    assert!(!pre.status.success(), "pre-backfill strict check must fail: {pre:?}");
+    let pre_json: serde_json::Value = serde_json::from_slice(&pre.stdout).unwrap();
+    assert_eq!(pre_json["schema_mode"], json!("strict"));
+    assert!(!pre_json["validation"]["node_errors"].as_array().unwrap().is_empty());
+    assert!(!pre_json["validation"]["edge_errors"].as_array().unwrap().is_empty());
+
+    // Backfill Run #1 migrates all legacy rows cleanly to 0 strict errors.
+    let run1 = run_cli(&["inspect", "graph-schema", "--backfill", "--check", "--json"]);
+    assert!(
+        run1.status.success(),
+        "backfill run #1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let r1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+    assert_eq!(r1["backfill"]["dual_kind_nodes_repaired"], json!(2));
+    assert_eq!(r1["backfill"]["standalone_feedback_tagged"], json!(2));
+    assert_eq!(r1["backfill"]["legacy_state_nodes_tagged"], json!(2));
+    assert_eq!(r1["backfill"]["float_timestamps_coerced"], json!(1));
+    assert_eq!(r1["backfill"]["edges"]["migrated"], json!(8));
+    assert_eq!(r1["backfill"]["edges"]["unmatched"], json!(0));
+    assert_eq!(r1["validation"]["node_errors"], json!([]));
+    assert_eq!(r1["validation"]["edge_errors"], json!([]));
+
+    // Backfill Run #2 is a strict 0-mutation no-op with 0 strict errors.
+    let run2 = run_cli(&["inspect", "graph-schema", "--backfill", "--check", "--json"]);
+    assert!(run2.status.success(), "backfill run #2 failed: {run2:?}");
+    let r2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    assert_eq!(r2["backfill"]["dual_kind_nodes_repaired"], json!(0));
+    assert_eq!(r2["backfill"]["standalone_feedback_tagged"], json!(0));
+    assert_eq!(r2["backfill"]["legacy_state_nodes_tagged"], json!(0));
+    assert_eq!(r2["backfill"]["float_timestamps_coerced"], json!(0));
+    assert_eq!(r2["backfill"]["edges"]["scanned"], json!(0));
+    assert_eq!(r2["backfill"]["edges"]["migrated"], json!(0));
+    assert_eq!(r2["validation"]["node_errors"], json!([]));
+    assert_eq!(r2["validation"]["edge_errors"], json!([]));
+
+    // 3. Open the backfilled DB behind a default `imp store --listen` daemon (strict by default)
+    //    and verify resulting rows, legacy readability, and strict runtime rejection of bad writes.
+    let strict_sock = tmp.path().join("strict.sock");
+    let mut strict_daemon = std::process::Command::new(&imp)
+        .env("HOME", tmp.path())
+        .arg("--store")
+        .arg(&db_path)
+        .args(["store", "--listen"])
+        .arg(&strict_sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let strict_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !strict_sock.exists() && std::time::Instant::now() < strict_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let store = RpcStoreOpener::from_config_path(None)
+        .unwrap()
+        .with_store_socket(&strict_sock)
+        .open(&StoreTarget::Sqlite(db_path.clone()))
+        .unwrap();
+
+    let dual_msg = store.node_get("task-dual-msg").unwrap().unwrap();
+    assert!(dual_msg.tags.contains(&"task".to_string()));
+    assert!(dual_msg.tags.contains(&"topic:message".to_string()));
+    assert!(!dual_msg.tags.contains(&"message".to_string()));
+
+    let ch_fb = store.node_get("msg-channel-fb").unwrap().unwrap();
+    assert!(!ch_fb.tags.contains(&"feedback_record".to_string()));
+    assert_eq!(ch_fb.body["created_at"].as_i64(), Some(1_797_740_000_000));
+
+    let goal = store.node_get("goal-1").unwrap().unwrap();
+    assert_eq!(goal.version, 1, "legacy goal node must not be mutated or deleted");
+    assert_eq!(goal.body["title"], json!("Legacy goal"));
+    let receipt = store.node_get("receipt-1").unwrap().unwrap();
+    assert_eq!(receipt.version, 1, "legacy fork_receipt node must remain intact");
+    assert_eq!(
+        store.edge_list_by_kind(Some("task-dual-msg"), None, Some("step_of")).unwrap().len(),
+        1,
+        "legacy step_of edge must remain intact and readable"
+    );
+    assert_eq!(
+        store.edge_list_by_kind(Some("msg-reply-1"), None, Some("about")).unwrap().len(),
+        2,
+        "msg->dual-kind-task and msg->agent untyped edges must both migrate to about"
+    );
+    assert_eq!(
+        store.edge_list_by_kind(Some("branch-1"), None, Some("forked_from")).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.edge_list_by_kind(Some("fb-standalone-1"), None, Some("promoted_to")).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.edge_list_by_kind(Some("fb-standalone-2"), None, Some("about")).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.edge_list_by_kind(Some("task-dual-dec"), None, Some("depends_on")).unwrap().len(),
+        1
+    );
+
+    // Strict mode rejects malformed nodes and edges while allowing canonical writes.
+    let owner = Caller::new("human:owner");
+    assert!(store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("bad-dual".into()),
+                tags: vec!["task".into(), "message".into(), "status:todo".into()],
+                body: json!({"title": "dual"}),
+                expected_version: None,
+            },
+        )
+        .is_err());
+    assert!(store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("bad-status".into()),
+                tags: vec!["task".into(), "status:bogus".into()],
+                body: json!({"title": "bad status"}),
+                expected_version: None,
+            },
+        )
+        .is_err());
+    assert!(store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("bad-float-ts".into()),
+                tags: vec!["message".into()],
+                body: json!({"body": "hi", "created_at": 1234.5}),
+                expected_version: None,
+            },
+        )
+        .is_err());
+    assert!(store.edge_put(&owner, "msg-reply-1", &Handle::Node("msg-reply-2".into())).is_err());
+    assert!(store
+        .edge_put_kind(
+            &owner,
+            "msg-reply-1",
+            &Handle::Node("msg-reply-2".into()),
+            legacy_reply_edge,
+        )
+        .is_err());
+    assert!(store
+        .edge_put_kind(
+            &owner,
+            "task-dep-target",
+            &Handle::Node("msg-reply-1".into()),
+            "forked_from",
+        )
+        .is_err());
+    assert!(store
+        .edge_put_kind(
+            &owner,
+            "msg-reply-1",
+            &Handle::Node("msg-reply-2".into()),
+            "step_of",
+        )
+        .is_err());
+    assert!(store
+        .edge_put_kind(
+            &owner,
+            "msg-reply-1",
+            &Handle::Node("msg-reply-2".into()),
+            "unregistered_edge",
+        )
+        .is_err());
+    store
+        .edge_put_kind(
+            &owner,
+            "msg-reply-2",
+            &Handle::Node("msg-reply-1".into()),
+            "replies_to",
+        )
+        .expect("canonical replies_to between messages must succeed in strict mode");
+    drop(store);
+    let _ = strict_daemon.kill();
+    let _ = strict_daemon.wait();
+
+    // 4. Non-integral float `created_at` is never silently rounded by `backfill_typed_graph`.
+    let non_int_db = tmp.path().join("non_int.db");
+    {
+        let raw = RpcStoreOpener::from_config_path(Some(&warn_cfg))
+            .unwrap()
+            .open(&StoreTarget::Sqlite(non_int_db.clone()))
+            .unwrap();
+        raw.node_put(
+            &owner,
+            NodePutReq {
+                id: Some("msg-frac".into()),
+                tags: vec!["message".into()],
+                body: json!({"body": "fractional ts", "created_at": 1_797_740_000_000.5_f64}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    }
+    let frac = std::process::Command::new(&imp)
+        .env("IMP_STORE_DAEMON_COMMAND", &imp)
+        .env("HOME", tmp.path())
+        .arg("--store")
+        .arg(&non_int_db)
+        .args(["inspect", "graph-schema", "--backfill", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!frac.status.success(), "fractional created_at must fail strict check");
+    let frac_json: serde_json::Value = serde_json::from_slice(&frac.stdout).unwrap();
+    assert_eq!(frac_json["backfill"]["float_timestamps_coerced"], json!(0));
+    assert_eq!(frac_json["validation"]["node_errors"].as_array().unwrap().len(), 1);
+
+    // 5. Explicit `schema_mode = "warn"` opt-in permits unregistered kinds on `imp store --listen`.
+    let warn_db = tmp.path().join("warn.db");
+    let warn_sock = tmp.path().join("warn.sock");
+    let warn_err = tmp.path().join("warn.stderr");
+    let warn_err_file = std::fs::File::create(&warn_err).unwrap();
+    let mut warn_daemon = std::process::Command::new(&imp)
+        .env("HOME", tmp.path())
+        .arg("--config")
+        .arg(&warn_cfg)
+        .arg("--store")
+        .arg(&warn_db)
+        .args(["store", "--listen"])
+        .arg(&warn_sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(warn_err_file))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !warn_sock.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let warn_store = RpcStoreOpener::from_config_path(Some(&warn_cfg))
+        .unwrap()
+        .with_store_socket(&warn_sock)
+        .open(&StoreTarget::Sqlite(warn_db))
+        .unwrap();
+    let warn_res = warn_store.node_put(
+        &owner,
+        NodePutReq {
+            id: Some("warn-custom-1".into()),
+            tags: vec!["warn_only_kind".into()],
+            body: json!({"ok": true}),
+            expected_version: None,
+        },
+    );
+    drop(warn_store);
+    let _ = warn_daemon.kill();
+    let _ = warn_daemon.wait();
+    warn_res.expect("explicit schema_mode = 'warn' opt-in must permit unregistered kinds");
+    let warn_stderr = std::fs::read_to_string(&warn_err).unwrap();
+    assert!(
+        warn_stderr.contains("schema warning (schema_mode=warn)"),
+        "expected warn-mode log receipt, got: {warn_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_all_kind_tags() {
+    use impromptu::{
+        builtin_strict_graph_schema_registry, configure_builtin_store_schemas,
+        register_oss_builtins,
+    };
+    use impromptu_feedback::{
+        sanitize_feedback_node_tags, set_feedback_status, submit_feedback_with_attachments,
+        FeedbackStatus, FeedbackStatusReq, NewFeedback, FEEDBACK_NODE_KIND,
+        FEEDBACK_RECORD_NODE_KIND,
+    };
+    use impromptu_knowledge::{
+        plan_dream_consolidation, CreateKnowledgeReq, DreamConsolidateReq, KnowledgeConfig,
+        KnowledgeEngine, UpdateKnowledgeReq,
+    };
+    use impromptu_store::{
+        in_memory_store, Caller, CommitOp, Handle, NodePutReq, RpcStoreOpener, StoreOpener,
+        StoreTarget,
+    };
+    use impromptu_swarm::{
+        actor_create_agent, actor_update_config, actor_upsert, backfill_typed_graph,
+        configure_swarm_store, ActorUpsertReq, AgentCreateSpec, AgentTypeId, AgentUpdatePatch,
+    };
+    use impromptu_tasks::{
+        TaskCreateReq, TaskEngine, TaskMigrateReq, TaskMigrator, TaskUpdateReq, TasksConfig,
+        TASKS_MIGRATION_V1_NODE_ID,
+    };
+
+    register_oss_builtins();
+    let reg = builtin_strict_graph_schema_registry().unwrap();
+    let all_kinds: Vec<String> =
+        reg.node_schemas().into_iter().map(|s| s.kind.as_str().to_string()).collect();
+    assert!(all_kinds.len() >= 48, "expected >=48 OSS NodeKinds, got {}", all_kinds.len());
+    assert!(all_kinds.iter().any(|k| k == "task_migration"));
+    assert!(all_kinds.iter().any(|k| k == "kind:human"));
+
+    let owner = Caller::new("human:owner");
+    let worker = Caller::new("agent:worker1");
+
+    // 1. `configure_swarm_store` + `configure_builtin_store_schemas` in BOTH orders must keep the
+    //    shared `GraphSchemaHandle` intact (strict rejection of unregistered nodes & untyped
+    //    edges) while preserving `waiting:`/`attention:` tag mutability and `awaits` edges.
+    for swarm_first in [true, false] {
+        let store = in_memory_store();
+        if swarm_first {
+            configure_swarm_store(&store);
+            configure_builtin_store_schemas(&store, None).unwrap();
+        } else {
+            configure_builtin_store_schemas(&store, None).unwrap();
+            configure_swarm_store(&store);
+        }
+        assert!(store.graph_schema_registry().enforce_registered_schemas);
+        assert!(store.graph_schema_registry().requires_non_empty_edge_kinds());
+        let mut_prefixes = store.mutable_tag_prefixes();
+        assert!(mut_prefixes.iter().any(|p| p == "waiting:"), "order={swarm_first}: {mut_prefixes:?}");
+        assert!(
+            mut_prefixes.iter().any(|p| p == "attention:"),
+            "order={swarm_first}: {mut_prefixes:?}"
+        );
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("bad-node".into()),
+                    tags: vec!["unregistered_kind".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .expect_err("hooked swarm store must reject unregistered node kind");
+        let eng = TaskEngine::new(std::sync::Arc::new(store.clone()));
+        let t1 = eng
+            .create(&owner, TaskCreateReq { title: "w1".into(), ..Default::default() })
+            .unwrap()
+            .task;
+        store
+            .edge_put(&owner, &t1.id, &Handle::Agent("worker1".into()))
+            .expect_err("hooked swarm store must reject empty-kind edge");
+        // `awaits` edge + `waiting:`/`attention:` tag mutability stay functional.
+        store
+            .edge_put_kind(&owner, &t1.id, &Handle::Agent("worker1".into()), "awaits")
+            .unwrap();
+        store
+            .commit_as(
+                &owner,
+                &[],
+                &[CommitOp::AddTags {
+                    id: t1.id.clone(),
+                    tags: vec!["waiting:agent:worker1".into(), "attention:decision".into()],
+                    actor: owner.principal.clone(),
+                }],
+            )
+            .unwrap();
+        store
+            .commit_as(
+                &worker,
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: t1.id.clone(),
+                    tags: vec!["waiting:agent:worker1".into()],
+                    actor: worker.principal.clone(),
+                }],
+            )
+            .unwrap();
+    }
+
+    // 2. In-process `BuiltinEntry("store")` RPC server (no external socket daemon) enforces strict
+    //    mode by default and honors explicit `[store] schema_mode = "warn"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let rpc_db = tmp.path().join("inproc-builtin.db");
+    let rpc_store = tokio::task::spawn_blocking({
+        let rpc_db = rpc_db.clone();
+        move || {
+            let s = RpcStoreOpener::default().open(&StoreTarget::Sqlite(rpc_db)).unwrap();
+            let err = s
+                .node_put(
+                    &Caller::new("human:owner"),
+                    NodePutReq {
+                        id: Some("bad-rpc".into()),
+                        tags: vec!["unregistered_rpc_kind".into()],
+                        body: json!({}),
+                        expected_version: None,
+                    },
+                )
+                .expect_err("inproc store BuiltinEntry must reject unregistered node kinds");
+            assert!(err.contains("registered node kind"), "unexpected: {err}");
+            s.node_put(
+                &Caller::new("human:owner"),
+                NodePutReq {
+                    id: Some("n-ok".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"message": "ok"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.edge_put(&Caller::new("human:owner"), "n-ok", &Handle::Node("n-ok".into()))
+                .expect_err("inproc store BuiltinEntry must reject untyped edges");
+            s
+        }
+    })
+    .await
+    .unwrap();
+    drop(rpc_store);
+
+    // 3. `TaskEngine::migrate` persists `tasks:migration_v1` with `task_migration` on a strict
+    //    store, and `backfill_typed_graph` idempotently upgrades legacy `["state"]`-only markers.
+    let mig_store = in_memory_store();
+    mig_store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some(TASKS_MIGRATION_V1_NODE_ID.into()),
+                tags: vec!["state".into()],
+                body: json!({"version": 1, "migrated_at_ms": 1000, "max_seq": 0, "conflicts": []}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let bf1 = backfill_typed_graph(&mig_store, &owner, &reg).unwrap();
+    assert_eq!(bf1.legacy_state_nodes_tagged, 1);
+    let bf2 = backfill_typed_graph(&mig_store, &owner, &reg).unwrap();
+    assert_eq!(bf2.legacy_state_nodes_tagged, 0);
+    assert!(mig_store.validate_graph_against(&reg).unwrap().is_clean());
+    configure_builtin_store_schemas(&mig_store, None).unwrap();
+    let mig_resp = TaskMigrator::migrate(&mig_store, &owner, TaskMigrateReq::default()).unwrap();
+    assert!(!mig_resp.dry_run);
+    let marker = mig_store.node_get(TASKS_MIGRATION_V1_NODE_ID).unwrap().unwrap();
+    assert!(marker.tags.iter().any(|t| t == "task_migration"));
+    assert!(marker.tags.iter().any(|t| t == "state"));
+    assert!(mig_store.validate_graph_against(&reg).unwrap().is_clean());
+
+    // 4. Standalone `feedback_record` transitions through Triaged -> Resolved -> Archived under
+    //    strict mode, and legacy feedback nodes carrying sibling kind tags update cleanly.
+    let strict_store = in_memory_store();
+    // Seed a legacy feedback row carrying colliding sibling tags before enabling strict mode.
+    strict_store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("fb-legacy-collide".into()),
+                tags: vec![
+                    FEEDBACK_NODE_KIND.into(),
+                    "status:open".into(),
+                    "inbox".into(),
+                    "task".into(),
+                    "tool".into(),
+                ],
+                body: json!({"title": "Legacy feedback", "body": "", "text": "Legacy", "status": "open"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let bf_fb = backfill_typed_graph(&strict_store, &owner, &reg).unwrap();
+    assert_eq!(bf_fb.standalone_feedback_tagged, 1);
+    assert!(strict_store.validate_graph_against(&reg).unwrap().is_clean());
+    // Also seed a legacy un-backfilled `feedback`-only row to prove direct `set_feedback_status`
+    // upgrade to `feedback_record` + `status:archived` under strict mode.
+    strict_store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("fb-legacy-plain".into()),
+                tags: vec![FEEDBACK_NODE_KIND.into(), "status:open".into()],
+                body: json!({"title": "Plain legacy", "body": "", "text": "Plain", "status": "open"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    configure_swarm_store(&strict_store);
+    configure_builtin_store_schemas(&strict_store, None).unwrap();
+
+    let fb = submit_feedback_with_attachments(
+        &strict_store,
+        &owner,
+        "default",
+        NewFeedback { title: "Clipped pill", body: "body", context: json!({}), ..Default::default() },
+    )
+    .unwrap();
+    for st in ["triaged", "resolved", "archived"] {
+        let updated = set_feedback_status(
+            &strict_store,
+            &owner,
+            "default",
+            &fb.id,
+            &FeedbackStatusReq { status: st.into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(updated.feedback.status.as_str(), st);
+    }
+    let repaired = set_feedback_status(
+        &strict_store,
+        &owner,
+        "default",
+        "fb-legacy-collide",
+        &FeedbackStatusReq { status: FeedbackStatus::Archived.as_str().into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(repaired.feedback.tags.iter().any(|t| t == FEEDBACK_RECORD_NODE_KIND));
+    assert!(repaired.feedback.tags.iter().any(|t| t == "status:archived"));
+    assert!(repaired.feedback.tags.iter().any(|t| t == "topic:inbox"));
+    assert!(repaired.feedback.tags.iter().any(|t| t == "topic:task"));
+    assert!(repaired.feedback.tags.iter().any(|t| t == "topic:tool"));
+    let plain_upgraded = set_feedback_status(
+        &strict_store,
+        &owner,
+        "default",
+        "fb-legacy-plain",
+        &FeedbackStatusReq { status: FeedbackStatus::Archived.as_str().into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(plain_upgraded.feedback.tags.iter().any(|t| t == FEEDBACK_RECORD_NODE_KIND));
+    assert!(plain_upgraded.feedback.tags.iter().any(|t| t == "status:archived"));
+
+    // 5. Every single registered `NodeKind` in `builtin_strict_graph_schema_registry()` passes
+    //    cleanly as a caller-supplied tag across tasks, knowledge (create/update/dream), feedback
+    //    tag sanitization, and swarm actors (`actor_upsert` + `actor_create_agent`/`update`).
+    let task_eng = TaskEngine::new(std::sync::Arc::new(strict_store.clone()));
+    let tasks_cfg = TasksConfig::default();
+    let kb = KnowledgeEngine::with_caller(
+        std::sync::Arc::new(strict_store.clone()),
+        KnowledgeConfig::default(),
+        owner.clone(),
+    );
+    let agent = actor_create_agent(
+        &strict_store,
+        &owner,
+        AgentCreateSpec {
+            id: "tag-probe".into(),
+            role: AgentTypeId::parse("worker").unwrap(),
+            model: None,
+            display_name: None,
+            description: None,
+            cwd: None,
+            host: None,
+            tags: vec!["review".into(), "task".into(), "kind:human".into()],
+            keep_alive: false,
+        },
+    )
+    .unwrap();
+    assert!(agent.tags.iter().any(|t| t == "topic:review"));
+    assert!(agent.tags.iter().any(|t| t == "topic:task"));
+    assert!(agent.tags.iter().any(|t| t == "topic:kind:human"));
+
+    for (idx, kind) in all_kinds.iter().enumerate() {
+        let created = task_eng
+            .create(
+                &owner,
+                TaskCreateReq {
+                    title: format!("tag-{idx}"),
+                    tags: vec![kind.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("task_create failed for tag '{kind}': {e}"))
+            .task;
+        task_eng
+            .update(
+                &owner,
+                &tasks_cfg,
+                TaskUpdateReq {
+                    task_id: created.id,
+                    tags: Some(vec![kind.clone(), "plain".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("task_update failed for tag '{kind}': {e}"));
+
+        let rec = kb
+            .create(CreateKnowledgeReq {
+                kind: Some("doc".into()),
+                title: format!("kb-{idx}"),
+                summary: Some("s".into()),
+                body: Some("b".into()),
+                tags: vec![kind.clone()],
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("knowledge create failed for tag '{kind}': {e}"));
+        kb.update(UpdateKnowledgeReq {
+            id: rec.header.id,
+            tags: Some(vec![kind.clone(), "plain".into()]),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("knowledge update failed for tag '{kind}': {e}"));
+
+        for is_msg in [false, true] {
+            let mut raw = vec![FEEDBACK_NODE_KIND.into(), "status:open".into(), kind.clone()];
+            if is_msg {
+                raw.push("message".into());
+                raw.push("channel:main".into());
+            }
+            let sanitized =
+                sanitize_feedback_node_tags(Some(&strict_store), raw, is_msg).unwrap();
+            let matched: Vec<&str> = sanitized
+                .iter()
+                .filter(|t| reg.node_schema(t.as_str()).is_some())
+                .map(String::as_str)
+                .collect();
+            let expected = if is_msg { "message" } else { FEEDBACK_RECORD_NODE_KIND };
+            assert_eq!(matched, vec![expected], "feedback is_msg={is_msg} kind={kind}: {sanitized:?}");
+        }
+
+        actor_upsert(
+            &strict_store,
+            &owner,
+            ActorUpsertReq {
+                id: Some(format!("agent:up-{idx}")),
+                tags: vec![kind.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("actor_upsert failed for tag '{kind}': {e}"));
+
+        if !matches!(kind.as_str(), "actor" | "tool") {
+            actor_update_config(
+                &strict_store,
+                &owner,
+                "tag-probe",
+                AgentUpdatePatch { tags: Some(vec![kind.clone()]), ..Default::default() },
+            )
+            .unwrap_or_else(|e| panic!("actor_update_config failed for tag '{kind}': {e}"));
+        }
+    }
+
+    // Dream consolidation creating a consolidated lesson from two candidate artifacts carrying
+    // colliding tags (`review`, `task`) must commit cleanly under strict mode.
+    for s_idx in [1, 2] {
+        kb.create(CreateKnowledgeReq {
+            kind: Some("note".into()),
+            title: "Lesson candidate".into(),
+            summary: Some("shared lesson".into()),
+            body: Some("Always namespace colliding tags.".into()),
+            tags: vec![
+                "kb:candidate".into(),
+                "fp:collide-r2".into(),
+                format!("evidence:sess-{s_idx}"),
+                "review".into(),
+                "task".into(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let existing = strict_store.active_nodes_page(None, 5000).unwrap();
+    let (pre, ops, _dream_rep) = plan_dream_consolidation(
+        &existing,
+        strict_store.now_ms(),
+        &owner.principal,
+        &DreamConsolidateReq::default(),
+    )
+    .unwrap();
+    if !ops.is_empty() {
+        strict_store.commit_as(&owner, &pre, &ops).unwrap();
+    }
+
+    let report = strict_store.validate_graph_against(&reg).unwrap();
+    assert!(report.is_clean(), "expected 0 strict errors, got: {report:?}");
 }

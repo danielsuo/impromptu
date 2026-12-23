@@ -30,6 +30,8 @@ pub const INBOX_KIND_ELEVATION_REQUEST: &str = "elevation_request";
 
 pub const DECISION_REQUESTED_EVENT: &str = "decision.requested";
 pub const DECISION_RESOLVED_EVENT: &str = "decision.resolved";
+pub const TOOL_ACCESS_REQUESTED_EVENT: &str = "tool_access.requested";
+pub const TOOL_ACCESS_RESOLVED_EVENT: &str = "tool_access.resolved";
 pub const REVIEW_REQUESTED_EVENT: &str = "review.requested";
 pub const REVIEW_RESPONDED_EVENT: &str = "review.responded";
 pub const DIGEST_CREATED_EVENT: &str = "digest.created";
@@ -687,6 +689,29 @@ impl GraphSchemaProvider for InboxGraphSchemas {
     }
 }
 
+/// Registers all `plugins/services` typed node and edge schemas (`inbox`, `inbox_for`, `tool`,
+/// `blob_ref`, and `kind:policy`) into `registry`.
+pub fn register_services_graph_schemas(registry: &mut GraphSchemaRegistry) -> Result<(), String> {
+    register_inbox_graph_schemas(registry)?;
+    for kind in [
+        crate::tool_access::TOOL_NODE_KIND,
+        crate::blobs::BLOB_REF_TAG,
+        "kind:human",
+        "kind:agent",
+        "kind:policy",
+        "kind:rbac_policy",
+        "kind:plugin_policy",
+        "kind:elevation",
+        "kind:channel_acl",
+    ] {
+        let schema = NodeSchema::new(NodeKind::new(kind)?);
+        if registry.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            registry.register_node(schema)?;
+        }
+    }
+    Ok(())
+}
+
 /// Registers [`InboxNode`] (`inbox`) and [`InboxSubjectEdge`] (`inbox_for`) into `registry`.
 pub fn register_inbox_graph_schemas(registry: &mut GraphSchemaRegistry) -> Result<(), String> {
     registry.register_typed_node::<InboxNode>()?;
@@ -1288,11 +1313,15 @@ pub fn create_inbox_node_and_emit(
     })
 }
 
+pub(crate) const INBOX_EVENTS_PAGE_LIMIT: usize = 500;
+const MAX_TIMEOUT_DRAIN_PAGES: usize = 16;
+
 pub fn event_targets_inbox(ev: &StoreEvent, inbox_id: &str) -> bool {
     let node_handle = format!("node:{inbox_id}");
     ev.target == inbox_id
         || ev.target == node_handle
         || ev.payload["node_id"].as_str() == Some(inbox_id)
+        || ev.payload["inbox_node_id"].as_str() == Some(inbox_id)
         || ev.payload["request_id"].as_str() == Some(inbox_id)
 }
 
@@ -1304,9 +1333,11 @@ async fn read_inbox_snapshot(
     let store = store.clone();
     let id = inbox_id.to_string();
     tokio::task::spawn_blocking(move || {
-        let events = store.events_since(since_seq, None)?;
-        let next_seq = events.last().map_or(since_seq, |ev| ev.seq.max(since_seq));
+        // Read `node` before `events_since` so an atomic `(PutNode, EmitEvent)` resolution visible
+        // in `node` is also captured in `events` (unless capped by `INBOX_EVENTS_PAGE_LIMIT`).
         let node = store.node_get(&id)?;
+        let events = store.events_since(since_seq, Some(INBOX_EVENTS_PAGE_LIMIT))?;
+        let next_seq = events.last().map_or(since_seq, |ev| ev.seq.max(since_seq));
         Ok::<_, String>((node, events, next_seq))
     })
     .await
@@ -1318,6 +1349,7 @@ fn best_effort_mark_terminal(
     caller: &Caller,
     inbox_id: &str,
     status: InboxItemStatus,
+    terminal_event_kind: Option<&str>,
 ) {
     for _ in 0..MAX_TERMINAL_MARK_ATTEMPTS {
         let Ok(Some(node)) = store.node_get(inbox_id) else {
@@ -1332,15 +1364,39 @@ fn best_effort_mark_terminal(
         if !inbox.status.is_pending() {
             return;
         }
+        let actor = canonical_caller_principal(&caller.principal)
+            .unwrap_or_else(|_| caller.principal.trim().to_string());
+        if let Some(kind) = terminal_event_kind {
+            inbox.payload.insert("decision".into(), json!(status.as_str()));
+            if kind == TOOL_ACCESS_RESOLVED_EVENT {
+                inbox.payload.insert("grant_kind".into(), Value::Null);
+                inbox.payload.insert("one_shot".into(), Value::Null);
+                inbox.payload.insert("grant_id".into(), Value::Null);
+                inbox.payload.insert("expires_at".into(), Value::Null);
+            }
+            inbox.payload.insert("resolved_by".into(), json!(actor));
+            inbox.payload.insert("resolved_at".into(), json!(store.now_ms()));
+            inbox.payload.insert("node_id".into(), json!(inbox_id));
+            inbox.payload.insert("inbox_node_id".into(), json!(inbox_id));
+        }
         let Ok((next_tags, next_body)) = inbox.transition_tags_and_body(&node.tags, status) else {
             return;
         };
-        let ops = [CommitOp::PutNode {
+        let mut ops = Vec::with_capacity(if terminal_event_kind.is_some() { 2 } else { 1 });
+        ops.push(CommitOp::PutNode {
             id: Some(inbox_id.to_string()),
             tags: next_tags,
             owner: node.owner.clone(),
-            body: next_body,
-        }];
+            body: next_body.clone(),
+        });
+        if let Some(kind) = terminal_event_kind {
+            ops.push(CommitOp::EmitEvent {
+                kind: kind.to_string(),
+                actor,
+                target: inbox_id.to_string(),
+                payload: next_body,
+            });
+        }
         match store.commit_as(
             caller,
             &[Precondition::NodeVersion {
@@ -1360,14 +1416,52 @@ async fn best_effort_mark_terminal_async(
     caller: &Caller,
     inbox_id: &str,
     status: InboxItemStatus,
+    terminal_event_kind: Option<&'static str>,
 ) {
     let store = store.clone();
     let caller = caller.clone();
     let inbox_id = inbox_id.to_string();
     let _ = tokio::task::spawn_blocking(move || {
-        best_effort_mark_terminal(&store, &caller, &inbox_id, status);
+        best_effort_mark_terminal(&store, &caller, &inbox_id, status, terminal_event_kind);
     })
     .await;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum InboxTimeoutPolicy {
+    #[default]
+    Expire,
+    KeepPending,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InboxWaitPolicy<'a> {
+    pub timeout_policy: InboxTimeoutPolicy,
+    pub terminal_event_kind: Option<&'static str>,
+    pub extra_cancel: Option<&'a CancellationToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InboxWaitResult<T> {
+    Resolved(T),
+    TimedOut { last_seq: u64 },
+}
+
+fn is_either_cancelled(a: Option<&CancellationToken>, b: Option<&CancellationToken>) -> bool {
+    a.is_some_and(CancellationToken::is_cancelled)
+        || b.is_some_and(CancellationToken::is_cancelled)
+}
+
+async fn wait_either_cancelled(a: Option<&CancellationToken>, b: Option<&CancellationToken>) {
+    match (a, b) {
+        (Some(a), Some(b)) => tokio::select! {
+            biased;
+            _ = a.cancelled() => {}
+            _ = b.cancelled() => {}
+        },
+        (Some(tok), None) | (None, Some(tok)) => tok.cancelled().await,
+        (None, None) => std::future::pending::<()>().await,
+    }
 }
 
 struct InboxPendingGuard<'a> {
@@ -1375,6 +1469,8 @@ struct InboxPendingGuard<'a> {
     caller: &'a Caller,
     inbox_id: &'a str,
     deadline: Instant,
+    timeout_policy: InboxTimeoutPolicy,
+    terminal_event_kind: Option<&'static str>,
     active: bool,
 }
 
@@ -1382,19 +1478,29 @@ impl Drop for InboxPendingGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             let status = if Instant::now() >= self.deadline {
-                InboxItemStatus::Expired
+                match self.timeout_policy {
+                    InboxTimeoutPolicy::Expire => InboxItemStatus::Expired,
+                    InboxTimeoutPolicy::KeepPending => return,
+                }
             } else {
                 InboxItemStatus::Cancelled
             };
             let store = self.store.clone();
             let caller = self.caller.clone();
             let inbox_id = self.inbox_id.to_string();
+            let terminal_event_kind = self.terminal_event_kind;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(move || {
-                    best_effort_mark_terminal(&store, &caller, &inbox_id, status);
+                    best_effort_mark_terminal(
+                        &store,
+                        &caller,
+                        &inbox_id,
+                        status,
+                        terminal_event_kind,
+                    );
                 });
             } else {
-                best_effort_mark_terminal(&store, &caller, &inbox_id, status);
+                best_effort_mark_terminal(&store, &caller, &inbox_id, status, terminal_event_kind);
             }
         }
     }
@@ -1425,8 +1531,32 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
     store: &Store,
     opts: InboxWaitOpts<'_>,
     deadline: Instant,
-    mut eval: impl FnMut(Option<&Node>, &[StoreEvent]) -> InboxWaitOutcome<T>,
+    eval: impl FnMut(Option<&Node>, &[StoreEvent]) -> InboxWaitOutcome<T>,
 ) -> Result<T, String> {
+    match wait_for_inbox_resolution_with_policy(
+        store,
+        opts,
+        deadline,
+        InboxWaitPolicy::default(),
+        eval,
+    )
+    .await?
+    {
+        InboxWaitResult::Resolved(v) => Ok(v),
+        InboxWaitResult::TimedOut { .. } => Err("deadline exceeded".into()),
+    }
+}
+
+/// Variant of [`wait_for_inbox_resolution_until`] supporting [`InboxTimeoutPolicy::KeepPending`],
+/// an optional terminal resolution event emitted on cancel/expiry, and a second cancellation token,
+/// while preserving [`InboxWaitOpts`] unchanged for external callers.
+pub(crate) async fn wait_for_inbox_resolution_with_policy<T>(
+    store: &Store,
+    opts: InboxWaitOpts<'_>,
+    deadline: Instant,
+    policy: InboxWaitPolicy<'_>,
+    mut eval: impl FnMut(Option<&Node>, &[StoreEvent]) -> InboxWaitOutcome<T>,
+) -> Result<InboxWaitResult<T>, String> {
     let InboxWaitOpts {
         caller,
         inbox_id,
@@ -1434,13 +1564,22 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
         timeout: _,
         cancel,
     } = opts;
+    let InboxWaitPolicy {
+        timeout_policy,
+        terminal_event_kind,
+        extra_cancel,
+    } = policy;
     let mut handles = vec![
         Handle::Node(inbox_id.to_string()),
         Handle::Agent(inbox_id.to_string()),
         Handle::Role("human".to_string()),
     ];
     if let Ok(p) = validate_non_empty("principal", &caller.principal) {
-        handles.push(Handle::Agent(p.to_string()));
+        if let Ok(h) = Handle::parse(p) {
+            handles.push(h);
+        } else {
+            handles.push(Handle::Agent(p.to_string()));
+        }
     }
     let mut sub = store.subscribe(&handles)?;
     let mut cursor = since_seq;
@@ -1449,6 +1588,8 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
         caller,
         inbox_id,
         deadline,
+        timeout_policy,
+        terminal_event_kind,
         active: true,
     };
     let mut catchup = interval(DEFAULT_INBOX_CATCHUP_INTERVAL);
@@ -1456,12 +1597,14 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
     catchup.tick().await;
 
     loop {
+        let prev_cursor = cursor;
         let (node, events, next_seq) = read_inbox_snapshot(store, inbox_id, cursor).await?;
+        let has_more = events.len() >= INBOX_EVENTS_PAGE_LIMIT && next_seq > prev_cursor;
         cursor = next_seq;
         match eval(node.as_ref(), &events) {
             InboxWaitOutcome::Resolved(v) => {
                 guard.active = false;
-                return Ok(v);
+                return Ok(InboxWaitResult::Resolved(v));
             }
             InboxWaitOutcome::Rejected(err) => {
                 guard.active = false;
@@ -1470,24 +1613,34 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
             InboxWaitOutcome::Pending => {}
         }
 
-        if let Some(tok) = cancel {
-            if tok.is_cancelled() {
-                guard.active = false;
+        if is_either_cancelled(cancel, extra_cancel) {
+            guard.active = false;
+            best_effort_mark_terminal_async(
+                store,
+                caller,
+                inbox_id,
+                InboxItemStatus::Cancelled,
+                terminal_event_kind,
+            )
+            .await;
+            return Err("cancelled".into());
+        }
+        if has_more && Instant::now() < deadline {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            guard.active = false;
+            if timeout_policy == InboxTimeoutPolicy::Expire {
                 best_effort_mark_terminal_async(
                     store,
                     caller,
                     inbox_id,
-                    InboxItemStatus::Cancelled,
+                    InboxItemStatus::Expired,
+                    terminal_event_kind,
                 )
                 .await;
-                return Err("cancelled".into());
             }
-        }
-        if Instant::now() >= deadline {
-            guard.active = false;
-            best_effort_mark_terminal_async(store, caller, inbox_id, InboxItemStatus::Expired)
-                .await;
-            return Err("deadline exceeded".into());
+            return Ok(InboxWaitResult::TimedOut { last_seq: cursor });
         }
 
         // Drain queued notifications without blocking if a newer event already arrived.
@@ -1500,39 +1653,50 @@ pub(crate) async fn wait_for_inbox_resolution_until<T>(
 
         tokio::select! {
             biased;
-            _ = async {
-                match cancel {
-                    Some(tok) => tok.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = wait_either_cancelled(cancel, extra_cancel) => {
                 guard.active = false;
                 best_effort_mark_terminal_async(
                     store,
                     caller,
                     inbox_id,
                     InboxItemStatus::Cancelled,
+                    terminal_event_kind,
                 )
                 .await;
                 return Err("cancelled".into());
             }
             _ = &mut sleep_fut => {
-                let (node, events, _) = read_inbox_snapshot(store, inbox_id, cursor).await?;
-                guard.active = false;
-                match eval(node.as_ref(), &events) {
-                    InboxWaitOutcome::Resolved(v) => return Ok(v),
-                    InboxWaitOutcome::Rejected(err) => return Err(err),
-                    InboxWaitOutcome::Pending => {
-                        best_effort_mark_terminal_async(
-                            store,
-                            caller,
-                            inbox_id,
-                            InboxItemStatus::Expired,
-                        )
-                        .await;
-                        return Err("deadline exceeded".into());
+                for _ in 0..MAX_TIMEOUT_DRAIN_PAGES {
+                    let prev = cursor;
+                    let (node, events, next_seq) =
+                        read_inbox_snapshot(store, inbox_id, cursor).await?;
+                    let more = events.len() >= INBOX_EVENTS_PAGE_LIMIT && next_seq > prev;
+                    cursor = next_seq;
+                    match eval(node.as_ref(), &events) {
+                        InboxWaitOutcome::Resolved(v) => {
+                            guard.active = false;
+                            return Ok(InboxWaitResult::Resolved(v));
+                        }
+                        InboxWaitOutcome::Rejected(err) => {
+                            guard.active = false;
+                            return Err(err);
+                        }
+                        InboxWaitOutcome::Pending if more => continue,
+                        InboxWaitOutcome::Pending => break,
                     }
                 }
+                guard.active = false;
+                if timeout_policy == InboxTimeoutPolicy::Expire {
+                    best_effort_mark_terminal_async(
+                        store,
+                        caller,
+                        inbox_id,
+                        InboxItemStatus::Expired,
+                        terminal_event_kind,
+                    )
+                    .await;
+                }
+                return Ok(InboxWaitResult::TimedOut { last_seq: cursor });
             }
             _ = catchup.tick() => {}
             note = sub.recv() => {

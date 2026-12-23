@@ -39,8 +39,7 @@ pub fn parse_output_schema(raw: &str) -> Result<Value, String> {
     if !schema.is_object() {
         return Err("--output-schema must be a JSON Schema object".into());
     }
-    validate_schema_definition(&schema)
-        .map_err(|e| format!("invalid --output-schema: {e}"))?;
+    validate_schema_definition(&schema).map_err(|e| format!("invalid --output-schema: {e}"))?;
     Ok(schema)
 }
 
@@ -144,11 +143,20 @@ pub enum EngineCommand {
     },
     /// Start an interactive terminal REPL session.
     Repl,
-    /// Run the embedded SQLite WAL `core::rpc` store server (Unix socket or stdio).
+    /// Run the embedded Store `core::rpc` server (Unix socket or stdio; `sqlite` default or `--backend postgres`).
     Store {
         /// Unix domain socket path to listen on (serves stdio NDJSON when omitted).
         #[arg(long)]
         listen: Option<PathBuf>,
+        /// Store backend to serve: `sqlite` (default) or `postgres`.
+        #[arg(long)]
+        backend: Option<String>,
+        /// PostgreSQL connection URL (`postgres://` or `postgresql://`) when `--backend postgres` is selected (prefer `IMP_POSTGRES_URL` when embedding a password so credentials stay out of `argv`).
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Optional default multi-tenant scope when `--backend postgres` is selected (defaults to `default`).
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Manage or launch the embedded web UI server.
     Ui(UiCliArgs),
@@ -541,9 +549,16 @@ pub async fn dispatch_cli_command(
     ui: Option<&dyn crate::UiBackend>,
 ) -> Option<Result<(), String>> {
     match cli.command.as_ref()? {
-        EngineCommand::Store { listen } => {
-            Some(crate::builtins::run_store_server(listen.as_deref()).await)
-        }
+        EngineCommand::Store { listen, backend, database_url, scope } => Some(
+            crate::builtins::run_store_server_with_opts(crate::builtins::StoreServerCliOpts {
+                listen: listen.as_deref(),
+                backend: backend.as_deref(),
+                database_url: database_url.as_deref(),
+                scope: scope.as_deref(),
+                config_path: cli.opts.config.as_deref(),
+            })
+            .await,
+        ),
         EngineCommand::Plugin { command } => {
             let extra_rpc = ui.map(crate::UiBackend::rpc_contract_methods).unwrap_or_default();
             Some(
@@ -592,9 +607,14 @@ pub async fn dispatch_cli_command(
             cli.opts.output_format,
             ui.is_some_and(crate::UiBackend::has_env_auth_token),
         )),
-        EngineCommand::Upgrade { command } => {
-            Some(upgrade::run_upgrade_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
-        }
+        EngineCommand::Upgrade { command } => Some(
+            upgrade::run_upgrade_command(
+                command,
+                cli.opts.config.as_deref(),
+                cli.opts.output_format,
+            )
+            .await,
+        ),
         EngineCommand::Flywheel { args } => Some(
             crate::builtins::run_flywheel_cli(args, cli.opts.output_format == OutputFormat::Json)
                 .await,

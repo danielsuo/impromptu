@@ -1028,19 +1028,14 @@ impl TrackerState {
                 .map(|s| truncate_chars(&redact_secrets(s), MAX_STEP_ITEM_CHARS))
                 .collect();
         }
-        match map.get("pending_cl") {
-            Some(Value::String(cl)) => {
-                let t = cl.trim();
-                self.pending_cl = if t.is_empty() {
-                    None
-                } else {
-                    Some(truncate_chars(&redact_secrets(t), MAX_SHORT_FIELD_CHARS))
-                };
+        if extract_submitted_change_id(obj).is_some() {
+            self.pending_cl = None;
+        } else if let Some((_, val)) = select_change_field(obj, "pending_change", "pending_cl") {
+            if let Some(tok) = extract_change_value_token(val) {
+                self.pending_cl = Some(truncate_chars(&redact_secrets(&tok), MAX_SHORT_FIELD_CHARS));
             }
-            Some(Value::Number(n)) => {
-                self.pending_cl = Some(truncate_chars(&n.to_string(), MAX_SHORT_FIELD_CHARS));
-            }
-            _ => {}
+        } else if map.contains_key("pending_change") || map.contains_key("pending_cl") {
+            self.pending_cl = None;
         }
         if let Some(Value::String(ws)) = map.get("workspace_id") {
             let t = ws.trim();
@@ -1049,6 +1044,82 @@ impl TrackerState {
             }
         }
     }
+}
+
+const CHANGE_OBJECT_KEYS: &[&str] = &[
+    "id",
+    "cl",
+    "change_id",
+    "number",
+    "change_ref",
+    "revision",
+    "rev_id",
+    "rev",
+    "commit",
+    "ref",
+];
+
+fn is_empty_change_value(val: &Value) -> bool {
+    matches!(val, Value::Null) || matches!(val, Value::String(s) if s.trim().is_empty())
+}
+
+/// Selects the first non-null, non-blank change field from `body`, preferring `canonical` over
+/// `legacy` so a malformed canonical value never silently falls back to a stale legacy key.
+pub fn select_change_field<'a>(
+    body: &'a Value,
+    canonical: &'static str,
+    legacy: &'static str,
+) -> Option<(&'static str, &'a Value)> {
+    [canonical, legacy]
+        .into_iter()
+        .find_map(|key| body.get(key).filter(|v| !is_empty_change_value(v)).map(|v| (key, v)))
+}
+
+fn extract_scalar_change_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.bytes().all(|b| b == b'0') || t.contains('\0') {
+                return None;
+            }
+            let low = t.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("cl/").or_else(|| low.strip_prefix('#')) {
+                let r = rest.trim();
+                if r.is_empty() || r.bytes().all(|b| b == b'0') {
+                    return None;
+                }
+            }
+            Some(t.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a raw, NUL-free change token from a positive integer, non-empty string, or 1-level
+/// structured change object (checking the first non-empty key in `CHANGE_OBJECT_KEYS`).
+pub fn extract_change_value_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(obj) => CHANGE_OBJECT_KEYS
+            .iter()
+            .find_map(|k| obj.get(*k).filter(|v| !is_empty_change_value(v)))
+            .and_then(extract_scalar_change_token),
+        other => extract_scalar_change_token(other),
+    }
+}
+
+/// Extracts a raw pending change token from a task `body`, preferring canonical `pending_change`
+/// over legacy `pending_cl`.
+pub fn extract_pending_change_id(body: &Value) -> Option<String> {
+    select_change_field(body, "pending_change", "pending_cl")
+        .and_then(|(_, v)| extract_change_value_token(v))
+}
+
+/// Extracts a raw submitted change token from a task `body`, preferring canonical
+/// `submitted_change` over legacy `submitted_cl`.
+pub fn extract_submitted_change_id(body: &Value) -> Option<String> {
+    select_change_field(body, "submitted_change", "submitted_cl")
+        .and_then(|(_, v)| extract_change_value_token(v))
 }
 
 struct PauseCheckpointInner {
@@ -1517,4 +1588,87 @@ pub fn install_pause_checkpoint(
     ctx.on_fork(Arc::new(CheckpointForkIsolator(hook_id)));
     ctx.extensions.insert(handle.clone());
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> PauseCheckpointConfig {
+        PauseCheckpointConfig {
+            principal: "worker-t1".into(),
+            role: "worker".into(),
+            scope_kind: Some("task".into()),
+            scope_id: "t1".into(),
+            trace_id: "tr1".into(),
+            session_id: None,
+            workspace_id: None,
+            pending_cl: None,
+            checkpoint_path: PathBuf::from("/tmp/unused-ckpt.json"),
+            dirty_scan_timeout: Duration::from_secs(1),
+            write_checkpoint: false,
+            listen_signals: false,
+            supervisor_lease: None,
+            on_pause: None,
+        }
+    }
+
+    #[test]
+    fn tracker_observes_canonical_pending_change_precedence_and_clear() {
+        let mut st = TrackerState::new(&test_cfg());
+        st.observe_task_metadata(
+            "t1",
+            "task_update",
+            &json!({ "task_id": "t1", "pending_change": "cl/41001" }),
+        );
+        assert_eq!(st.pending_cl.as_deref(), Some("cl/41001"));
+
+        st.observe_task_metadata(
+            "t1",
+            "node_put",
+            &json!({
+                "id": "t1",
+                "body": { "pending_change": { "id": "ssyqwrsx" }, "pending_cl": "111" }
+            }),
+        );
+        assert_eq!(st.pending_cl.as_deref(), Some("ssyqwrsx"));
+
+        st.observe_task_metadata(
+            "t1",
+            "task_update",
+            &json!({ "task_id": "t1", "pending_change": null }),
+        );
+        assert_eq!(st.pending_cl, None);
+
+        st.observe_task_metadata(
+            "t1",
+            "node_put",
+            &json!({ "id": "t1", "body": { "pending_change": null, "pending_cl": 41002 } }),
+        );
+        assert_eq!(st.pending_cl.as_deref(), Some("41002"));
+
+        st.observe_task_metadata(
+            "t1",
+            "task_update",
+            &json!({ "task_id": "t1", "pending_change": "" }),
+        );
+        assert_eq!(st.pending_cl, None);
+
+        st.observe_task_metadata(
+            "t1",
+            "task_update",
+            &json!({ "task_id": "t1", "pending_change": "41003" }),
+        );
+        st.observe_task_metadata(
+            "t1",
+            "task_update",
+            &json!({ "task_id": "t1", "submitted_change": "cl/41004" }),
+        );
+        assert_eq!(st.pending_cl, None);
+
+        for bad in ["0", "00", "cl/", "cl/0", "CL/00", "#", "#0", " # 00 "] {
+            assert_eq!(extract_change_value_token(&json!(bad)), None, "must reject {bad:?}");
+        }
+        assert_eq!(extract_change_value_token(&json!("#42")).as_deref(), Some("#42"));
+    }
 }

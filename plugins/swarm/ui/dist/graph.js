@@ -2,10 +2,11 @@
 // @generated
 // Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md §§2.3, 5.2, 5.4).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
+import { putEdge, putRepliesToEdge, } from '@imp/core/state.js';
 import { RAW_INTERNAL_ID_RE, extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, isSelfMentionTarget, isSyntheticPrincipal, maskCodeSpans, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
 export * from './tokens.js';
 export * from './mood.js';
-export const EDGE_REPLY_TO = 'reply_to';
+const LEGACY_EDGE_REPLY_TO = 'reply_to';
 export const EDGE_REPLIES_TO = 'replies_to';
 export const EDGE_MENTIONS = 'mentions';
 export const EDGE_ABOUT = 'about';
@@ -422,7 +423,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             for (const eop of entry.ops) {
                 if (!('PutEdge' in eop) || eop.PutEdge.src !== id)
                     continue;
-                const ek = eop.PutEdge.kind ?? '';
+                const ek = eop.PutEdge.kind;
                 const dst = stripHandle(eop.PutEdge.dst);
                 if (ek === EDGE_MENTIONS)
                     addUniq(mentions, dst.prefix === 'role' ? `role:${dst.id}` : dst.id);
@@ -488,7 +489,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
         const d = drafts.get(edge.src);
         if (d) {
             const dst = stripHandle(edge.dst);
-            if (k === EDGE_REPLY_TO || k === EDGE_REPLIES_TO) {
+            if (k === LEGACY_EDGE_REPLY_TO || k === EDGE_REPLIES_TO) {
                 if (dst.id && dst.id !== d.id)
                     d.replyTo = dst.id;
             }
@@ -952,21 +953,22 @@ export function buildSendMessageOps(input) {
         { PutNode: { id: input.id, tags: nodeTags, body } },
     ];
     if (replyTo) {
-        ops.push({ PutEdge: { src: input.id, dst: `node:${replyTo}`, kind: EDGE_REPLY_TO } });
+        ops.push(putRepliesToEdge(input.id, replyTo));
     }
     for (const m of mentions) {
-        const dst = m.startsWith('role:')
-            ? `role:${m.slice(5)}`
-            : input.knownRoles?.has(m.toLowerCase())
-                ? `role:${m.toLowerCase()}`
+        const ml = m.toLowerCase();
+        const dst = ml.startsWith('role:')
+            ? `role:${ml.slice(5)}`
+            : input.knownRoles?.has(ml)
+                ? `role:${ml}`
                 : `agent:${m}`;
-        ops.push({ PutEdge: { src: input.id, dst, kind: EDGE_MENTIONS } });
+        ops.push(putEdge(input.id, dst, EDGE_MENTIONS));
     }
     for (const ref of auxRefs) {
-        ops.push({ PutEdge: { src: input.id, dst: `node:${ref.id}`, kind: EDGE_CITES } });
+        ops.push(putEdge(input.id, `node:${ref.id}`, EDGE_CITES));
     }
     for (const clean of cleanAbout) {
-        ops.push({ PutEdge: { src: input.id, dst: `node:${clean}`, kind: EDGE_ABOUT } });
+        ops.push(putEdge(input.id, `node:${clean}`, EDGE_ABOUT));
     }
     ops.push({
         EmitEvent: {

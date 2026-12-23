@@ -317,3 +317,140 @@ fn unified_surface_tainted_and_constant_time_nonce_helpers() {
     assert!(w.surface_tainted && w.tainted);
     assert_eq!(w.effective_capabilities, vec!["ui.read"]);
 }
+
+#[test]
+fn door_class_boundary_one_source_cap_tone_hint_and_imp_frame_rules() {
+    use serde_json::json;
+
+    // Strict TS kebab-case boundary converter (OD-6(A)).
+    assert_eq!(parse_ts_door_class("read"), Some(DoorClass::Read));
+    assert_eq!(parse_ts_door_class("two-way"), Some(DoorClass::TwoWay));
+    assert_eq!(parse_ts_door_class("one-way"), Some(DoorClass::OneWay));
+    for bad in ["", "two_way", "one_way", " read ", "READ", "admin"] {
+        assert_eq!(parse_ts_door_class(bad), None, "must reject '{bad}'");
+    }
+    assert_eq!(door_class_to_ts(DoorClass::Read), "read");
+    assert_eq!(door_class_to_ts(DoorClass::TwoWay), "two-way");
+    assert_eq!(door_class_to_ts(DoorClass::OneWay), "one-way");
+    assert_eq!(
+        classify_projected_tool(&json!({ "name": "t", "annotations": { "door": "two_way" } })),
+        None
+    );
+    assert_eq!(
+        classify_projected_tool(&json!({ "name": "t", "annotations": { "door": "one-way" } })),
+        Some(("t", DoorClass::OneWay, false))
+    );
+
+    // ViewSpec accepts 0 or 1 source and canonical snake_case `read` action; rejects >= 2 sources.
+    let zero_src = json!({
+        "v": 1,
+        "title": "Zero Source",
+        "actions": {
+            "inspect": { "label": "Inspect", "door": "read", "capability": "ui.read", "target": "ui.inspect" }
+        },
+        "atoms": [{ "kind": "button", "label": "Inspect", "action_id": "inspect" }]
+    });
+    let ok0 = verify_view_spec_json(&zero_src.to_string(), false).expect("0-source ViewSpec");
+    assert_eq!(ok0.spec.actions["inspect"].door, DoorClass::Read);
+
+    let two_src = json!({
+        "v": 1,
+        "title": "Two Sources",
+        "sources": {
+            "a": { "read": { "Nodes": { "tags": ["task"] } } },
+            "b": { "read": { "Nodes": { "tags": ["note"] } } }
+        },
+        "atoms": [{ "kind": "text", "variant": "body", "template": "hi" }]
+    });
+    let src_errs = verify_view_spec_json(&two_src.to_string(), false).unwrap_err();
+    let too_many = src_errs
+        .iter()
+        .find(|d| d.code == "too_many_sources")
+        .unwrap_or_else(|| panic!("expected too_many_sources, got {src_errs:?}"));
+    assert!(
+        too_many.hint.as_deref().is_some_and(|h| h.contains("aggregator block")),
+        "expected aggregator block hint: {too_many:?}"
+    );
+
+    // ViewActionSpec rejects kebab-case and unknown door strings fail-closed.
+    for bad_door in ["two-way", "one-way", "bogus"] {
+        let spec = json!({
+            "v": 1,
+            "title": "Bad Door",
+            "actions": {
+                "a": { "label": "A", "door": bad_door, "capability": "ui.read", "target": "ui.inspect" }
+            },
+            "atoms": [{ "kind": "text", "variant": "body", "template": "x" }]
+        });
+        let errs = verify_view_spec_json(&spec.to_string(), false).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "schema_error"), "door={bad_door} errs={errs:?}");
+    }
+
+    // ConfirmGate and Board.move_action reject `read` actions with door_mismatch.
+    let read_mut = json!({
+        "v": 1,
+        "title": "Read On Mutating Slots",
+        "sources": { "tasks": { "read": { "Nodes": { "tags": ["task"] } } } },
+        "actions": {
+            "peek": { "label": "Peek", "door": "read", "capability": "ui.read", "target": "ui.inspect" }
+        },
+        "atoms": [
+            {
+                "kind": "board",
+                "source": "tasks",
+                "row_key": "$row.id",
+                "lane_path": "$row.body.status",
+                "lanes": [{ "id": "todo", "label": "Todo" }],
+                "card_title": "$row.body.title",
+                "move_action": "peek"
+            },
+            {
+                "kind": "confirm_gate",
+                "action_id": "peek",
+                "trigger_label": "Go",
+                "title": "T",
+                "summary": "S",
+                "blast_radius": "1",
+                "confirm_label": "Ok"
+            }
+        ]
+    });
+    let dm_errs = verify_view_spec_json(&read_mut.to_string(), false).unwrap_err();
+    assert!(
+        dm_errs.iter().any(|d| d.code == "door_mismatch" && d.message.contains("must be two_way")),
+        "got {dm_errs:?}"
+    );
+    assert!(
+        dm_errs.iter().any(|d| d.code == "door_mismatch" && d.message.contains("must be one_way")),
+        "got {dm_errs:?}"
+    );
+
+    // Raw hex diagnostic hints 'danger' instead of legacy 'bad'.
+    let hex_spec = json!({
+        "v": 1,
+        "title": "Hex",
+        "atoms": [{ "kind": "text", "variant": "body", "template": "#ff00aa" }]
+    });
+    let hex_errs = verify_view_spec_json(&hex_spec.to_string(), false).unwrap_err();
+    let hex_diag = hex_errs.iter().find(|d| d.code == "raw_hex_color").unwrap();
+    let hint = hex_diag.hint.as_deref().unwrap();
+    assert!(hint.contains("'danger'") && !hint.contains("'bad'"), "hint={hint}");
+
+    // Sandbox verifier rejects @imp/sdk, legacy bridge, and confirmOneWay; hints window.impFrame.
+    let legacy_src = "import type { WidgetMount } from '@imp/sdk';\nexport const mount = () => { fetch('/x'); void window.IMP_WIDGET.confirmOneWay({}); };\n".to_string();
+    let legacy_errs = verify_widget_spec(
+        &WidgetVerifyRequest {
+            title: "Legacy".into(),
+            module_ts: legacy_src,
+            reads: vec![],
+            capabilities: vec!["ui.read".into()],
+            tainted: false,
+        },
+        &WidgetVerifyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(legacy_errs.iter().any(|d| d.code == "forbidden_import" && d.message.contains("@imp/sdk")));
+    assert!(legacy_errs.iter().any(|d| d.code == "forbidden_legacy_bridge"));
+    assert!(legacy_errs.iter().any(|d| d.code == "forbidden_confirm"));
+    assert!(legacy_errs.iter().any(|d| d.code == "forbidden_network" && d.message.contains("window.impFrame")));
+}

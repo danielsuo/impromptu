@@ -3,7 +3,7 @@
 use crate::asset_pack::fill_os_csprng;
 use crate::auth::{extract_bearer_token, is_http_untrusted, resolve_http_caller};
 use crate::server::{json_ok, AppState};
-use crate::surface_verify::{clamp_projected_tools, clamp_tainted_manifest, classify_projected_tool, detect_surface_tainted, has_proto_key, is_valid_drive_id, CapabilityManifest, UiDoorClass};
+use crate::surface_verify::{clamp_projected_tools, clamp_tainted_manifest, classify_projected_tool, detect_surface_tainted, has_proto_key, is_valid_drive_id, CapabilityManifest, DoorClass};
 use axum::{body::to_bytes, extract::{DefaultBodyLimit, Path, Request, State}, http::{header, HeaderMap, HeaderValue, Method, StatusCode}, response::Response, routing::{delete, get, post}, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -44,7 +44,7 @@ struct SseSink { principal: String, bound_tab: Option<String>, tx: mpsc::Sender<
 struct PendingCall { nonce: [u8; 16], tab_id: String, principal: String, expires_at: Instant, tx: oneshot::Sender<DriveReply> }
 struct TabEntry {
     info: UiTabInfo, principal: String, bound_conns: Vec<u64>, dedicated: bool,
-    leased_at: Option<Instant>, forced_tainted: bool, tool_doors: HashMap<String, (UiDoorClass, bool)>,
+    leased_at: Option<Instant>, forced_tainted: bool, tool_doors: HashMap<String, (DoorClass, bool)>,
 }
 impl TabEntry {
     fn new(tab_id: String, principal: String, visible: bool, now_ms: u64, dedicated: bool, leased_at: Option<Instant>) -> Self {
@@ -109,12 +109,11 @@ pub(crate) fn ct_decode_hex16(candidate: &str) -> ([u8; 16], u8) {
 }
 fn clean_text(s: &str, max: usize) -> String { s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string() }
 fn norm_tool(tool: &str) -> String { tool.trim().replace('.', "__") }
-fn tainted_call_ok(tool: &str, known: &HashMap<String, (UiDoorClass, bool)>) -> bool {
-    known.get(&norm_tool(tool)).map_or_else(|| norm_tool(tool) == "ui__inspect", |&(d, safe)| d.is_read_only() && safe)
+fn tainted_call_ok(tool: &str, known: &HashMap<String, (DoorClass, bool)>) -> bool {
+    known.get(&norm_tool(tool)).map_or_else(|| norm_tool(tool) == "ui__inspect", |&(d, safe)| d == DoorClass::Read && safe)
 }
-fn merge_door((a, sa): (UiDoorClass, bool), (b, sb): (UiDoorClass, bool)) -> (UiDoorClass, bool) {
-    (match (a, b) { (UiDoorClass::OneWay, _) | (_, UiDoorClass::OneWay) => UiDoorClass::OneWay,
-        (UiDoorClass::TwoWay, _) | (_, UiDoorClass::TwoWay) => UiDoorClass::TwoWay, _ => UiDoorClass::Read }, sa && sb)
+fn merge_door((a, sa): (DoorClass, bool), (b, sb): (DoorClass, bool)) -> (DoorClass, bool) {
+    (a.max(b), sa && sb)
 }
 fn extract_turn_token(headers: &HeaderMap) -> Result<&str, DriveErr> {
     let mut custom = headers.get_all(TURN_TOKEN_HEADER).iter();
@@ -329,7 +328,7 @@ impl UiDriveHub {
             return Err(DriveErr::new(StatusCode::FORBIDDEN, "E_TAINTED", "tainted surface blocks non-read UI call")
                 .with("surface_tainted", true.into()).with("tab_id", chosen.into()));
         }
-        let is_1w = kind == DriveKind::Call && tab.tool_doors.get(&norm_tool(tname)).is_some_and(|&(d, _)| d == UiDoorClass::OneWay);
+        let is_1w = kind == DriveKind::Call && tab.tool_doors.get(&norm_tool(tname)).is_some_and(|&(d, _)| d == DoorClass::OneWay);
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(if is_1w { MAX_DRIVE_TIMEOUT_MS } else { DEFAULT_DRIVE_TIMEOUT_MS }).clamp(25, MAX_DRIVE_TIMEOUT_MS));
         if g.pending.len() >= MAX_INFLIGHT_GLOBAL || g.pending.values().filter(|p| p.tab_id == chosen).count() >= MAX_INFLIGHT_PER_TAB {
             return Err(DriveErr::new(StatusCode::TOO_MANY_REQUESTS, "E_TOO_MANY_INFLIGHT", "UI drive in-flight limit reached"));

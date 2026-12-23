@@ -24,6 +24,7 @@ pub const TAG_MANUAL: &str = "manual";
 pub const TAG_PARKED: &str = "parked";
 pub const TAG_CANCELLED: &str = "cancelled";
 pub const TAG_CIRCUIT_OPEN: &str = "circuit-open";
+pub const TAG_TRIAGE: &str = "triage";
 pub const TAG_AUTO_GROUPED: &str = "auto_grouped";
 pub const TAG_SUPERSEDED: &str = "superseded";
 pub const TAG_TASK_PROPOSAL: &str = "task_proposal";
@@ -42,6 +43,7 @@ pub const TAG_PREFIX_AREA: &str = "area:";
 pub const TAG_PREFIX_GOAL: &str = "goal:";
 
 pub const EDGE_KIND_SUBTASK_OF: &str = "subtask_of";
+pub const EDGE_KIND_CHILD_OF: &str = "child_of";
 pub const EDGE_KIND_DEPENDS_ON: &str = "depends_on";
 pub const EDGE_KIND_BLOCKS: &str = "blocks";
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
@@ -55,13 +57,15 @@ pub const EDGE_KIND_WORKING_ON: &str = "working_on";
 pub const EDGE_KIND_CLAIMS: &str = "claims";
 pub const EDGE_KIND_ABOUT: &str = "about";
 pub const EDGE_KIND_REPLIES_TO: &str = "replies_to";
-pub const EDGE_KIND_STEP_OF: &str = "step_of";
+/// Legacy pre-migration goal-step edge alias (canonical: [`EDGE_KIND_SUBTASK_OF`]).
+pub const EDGE_KIND_STEP_OF: &str = crate::migrate::LEGACY_EDGE_STEP_OF;
 
 pub const TASKS_SEQ_NODE_ID: &str = "tasks:seq";
 /// Read-only legacy sequence watermark consulted during `tasks:seq` bootstrap (never written).
 pub const LEGACY_SWARM_TASK_SEQ_NODE_ID: &str = "swarm:task_seq";
 pub const TASKS_DAG_EPOCH_NODE_ID: &str = "tasks:dag_epoch";
 pub const TASKS_MIGRATION_V1_NODE_ID: &str = "tasks:migration_v1";
+pub const TAG_TASK_MIGRATION: &str = "task_migration";
 pub const METHOD_TASKS_MIGRATE: &str = "tasks/migrate";
 
 pub const MAX_TASK_DEPTH: usize = 8;
@@ -253,6 +257,26 @@ impl TaskResolution {
             Self::OrphanWrapper => "orphan_wrapper",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "already_shipped" => Some(Self::AlreadyShipped),
+            "no_code" => Some(Self::NoCode),
+            "duplicate" => Some(Self::Duplicate),
+            "wontfix" => Some(Self::Wontfix),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "superseded" => Some(Self::Superseded),
+            "ungrouped" => Some(Self::Ungrouped),
+            "orphan_wrapper" => Some(Self::OrphanWrapper),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for resolutions that close a task as terminal `status:done`
+    /// without shipping a new change (never parked in `status:blocked`).
+    pub const fn is_terminal_done(self) -> bool {
+        matches!(self, Self::AlreadyShipped | Self::Superseded | Self::Duplicate)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -439,49 +463,19 @@ pub fn dependency_pair(src: &str, dst: &str, kind: &str) -> Option<(String, Stri
 }
 
 /// Extracts distinct standalone `task-<id>` (and `node:task-<id>`) references from free-form
-/// reason text in deterministic first-seen order.
+/// reason text in deterministic first-seen order (deduplicated case-insensitively), including
+/// immediate slash-chained continuations such as `task-95/task-112` and `task-182/183/184`.
 ///
 /// Ignores non-task handle schemes (`external:task-queue`, `human:task-owner`, `agent:task-bot`,
 /// `role:task-runner`, `channel:task-ops`, `external:task-ci`), URL/file paths
-/// (`/task-123`, `task-dag.rs`), and compound words (`subtask-1`, `multi-task-foo`, `foo_task-2`).
+/// (`/task-123`, `tasks/task-95/task-112`, `task-dag.rs`, `task-95/task-112.md`), dotted tokens
+/// (`foo.task-1`), and compound words (`subtask-1`, `multi-task-foo`, `foo_task-2`).
 pub fn extract_task_id_refs(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut i = 0usize;
-    while i + 5 < len {
-        let is_prefix = bytes[i..i + 5].eq_ignore_ascii_case(b"task-");
-        if !is_prefix {
-            i += 1;
-            continue;
-        }
-        // Check left boundary.
-        let left_ok = if i == 0 {
-            true
-        } else {
-            let prev = bytes[i - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' || prev == b'/' {
-                false
-            } else if prev == b':' {
-                // Only permit `node:task-<id>` (not preceded by another identifier/colon).
-                let scheme_end = i - 1;
-                let mut scheme_start = scheme_end;
-                while scheme_start > 0
-                    && (bytes[scheme_start - 1].is_ascii_alphanumeric()
-                        || bytes[scheme_start - 1] == b'_'
-                        || bytes[scheme_start - 1] == b'-')
-                {
-                    scheme_start -= 1;
-                }
-                let scheme = &bytes[scheme_start..scheme_end];
-                let before_scheme_ok = scheme_start == 0 || bytes[scheme_start - 1] != b'/';
-                before_scheme_ok && scheme.eq_ignore_ascii_case(b"node")
-            } else {
-                true
-            }
-        };
-        let suffix_start = i + 5;
+    let parse_task_suffix = |suffix_start: usize| -> (usize, usize, Option<(&str, bool)>) {
         let mut end = suffix_start;
         while end < len
             && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
@@ -501,19 +495,113 @@ pub fn extract_task_id_refs(text: &str) -> Vec<String> {
             && end + 1 < len
             && bytes[end] == b'.'
             && bytes[end + 1].is_ascii_alphabetic();
-        if left_ok && trimmed_end > suffix_start && !has_file_ext {
+        if trimmed_end > suffix_start && !has_file_ext {
             let suffix = &text[suffix_start..trimmed_end];
-            // Require at least one digit (matching all canonical `task-N` / `task-NNNN` /
-            // `task-w2-1` IDs) or a multi-segment `task-<seg>-<seg>` ID so plain English
-            // hyphenations like `"task-force"` or `"task-local"` never false-positive.
+            // Require at least one digit (matching canonical `task-N` / `task-NNNN` / `task-w2-1`
+            // IDs) or an underscore so plain English hyphenations like `"task-force"` or
+            // `"task-local"` never false-positive.
             if suffix.bytes().any(|b| b.is_ascii_digit()) || suffix.contains('_') {
-                let canonical = format!("task-{suffix}");
-                if seen.insert(canonical.clone()) {
-                    out.push(canonical);
-                }
+                let all_digits = suffix.bytes().all(|b| b.is_ascii_digit());
+                return (end, trimmed_end, Some((suffix, all_digits)));
             }
         }
-        i = end.max(i + 1);
+        (end, trimmed_end, None)
+    };
+    let mut push_ref = |suffix: &str| {
+        let key = format!("task-{}", suffix.to_ascii_lowercase());
+        if seen.insert(key) {
+            out.push(format!("task-{suffix}"));
+        }
+    };
+    let mut i = 0usize;
+    while i + 5 < len {
+        if !bytes[i..i + 5].eq_ignore_ascii_case(b"task-") {
+            i += 1;
+            continue;
+        }
+        // Check left boundary.
+        let left_ok = if i == 0 {
+            true
+        } else {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'/' | b'.') {
+                false
+            } else if prev == b':' {
+                // Only permit `node:task-<id>` (not preceded by another identifier/colon/path/dot).
+                let scheme_end = i - 1;
+                let mut scheme_start = scheme_end;
+                while scheme_start > 0
+                    && (bytes[scheme_start - 1].is_ascii_alphanumeric()
+                        || bytes[scheme_start - 1] == b'_'
+                        || bytes[scheme_start - 1] == b'-')
+                {
+                    scheme_start -= 1;
+                }
+                let scheme = &bytes[scheme_start..scheme_end];
+                let before_scheme_ok = scheme_start == 0
+                    || !matches!(bytes[scheme_start - 1], b'/' | b':' | b'.');
+                before_scheme_ok && scheme.eq_ignore_ascii_case(b"node")
+            } else {
+                true
+            }
+        };
+        let (end, trimmed_end, parsed) = parse_task_suffix(i + 5);
+        let mut next_i = end.max(i + 1);
+        if let (true, Some((suffix, mut numeric_chain))) = (left_ok, parsed) {
+            push_ref(suffix);
+            // Buffer slash-chained continuations (`task-95/task-112`, `task-182/183/184`) and
+            // commit them only when the whole chain ends cleanly, avoiding path suffixes like
+            // `task-1/2/out.log`, `task-1/2/`, or `task-95/task-112.md`.
+            if trimmed_end == end && bytes.get(end) == Some(&b'/') {
+                let mut pos = end;
+                let mut chained: Vec<&str> = Vec::new();
+                let mut chain_ok = true;
+                while bytes.get(pos) == Some(&b'/') {
+                    let seg_start = pos + 1;
+                    if seg_start + 5 < len
+                        && bytes[seg_start..seg_start + 5].eq_ignore_ascii_case(b"task-")
+                    {
+                        let (sub_end, sub_trim, sub_parsed) = parse_task_suffix(seg_start + 5);
+                        if let Some((sub_suffix, sub_num)) = sub_parsed {
+                            if sub_trim == sub_end || bytes.get(sub_end) != Some(&b'/') {
+                                chained.push(sub_suffix);
+                                numeric_chain = sub_num;
+                                pos = sub_end;
+                                continue;
+                            }
+                        }
+                        chain_ok = false;
+                        break;
+                    }
+                    if numeric_chain {
+                        let mut num_end = seg_start;
+                        while num_end < len && bytes[num_end].is_ascii_digit() {
+                            num_end += 1;
+                        }
+                        let boundary_ok = num_end == len
+                            || !(bytes[num_end].is_ascii_alphabetic()
+                                || matches!(bytes[num_end], b'_' | b'-'));
+                        let has_dot_cont = num_end + 1 < len
+                            && bytes[num_end] == b'.'
+                            && bytes[num_end + 1].is_ascii_alphanumeric();
+                        if num_end > seg_start && boundary_ok && !has_dot_cont {
+                            chained.push(&text[seg_start..num_end]);
+                            pos = num_end;
+                            continue;
+                        }
+                    }
+                    chain_ok = false;
+                    break;
+                }
+                if chain_ok {
+                    for sub_suffix in chained {
+                        push_ref(sub_suffix);
+                    }
+                }
+                next_i = pos.max(next_i);
+            }
+        }
+        i = next_i;
     }
     out
 }
@@ -553,6 +641,90 @@ pub fn validate_reason_task_deps(
     ))
 }
 
+/// Returns `true` when `reason` describes pure DAG prerequisite sequencing (rather than an
+/// operator/human/external/failure hold) so attaching it to `parked_reason` on a
+/// `status:blocked` task with typed `depends_on` edges routes to `blocked_reason` instead of
+/// latching `TAG_PARKED` and preventing `TaskDag` auto-unblock when prerequisites complete.
+pub fn is_pure_dependency_sequencing_reason(reason: &str) -> bool {
+    let lc = reason.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    const NON_DEP_HOLD_MARKERS: &[&str] = &[
+        "human:",
+        "external:",
+        crate::review::TAG_PREFIX_WAITING,
+        "owner",
+        "approval",
+        "sign-off",
+        "signoff",
+        "decision",
+        "submit cap",
+        "cap until",
+        "rate limit",
+        "rate-limit",
+        "quota",
+        "outage",
+        "freeze",
+        "maintenance",
+        "paused",
+        "on hold",
+        "hold until",
+        "hold for",
+        "defer",
+        "manual",
+        "operator",
+        "do not ",
+        "don't ",
+        "superseded",
+        "duplicate",
+        "replaced by",
+        "merged into",
+        "obsoleted",
+        "failed",
+        "error",
+        "timeout",
+        "timed out",
+        "panic",
+        "crash",
+        "circuit",
+    ];
+    if NON_DEP_HOLD_MARKERS.iter().any(|kw| lc.contains(kw)) {
+        return false;
+    }
+    const DEP_SEQUENCING_MARKERS: &[&str] = &[
+        "sequenced ",
+        "blocked on task-",
+        "blocked by task-",
+        "depends on task-",
+        "depend on task-",
+        "dependent on task-",
+        "dependency on task-",
+        "waiting on task-",
+        "waiting for task-",
+        "awaiting task-",
+        "after task-",
+        "requires task-",
+        "pending task-",
+        "once task-",
+        "until task-",
+        "gated on task-",
+        "gated by task-",
+        "behind task-",
+        "needs task-",
+        "blocked on prerequisite",
+        "blocked by prerequisite",
+        "waiting on prerequisite",
+        "waiting for prerequisite",
+        "awaiting prerequisite",
+        "after prerequisite",
+        "behind prerequisite",
+        "until prerequisite",
+        "once prerequisite",
+    ];
+    DEP_SEQUENCING_MARKERS.iter().any(|kw| lc.contains(kw))
+}
+
 /// Validates a worker model identifier and returns `(clean_model, "wl:model:<tag>")`.
 pub fn model_to_wl_tag(raw: &str) -> Result<(String, String), String> {
     let cleaned = clean_single_line("model", raw, 128)?;
@@ -563,7 +735,72 @@ pub fn model_to_wl_tag(raw: &str) -> Result<(String, String), String> {
     Ok((cleaned, tag))
 }
 
-pub fn strip_managed_caller_tags<I, S>(tags: I) -> Result<Vec<String>, String>
+/// Returns `true` when `tag` is a registered non-`task` `NodeKind` (including any overlay kinds
+/// registered via [`impromptu_store::register_known_node_kinds`]) that would violate single-kind
+/// strict `GraphSchemaRegistry` enforcement if attached directly to a `task` node.
+/// [`strip_managed_caller_tags`] namespaces these cleanly as `topic:<tag>`.
+pub fn is_sibling_node_kind_tag(tag: &str) -> bool {
+    if tag == TAG_TASK {
+        return false;
+    }
+    impromptu_store::is_known_node_kind_tag(tag)
+        || matches!(
+            tag,
+            "review"
+                | "task_proposal"
+                | "task_seq"
+                | "task_dag_epoch"
+                | TAG_TASK_MIGRATION
+                | "defect_rollup"
+                | "message"
+                | "branch"
+                | "note"
+                | "goal"
+                | "actor"
+                | "channel"
+                | "lock"
+                | "swarm_wake"
+                | "fork_receipt"
+                | "feedback_record"
+                | "flywheel_binding"
+                | "shift_left_state"
+                | "flywheel_health_snapshot"
+                | "media_cursor"
+                | "media_item"
+                | "media_cluster"
+                | "media_proposal"
+                | "media_budget"
+                | "media_calibration"
+                | "inbox"
+                | "tool"
+                | "blob_ref"
+                | "kind:policy"
+                | "kind:human"
+                | "kind:agent"
+                | "kind:rbac_policy"
+                | "kind:plugin_policy"
+                | "kind:elevation"
+                | "kind:channel_acl"
+                | "ui_construction"
+                | "onboarding_state"
+                | "artifact"
+                | "artifact_version"
+                | "idea"
+                | "decision"
+                | "cron_trigger"
+                | "github_issue"
+                | "github_comment"
+                | "github_sync_state"
+                | "github_comment_idem"
+                | "github_issue_idem"
+                | "reply"
+        )
+}
+
+pub fn strip_managed_caller_tags_for_store<I, S>(
+    store: Option<&impromptu_store::Store>,
+    tags: I,
+) -> Result<Vec<String>, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -576,10 +813,26 @@ where
         }
         let norm = normalize_tag(s)?;
         if !is_managed_task_tag(&norm) {
-            out.insert(norm);
+            if is_sibling_node_kind_tag(&norm)
+                || store.is_some_and(|st| {
+                    norm != TAG_TASK && st.has_registered_node_kind(&norm)
+                })
+            {
+                out.insert(format!("{}{norm}", impromptu_store::TOPIC_TAG_PREFIX));
+            } else {
+                out.insert(norm);
+            }
         }
     }
     Ok(out.into_iter().collect())
+}
+
+pub fn strip_managed_caller_tags<I, S>(tags: I) -> Result<Vec<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    strip_managed_caller_tags_for_store(None, tags)
 }
 
 pub fn clean_single_line(label: &str, raw: &str, max_chars: usize) -> Result<String, String> {
@@ -741,6 +994,10 @@ pub fn set_opt_json(obj: &mut Map<String, Value>, key: &str, val: Option<Value>)
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskView {
     pub id: String,
@@ -770,11 +1027,25 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub circuit_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_promote_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_submit_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dispatch_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<TaskResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -968,6 +1239,10 @@ pub struct TaskUpdateReq {
     pub resolution: Option<TaskResolution>,
     #[serde(default)]
     pub clear_resolution: Option<bool>,
+    /// Optional replacement task/node ID to link via `<task> --superseded_by--> node:<id>`
+    /// (pass `""` to clear).
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     #[serde(default)]
     pub origin_message_id: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
@@ -984,6 +1259,9 @@ pub struct TaskUpdateReq {
     pub reviewers: Option<Vec<String>>,
     #[serde(default)]
     pub required_approvals: Option<u32>,
+    /// Optional snooze timestamp (ms since epoch); `<= 0` clears an active snooze.
+    #[serde(default)]
+    pub deferred_until_ms: Option<i64>,
     #[serde(default)]
     pub comment: Option<String>,
 }
@@ -1024,6 +1302,8 @@ pub struct TaskGetResp {
 pub enum TaskListView {
     #[default]
     Global,
+    Explore,
+    NeedsYou,
     Attention,
     All,
 }
@@ -1160,6 +1440,9 @@ pub struct TaskMigrateReq {
     pub store: Option<String>,
     pub dry_run: Option<bool>,
     pub backfill_prose_origins: Option<bool>,
+    /// When `true`, populate missing canonical `pending_change`/`submitted_change` from legacy
+    /// `pending_cl`/`submitted_cl` without stripping the legacy keys (for rolling upgrades).
+    pub preserve_legacy_change_fields: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1181,6 +1464,8 @@ pub struct TaskMigrateResp {
     pub wrappers_promoted: usize,
     pub edges_normalized: usize,
     pub rollups_updated: usize,
+    #[serde(default)]
+    pub change_fields_migrated: usize,
     pub max_seq: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<TaskMigrateConflict>,

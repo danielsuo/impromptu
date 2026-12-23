@@ -13,7 +13,38 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
 
+/// Idempotently registers `plugins/feedback`'s standalone `feedback_record` [`NodeSchema`] into
+/// `reg` (channel-posted feedback uses `message` with classifier tag `feedback`).
+pub fn register_feedback_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    use impromptu_store::{FieldType, NodeKind, NodeSchema};
+    let schema = NodeSchema::new(
+        NodeKind::new(FEEDBACK_RECORD_NODE_KIND).expect("valid feedback_record NodeKind"),
+    )
+    .with_allowed_status_tags([
+        FeedbackStatus::Open.tag(),
+        FeedbackStatus::Triaged.tag(),
+        FeedbackStatus::Resolved.tag(),
+        FeedbackStatus::Archived.tag(),
+        "status:in_progress",
+        "status:dismissed",
+    ])
+    .with_field_type("title", FieldType::NonEmptyString)
+    .with_field_type("body", FieldType::String)
+    .with_field_type("text", FieldType::String)
+    .with_field_type("status", FieldType::NonEmptyString);
+    if reg.node_schema(FEEDBACK_RECORD_NODE_KIND).is_some_and(|cur| cur == &schema) {
+        return Ok(());
+    }
+    reg.register_node(schema)
+}
+
 pub const FEEDBACK_NODE_KIND: &str = "feedback";
+/// Primary [`NodeKind`] attached to standalone (non-channel) feedback items that omit `"message"`,
+/// keeping `"feedback"` free as a shared classifier tag on channel-posted feedback messages and
+/// tasks under strict single-kind `GraphSchemaRegistry` enforcement.
+pub const FEEDBACK_RECORD_NODE_KIND: &str = "feedback_record";
 pub const FEEDBACK_MESSAGE_TAG: &str = "message";
 pub const FEEDBACK_MESSAGE_EVENT: &str = "message";
 const MAX_FEEDBACK_CHANNEL_LEN: usize = 64;
@@ -851,10 +882,13 @@ pub fn submit_feedback_with_attachments(
     let now_ms = epoch_now_ms();
     let text = format_feedback_text(&title, &body, &context);
 
+    let is_channel_message = channel_pair.is_some();
     let mut tags = vec![FEEDBACK_NODE_KIND.to_string(), FeedbackStatus::Open.tag().to_string()];
     if let Some((_, ref channel_tag)) = channel_pair {
         tags.push(FEEDBACK_MESSAGE_TAG.to_string());
         tags.push(channel_tag.clone());
+    } else {
+        tags.push(FEEDBACK_RECORD_NODE_KIND.to_string());
     }
     if !attachments.is_empty() {
         tags.push("has-attachments".into());
@@ -866,7 +900,7 @@ pub fn submit_feedback_with_attachments(
             }
         }
     }
-    let tags = normalize_tags(tags)?;
+    let tags = sanitize_feedback_node_tags(Some(store), tags, is_channel_message)?;
 
     let mut fb_body = json!({
         "title": title,
@@ -985,7 +1019,123 @@ pub fn list_feedback_items(
     Ok(FeedbackListResp { store_id: store_id.to_string(), total, counts, items })
 }
 
+fn is_feedback_sibling_kind_tag(store: Option<&Store>, tag: &str, own_kind: &str) -> bool {
+    if tag == own_kind {
+        return false;
+    }
+    impromptu_store::is_known_node_kind_tag(tag)
+        || store.is_some_and(|st| st.has_registered_node_kind(tag))
+        || matches!(
+            tag,
+            "task"
+                | "review"
+                | "task_proposal"
+                | "task_seq"
+                | "task_dag_epoch"
+                | "task_migration"
+                | "defect_rollup"
+                | "message"
+                | "branch"
+                | "note"
+                | "goal"
+                | "actor"
+                | "channel"
+                | "lock"
+                | "swarm_wake"
+                | "fork_receipt"
+                | "feedback_record"
+                | "flywheel_binding"
+                | "shift_left_state"
+                | "flywheel_health_snapshot"
+                | "media_cursor"
+                | "media_item"
+                | "media_cluster"
+                | "media_proposal"
+                | "media_budget"
+                | "media_calibration"
+                | "inbox"
+                | "tool"
+                | "blob_ref"
+                | "kind:policy"
+                | "kind:human"
+                | "kind:agent"
+                | "kind:rbac_policy"
+                | "kind:plugin_policy"
+                | "kind:elevation"
+                | "kind:channel_acl"
+                | "ui_construction"
+                | "onboarding_state"
+                | "artifact"
+                | "artifact_version"
+                | "idea"
+                | "decision"
+                | "cron_trigger"
+                | "github_issue"
+                | "github_comment"
+                | "github_sync_state"
+                | "github_comment_idem"
+                | "github_issue_idem"
+                | "reply"
+        )
+}
+
+/// Ensures a feedback node carries exactly one primary `NodeKind` (`message` when channel-posted,
+/// `feedback_record` when standalone) and namespaces any colliding sibling `NodeKind` tags under
+/// `topic:<tag>` so commits succeed under single-kind strict `GraphSchemaRegistry` enforcement.
+pub fn sanitize_feedback_node_tags(
+    store: Option<&Store>,
+    raw_tags: Vec<String>,
+    is_channel_message: bool,
+) -> Result<Vec<String>, String> {
+    let own_kind =
+        if is_channel_message { FEEDBACK_MESSAGE_TAG } else { FEEDBACK_RECORD_NODE_KIND };
+    let mut out = Vec::with_capacity(raw_tags.len() + 2);
+    let mut has_own = false;
+    let mut has_feedback = false;
+    for raw in raw_tags {
+        let norm = impromptu_store::backend::normalize_tag(&raw)?;
+        if norm == own_kind {
+            has_own = true;
+            out.push(norm);
+        } else if norm == FEEDBACK_NODE_KIND {
+            has_feedback = true;
+            out.push(norm);
+        } else if is_feedback_sibling_kind_tag(store, &norm, own_kind) {
+            out.push(format!("{}{norm}", impromptu_store::TOPIC_TAG_PREFIX));
+        } else {
+            out.push(norm);
+        }
+    }
+    if !has_feedback {
+        out.push(FEEDBACK_NODE_KIND.to_string());
+    }
+    if !has_own {
+        out.push(own_kind.to_string());
+    }
+    normalize_tags(out)
+}
+
 pub fn update_feedback_status_body(
+    node: &Node,
+    next_status: FeedbackStatus,
+    triage_note: Option<&str>,
+    resolved_by_task: Option<&str>,
+    promoted_task_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(Vec<String>, Value), String> {
+    update_feedback_status_body_for_store(
+        None,
+        node,
+        next_status,
+        triage_note,
+        resolved_by_task,
+        promoted_task_id,
+        now_ms,
+    )
+}
+
+fn update_feedback_status_body_for_store(
+    store: Option<&Store>,
     node: &Node,
     next_status: FeedbackStatus,
     triage_note: Option<&str>,
@@ -1013,13 +1163,20 @@ pub fn update_feedback_status_body(
         body.insert("promoted_task_id".into(), json!(validate_id("task_id", task_id)?));
     }
 
-    let mut tags: Vec<String> =
-        node.tags.iter().filter(|t| !t.starts_with("status:")).cloned().collect();
-    if !tags.iter().any(|t| t == FEEDBACK_NODE_KIND) {
-        tags.push(FEEDBACK_NODE_KIND.to_string());
-    }
+    let is_channel_message = node.tags.iter().any(|t| t == FEEDBACK_MESSAGE_TAG)
+        && (node.tags.iter().any(|t| t.starts_with("channel:"))
+            || !node.tags.iter().any(|t| t == FEEDBACK_RECORD_NODE_KIND));
+    let mut tags: Vec<String> = node
+        .tags
+        .iter()
+        .filter(|t| {
+            !(t.starts_with("status:")
+                || (is_channel_message && t.as_str() == FEEDBACK_RECORD_NODE_KIND))
+        })
+        .cloned()
+        .collect();
     tags.push(next_status.tag().to_string());
-    let tags = normalize_tags(tags)?;
+    let tags = sanitize_feedback_node_tags(store, tags, is_channel_message)?;
     Ok((tags, Value::Object(body)))
 }
 
@@ -1081,7 +1238,8 @@ pub fn set_feedback_status_typed(
             }
         }
         let now_ms = epoch_now_ms();
-        let (tags, body) = update_feedback_status_body(
+        let (tags, body) = update_feedback_status_body_for_store(
+            Some(store),
             &node,
             next_status,
             req.triage_note.as_deref(),

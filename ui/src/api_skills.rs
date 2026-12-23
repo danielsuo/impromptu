@@ -69,6 +69,11 @@ const BUNDLED_UI_SKILLS: &[BundledUiSkill] = &[
         source: "bundled:ui/skills/ui-construct/SKILL.md",
         markdown: include_str!("../skills/ui-construct/SKILL.md"),
     },
+    BundledUiSkill {
+        path: "ui/skills/views/SKILL.md",
+        source: "bundled:ui/skills/views/SKILL.md",
+        markdown: include_str!("../skills/views/SKILL.md"),
+    },
 ];
 
 pub(crate) fn register_bundled_ui_skills(ctx: &mut Context) {
@@ -554,6 +559,8 @@ mod tests {
             "web-ui-design",
             "ui-craft",
             "ui-animations",
+            "ui-construct",
+            "views",
         ] {
             let sk = bundled
                 .skills
@@ -586,6 +593,8 @@ mod tests {
             "web-ui-design",
             "ui-craft",
             "ui-animations",
+            "ui-construct",
+            "views",
         ]
                 .into_iter()
                 .map(|name| {

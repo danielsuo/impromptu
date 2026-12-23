@@ -1298,13 +1298,16 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     const toml = readFileSync(join(PLUGIN_DIR, 'plugin.toml'), 'utf8');
     assert.match(toml, /entry\s*=\s*"ui\/dist\/index\.js"/);
     assert.match(toml, /styles\s*=\s*\["ui\/quota\.css"\]/);
-    assert.match(toml, /"models\.quota_pill"/);
-    assert.match(toml, /"models\.quota"/);
+    assert.match(toml, /^\[\[ui\.blocks\]\]/m);
+    assert.match(toml, /^kind\s*=\s*"models\.quota_pill"/m);
+    assert.match(toml, /^kind\s*=\s*"models\.quota"/m);
+    assert.match(toml, /paradigm\s*=\s*"imp\.module@1"/);
     assert.match(toml, /providers\s*=\s*\["models\.omnibox\.models"\]/);
     assert.match(toml, /route\s*=\s*"\?view=quota"/);
     assert.match(toml, /widget\s*=\s*"models\.quota_pill"/);
-    // No legacy dotted [[widgets]] and no invalid [[commands]] kinds (P1-5).
-    assert.doesNotMatch(toml, /^\[\[widgets\]\]/m);
+    // No legacy [[widgets]] / [ui].widgets / [[ui.widgets]] and no invalid [[commands]] kinds (P1-5).
+    assert.doesNotMatch(toml, /^\[\[(?:ui\.)?widgets\]\]/m);
+    assert.doesNotMatch(toml, /^widgets\s*=/m);
     assert.doesNotMatch(toml, /^kind\s*=\s*"(?:navigate|action)"/m);
     // All 3 groups + models sections carry ordered schema labels + secret masking on api_key.
     for (const group of ['name = "models"', 'name = "gemini"', 'name = "quota_guard"']) {
@@ -5748,5 +5751,44 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
     assert.deepEqual(guard.sourceLinks, [
       { label: 'Metrics', url: 'https://example.test/metrics' },
     ]);
+  });
+
+  it('projects Quota # search tags and filters model endpoints by #tag tokens (task-317)', async () => {
+    const epMod = await import('../dist/quota_endpoints.js');
+    const tags = epMod.QUOTA_SEARCH_TAGS.map((t: { tag: string }) => t.tag);
+    for (const want of ['healthy', 'configured', 'warn', 'danger', 'stale', 'fallback', 'excluded', 'dropped', 'pool:slot', 'pool:per-user']) {
+      assert.ok(tags.includes(want), `missing Quota tag ${want}`);
+    }
+    const snap = evaluateQuotaRisk(
+      {
+        default_model: 'alpha:ok',
+        models: [
+          { id: 'alpha:ok', provider: 'alpha', display_name: 'Alpha OK', status: 'available', healthy: true, in_config: true, is_default: true },
+          { id: 'beta:drop', provider: 'beta', display_name: 'Beta Dropped', status: 'unavailable', available: false, healthy: false, in_config: false, probe_detail: 'dropped model' },
+          { id: 'gamma:old', provider: 'gamma', display_name: 'Gamma Old', status: 'deprecated', available: false, healthy: false, in_config: false },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const rows = epMod.projectModelEndpoints(snap);
+    const okRow = rows.find((r: { model: { id: string } }) => r.model.id === 'alpha:ok')!;
+    const okTags = epMod.collectModelEndpointSearchTags(okRow);
+    assert.ok(okTags.includes('healthy') && okTags.includes('configured') && okTags.includes('provider:alpha'));
+    assert.deepEqual(
+      epMod.filterModelEndpoints(rows, { query: '#healthy #configured #provider:alpha' }).map((r: { model: { id: string } }) => r.model.id),
+      ['alpha:ok'],
+    );
+    assert.deepEqual(
+      epMod.filterModelEndpoints(rows, { query: '#provider:beta' }).map((r: { model: { id: string } }) => r.model.id),
+      [],
+    );
+    assert.deepEqual(
+      epMod.filterModelEndpoints(rows, { query: '#dropped' }).map((r: { model: { id: string } }) => r.model.id),
+      ['beta:drop'],
+    );
+    assert.deepEqual(
+      epMod.filterModelEndpoints(rows, { query: '#excluded' }).map((r: { model: { id: string } }) => r.model.id).sort(),
+      ['beta:drop', 'gamma:old'],
+    );
   });
 });

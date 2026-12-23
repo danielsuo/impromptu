@@ -36,6 +36,11 @@ layers, and WebMCP drivable commands), consult `GET /llms.txt` and
     **Forms/Selects/Trees**, and **Synchronized Detail Panes** inside a pane or
     widget.
 -   **Don't use `ui-widgets` for**:
+    -   Declarative View Class & View Instance design, dashboard encoding/UX,
+        Store data modeling, `ViewSpec` / `UiDocument` scaffolding & validation,
+        or class/instance add/move/edit/fork/delete lifecycle -> **`views`**
+        (`ui/skills/views/SKILL.md`; pair with **`ui-construct`** for live SSE
+        build choreography).
     -   `.layout.json` layouts, Workbench panes, OOP `plugin.toml` `[[widgets]]`,
         `/widget_frame`, cross-pane selection sync, or `<=768px` tab collapse ->
         **`create-layout`**.
@@ -90,9 +95,10 @@ Widget Archetype             | Reference Guide                                  
     `container-type: inline-size` where needed so narrow splits (`<=520px`) and
     mobile viewports (`<=768px`) degrade cleanly into stacked cards without
     horizontal page overflow.
-6.  **Reuse `ViewSpec` & Library Components First (`ui-construct` /
-    `@imp/components` / `I().ui()`)**: Prefer Tier-2 declarative `ViewSpec`
-    (`ui/skills/ui-construct/SKILL.md`: `feed`, `list`, `table`, `board`, `kv`,
+6.  **Reuse `ViewSpec` & Library Components First (`views` / `ui-construct` /
+    `@imp/components` / `I().ui()`)**: Prefer declarative `ViewSpec` or
+    `UiDocument` (`ui/skills/views/SKILL.md`, `ui/skills/ui-construct/SKILL.md`:
+    `feed`, `list`, `table`, `board`, `kv`,
     `sparkline`, `chart`, `filter_bar`, `metric_chip`, `text`, `button`,
     `confirm_gate`; saved automatically to
     `~/.config/impromptu/ui/widgets/<id>.view.json` when live, with
@@ -108,7 +114,8 @@ Widget Archetype             | Reference Guide                                  
         (`ui/components/code_block.ts`), lazy `<imp-diff-view>`
         (`ui/components/diff_view.ts`, `diff_view.css`), `<imp-list>`
         (`list.ts`), `<imp-row>`
-        (`row.ts`).
+        (`row.ts`), incremental-disclosure row helpers
+        (`ui/components/row_helpers.ts` + `ui/components/row.css`).
     -   **Composers & inputs**: `<imp-omnibox>` (`omnibox.ts`,
         `omnibox_helpers.ts`, `omnibox_markdown.ts`, `omnibox_search.ts`),
         `<imp-composer>`
@@ -140,3 +147,18 @@ Widget Archetype             | Reference Guide                                  
         (`sheet.ts`), `<imp-drawer>` (`drawer.ts`), `<imp-toast>` (`toast.ts`),
         formatting helpers (`ui/core/format.ts`), and `@imp/core` motion
         (`ui/core/motion.ts`).
+7.  **Incremental-disclosure rows (`@imp/components/row_helpers.js`)**: For
+    compact, scannable rows that can both expand inline and navigate, attach
+    `attachRowDisclosure` (and `createDisclosureBody` for keyed structured
+    drawers) to `<imp-row data-disclosure>` (styled in
+    `ui/components/row.css`) rather than nesting buttons inside clickable rows
+    or writing bespoke per-widget accordions. Keep the toggle
+    (`<button aria-expanded aria-controls>`), canonical open target
+    (`<a href>`, gated on live route/plugin availability), and `presence()`
+    `role="region"` panel as non-overlapping siblings (`>= 44px` coarse-pointer
+    hit targets, `Enter`/`Space`, text selection preserved via
+    `hasActiveTextSelection`). Omit empty fields, omit the toggle/panel when no
+    extra detail exists, omit the link/cue when unlinked or disabled, and keep
+    expanded keys/DOM/focus stable across SSE ticks with `createDisclosureState`
+    (`prune` on removal, `reset` on entity switch) +
+    `reconcileDisclosureChildren`.

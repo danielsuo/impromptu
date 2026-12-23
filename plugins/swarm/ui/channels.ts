@@ -43,9 +43,11 @@ import {
   buildChannelUnreadAction,
   buildChannelViewActionMeta,
   buildChatBreadcrumbSegments,
+  channelBadgeActionSig,
   dispatchChatCrumb,
   getBusChannelUnreadAction,
   getUnreadMentions,
+  guardChannelUnreadToggle,
   setBusChannelUnreadToggle,
   syncChannelRowBadges,
 } from './mentions.js';
@@ -364,26 +366,32 @@ export function filterRepliesForRoot(
   return replies.filter((r) => resolveNodePluginChannel(r.tags, r.channel, registered) === null);
 }
 
+const threadCrumbOpen = new WeakSet<object>();
+
 /** Emits deduplicated Chat thread breadcrumbs, restoring the channel leaf (and its unread toggle) on close. */
 export function createThreadCrumbEmitter(host: HTMLElement, bus: object, getVisible: () => readonly ChatChannelItem[]) {
   let lastSig = '';
-  return (keys: readonly string[], channel: string, visibleCount: number, label: string, meta: string, mentions = 0): void => {
+  return (keys: readonly string[], channel: string, visibleCount: number, label: string, mentions = 0): void => {
     if (!label && !lastSig) return;
     const chLabel = getVisible().find((c) => c.id === channel)?.label ?? channel;
-    const sig = label ? `${keys.join('\0')}\x01${channel}\x01${chLabel}\x01${visibleCount > 1 ? 1 : 0}\x01${label}\x01${meta}\x01${mentions}` : '';
+    const sig = label ? `${keys.join('\0')}\x01${channel}\x01${chLabel}\x01${visibleCount > 1 ? 1 : 0}\x01${label}\x01${mentions}` : '';
     if (sig === lastSig) return;
     lastSig = sig;
+    if (label) threadCrumbOpen.add(bus);
+    else threadCrumbOpen.delete(bus);
+    const u = label ? 0 : getBusChannelUnread(bus, channel);
+    const m = label ? 0 : getBusChannelMentions(bus, channel);
     dispatchChatCrumb(
       host,
       label ? keys : [`channel:${channel}`],
       buildChatBreadcrumbSegments(
         channel,
         visibleCount,
-        label ? { label, ...(meta ? { meta } : {}), ...(mentions > 0 ? { mentionBadge: mentions } : {}) } : null,
+        label ? { label, ...(mentions > 0 ? { mentionBadge: mentions } : {}) } : null,
         chLabel,
-        label ? 0 : getBusChannelUnread(bus, channel),
-        label ? 0 : getBusChannelMentions(bus, channel),
-        label ? undefined : getBusChannelUnreadAction(bus, chLabel),
+        u,
+        m,
+        label ? undefined : getBusChannelUnreadAction(bus, chLabel, u, m),
       ),
     );
   };
@@ -649,6 +657,7 @@ export function createChannelListController(
     readonly muteStore?: ChannelMuteStore;
     readonly bus?: object;
     readonly unreadToggle?: ChannelUnreadToggle;
+    readonly getPendingLabel?: (channelId: string) => string;
   },
 ): ChannelListController {
   let externalTrigger: HTMLElement | null = null;
@@ -660,9 +669,7 @@ export function createChannelListController(
   const rowsById = new Map<string, ChannelRowEntry>();
   const unreadTracker = opts.unreadTracker ?? createChannelUnreadTracker(opts.bus ? { bus: opts.bus } : undefined);
   const mutes = opts.muteStore ?? (opts.bus ? acquireChannelMuteStore(opts.bus) : null);
-  const unreadToggle: ChannelUnreadToggle | undefined = opts.unreadToggle
-    ? { isActive: opts.unreadToggle.isActive, onToggle: () => { if (!opts.signal.aborted) opts.unreadToggle!.onToggle(); } }
-    : undefined;
+  const unreadToggle = guardChannelUnreadToggle(opts.unreadToggle, opts.signal);
   if (opts.bus && unreadToggle && !opts.signal.aborted) setBusChannelUnreadToggle(opts.bus, unreadToggle);
 
   let lastChannels: readonly ChatChannelItem[] = MAIN_ONLY_LIST;
@@ -774,8 +781,9 @@ export function createChannelListController(
     const activeMentions = solo ? (getUnreadMentions(lastUnread).get(lastActive) ?? 0) : 0;
     const meta = buildChannelViewActionMeta(
       activeItem, mountedId, isOpen, sumUnread(lastActive), activeBadge, sumMentions(lastActive), activeMentions,
+      solo ? unreadToggle : undefined,
     );
-    const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${meta.ariaLabel}\0${meta.title}`;
+    const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.indicatorMentions ?? 0}\0${meta.badgeCount ?? 0}\0${meta.mentionBadgeCount ?? 0}\0${channelBadgeActionSig(meta)}\0${meta.ariaLabel}\0${meta.title}`;
     if (sig === lastActionSig) return;
     lastActionSig = sig;
     actionPublished = true;
@@ -846,11 +854,11 @@ export function createChannelListController(
     row.dataset['source'] = item.source;
     row.dataset['unread'] = '0';
 
-    const hash = doc.createElement('span');
-    hash.className = 'swarm-channel-hash';
-    hash.dataset['slot'] = 'leading';
-    hash.setAttribute('aria-hidden', 'true');
-    hash.textContent = '#';
+    const sigil = doc.createElement('span');
+    sigil.className = 'swarm-channel-sigil';
+    sigil.dataset['slot'] = 'leading';
+    sigil.setAttribute('aria-hidden', 'true');
+    sigil.textContent = '>';
 
     const trailing = doc.createElement('span');
     trailing.dataset['slot'] = 'trailing';
@@ -864,7 +872,7 @@ export function createChannelListController(
     badge.setAttribute('aria-hidden', 'true');
     trailing.append(muteIcon, badge);
 
-    row.append(hash, trailing);
+    row.append(sigil, trailing);
     row.addEventListener('imp-action', () => {
       if (suppressSelect || opts.signal.aborted) return;
       const next = row.dataset['channel'] ?? '';
@@ -907,7 +915,7 @@ export function createChannelListController(
       entry.label = item.label;
       entry.row.title = item.label;
       if (entry.moreBtn) {
-        const lbl = `Channel options for #${item.label}`;
+        const lbl = `Channel options for > ${item.label}`;
         entry.moreBtn.setAttribute('aria-label', lbl);
         entry.moreBtn.title = lbl;
       }
@@ -916,7 +924,7 @@ export function createChannelListController(
       entry.description = item.description;
       const titlePart = entry.row.querySelector<HTMLElement>('[data-part="title"]');
       if (titlePart) {
-        titlePart.title = item.description ? `#${item.label} — ${item.description}` : `#${item.label}`;
+        titlePart.title = item.description ? `> ${item.label} — ${item.description}` : `> ${item.label}`;
       }
     }
     if (entry.active !== isActive) {
@@ -929,6 +937,7 @@ export function createChannelListController(
     }
     syncChannelRowBadges(
       entry, item.label, item.description, unread, getUnreadMentions(lastUnread).get(item.id) ?? 0, formatUnreadCount, muted,
+      opts.getPendingLabel?.(item.id) ?? '',
     );
   };
 
@@ -1200,11 +1209,13 @@ export function createChannelListController(
       return;
     }
     crumbEnabled = true;
+    if (opts.bus) threadCrumbOpen.delete(opts.bus);
     const label = vis.find((c) => c.id === act)?.label ?? act;
     const unread = lastUnread.get(act) ?? 0;
     const mentions = getUnreadMentions(lastUnread).get(act) ?? 0;
-    const action = buildChannelUnreadAction(label, unreadToggle);
-    const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${action ? (action.pressed ? 1 : 0) : ''}`;
+    const action = buildChannelUnreadAction(label, unreadToggle, unread, mentions);
+    if (vis.length <= 1 && wantsTrigger()) syncTrigger();
+    const sig = `${vis.length > 1 ? 1 : 0}\0${act}\0${label}\0${unread}\0${mentions}\0${channelBadgeActionSig(action)}`;
     if (sig === lastCrumbSig) return;
     lastCrumbSig = sig;
     dispatchChatCrumb(host, [`channel:${act}`], buildChatBreadcrumbSegments(act, vis.length, null, label, unread, mentions, action));
@@ -1216,7 +1227,7 @@ export function createChannelListController(
     const hasWm = typeof act.watermark === 'number' && Number.isFinite(act.watermark);
     if (!act.complete && !hasWm && !unreadPublished) return;
     if (opts.bus) setBusChannelUnread(opts.bus, lastUnread);
-    if (crumbEnabled && !lastHasOpenThread) syncCrumb(lastActive, lastChannels);
+    if (crumbEnabled && !lastHasOpenThread && !(opts.bus && threadCrumbOpen.has(opts.bus))) syncCrumb(lastActive, lastChannels);
     const count = sumUnread();
     const mentions = sumMentions();
     if (count === lastPublishedUnread && mentions === lastPublishedMentions) return;

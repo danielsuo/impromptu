@@ -137,7 +137,8 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const port = await allocPort(); baseUrl = `http://127.0.0.1:${port}`;
       srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-ov-s-'));
       const cfg = join(srvTmp, 'config.toml');
-      writeFileSync(cfg, `[ui]\nfrontend_dir = ${JSON.stringify(join(REPO_ROOT, 'ui'))}\n[plugins]\npaths = [${JSON.stringify(join(REPO_ROOT, 'plugins/workbench/plugin.toml'))}]\n[plugins.workbench]\ngrant_manifest = true\n`);
+      // IMP_UI_ASSETS_ROOT serves workspace plugins/workbench/ while keeping first-party trust (no [plugins].paths).
+      writeFileSync(cfg, `[ui]\nfrontend_dir = ${JSON.stringify(join(REPO_ROOT, 'ui'))}\n`);
       const env: NodeJS.ProcessEnv = { ...process.env };
       for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
       Object.assign(env, { HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'home/.config'), IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1' });
@@ -161,9 +162,14 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
 
   after(async () => {
     try { cdp?.close(); } catch {}
-    for (const p of [chr, srv]) if (p && p.exitCode === null) p.kill('SIGKILL');
-    if (srvTmp) rmSync(srvTmp, { recursive: true, force: true });
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
+    await Promise.all([chr, srv].map((p) => {
+      if (!p || p.exitCode !== null || p.signalCode !== null) return Promise.resolve();
+      const exited = new Promise<void>((r) => p.once('exit', () => r()));
+      p.kill('SIGKILL');
+      return exited;
+    }));
+    if (srvTmp) rmSync(srvTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('mobile 443x862 touch tap preserves & captures drawer+menu, sheet, generic scrim, dialog, and respects end drawer', async () => {
@@ -273,7 +279,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
 
   it('desktop 1440x900 click preserves native popover="auto", filter box, focus popover, tooltip, and attachment picker', async () => {
     await load(1440, 900, 1, false);
-    const pts = await ev<{ p1: [number, number]; p2: [number, number]; ap: [number, number]; flt: [number, number]; tip: [number, number] }>(`
+    const pts = await ev<{ p1: [number, number]; p2: [number, number]; ap: [number, number]; flt: [number, number]; tip: [number, number]; bm: [number, number] }>(`
       await Promise.all([import('@imp/components/filter_box.js'), import('@imp/components/tooltip.js')]);
       const sheet=new CSSStyleSheet();
       sheet.replaceSync('#t-p1:popover-open > .t-sw{background:rgb(0,210,240);}#t-p2:popover-open{background:rgb(240,210,0);}');
@@ -295,13 +301,18 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       document.querySelector('[data-part="attach"]').click();
       await new Promise(r=>setTimeout(r,120));
       const ap=document.querySelector('[data-part="attach-picker"]'); ap.style.backgroundColor='rgb(20,190,170)';
-      window.__blursBeforeCap=0;
+      const bm=document.createElement('div');bm.id='t-blur-mark';bm.style.cssText='position:fixed;left:640px;top:140px;width:60px;height:60px;z-index:15;background:rgb(250,40,180)';
+      document.body.append(bm);
+      window.__blursBeforeOpen=0;
       const fi=flt.inputElement; fi.focus();
-      fi.addEventListener('blur',()=>{if(!window.__impWorkbench.feedback.lastCapture.peek())window.__blursBeforeCap++;});
+      fi.addEventListener('blur',()=>{
+        bm.style.background='rgb(0,0,0)';
+        if(!document.querySelector('#workbench-feedback-dialog')?.open)window.__blursBeforeOpen++;
+      });
       await new Promise(r=>setTimeout(r,120));
       const c=el=>{const r=el.getBoundingClientRect();return[r.left+r.width/2,r.top+r.height/2];};
       const fr=flt.getBoundingClientRect(), ar=ap.getBoundingClientRect(), tr=tip.getBoundingClientRect();
-      return { p1:c(p1), p2:c(p2), ap:[ar.left+6,ar.top+6], flt:[fr.left+8,fr.top+8], tip:[tr.left+4,tr.top+4] };
+      return { p1:c(p1), p2:c(p2), ap:[ar.left+6,ar.top+6], flt:[fr.left+8,fr.top+8], tip:[tr.left+4,tr.top+4], bm:c(bm) };
     `);
 
     const fb = await fbCenter();
@@ -311,10 +322,11 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
     const sum = await ev<[number, number]>(`const r=document.querySelector('#workbench-feedback-dialog imp-input input').getBoundingClientRect();return[r.left+20,r.top+r.height/2];`);
     await click(sum[0], sum[1]);
 
-    assert.equal(await ev(`return window.__blursBeforeCap;`), 0, 'no premature blur before capture completes');
-    const [p1Px, p2Px, apPx, fltPx, tipPx] = await Promise.all([
-      sampleBoth(...pts.p1), sampleBoth(...pts.p2), sampleBoth(...pts.ap), sampleBoth(...pts.flt), sampleBoth(...pts.tip),
+    assert.equal(await ev(`return window.__blursBeforeOpen;`), 0, 'no premature blur before feedback snapshot & open');
+    const [p1Px, p2Px, apPx, fltPx, tipPx, bmPx] = await Promise.all([
+      sampleBoth(...pts.p1), sampleBoth(...pts.p2), sampleBoth(...pts.ap), sampleBoth(...pts.flt), sampleBoth(...pts.tip), sampleBoth(...pts.bm),
     ]);
+    assert.ok(bmPx.raw[0]! > 200 && bmPx.raw[1]! < 90 && bmPx.raw[2]! > 130, `pre-blur marker px ${bmPx.raw}`);
     assert.ok(p1Px.raw[0]! < 60 && p1Px.raw[1]! > 160 && p1Px.raw[2]! > 190, `p1 :popover-open px ${p1Px.raw}`);
     assert.ok(p2Px.raw[0]! > 190 && p2Px.raw[1]! > 160 && p2Px.raw[2]! < 60, `p2 nested px ${p2Px.raw}`);
     assert.ok(apPx.raw[0]! < 60 && apPx.raw[1]! > 140 && apPx.raw[2]! > 120, `attach picker px ${apPx.raw}`);
@@ -335,13 +347,13 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       document.querySelector('#t-tip')?.open,
     ];`), [true, 'auto', true, 'auto', true, true, true]);
 
-    // Subsequent outside click dismisses native popover="auto" and attachment picker normally.
-    await click(700, 500); await new Promise((r) => setTimeout(r, 80));
+    // Subsequent outside click dismisses native popover="auto" and attachment picker normally (after 100ms exit transition).
+    await click(700, 500); await new Promise((r) => setTimeout(r, 220));
     assert.deepEqual(await ev(`const r=[
       document.querySelector('#t-p1')?.matches(':popover-open'),
       document.querySelector('#t-p2')?.matches(':popover-open'),
       document.querySelector('[data-part="attach-picker"]')?.matches(':popover-open'),
-    ];window.__unreg?.();document.adoptedStyleSheets=window.__prevSheets||[];for(const id of ['#t-p1','#t-flt','#t-ta','#t-tip'])document.querySelector(id)?.remove();return r;`), [false, false, false]);
+    ];window.__unreg?.();document.adoptedStyleSheets=window.__prevSheets||[];for(const id of ['#t-p1','#t-flt','#t-ta','#t-tip','#t-blur-mark'])document.querySelector(id)?.remove();return r;`), [false, false, false]);
 
     // Focus-triggered hover <imp-popover> + scrimless inert modal <imp-popover> + submitted viewport.png parity.
     const hpPt = await ev<[number, number]>(`
@@ -397,5 +409,192 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
 
     assert.deepEqual(await ev(`return window.__winErrs;`), [], 'zero window/ResizeObserver errors on desktop');
     assert.deepEqual(errors, []);
+  });
+
+  it('opens immediately before async capture completes, skips hidden/offscreen work, and handles in-flight submit/remove/expand/cancel', async () => {
+    await load(443, 862, 2.44, true);
+    const posted: Array<{ title?: string; images?: Array<{ name?: string; data_url?: string }> }> = [];
+    let intercept = true;
+    cdp.on('Fetch.requestPaused', (params) => {
+      if (!intercept) return;
+      const req = (params['request'] ?? {}) as { postData?: string };
+      posted.push(JSON.parse(req.postData ?? '{}') as { title?: string; images?: Array<{ name?: string; data_url?: string }> });
+      void cdp.send('Fetch.fulfillRequest', {
+        requestId: params['requestId'], responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify({ id: `fb-fast-${posted.length}` })).toString('base64'),
+      });
+    });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback', requestStage: 'Request' }] });
+    try {
+      const probe = await ev<{
+        openSync: boolean;
+        serDuringClick: number;
+        toDataDuringClick: number;
+        elAnimCalls: number;
+        shotBodyKidsCollapsed: number;
+        capturingAttr: string;
+        capturingLabel: string;
+        removeVisibleWhileCapturing: boolean;
+        hiddenSentinelInSvg: boolean;
+        unusedScopeInSvg: boolean;
+        siblingGreen: boolean;
+        offscreenToBlobCalls: number;
+        annotLoadedAfterExpand: boolean;
+        settledLabel: string;
+        openBeforeToBlob: boolean;
+        dismissedWhilePending: boolean;
+      }>(`
+        const hiddenPane = document.createElement('div');
+        hiddenPane.id = 't-hidden-pane';
+        hiddenPane.style.display = 'none';
+        const hiddenKid = document.createElement('span');
+        hiddenKid.textContent = 'HIDDEN_SUBTREE_SENTINEL_9917';
+        hiddenPane.append(hiddenKid);
+        const hiddenSec = document.createElement('div');
+        hiddenSec.style.display = 'none';
+        hiddenSec.dataset.impSecret = '1';
+        hiddenSec.dataset.rawToken = 'HIDDEN_SECRET_ATTR_9917';
+        const sibWrap = document.createElement('div');
+        sibWrap.id = 't-sib-wrap';
+        const sib = document.createElement('div');
+        sib.id = 't-sib-after';
+        sib.style.cssText = 'position:fixed;left:40px;top:220px;width:60px;height:60px;z-index:20';
+        sibWrap.append(hiddenPane, sib, hiddenSec);
+        const offCv = document.createElement('canvas');
+        offCv.width = 400; offCv.height = 400;
+        offCv.style.cssText = 'position:fixed;left:0;top:2000px;width:200px;height:200px';
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('#t-hidden-pane + #t-sib-after{background:rgb(10,205,90);} @scope (.t-never-mounted-scope-9917){ .x{color:red;} }');
+        const prevSheets = [...document.adoptedStyleSheets];
+        document.adoptedStyleSheets = [...prevSheets, sheet];
+        document.body.append(sibWrap, offCv);
+
+        const oSer = XMLSerializer.prototype.serializeToString;
+        const oToData = HTMLCanvasElement.prototype.toDataURL;
+        const oToBlob = HTMLCanvasElement.prototype.toBlob;
+        const oElAnim = Element.prototype.getAnimations;
+        let serCount = 0, lastXml = '', toDataCount = 0, elAnimCount = 0, toBlobCount = 0;
+        let holdBlob = null;
+        XMLSerializer.prototype.serializeToString = function(n) { serCount++; const s = oSer.call(this, n); lastXml = s; return s; };
+        HTMLCanvasElement.prototype.toDataURL = function(...a) { toDataCount++; return oToData.apply(this, a); };
+        Element.prototype.getAnimations = function(...a) { elAnimCount++; return oElAnim.apply(this, a); };
+        HTMLCanvasElement.prototype.toBlob = function(cb, ...a) {
+          toBlobCount++;
+          if (holdBlob) {
+            return oToBlob.call(this, (b) => holdBlob.push(() => cb(b)), ...a);
+          }
+          return oToBlob.call(this, cb, ...a);
+        };
+        try {
+          // (1) Open with stalled PNG encode: modal opens synchronously before XMLSerializer/toBlob,
+          //     collapsed shotBody stays unmounted, expanding early auto-mounts annotator on resolve.
+          holdBlob = [];
+          document.querySelector('#imp-wb-feedback-btn').click();
+          const d1 = document.querySelector('#workbench-feedback-dialog');
+          const openSync = Boolean(d1?.open && d1.dialogElement?.open);
+          const serDuringClick = serCount;
+          const toDataDuringClick = toDataCount;
+          const elAnimCalls = elAnimCount;
+          const shotBodyKidsCollapsed = d1?.querySelector('[data-part="screenshot-body"]')?.childElementCount ?? -1;
+          const card1 = d1?.querySelector('[data-part="screenshot-card"]');
+          const capturingAttr = card1?.dataset.capturing ?? '';
+          const capturingLabel = d1?.querySelector('[data-part="shot-label"]')?.textContent ?? '';
+          const removeVisibleWhileCapturing = Boolean(d1 && !d1.querySelector('[data-action="remove-screenshot"]')?.hidden);
+          const openBeforeToBlob = openSync && toBlobCount === 0;
+          d1?.querySelector('[data-action="toggle-screenshot"]')?.click();
+          for (let i = 0; i < 100 && holdBlob.length === 0; i++) await new Promise(r => setTimeout(r, 20));
+          const offscreenToBlobCalls = toBlobCount;
+          const rel1 = holdBlob.splice(0); holdBlob = null;
+          for (const fn of rel1) fn();
+          for (let i = 0; i < 120; i++) {
+            if (d1?.querySelector('imp-canvas-annotator')?.naturalWidth > 0) break;
+            await new Promise(r => setTimeout(r, 25));
+          }
+          const annotLoadedAfterExpand = Boolean(d1?.querySelector('imp-canvas-annotator')?.naturalWidth > 0);
+          const settledLabel = d1?.querySelector('[data-part="shot-label"]')?.textContent ?? '';
+          const hiddenSentinelInSvg = lastXml.includes('HIDDEN_SUBTREE_SENTINEL_9917') || lastXml.includes('HIDDEN_SECRET_ATTR_9917');
+          const unusedScopeInSvg = lastXml.includes('t-never-mounted-scope-9917');
+          const cap = window.__impWorkbench.feedback.lastCapture.peek();
+          let siblingGreen = false;
+          if (cap?.dataUrl) {
+            const bin = atob(cap.dataUrl.slice(cap.dataUrl.indexOf(',') + 1));
+            const buf = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+            const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
+            const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height;
+            const ctx = cv.getContext('2d'); ctx.drawImage(bmp, 0, 0);
+            const px = ctx.getImageData(Math.round(70 * bmp.width / innerWidth), Math.round(250 * bmp.height / innerHeight), 1, 1).data;
+            siblingGreen = px[0] < 60 && px[1] > 160 && px[2] < 130;
+          }
+          d1?.querySelector('[data-action="cancel"]')?.click();
+          for (let i = 0; i < 80 && document.querySelector('imp-dialog[data-widget="workbench.feedback"]'); i++) await new Promise(r => setTimeout(r, 20));
+
+          // (2) Submit while capture is still in flight -> dismisses immediately, still attaches viewport.png.
+          holdBlob = [];
+          document.querySelector('#imp-wb-feedback-btn').click();
+          const d2 = document.querySelector('#workbench-feedback-dialog');
+          const i2 = d2?.querySelector('imp-input input');
+          if (i2) { i2.value = 'fast-submit'; i2.dispatchEvent(new Event('input', { bubbles: true })); }
+          d2?.querySelector('[data-action="submit"]')?.click();
+          const dismissedWhilePending = Boolean(d2 && !d2.open && holdBlob.length === 0);
+          for (let i = 0; i < 100 && holdBlob.length === 0; i++) await new Promise(r => setTimeout(r, 20));
+          const rel2 = holdBlob.splice(0); holdBlob = null;
+          for (const fn of rel2) fn();
+          for (let i = 0; i < 80 && document.querySelector('imp-dialog[data-widget="workbench.feedback"]'); i++) await new Promise(r => setTimeout(r, 20));
+
+          // (3) Remove while capture is still in flight -> cancels capture and submits 0 images.
+          document.querySelector('#imp-wb-feedback-btn').click();
+          const d3 = document.querySelector('#workbench-feedback-dialog');
+          d3?.querySelector('[data-action="remove-screenshot"]')?.click();
+          const i3 = d3?.querySelector('imp-input input');
+          if (i3) { i3.value = 'removed-submit'; i3.dispatchEvent(new Event('input', { bubbles: true })); }
+          d3?.querySelector('[data-action="submit"]')?.click();
+          for (let i = 0; i < 80 && document.querySelector('imp-dialog[data-widget="workbench.feedback"]'); i++) await new Promise(r => setTimeout(r, 20));
+
+          return {
+            openSync, serDuringClick, toDataDuringClick, elAnimCalls, shotBodyKidsCollapsed,
+            capturingAttr, capturingLabel, removeVisibleWhileCapturing,
+            hiddenSentinelInSvg, unusedScopeInSvg, siblingGreen, offscreenToBlobCalls,
+            annotLoadedAfterExpand, settledLabel, openBeforeToBlob, dismissedWhilePending,
+          };
+        } finally {
+          XMLSerializer.prototype.serializeToString = oSer;
+          HTMLCanvasElement.prototype.toDataURL = oToData;
+          HTMLCanvasElement.prototype.toBlob = oToBlob;
+          Element.prototype.getAnimations = oElAnim;
+          document.adoptedStyleSheets = prevSheets;
+          sibWrap.remove(); offCv.remove();
+        }
+      `);
+      assert.equal(probe.openSync, true, 'feedback modal must open synchronously on tap');
+      assert.equal(probe.openBeforeToBlob, true, 'modal must open before PNG encode starts');
+      assert.equal(probe.serDuringClick, 0, 'XMLSerializer must not run inside click handler');
+      assert.equal(probe.toDataDuringClick, 0, 'sync toDataURL must not run inside click handler');
+      assert.ok(probe.elAnimCalls <= 2, `must not call Element.getAnimations per DOM node (got ${probe.elAnimCalls})`);
+      assert.equal(probe.shotBodyKidsCollapsed, 0, 'collapsed screenshot toolbar must defer mount until expand');
+      assert.equal(probe.capturingAttr, 'true');
+      assert.equal(probe.capturingLabel, 'Capturing screenshot\u2026');
+      assert.equal(probe.removeVisibleWhileCapturing, true);
+      assert.equal(probe.offscreenToBlobCalls, 1, 'offscreen canvas must not be encoded (only main viewport PNG)');
+      assert.equal(probe.hiddenSentinelInSvg, false, 'hidden subtree text & secret attrs must be omitted');
+      assert.equal(probe.unusedScopeInSvg, false, 'unmatched @scope CSS must be pruned');
+      assert.equal(probe.siblingGreen, true, 'display:none shell must preserve adjacent sibling selector');
+      assert.equal(probe.annotLoadedAfterExpand, true, 'early expand must auto-mount annotator once capture resolves');
+      assert.equal(probe.settledLabel, 'Screenshot attached');
+      assert.equal(probe.dismissedWhilePending, true, 'submit while capturing must dismiss immediately');
+
+      for (let i = 0; i < 80 && posted.length < 2; i++) await new Promise((r) => setTimeout(r, 30));
+      const fast = posted.find((p) => p.title === 'fast-submit');
+      const removed = posted.find((p) => p.title === 'removed-submit');
+      assert.equal(fast?.images?.length, 1, 'in-flight submit must attach captured viewport.png');
+      assert.equal(fast?.images?.[0]?.name, 'viewport.png');
+      assert.equal(removed?.images?.length, 0, 'remove-while-capturing must submit 0 images');
+      assert.deepEqual(await ev(`return window.__winErrs;`), []);
+      assert.deepEqual(errors, []);
+    } finally {
+      intercept = false;
+      await cdp.send('Fetch.disable').catch(() => {});
+    }
   });
 });

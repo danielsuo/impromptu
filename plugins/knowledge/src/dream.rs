@@ -620,9 +620,7 @@ fn push_planned_artifact_create(
     let pre = &mut out.pre;
     let ops = &mut out.ops;
     let virtual_docs = &mut out.virtual_docs;
-    let mut raw_tags = vec![ARTIFACT_NODE_KIND.into(), "kind:doc".into(), "scope:board".into()];
-    raw_tags.extend(tags.iter().cloned());
-    let node_tags = normalize_tags(&raw_tags)?;
+    let node_tags = crate::tools::build_dream_node_tags(tags)?;
     let expires_at_ms = effective_expires_at_ms_for_parts(
         StoredExpiry::Absent,
         "doc",
@@ -719,9 +717,7 @@ fn push_planned_artifact_update(
     let ops = &mut out.ops;
     let virtual_docs = &mut out.virtual_docs;
     let next_ver = cur_ver.saturating_add(1);
-    let mut raw_tags = vec![ARTIFACT_NODE_KIND.into(), "kind:doc".into(), "scope:board".into()];
-    raw_tags.extend(tags.iter().cloned());
-    let node_tags = normalize_tags(&raw_tags)?;
+    let node_tags = crate::tools::build_dream_node_tags(tags)?;
     let created_ms = cur_node.body.get("created_ms").and_then(Value::as_i64).unwrap_or(now_ms);
     let expires_at_ms = effective_expires_at_ms_for_parts(
         StoredExpiry::from_body(&cur_node.body),

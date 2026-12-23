@@ -675,7 +675,7 @@ impl KnowledgeEngine {
         }
 
         let user_tags = enforce_lesson_generalization_gate(normalize_user_tags(&req.tags)?);
-        let node_tags = build_node_tags(kind, &scope, &user_tags)?;
+        let node_tags = build_node_tags_for_store(Some(&self.store), kind, &scope, &user_tags)?;
         let now_ms = self.store.now_ms();
         let user_facing = req.user_facing.unwrap_or(true);
         let expires_at_ms = match req.expires_at_ms {
@@ -878,7 +878,7 @@ impl KnowledgeEngine {
 
         let author = resolve_display_author(req.author.as_deref(), &self.config, &self.caller)?;
         let next_ver = header.version + 1;
-        let node_tags = build_node_tags(kind, &scope, &header.tags)?;
+        let node_tags = build_node_tags_for_store(Some(&self.store), kind, &scope, &header.tags)?;
         let now_provisional_ttl = uses_default_provisional_ttl(
             kind.as_str(),
             header.user_facing,
@@ -1832,7 +1832,67 @@ pub fn enforce_lesson_generalization_gate(tags: Vec<String>) -> Vec<String> {
     out
 }
 
-fn build_node_tags(
+fn is_artifact_sibling_kind_tag(store: Option<&Store>, tag: &str) -> bool {
+    if tag == ARTIFACT_NODE_KIND {
+        return false;
+    }
+    impromptu_store::is_known_node_kind_tag(tag)
+        || store.is_some_and(|st| st.has_registered_node_kind(tag))
+        || matches!(
+            tag,
+            "task"
+                | "review"
+                | "task_proposal"
+                | "task_seq"
+                | "task_dag_epoch"
+                | "task_migration"
+                | "defect_rollup"
+                | "message"
+                | "branch"
+                | "note"
+                | "goal"
+                | "actor"
+                | "channel"
+                | "lock"
+                | "swarm_wake"
+                | "fork_receipt"
+                | "feedback_record"
+                | "flywheel_binding"
+                | "shift_left_state"
+                | "flywheel_health_snapshot"
+                | "media_cursor"
+                | "media_item"
+                | "media_cluster"
+                | "media_proposal"
+                | "media_budget"
+                | "media_calibration"
+                | "inbox"
+                | "tool"
+                | "blob_ref"
+                | "kind:policy"
+                | "kind:human"
+                | "kind:agent"
+                | "kind:rbac_policy"
+                | "kind:plugin_policy"
+                | "kind:elevation"
+                | "kind:channel_acl"
+                | "ui_construction"
+                | "onboarding_state"
+                | "artifact_version"
+                | "idea"
+                | "decision"
+                | "cron_trigger"
+                | "github_issue"
+                | "github_comment"
+                | "github_sync_state"
+                | "github_comment_idem"
+                | "github_issue_idem"
+                | "reply"
+        )
+}
+
+fn build_node_tags_for_store(
+    store: Option<&Store>,
     kind: KnowledgeKind,
     scope: &KnowledgeScope,
     user_tags: &[String],
@@ -1841,8 +1901,21 @@ fn build_node_tags(
     raw.push(ARTIFACT_NODE_KIND.to_string());
     raw.push(format!("kind:{}", kind.as_str()));
     raw.push(format!("scope:{}", scope.as_str()));
-    raw.extend(user_tags.iter().cloned());
+    for ut in user_tags {
+        let norm = impromptu_store::backend::normalize_tag(ut)?;
+        if is_artifact_sibling_kind_tag(store, &norm) {
+            raw.push(format!("{}{norm}", impromptu_store::TOPIC_TAG_PREFIX));
+        } else {
+            raw.push(norm);
+        }
+    }
     normalize_tags(&raw)
+}
+
+pub(crate) fn build_dream_node_tags(raw_user_tags: &[String]) -> Result<Vec<String>, String> {
+    let clean = normalize_user_tags(raw_user_tags)?;
+    let board = KnowledgeScope::parse("board")?;
+    build_node_tags_for_store(None, KnowledgeKind::Doc, &board, &clean)
 }
 
 fn validate_expires_at_ms(ms: i64) -> Result<i64, String> {

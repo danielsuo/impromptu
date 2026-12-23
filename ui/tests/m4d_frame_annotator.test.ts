@@ -39,6 +39,7 @@ const {
   buildThemeBridgePayload,
   clampFrameHeight,
   createHttpFrameMinter,
+  filterFrameSyncEvent,
   resolveFrameProtocol,
   sanitizeFrameToolDescription,
   validateFrameToolSchema,
@@ -222,6 +223,54 @@ describe('M4-D <imp-frame> pure protocol, security, schema & sanitization contra
     });
     await assert.rejects(() => badMinter({ title: 'Demo', protocol: 'imp' }, ac.signal), /Invalid frame mint payload/);
   });
+
+  it('filterFrameSyncEvent enforces canRead scopes, drops local-only/cross-store/secret ops, and strips hello.stores without sync_meta', () => {
+    const notesOnly = { capabilities: ['state.read', 'state.write'] as const, reads: ['notes', 'local:pref'], writes: ['notes'], tainted: true };
+    const localOnly = { capabilities: ['state.read'] as const, reads: ['local:pref'], tainted: false };
+    const withMeta = { capabilities: ['state.read'] as const, reads: ['notes', 'sync_meta'], tainted: false };
+    const scopedCap = { capabilities: ['state.read:notes'] as const, reads: ['*'], tainted: false };
+
+    const delta = {
+      kind: 'delta' as const,
+      storeId: 'default',
+      txSeq: 3,
+      lastSeq: 3,
+      echoedOpIds: ['op-secret'],
+      ops: [
+        { kind: 'table_put' as const, row: { table: 'notes', pk: '1', fields: { text: 'ok' } } },
+        { kind: 'table_patch' as const, table: 'secrets', pk: '2', fields: { text: 'no' } },
+        { kind: 'delete_node' as const, id: 'n1' },
+        { kind: 'emit_event' as const, eventKind: 'local:pref', target: 'x' },
+      ],
+    };
+    assert.equal(filterFrameSyncEvent(delta, DEFAULT_FRAME_CAPABILITIES, 'default'), null);
+    assert.equal(filterFrameSyncEvent(delta, localOnly, 'default'), null);
+    assert.equal(filterFrameSyncEvent(delta, notesOnly, 'other'), null);
+    assert.equal(filterFrameSyncEvent(delta, notesOnly, 'default', ['secrets']), null);
+    const filtered = filterFrameSyncEvent(delta, notesOnly, 'default');
+    assert.ok(filtered && filtered.kind === 'delta');
+    assert.equal(filtered.ops.length, 1);
+    assert.equal(filtered.ops[0]?.kind, 'table_put');
+    assert.equal(filtered.echoedOpIds, undefined);
+    assert.equal(filterFrameSyncEvent(delta, scopedCap, 'default', ['notes'])?.kind, 'delta');
+    assert.equal(filterFrameSyncEvent({ ...delta, ops: delta.ops.slice(1) }, notesOnly, 'default'), null);
+
+    const hello = {
+      kind: 'hello' as const,
+      storeId: 'default',
+      storeUid: 'u1',
+      schemaVersion: 1,
+      headSeq: 3,
+      eventsFloorSeq: 0,
+      stores: [{ storeId: 'other', storeUid: 'u2', schemaVersion: 1, headSeq: 1, eventsFloorSeq: 0 }],
+    };
+    const hNoMeta = filterFrameSyncEvent(hello, notesOnly, 'default');
+    assert.ok(hNoMeta && hNoMeta.kind === 'hello' && hNoMeta.stores === undefined);
+    const hMeta = filterFrameSyncEvent(hello, withMeta, 'default');
+    assert.ok(hMeta && hMeta.kind === 'hello' && hMeta.stores?.length === 1);
+    assert.equal(filterFrameSyncEvent({ kind: 'status', state: 'open' }, notesOnly, 'default')?.kind, 'status');
+    assert.equal(filterFrameSyncEvent({ kind: 'status', state: 'open' }, localOnly, 'default'), null);
+  });
 });
 
 describe('M4-D <imp-canvas-annotator>, purity, LOC/bundle budgets, prod manifest & CSS guard', () => {
@@ -332,6 +381,9 @@ describe('M4-D <imp-canvas-annotator>, purity, LOC/bundle budgets, prod manifest
     assert.ok(frameRs.includes("prefix.strip_prefix('/').and_then(|s| s.strip_suffix('/'))"), 'validate_cap_prefix must handle "/" safely');
     assert.ok(frameRs.includes('pub fn resolve_request_origin_with'), 'resolve_request_origin_with must support proxy headers');
     assert.ok(frameRs.includes('async fn frame_http_routes_enforce_auth_csrf_csp_single_use_fetch_metadata_and_proxy'));
+    assert.ok(frameRs.includes('Mod+Shift+p') && frameRs.includes('Mod+Shift+f') && frameRs.includes('Shift+F6'));
+    assert.ok(frameRs.includes('pub fn revoke_principal'));
+    assert.ok(!frameRs.includes('imp-frame-v1'));
 
     // Verify buildThemeBridgePayload preserves explicit dir="ltr" on <imp-frame> inside an RTL document.
     const fakeRoot = {

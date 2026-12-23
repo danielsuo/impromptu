@@ -199,30 +199,47 @@ pub(crate) fn format_shell_output(
     stdout: &str,
     stderr: &str,
     spill_dir: Option<&Path>,
+    footer: Option<&str>,
 ) -> String {
     let full = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-    let lines = line_spans(&full);
-    if full.len() <= MAX_TOOL_OUTPUT_BYTES && lines.len() <= MAX_TOOL_OUTPUT_LINES {
-        return full;
-    }
-    let header = format!("exit_code: {code}\n");
-    let body = &full[header.len()..];
-    let default_dir;
-    let dir = match spill_dir {
-        Some(d) => d,
-        None => {
-            default_dir = tool_output_spill_dir();
-            &default_dir
-        }
+    let footer = footer.map(str::trim).filter(|s| !s.is_empty());
+    let (reserve_bytes, reserve_lines) = match footer {
+        Some(f) => (f.len() + 2, f.lines().count() + 1),
+        None => (0, 0),
     };
-    let truncated = truncate_with_spill(
-        body,
-        &full,
-        TruncateMode::HeadTail,
-        MAX_TOOL_OUTPUT_BYTES.saturating_sub(header.len()),
-        MAX_TOOL_OUTPUT_LINES.saturating_sub(1),
-        1,
-        dir,
-    );
-    format!("{header}{truncated}")
+    let max_bytes = MAX_TOOL_OUTPUT_BYTES.saturating_sub(reserve_bytes);
+    let max_lines = MAX_TOOL_OUTPUT_LINES.saturating_sub(reserve_lines);
+    let lines = line_spans(&full);
+    let mut rendered = if full.len() <= max_bytes && lines.len() <= max_lines {
+        full
+    } else {
+        let header = format!("exit_code: {code}\n");
+        let body = &full[header.len()..];
+        let default_dir;
+        let dir = match spill_dir {
+            Some(d) => d,
+            None => {
+                default_dir = tool_output_spill_dir();
+                &default_dir
+            }
+        };
+        let truncated = truncate_with_spill(
+            body,
+            &full,
+            TruncateMode::HeadTail,
+            max_bytes.saturating_sub(header.len()),
+            max_lines.saturating_sub(1),
+            1,
+            dir,
+        );
+        format!("{header}{truncated}")
+    };
+    if let Some(f) = footer {
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(f);
+        rendered.push('\n');
+    }
+    rendered
 }

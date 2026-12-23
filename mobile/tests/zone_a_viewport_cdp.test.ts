@@ -1,8 +1,6 @@
-// Concise headless-Chrome viewport check for staged mobile/www/ (390x844 & 443x862):
-// verifies 0 console/page/HTTP errors, 0px horizontal overflow, >= 44px visible
-// interactive touch targets, resolved --imp-* tokens, zero raw <select>, and
-// zero DOM-storage writes during Try Demo across onboarding, confirm, switcher,
-// offline fallback, settings, and demo views.
+// Headless-Chrome viewport, safe-area, theme, @imp/components, and flow checks for
+// staged mobile/www/ across phone (375x812, 393x852, 430x932, 443x862), iPad (768x1024),
+// and desktop/split (1440x900) viewports.
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -29,10 +27,24 @@ const MIME: Readonly<Record<string, string>> = {
   '.svg': 'image/svg+xml',
 };
 
-const VIEWPORTS = [
-  { width: 390, height: 844 },
-  { width: 443, height: 862 },
-] as const;
+interface ViewportSpec {
+  readonly width: number;
+  readonly height: number;
+  readonly mobile: boolean;
+  readonly insetTop: number;
+  readonly insetBottom: number;
+  readonly fullFlows?: boolean;
+  readonly shoot?: boolean;
+}
+
+const VIEWPORTS: readonly ViewportSpec[] = [
+  { width: 375, height: 812, mobile: true, insetTop: 47, insetBottom: 34 },
+  { width: 393, height: 852, mobile: true, insetTop: 59, insetBottom: 34, fullFlows: true, shoot: true },
+  { width: 430, height: 932, mobile: true, insetTop: 59, insetBottom: 34 },
+  { width: 443, height: 862, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
+  { width: 768, height: 1024, mobile: true, insetTop: 24, insetBottom: 20, shoot: true },
+  { width: 1440, height: 900, mobile: false, insetTop: 0, insetBottom: 0, shoot: true },
+];
 
 const SAMPLE_HANDSHAKE = {
   service: 'impromptu',
@@ -54,10 +66,25 @@ const SAMPLE_HANDSHAKE = {
 
 interface AuditResult {
   readonly view: string;
+  readonly theme: string;
   readonly overflowPx: number;
   readonly rawSelects: number;
   readonly tokenBg: string;
   readonly touchMin: string;
+  readonly hasBrandMark: boolean;
+  readonly hasShell: boolean;
+  readonly hasPane: boolean;
+  readonly topSlotTop: number;
+  readonly topSlotBottom: number;
+  readonly topSlotBg: string;
+  readonly topbarTop: number;
+  readonly mainTop: number;
+  readonly mainOverflowY: string;
+  readonly hasBottombar: boolean;
+  readonly botSlotBottom: number;
+  readonly botInnerBottom: number;
+  readonly bodyPadBottom: number;
+  readonly innerHeight: number;
   readonly smallTargets: readonly string[];
   readonly targetCount: number;
   readonly localKeys: readonly string[];
@@ -68,13 +95,36 @@ const AUDIT_EXPR = `(() => {
   const de = document.documentElement;
   const cs = getComputedStyle(de);
   const root = document.getElementById('imp-root');
-  const overflowPx = Math.max(0, de.scrollWidth - de.clientWidth, document.body.scrollWidth - de.clientWidth);
-  const sel = 'imp-button, imp-input, imp-textarea, imp-select .imp-select-trigger, imp-switch, imp-tabs [role="tab"], .imp-za-server-open, imp-callout .imp-callout-dismiss';
+  let overflowPx = Math.max(0, de.scrollWidth - de.clientWidth, document.body.scrollWidth - de.clientWidth);
+  for (const box of document.querySelectorAll('.imp-za-shell, .imp-za-topbar, .imp-za-scroll, .imp-za-bottombar, .imp-za-dock')) {
+    const r = box.getBoundingClientRect();
+    if (r.width === 0) continue;
+    overflowPx = Math.max(overflowPx, box.scrollWidth - box.clientWidth);
+  }
+  const sel = [
+    'imp-button',
+    'imp-input',
+    'imp-textarea',
+    'imp-select .imp-select-trigger',
+    'imp-switch',
+    'imp-chip',
+    'imp-row[interactive]',
+    '.imp-za-icon-btn',
+    '.imp-za-breadcrumb-link',
+    '.imp-za-demo-trigger',
+    '.imp-za-entry-reply',
+    '.imp-za-task-item',
+    'imp-omnibox .imp-omnibox-send',
+    'imp-callout .imp-callout-dismiss',
+    'imp-drawer .imp-drawer-close',
+    'imp-menu .imp-menu-item',
+  ].join(', ');
   const smallTargets = [];
   let targetCount = 0;
   for (const el of document.querySelectorAll(sel)) {
     const st = getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden' || el.hasAttribute('hidden')) continue;
+    if (el.closest('imp-popover:not([open]), imp-menu:not([open]), imp-dialog:not([open]), imp-drawer:not([open])')) continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
     targetCount += 1;
@@ -82,12 +132,39 @@ const AUDIT_EXPR = `(() => {
       smallTargets.push(el.tagName.toLowerCase() + '[' + (el.getAttribute('data-testid') || el.getAttribute('aria-label') || (el.textContent || '').trim().slice(0, 20)) + ']=' + Math.round(r.width) + 'x' + Math.round(r.height));
     }
   }
+  const topSlot = document.querySelector('.imp-za-shell > [data-slot="topbar"]');
+  const topbar = document.querySelector('.imp-za-topbar');
+  const main = document.querySelector('.imp-za-shell > [data-slot="main"]');
+  const botSlot = document.querySelector('.imp-za-shell > [data-slot="bottombar"]');
+  const hasBottombar = Boolean(botSlot && !botSlot.hasAttribute('hidden'));
+  const botInner = hasBottombar ? botSlot.firstElementChild : null;
+  const bodyEl = document.querySelector('.imp-za-body');
+  const tsr = topSlot?.getBoundingClientRect();
+  const tbr = topbar?.getBoundingClientRect();
+  const mr = main?.getBoundingClientRect();
+  const bsr = botSlot?.getBoundingClientRect();
+  const bir = botInner?.getBoundingClientRect();
   return {
     view: root?.dataset.zoneAView || '',
+    theme: de.getAttribute('data-theme') || '',
     overflowPx,
     rawSelects: document.querySelectorAll('select').length,
     tokenBg: cs.getPropertyValue('--imp-bg').trim(),
     touchMin: cs.getPropertyValue('--imp-touch-min').trim(),
+    hasBrandMark: Boolean(document.querySelector('svg[data-imp-logo-mark="brand"] path[d="M24 24H36V52H28V30H24Z"]')),
+    hasShell: Boolean(document.querySelector('imp-shell.imp-za-shell')),
+    hasPane: Boolean(document.querySelector('imp-shell imp-pane')),
+    topSlotTop: tsr ? tsr.top : -1,
+    topSlotBottom: tsr ? tsr.bottom : -1,
+    topSlotBg: topSlot ? getComputedStyle(topSlot).backgroundColor : '',
+    topbarTop: tbr ? tbr.top : -1,
+    mainTop: mr ? mr.top : -1,
+    mainOverflowY: main ? getComputedStyle(main).overflowY : '',
+    hasBottombar,
+    botSlotBottom: bsr ? bsr.bottom : -1,
+    botInnerBottom: bir ? bir.bottom : -1,
+    bodyPadBottom: bodyEl ? parseFloat(getComputedStyle(bodyEl).paddingBottom) || 0 : -1,
+    innerHeight: window.innerHeight,
     smallTargets,
     targetCount,
     localKeys: Object.keys(localStorage),
@@ -95,13 +172,52 @@ const AUDIT_EXPR = `(() => {
   };
 })()`;
 
-describe('Zone A staged mobile viewport checks (390x844, 443x862)', () => {
+function buildSampleRegistry(now: number) {
+  return {
+    v: 1,
+    active_pairing_id: '11111111-1111-4111-8111-111111111111',
+    instances: [
+      {
+        pairing_id: '11111111-1111-4111-8111-111111111111',
+        instance_id: SAMPLE_HANDSHAKE.instance_id,
+        base_url: 'https://home.example.ts.net',
+        display_name: 'Home Lab',
+        alias: null,
+        last_connected_at: now - 120_000,
+        last_active_at: now - 30_000,
+        handshake: { protocol_version: 1, min_protocol_version: 1, ui_version: '7c3a91e4f0b28d11', auth_modes: ['device_pair'], capabilities: ['push.relay_e2ee_v1'] },
+        push: { enabled: true, mode: 'e2ee', relay_url: null, route_id: null, expires_at: null },
+        offline_shell: null,
+        queued_outbox_count: 3,
+        unread_count: 4,
+      },
+      {
+        pairing_id: '22222222-2222-4222-9222-222222222222',
+        instance_id: 'inst_0123456789abcdef0123456789abcdef',
+        base_url: 'http://192.168.1.42:7700',
+        display_name: 'Garage Node',
+        alias: 'Workshop',
+        last_connected_at: now - 3_600_000,
+        last_active_at: now - 3_600_000,
+        handshake: { protocol_version: 1, min_protocol_version: 1, ui_version: '1a2b3c4d', auth_modes: ['device_pair'], capabilities: [] },
+        push: { enabled: false, mode: null, relay_url: null, route_id: null, expires_at: null },
+        offline_shell: null,
+        queued_outbox_count: 0,
+        unread_count: 0,
+      },
+    ],
+    prefs: { theme: 'system', biometric_lock: false, auto_open_last_instance: false },
+  };
+}
+
+describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
   let server: Server | null = null;
   let baseUrl = '';
   let chrome: ChildProcess | null = null;
   let cdp: CdpClient | null = null;
   let userDataDir = '';
   const httpErrors: string[] = [];
+  const httpRequests: string[] = [];
 
   before(async () => {
     if (!CHROME) {
@@ -113,6 +229,7 @@ describe('Zone A staged mobile viewport checks (390x844, 443x862)', () => {
 
     server = createServer((req, res) => {
       const reqPath = (req.url || '/').split('?', 1)[0]!;
+      httpRequests.push(reqPath);
       if (reqPath === '/.well-known/impromptu') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
         res.end(JSON.stringify(SAMPLE_HANDSHAKE));
@@ -185,6 +302,24 @@ describe('Zone A staged mobile viewport checks (390x844, 443x862)', () => {
     cdp = await connectCdp(page.webSocketDebuggerUrl);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__zaErrs = [];
+        window.__zaStorageWrites = [];
+        const origErr = console.error.bind(console);
+        console.error = (...args) => { window.__zaErrs.push('console:' + args.map(String).join(' ')); origErr(...args); };
+        window.addEventListener('error', (e) => window.__zaErrs.push('err:' + (e.message || e.type)));
+        window.addEventListener('unhandledrejection', (e) => window.__zaErrs.push('rej:' + String(e.reason)));
+        window.addEventListener('securitypolicyviolation', (e) => window.__zaErrs.push('csp:' + e.violatedDirective + ':' + e.blockedURI));
+        for (const fn of ['setItem', 'removeItem', 'clear']) {
+          const orig = Storage.prototype[fn];
+          Storage.prototype[fn] = function(...args) {
+            window.__zaStorageWrites.push(fn + ':' + String(args[0] ?? ''));
+            return orig.apply(this, args);
+          };
+        }
+      })();`,
+    });
   });
 
   after(async () => {
@@ -198,125 +333,405 @@ describe('Zone A staged mobile viewport checks (390x844, 443x862)', () => {
     if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  async function waitForView(expected: string): Promise<void> {
+  async function waitFor(expr: string, label: string): Promise<void> {
     const deadline = Date.now() + 8_000;
     while (Date.now() < deadline) {
-      const cur = await cdp!.eval<string>(`document.getElementById('imp-root')?.dataset.zoneAView || ''`);
-      if (cur === expected) return;
-      await new Promise((r) => setTimeout(r, 40));
+      if (await cdp!.eval<boolean>(expr)) return;
+      await new Promise((r) => setTimeout(r, 35));
     }
-    throw new Error(`Timed out waiting for Zone A view "${expected}"`);
+    throw new Error(`Timed out waiting for ${label}`);
   }
 
-  async function checkView(label: string, expectedView: string, vp: { width: number; height: number }): Promise<AuditResult> {
+  async function waitForView(expected: string): Promise<void> {
+    await waitFor(`document.getElementById('imp-root')?.dataset.zoneAView === ${JSON.stringify(expected)}`, `view "${expected}"`);
+    await cdp!.eval(`Promise.race([
+      Promise.allSettled(document.getAnimations({ subtree: true }).map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 400)),
+    ]).then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))`);
+  }
+
+  async function applyInsets(top: number, bottom: number, kb = 0): Promise<void> {
+    await cdp!.eval(`(() => {
+      const r = document.documentElement;
+      r.style.setProperty('--imp-inset-top', '${top}px');
+      r.style.setProperty('--imp-inset-right', '0px');
+      r.style.setProperty('--imp-inset-bottom', '${bottom}px');
+      r.style.setProperty('--imp-inset-left', '0px');
+      r.style.setProperty('--imp-inset-kb', '${kb}px');
+      window.dispatchEvent(new Event('resize'));
+    })()`);
+    await cdp!.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  }
+
+  async function shoot(name: string, vp: ViewportSpec): Promise<void> {
+    if (!SHOT_DIR || !vp.shoot) return;
+    const shot = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(join(SHOT_DIR, `${name}-${vp.width}x${vp.height}.png`), Buffer.from(shot.data, 'base64'));
+  }
+
+  async function checkView(
+    label: string,
+    expectedView: string,
+    vp: ViewportSpec,
+    opts: { readonly expectedTheme?: string; readonly capture?: boolean } = {},
+  ): Promise<AuditResult> {
     await waitForView(expectedView);
     const res = await cdp!.eval<AuditResult>(AUDIT_EXPR);
-    assert.equal(res.overflowPx, 0, `${label} @ ${vp.width}x${vp.height}: overflow ${res.overflowPx}px`);
-    assert.equal(res.rawSelects, 0, `${label}: raw <select> found`);
-    assert.ok(res.tokenBg.length > 0, `${label}: --imp-bg unresolved`);
-    assert.equal(res.touchMin, '44px', `${label}: --imp-touch-min=${res.touchMin}`);
-    assert.ok(res.targetCount > 0, `${label}: zero interactive targets`);
-    assert.deepEqual(res.smallTargets, [], `${label} @ ${vp.width}x${vp.height}: targets < 44px`);
-    if (SHOT_DIR) {
-      const shot = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
-      writeFileSync(join(SHOT_DIR, `${label}-${vp.width}x${vp.height}.png`), Buffer.from(shot.data, 'base64'));
+    const tag = `${label} @ ${vp.width}x${vp.height}`;
+    assert.equal(res.theme, opts.expectedTheme ?? 'terminal-one-dark', `${tag}: unexpected data-theme`);
+    assert.equal(res.overflowPx, 0, `${tag}: overflow ${res.overflowPx}px`);
+    assert.equal(res.rawSelects, 0, `${tag}: raw <select> found`);
+    assert.ok(res.tokenBg.length > 0, `${tag}: --imp-bg unresolved`);
+    assert.equal(res.touchMin, '44px', `${tag}: --imp-touch-min=${res.touchMin}`);
+    assert.equal(
+      res.hasBrandMark,
+      expectedView === 'settings',
+      `${tag}: Concept B5 brand mark must render in settings (not topbar, matching Workbench)`,
+    );
+    assert.equal(res.hasShell, true, `${tag}: missing <imp-shell>`);
+    assert.equal(res.hasPane, true, `${tag}: missing <imp-pane>`);
+    assert.ok(Math.abs(res.topSlotTop) <= 1, `${tag}: topbar slot top=${res.topSlotTop}`);
+    assert.ok(res.topSlotBg && res.topSlotBg !== 'transparent' && res.topSlotBg !== 'rgba(0, 0, 0, 0)', `${tag}: topbar not opaque (${res.topSlotBg})`);
+    assert.ok(Math.abs(res.topbarTop - vp.insetTop) <= 1, `${tag}: topbarTop=${res.topbarTop} expected ${vp.insetTop}`);
+    assert.ok(res.mainTop + 1 >= res.topSlotBottom, `${tag}: mainTop=${res.mainTop} overlaps topSlotBottom=${res.topSlotBottom}`);
+    assert.equal(res.mainOverflowY, 'clip', `${tag}: main must clip scrolled content`);
+    if (res.hasBottombar) {
+      assert.ok(Math.abs(res.botSlotBottom - res.innerHeight) <= 1, `${tag}: botSlotBottom=${res.botSlotBottom} vs ${res.innerHeight}`);
+      assert.ok(
+        Math.abs((res.innerHeight - res.botInnerBottom) - vp.insetBottom) <= 1,
+        `${tag}: bottom clearance=${res.innerHeight - res.botInnerBottom} expected ${vp.insetBottom}`,
+      );
+    } else if (res.bodyPadBottom >= 0) {
+      assert.ok(res.bodyPadBottom + 0.5 >= vp.insetBottom + 24, `${tag}: bodyPadBottom=${res.bodyPadBottom} < ${vp.insetBottom + 24}`);
     }
+    assert.ok(res.targetCount > 0, `${tag}: zero interactive targets`);
+    assert.deepEqual(res.smallTargets, [], `${tag}: targets < 44px`);
+    if (opts.capture !== false) await shoot(label, vp);
     return res;
   }
 
-  it('renders every Zone A view with 0px overflow, >= 44px targets, and zero demo storage writes', async (t) => {
+  async function typeIntoImpInput(testId: string, value: string): Promise<void> {
+    await cdp!.eval(`(() => {
+      const host = document.querySelector('[data-testid="${testId}"]');
+      const ctrl = host.querySelector('input, [data-part="control"]');
+      ctrl.focus();
+      ctrl.value = ${JSON.stringify(value)};
+      ctrl.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+  }
+
+  async function submitOmnibox(text: string): Promise<void> {
+    await cdp!.eval(`(() => {
+      const box = document.querySelector('[data-testid="demo-omnibox"]');
+      box.value = ${JSON.stringify(text)};
+    })()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="demo-omnibox"] .imp-omnibox-send[data-ready]'))`, 'omnibox send ready');
+    await cdp!.eval(`document.querySelector('[data-testid="demo-omnibox"] .imp-omnibox-send').click()`);
+  }
+
+  async function pickSelectOption(testId: string, value: string): Promise<void> {
+    await cdp!.eval(`document.querySelector('[data-testid="${testId}"] .imp-select-trigger').click()`);
+    await waitFor(`Boolean(document.querySelector('[data-testid="${testId}"] [role="option"][data-value="${value}"]'))`, `option ${value}`);
+    await cdp!.eval(`document.querySelector('[data-testid="${testId}"] [role="option"][data-value="${value}"]').click()`);
+  }
+
+  it('renders Workbench-aligned Zone A views with safe-area clearance, 0px overflow, >= 44px targets, and zero demo storage/network I/O', async (t) => {
     if (!CHROME || !cdp) {
       t.skip('Chrome/Chromium unavailable');
       return;
     }
-    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(() => {
-        window.__zaErrs = [];
-        const origErr = console.error.bind(console);
-        console.error = (...args) => { window.__zaErrs.push('console:' + args.map(String).join(' ')); origErr(...args); };
-        window.addEventListener('error', (e) => window.__zaErrs.push('err:' + (e.message || e.type)));
-        window.addEventListener('unhandledrejection', (e) => window.__zaErrs.push('rej:' + String(e.reason)));
-        window.addEventListener('securitypolicyviolation', (e) => window.__zaErrs.push('csp:' + e.violatedDirective + ':' + e.blockedURI));
-      })();`,
-    });
+
     for (const vp of VIEWPORTS) {
       httpErrors.length = 0;
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: vp.width,
         height: vp.height,
         deviceScaleFactor: 2,
-        mobile: true,
+        mobile: vp.mobile,
       });
       await cdp.send('Page.navigate', { url: `${baseUrl}/` });
       await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
       await cdp.send('Page.reload', { ignoreCache: true });
-      await checkView('onboarding', 'onboarding', vp);
+      await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady');
+      await applyInsets(vp.insetTop, vp.insetBottom);
 
-      // Enter Try Demo, verify zero localStorage/sessionStorage writes.
+      // 1. Onboarding: default theme, above-the-fold Try Demo, zero boot storage writes.
+      const obRes = await checkView('onboarding', 'onboarding', vp);
+      assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], 'boot must not write DOM storage');
+      const tryDemoAboveFold = await cdp.eval<boolean>(`(() => {
+        const r = document.querySelector('[data-testid="try-demo-btn"]').getBoundingClientRect();
+        return r.top >= 0 && r.bottom <= window.innerHeight - ${vp.insetBottom} + 1;
+      })()`);
+      assert.equal(tryDemoAboveFold, true, `Try Demo must be above the fold @ ${vp.width}x${vp.height}`);
+
+      // Verify mid-scroll keeps topbar pinned & opaque over the Dynamic Island/status bar.
+      if (vp.insetTop > 0) {
+        const scrollCheck = await cdp.eval<{ winY: number; topbarTop: number; hitInTopbar: boolean; scrolled: number }>(`(() => {
+          const sc = document.querySelector('.imp-za-scroll');
+          sc.scrollTop = 200;
+          const hit = document.elementFromPoint(Math.floor(window.innerWidth / 2), Math.floor(${vp.insetTop} / 2));
+          const res = {
+            winY: window.scrollY,
+            topbarTop: document.querySelector('.imp-za-topbar').getBoundingClientRect().top,
+            hitInTopbar: Boolean(hit && hit.closest('[data-slot="topbar"]')),
+            scrolled: sc.scrollTop,
+          };
+          sc.scrollTop = 0;
+          return res;
+        })()`);
+        assert.equal(scrollCheck.winY, 0, 'outer window must never scroll');
+        assert.ok(Math.abs(scrollCheck.topbarTop - vp.insetTop) <= 1, 'topbar must stay pinned mid-scroll');
+        assert.equal(scrollCheck.hitInTopbar, true, 'status-bar/Dynamic Island zone must stay covered by topbar');
+      }
+
+      // 2. Offline Try Demo: zero DOM storage writes & zero network requests.
+      const reqCountBeforeDemo = httpRequests.length;
       await cdp.eval(`document.querySelector('[data-testid="try-demo-btn"]').click()`);
-      const demoRes = await checkView('demo', 'demo', vp);
-      assert.deepEqual(demoRes.localKeys, [], 'Try Demo must not write localStorage');
-      assert.deepEqual(demoRes.sessionKeys, [], 'Try Demo must not write sessionStorage');
+      await waitFor(`document.querySelectorAll('[data-testid="demo-messages"] imp-message').length >= 4`, 'demo feed messages');
+      const demoChat = await checkView('demo-chat', 'demo', vp);
+      const chatComp = await cdp.eval<{
+        feed: boolean; msgCount: number; agentBadges: number; omnibox: boolean; navOrient: string; railHidden: boolean;
+      }>(`(() => ({
+        feed: Boolean(document.querySelector('imp-feed[data-testid="demo-messages"]')),
+        msgCount: document.querySelectorAll('[data-testid="demo-messages"] imp-message').length,
+        agentBadges: document.querySelectorAll('[data-testid="demo-messages"] imp-message[author-badge="Agent"]').length,
+        omnibox: Boolean(document.querySelector('imp-omnibox[data-testid="demo-omnibox"]')),
+        navOrient: document.querySelector('[data-testid="demo-nav"]')?.dataset.orientation || '',
+        railHidden: Boolean(document.querySelector('[data-slot="rail"]')?.hasAttribute('hidden')),
+      }))()`);
+      assert.equal(chatComp.feed, true);
+      assert.ok(chatComp.msgCount >= 4);
+      assert.ok(chatComp.agentBadges >= 2);
+      assert.equal(chatComp.omnibox, true);
+      assert.equal(chatComp.navOrient, vp.width >= 600 ? 'vertical' : 'horizontal');
+      assert.equal(chatComp.railHidden, vp.width < 600);
+      assert.deepEqual(demoChat.localKeys, []);
+      assert.deepEqual(demoChat.sessionKeys, []);
 
+      // Thread drill-down (and side-by-side split on >= 900px).
+      await cdp.eval(`document.querySelector('[data-testid="demo-open-thread-msg-1"]').click()`);
+      await waitFor(`document.querySelectorAll('[data-testid="demo-thread"] imp-message').length >= 3`, 'demo thread messages');
+      await checkView('demo-thread', 'demo', vp);
+      const hasSplitFeed = await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="demo-messages"]'))`);
+      assert.equal(hasSplitFeed, vp.width >= 900, `split thread parity @ ${vp.width}x${vp.height}`);
+
+      if (vp.fullFlows) {
+        // Reply in thread via <imp-omnibox>, then post in #general and exercise @ mention provider.
+        await submitOmnibox('Offline thread reply via omnibox');
+        await waitFor(`document.querySelectorAll('[data-testid="demo-thread"] imp-message').length === 4`, 'posted thread reply');
+        await cdp.eval(`document.querySelector('[data-testid="demo-nav-back"]').click()`);
+        await waitFor(`!document.querySelector('[data-testid="demo-thread"]')`, 'closed thread');
+        await cdp.eval(`document.querySelector('[data-testid="demo-omnibox"]').value = '@pl'`);
+        await waitFor(`document.querySelector('[data-testid="demo-omnibox"]').popupOpen === true`, 'mention popup');
+        await submitOmnibox('@planner Offline channel message');
+        await waitFor(`document.querySelector('[data-testid="demo-messages"]').textContent.includes('Offline channel message')`, 'posted channel message');
+
+        // Virtual keyboard inset collapses bottom chin & hides mobile nav row.
+        await applyInsets(vp.insetTop, vp.insetBottom, 300);
+        const kbCheck = await cdp.eval<{ kbOpen: boolean; padBottom: number; botBottom: number; navDisplay: string; vh: number }>(`(() => {
+          const sh = document.querySelector('imp-shell');
+          const bs = document.querySelector('[data-slot="bottombar"]');
+          const nav = document.querySelector('[data-testid="demo-nav"]');
+          return {
+            kbOpen: sh.hasAttribute('data-kb-open'),
+            padBottom: parseFloat(getComputedStyle(bs).paddingBottom) || 0,
+            botBottom: bs.getBoundingClientRect().bottom,
+            navDisplay: getComputedStyle(nav).display,
+            vh: window.innerHeight,
+          };
+        })()`);
+        assert.equal(kbCheck.kbOpen, true, 'shell must set data-kb-open');
+        assert.equal(kbCheck.padBottom, 0, 'bottombar must drop safe-area chin when keyboard open');
+        assert.ok(Math.abs((kbCheck.vh - kbCheck.botBottom) - 300) <= 1, `bottombar must sit above keyboard: ${kbCheck.botBottom}`);
+        assert.equal(kbCheck.navDisplay, 'none', 'mobile nav row must hide while keyboard open');
+        await applyInsets(vp.insetTop, vp.insetBottom, 0);
+
+        // Channels <imp-drawer>.
+        await cdp.eval(`document.querySelector('[data-testid="demo-channels-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-drawer[data-testid="demo-channels-drawer"][open] imp-row'))`, 'channels drawer');
+        await new Promise((r) => setTimeout(r, 320));
+        await checkView('demo-drawer', 'demo', vp);
+        await cdp.eval(`document.querySelector('[data-testid="demo-channel-release"]').click()`);
+        await waitFor(`document.querySelector('[data-testid="demo-messages"]').textContent.includes('Smoke checks passed')`, 'release channel');
+      } else {
+        await cdp.eval(`document.querySelector('[data-testid="demo-nav-back"]').click()`);
+      }
+
+      // Tasks tab.
+      await cdp.eval(`document.querySelector('[data-testid="demo-nav-tasks"]').click()`);
+      await waitFor(`Boolean(document.querySelector('[data-testid="demo-tasks"]'))`, 'demo tasks');
+      await checkView('demo-tasks', 'demo', vp);
+      if (vp.fullFlows) {
+        await cdp.eval(`document.querySelector('[data-testid="demo-task-filter-btn"]').click()`);
+        await waitFor(`document.querySelectorAll('[data-testid="demo-task-filters"] imp-chip').length === 5`, 'task filter chips');
+        await checkView('demo-tasks-filter', 'demo', vp, { capture: false });
+        await cdp.eval(`document.querySelector('[data-testid="demo-filter-in_review"] button').click()`);
+        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 1`, 'filtered tasks');
+        await cdp.eval(`document.querySelector('[data-testid="demo-filter-all"] button').click()`);
+        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 4`, 'unfiltered tasks');
+
+        await cdp.eval(`document.querySelector('[data-testid="demo-new-task-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-dialog[open] [data-testid="demo-task-input"]'))`, 'new task dialog');
+        await typeIntoImpInput('demo-task-input', 'Ship offline demo polish');
+        await cdp.eval(`document.querySelector('[data-testid="demo-add-task-btn"]').click()`);
+        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 5`, 'created task');
+
+        await cdp.eval(`document.querySelector('[data-testid="demo-task-task-demo-4"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="demo-task-detail"]'))`, 'task detail');
+        await pickSelectOption('demo-task-status-task-demo-4', 'done');
+        await waitFor(`document.querySelector('[data-testid="demo-task-detail"]').textContent.includes('Done')`, 'task marked done');
+        await checkView('demo-task-detail', 'demo', vp);
+        await cdp.eval(`document.querySelector('[data-testid="demo-task-back"]').click()`);
+      }
+
+      // Agents tab.
+      await cdp.eval(`document.querySelector('[data-testid="demo-nav-agents"]').click()`);
+      await waitFor(`document.querySelectorAll('imp-list[data-testid="demo-agents"] imp-row').length === 3`, 'demo agents list');
+      await checkView('demo-agents', 'demo', vp);
+      if (vp.fullFlows) {
+        await cdp.eval(`document.querySelector('[data-testid="demo-agent-agent-verifier"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="demo-agent-detail"]'))`, 'agent detail');
+        await submitOmnibox('Review the v1.0 changelog draft');
+        await waitFor(`document.querySelector('[data-testid="demo-agent-note"]').textContent.includes('Review the v1.0 changelog draft')`, 'steered agent');
+        await checkView('demo-agent-detail', 'demo', vp);
+
+        // Demo popover -> Reset Demo restores initial seed.
+        await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover');
+        await checkView('demo-menu', 'demo', vp);
+        await cdp.eval(`document.querySelector('[data-testid="reset-demo-btn"]').click()`);
+        await waitFor(`document.querySelectorAll('imp-list[data-testid="demo-agents"] imp-row').length === 3`, 'reset agents');
+        const verifierReset = await cdp.eval<boolean>(`document.querySelector('[data-testid="demo-agent-agent-verifier"]').textContent.includes('Idle')`);
+        assert.equal(verifierReset, true, 'Reset Demo must restore agent-verifier to Idle');
+      }
+
+      // Exit Demo via topbar Demo popover.
+      await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover exit');
       await cdp.eval(`document.querySelector('[data-testid="exit-demo-btn"]').click()`);
       await waitForView('onboarding');
+      assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], `Try Demo must make zero DOM storage writes @ ${vp.width}x${vp.height}`);
+      assert.deepEqual(httpRequests.slice(reqCountBeforeDemo), [], `Try Demo must make zero network requests @ ${vp.width}x${vp.height}`);
 
-      // Settings view.
+      // 3. Pairing flows (probe, paste link, 8-char code + device label, QR origin gate).
+      if (vp.fullFlows) {
+        await cdp.eval(`document.querySelector('[data-testid="toggle-qr-paste"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="qr-uri-input"]'))`, 'qr paste input');
+        await typeIntoImpInput('server-url-input', baseUrl);
+        await cdp.eval(`document.querySelector('[data-testid="probe-server-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('[data-testid="probe-verified"]'))`, 'probe verified');
+        await typeIntoImpInput('pair-code-input', 'k7m4p9q2');
+        const formatted = await cdp.eval<string>(`document.querySelector('[data-testid="pair-code-input"]').value`);
+        assert.equal(formatted, 'K7M4-P9Q2');
+        await typeIntoImpInput('device-label-input', 'Test iPhone');
+        await checkView('onboarding-probed', 'onboarding', vp);
+        await cdp.eval(`document.querySelector('[data-testid="prepare-pair-btn"]').click()`);
+        await checkView('confirm-origin', 'confirm_origin', vp);
+        const hasLabel = await cdp.eval<boolean>(`document.querySelector('[data-testid="origin-confirm-card"]').textContent.includes('Test iPhone')`);
+        assert.equal(hasLabel, true);
+        await cdp.eval(`document.querySelector('[data-testid="cancel-pair-btn"]').click()`);
+        await waitForView('onboarding');
+      } else {
+        const pairUri = `impromptu://pair?v=1&url=${encodeURIComponent(baseUrl)}&code=K7M4-P9Q2`;
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'pair_uri', uri: ${JSON.stringify(pairUri)} } }))`);
+        await checkView('confirm-origin', 'confirm_origin', vp);
+        await cdp.eval(`document.querySelector('[data-testid="cancel-pair-btn"]').click()`);
+        await waitForView('onboarding');
+      }
+
+      // 4. Settings view + canonical default dark, system light/dark, & theme preset parity.
       await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
-      await checkView('settings', 'settings', vp);
+      const settingsDark = await checkView('settings', 'settings', vp);
+      if (vp.fullFlows) {
+        // Default scheme is canonical `dark` (matches live server DEFAULT_UI_COLOR_SCHEME),
+        // so daytime OS light mode does not flip Zone A until user chooses `system` or `light`.
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+        const settingsDefaultUnderLightOs = await checkView('settings-default-dark', 'settings', vp, { capture: false });
+        assert.equal(
+          settingsDefaultUnderLightOs.topSlotBg,
+          settingsDark.topSlotBg,
+          'default dark scheme must stay tethered to canonical dark surface-1 under light OS',
+        );
+        // Switching to `system` follows OS light/dark dynamically.
+        await pickSelectOption('settings-theme-select', 'system');
+        const settingsLight = await checkView('settings-light', 'settings', vp);
+        assert.notEqual(settingsLight.topSlotBg, settingsDark.topSlotBg, 'system light/dark must change resolved surface-1');
+        assert.equal(settingsDark.topSlotBg, obRes.topSlotBg);
+        // Explicit theme preset & scheme switching + WCAG AA contrast (>= 4.5:1) in both dark & light.
+        for (const scheme of ['dark', 'light'] as const) {
+          await pickSelectOption('settings-theme-select', scheme);
+          await waitFor(`document.documentElement.getAttribute('data-scheme') === '${scheme}'`, `explicit ${scheme}`);
+          const ratio = await cdp.eval<number>(`(() => {
+            const ctx = document.createElement('canvas').getContext('2d');
+            const toLin = (css) => {
+              ctx.clearRect(0, 0, 1, 1);
+              ctx.fillStyle = css;
+              ctx.fillRect(0, 0, 1, 1);
+              return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((n) => {
+                const c = n / 255;
+                return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+              });
+            };
+            const lum = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const fg = lum(toLin(getComputedStyle(document.body).color));
+            const bg = lum(toLin(getComputedStyle(document.querySelector('[data-slot="topbar"]')).backgroundColor));
+            const [hi, lo] = fg > bg ? [fg, bg] : [bg, fg];
+            return (hi + 0.05) / (lo + 0.05);
+          })()`);
+          assert.ok(ratio >= 4.5, `WCAG AA contrast failed in ${scheme}: ${ratio.toFixed(2)}:1`);
+        }
+        await pickSelectOption('settings-theme-preset-select', 'warm-paper');
+        await checkView('settings-warm-paper', 'settings', vp, { expectedTheme: 'warm-paper', capture: false });
+        await pickSelectOption('settings-theme-preset-select', 'terminal-one-dark');
+        await pickSelectOption('settings-theme-select', 'light');
+        await waitFor(`document.documentElement.getAttribute('data-scheme') === 'light'`, 'explicit light scheme');
+        await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
+        await checkView('onboarding-light', 'onboarding', vp);
+        await cdp.eval(`document.querySelector('[data-testid="try-demo-btn"]').click()`);
+        await waitFor(`document.querySelectorAll('[data-testid="demo-messages"] imp-message').length >= 4`, 'demo chat light');
+        await checkView('demo-chat-light', 'demo', vp);
+        await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover light');
+        await cdp.eval(`document.querySelector('[data-testid="exit-demo-btn"]').click()`);
+        await waitForView('onboarding');
+        await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
+        await waitForView('settings');
+        await pickSelectOption('settings-theme-select', 'dark');
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+      }
       await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
       await waitForView('onboarding');
 
-      // QR pairing URI -> mandatory exact-origin confirmation (with cleartext LAN badge).
-      const pairUri = `impromptu://pair?v=1&url=${encodeURIComponent(baseUrl)}&code=K7M4-P9Q2`;
-      await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'pair_uri', uri: ${JSON.stringify(pairUri)} } }))`);
-      await checkView('confirm-origin', 'confirm_origin', vp);
-      await cdp.eval(`document.querySelector('[data-testid="cancel-pair-btn"]').click()`);
-      await waitForView('onboarding');
-
-      // Multi-server switcher + missing-Tier-1 Re-pair required + offline fallback card.
-      const now = Date.now();
-      const reg = {
-        v: 1,
-        active_pairing_id: '11111111-1111-4111-8111-111111111111',
-        instances: [
-          {
-            pairing_id: '11111111-1111-4111-8111-111111111111',
-            instance_id: SAMPLE_HANDSHAKE.instance_id,
-            base_url: 'https://home.example.ts.net',
-            display_name: 'Home Lab',
-            alias: null,
-            last_connected_at: now - 120_000,
-            last_active_at: now - 30_000,
-            handshake: { protocol_version: 1, min_protocol_version: 1, ui_version: '7c3a91e4f0b28d11', auth_modes: ['device_pair'], capabilities: ['push.relay_e2ee_v1'] },
-            push: { enabled: true, mode: 'e2ee', relay_url: null, route_id: null, expires_at: null },
-            offline_shell: null,
-            queued_outbox_count: 3,
-            unread_count: 4,
-          },
-          {
-            pairing_id: '22222222-2222-4222-9222-222222222222',
-            instance_id: 'inst_0123456789abcdef0123456789abcdef',
-            base_url: 'http://192.168.1.42:7700',
-            display_name: 'Garage Node',
-            alias: 'Workshop',
-            last_connected_at: now - 3_600_000,
-            last_active_at: now - 3_600_000,
-            handshake: { protocol_version: 1, min_protocol_version: 1, ui_version: '1a2b3c4d', auth_modes: ['device_pair'], capabilities: [] },
-            push: { enabled: false, mode: null, relay_url: null, route_id: null, expires_at: null },
-            offline_shell: null,
-            queued_outbox_count: 0,
-            unread_count: 0,
-          },
-        ],
-        prefs: { theme: 'system', biometric_lock: false, auto_open_last_instance: false },
-      };
+      // 5. Multi-server switcher + overflow <imp-menu> + offline fallback <imp-state-card>.
+      const reg = buildSampleRegistry(Date.now());
       await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'registry_updated', registry: ${JSON.stringify(reg)}, credentialPairingIds: ['11111111-1111-4111-8111-111111111111'] } }))`);
       await cdp.eval(`document.querySelector('[data-testid="header-back"]')?.click()`);
       await checkView('switcher', 'switcher', vp);
+      if (vp.fullFlows) {
+        const pid = '11111111-1111-4111-8111-111111111111';
+        await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, 'server menu');
+        await checkView('switcher-menu', 'switcher', vp, { capture: false });
+        await cdp.eval(`(() => {
+          const items = [...document.querySelectorAll('imp-menu[open] [role="menuitem"]')];
+          items.find((i) => i.textContent.includes('Rename'))?.click();
+        })()`);
+        await waitFor(`Boolean(document.querySelector('imp-dialog[open] [data-testid="rename-alias-input"]'))`, 'rename dialog');
+        await cdp.eval(`document.querySelector('imp-dialog[open] imp-button[variant="ghost"]').click()`);
+        await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, 'server menu 2');
+        await cdp.eval(`(() => {
+          const items = [...document.querySelectorAll('imp-menu[open] [role="menuitem"]')];
+          items.find((i) => i.textContent.includes('Disconnect'))?.click();
+        })()`);
+        await waitFor(`Boolean(document.querySelector('imp-confirm-gate[open]'))`, 'disconnect confirm gate');
+        await cdp.eval(`document.querySelector('imp-confirm-gate[open]').remove()`);
+      }
 
       await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'instance_fallback', pairingId: '11111111-1111-4111-8111-111111111111', reason: 'Cached offline shell was evicted. Reconnect to sync.', registry: ${JSON.stringify(reg)} } }))`);
       await checkView('offline', 'status', vp);
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('imp-state-card[data-testid="status-card"]'))`), true);
 
       const errs = await cdp.eval<string[]>(`window.__zaErrs || []`);
       assert.deepEqual(errs, [], `runtime/CSP errors @ ${vp.width}x${vp.height}`);

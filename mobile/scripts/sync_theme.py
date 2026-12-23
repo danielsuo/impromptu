@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""Canonical theme & Concept B5 brand-asset sync + drift guard for mobile/ (stdlib-only)."""
+
+from __future__ import annotations
+
+import argparse
+import binascii
+import json
+import math
+import pathlib
+import re
+import struct
+import sys
+from typing import Any
+import zlib
+
+APP_ICON_SIZE = 1024
+APP_ICON_AA = 8  # 8x8 linear-light supersampling on rounded cursor corners
+LAUNCH_BG_REL = (
+    "mobile/ios/App/Assets.xcassets/LaunchBackground.colorset/Contents.json"
+)
+APP_ICON_REL = "mobile/ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+APP_ICON_META_REL = (
+    "mobile/ios/App/Assets.xcassets/AppIcon.appiconset/Contents.json"
+)
+
+HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+OKLCH_RE = re.compile(
+    r"^oklch\(\s*([0-9]*\.?[0-9]+%?)\s+([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)(?:deg)?"
+    r"(?:\s*/\s*[0-9]*\.?[0-9]+%?)?\s*\)$"
+)
+LIGHT_DARK_RE = re.compile(
+    r"^light-dark\(\s*((?:[^(),]|\([^()]*\))+)\s*,\s*((?:[^(),]|\([^()]*\))+)\s*\)$"
+)
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+RAW_CSS_COLOR_RE = re.compile(
+    r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb|color)\s*\(",
+    re.IGNORECASE,
+)
+
+
+class ThemeSyncError(RuntimeError):
+  """Raised when canonical theme/logo sources cannot be parsed or drift is found."""
+
+
+def parse_hex_rgb(raw: str) -> tuple[int, int, int]:
+  m = HEX_RE.match(raw.strip())
+  if not m:
+    raise ThemeSyncError(f"invalid hex color: {raw!r}")
+  digits = m.group(1)
+  if len(digits) == 3:
+    digits = "".join(ch * 2 for ch in digits)
+  return (int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16))
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+  return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def srgb_to_linear(channel_u8: int) -> float:
+  c = channel_u8 / 255.0
+  return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def linear_to_srgb_u8(val: float) -> int:
+  c = 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
+  enc = 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+  return int(math.floor(max(0.0, min(1.0, enc)) * 255.0 + 0.5))
+
+
+def oklch_to_rgb(
+    l_val: float, chroma: float, hue_deg: float
+) -> tuple[int, int, int]:
+  """Converts CSS Color 4 OKLCH (L in 0..1) to 8-bit sRGB."""
+  rad = math.radians(hue_deg)
+  a = chroma * math.cos(rad)
+  b = chroma * math.sin(rad)
+  l_ = l_val + 0.3963377774 * a + 0.2158037573 * b
+  m_ = l_val - 0.1055613458 * a - 0.0638541728 * b
+  s_ = l_val - 0.0894841775 * a - 1.2914855480 * b
+  l3, m3, s3 = l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_
+  r_lin = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+  g_lin = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+  b_lin = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+  return (
+      linear_to_srgb_u8(r_lin),
+      linear_to_srgb_u8(g_lin),
+      linear_to_srgb_u8(b_lin),
+  )
+
+
+def parse_css_color(expr: str) -> tuple[int, int, int]:
+  s = expr.strip()
+  if s.startswith("#"):
+    return parse_hex_rgb(s)
+  m = OKLCH_RE.match(s)
+  if m:
+    l_raw = m.group(1)
+    l_val = float(l_raw[:-1]) / 100.0 if l_raw.endswith("%") else float(l_raw)
+    return oklch_to_rgb(l_val, float(m.group(2)), float(m.group(3)))
+  raise ThemeSyncError(f"unsupported CSS color expression: {expr!r}")
+
+
+def parse_light_dark_token(
+    css_text: str, selector: str, token: str
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+  """Parse a CSS `light-dark(light, dark)` custom property into RGB tuples."""
+  stripped = CSS_COMMENT_RE.sub("", css_text)
+  block_re = re.compile(re.escape(selector) + r"\s*\{([^{}]*)\}", re.MULTILINE)
+  m = block_re.search(stripped)
+  if not m:
+    raise ThemeSyncError(
+        f"missing selector `{selector}` while reading `{token}`"
+    )
+  decl_re = re.compile(re.escape(token) + r"\s*:\s*([^;]+);")
+  dm = decl_re.search(m.group(1))
+  if not dm:
+    raise ThemeSyncError(f"missing token `{token}` in `{selector}`")
+  val = " ".join(dm.group(1).split())
+  ld = LIGHT_DARK_RE.match(val)
+  if ld:
+    return (parse_css_color(ld.group(1)), parse_css_color(ld.group(2)))
+  single = parse_css_color(val)
+  return (single, single)
+
+
+def read_theme_spec(root: pathlib.Path) -> dict[str, Any]:
+  """Read default theme ID, scheme, and canvas tokens from `ui/theme/`."""
+  theme_ts = root / "ui/theme/theme.ts"
+  if not theme_ts.is_file():
+    raise ThemeSyncError(f"missing canonical theme module: {theme_ts}")
+  text = theme_ts.read_text(encoding="utf-8")
+
+  m_id = re.search(
+      r"^\s*export\s+const\s+DEFAULT_THEME_ID\s*=\s*'([a-z][a-z0-9-]{1,31})'\s*;",
+      text,
+      re.M,
+  )
+  if not m_id:
+    raise ThemeSyncError(
+        "ui/theme/theme.ts missing `export const DEFAULT_THEME_ID = '...'`"
+    )
+  default_theme_id = m_id.group(1)
+
+  m_sc = re.search(
+      r"^\s*export\s+const\s+DEFAULT_COLOR_SCHEME(?:\s*:[^=]+)?\s*=\s*'(system|light|dark)'\s*;",
+      text,
+      re.M,
+  )
+  if not m_sc:
+    raise ThemeSyncError(
+        "ui/theme/theme.ts missing `export const DEFAULT_COLOR_SCHEME = '...'`"
+    )
+  default_scheme = m_sc.group(1)
+
+  m_ids = re.search(
+      r"export\s+const\s+BUILTIN_THEME_IDS[^=]*=\s*Object\.freeze\(\s*\[([^\]]+)\]\s*\)",
+      text,
+      re.S,
+  )
+  if not m_ids:
+    raise ThemeSyncError(
+        "ui/theme/theme.ts missing `export const BUILTIN_THEME_IDS`"
+    )
+  builtin_ids = re.findall(r"'([a-z][a-z0-9-]{1,31})'", m_ids.group(1))
+  if not builtin_ids or default_theme_id not in builtin_ids:
+    raise ThemeSyncError(
+        f"DEFAULT_THEME_ID={default_theme_id!r} not listed in"
+        f" BUILTIN_THEME_IDS={builtin_ids!r}"
+    )
+
+  for tid in builtin_ids:
+    preset = root / f"ui/theme/themes/{tid}.css"
+    if not preset.is_file():
+      raise ThemeSyncError(
+          f"missing theme stylesheet for built-in theme `{tid}`: {preset}"
+      )
+
+  preset_path = root / f"ui/theme/themes/{default_theme_id}.css"
+  preset_css = preset_path.read_text(encoding="utf-8")
+  selector = f"html[data-theme='{default_theme_id}']"
+  try:
+    surf_light, surf_dark = parse_light_dark_token(
+        preset_css, selector, "--imp-surface-1"
+    )
+  except ThemeSyncError:
+    tokens_css = (root / "ui/theme/tokens.css").read_text(encoding="utf-8")
+    surf_light, surf_dark = parse_light_dark_token(
+        tokens_css, ":root", "--imp-surface-1"
+    )
+  try:
+    bg_light, bg_dark = parse_light_dark_token(preset_css, selector, "--imp-bg")
+  except ThemeSyncError:
+    tokens_css = (root / "ui/theme/tokens.css").read_text(encoding="utf-8")
+    bg_light, bg_dark = parse_light_dark_token(tokens_css, ":root", "--imp-bg")
+
+  color_scheme_meta = (
+      default_scheme if default_scheme in ("light", "dark") else "light dark"
+  )
+  default_surface = surf_light if default_scheme == "light" else surf_dark
+
+  return {
+      "default_theme_id": default_theme_id,
+      "default_color_scheme": default_scheme,
+      "builtin_theme_ids": builtin_ids,
+      "color_scheme_meta": color_scheme_meta,
+      "light_surface_1": rgb_to_hex(surf_light),
+      "dark_surface_1": rgb_to_hex(surf_dark),
+      "light_surface_1_rgb": list(surf_light),
+      "dark_surface_1_rgb": list(surf_dark),
+      "default_theme_color": rgb_to_hex(default_surface),
+      "light_bg": rgb_to_hex(bg_light),
+      "dark_bg": rgb_to_hex(bg_dark),
+  }
+
+
+def _extract_rust_const(text: str, pattern: str, label: str) -> str:
+  m = re.search(pattern, text, re.M)
+  if not m:
+    raise ThemeSyncError(f"ui/src/logo.rs missing `{label}`")
+  return m.group(1)
+
+
+def _extract_rust_rect(
+    text: str, name: str
+) -> tuple[float, float, float, float]:
+  m = re.search(
+      rf"const\s+{re.escape(name)}\s*:\s*Rect\s*=\s*Rect\s*\{{\s*"
+      r"x0:\s*([0-9.]+)\s*,\s*y0:\s*([0-9.]+)\s*,\s*x1:\s*([0-9.]+)\s*,\s*y1:\s*([0-9.]+)",
+      text,
+  )
+  if not m:
+    raise ThemeSyncError(f"ui/src/logo.rs missing `const {name}: Rect`")
+  return (
+      float(m.group(1)),
+      float(m.group(2)),
+      float(m.group(3)),
+      float(m.group(4)),
+  )
+
+
+def read_logo_spec(root: pathlib.Path) -> dict[str, Any]:
+  """Read Concept B5 brand mark geometry and palette from `ui/src/logo.rs`."""
+  logo_rs = root / "ui/src/logo.rs"
+  if not logo_rs.is_file():
+    raise ThemeSyncError(f"missing canonical logo module: {logo_rs}")
+  text = logo_rs.read_text(encoding="utf-8")
+
+  fg_hex = rgb_to_hex(
+      parse_hex_rgb(
+          _extract_rust_const(
+              text,
+              r'pub const DEFAULT_LOGO_FG:\s*&str\s*=\s*"([^"]+)";',
+              "DEFAULT_LOGO_FG",
+          )
+      )
+  )
+  bg_hex = rgb_to_hex(
+      parse_hex_rgb(
+          _extract_rust_const(
+              text,
+              r'pub const DEFAULT_LOGO_BG:\s*&str\s*=\s*"([^"]+)";',
+              "DEFAULT_LOGO_BG",
+          )
+      )
+  )
+  accent_hex = rgb_to_hex(
+      parse_hex_rgb(
+          _extract_rust_const(
+              text,
+              r'pub const DEFAULT_LOGO_ACCENT:\s*&str\s*=\s*"([^"]+)";',
+              "DEFAULT_LOGO_ACCENT",
+          )
+      )
+  )
+  canvas = float(
+      _extract_rust_const(
+          text, r"const CANVAS:\s*f32\s*=\s*([0-9.]+);", "CANVAS"
+      )
+  )
+  tile_rx = float(
+      _extract_rust_const(
+          text, r"const TILE_RADIUS:\s*f32\s*=\s*([0-9.]+);", "TILE_RADIUS"
+      )
+  )
+  body_path = _extract_rust_const(
+      text,
+      r'pub\(crate\) const LOGO_GLYPH_BODY_PATH:\s*&str\s*=\s*"([^"]+)";',
+      "LOGO_GLYPH_BODY_PATH",
+  )
+  dot_x = int(
+      _extract_rust_const(
+          text,
+          r"pub\(crate\) const LOGO_GLYPH_DOT_X:\s*u32\s*=\s*(\d+);",
+          "LOGO_GLYPH_DOT_X",
+      )
+  )
+  dot_y = int(
+      _extract_rust_const(
+          text,
+          r"pub\(crate\) const LOGO_GLYPH_DOT_Y:\s*u32\s*=\s*(\d+);",
+          "LOGO_GLYPH_DOT_Y",
+      )
+  )
+  dot_size = int(
+      _extract_rust_const(
+          text,
+          r"pub\(crate\) const LOGO_GLYPH_DOT_SIZE:\s*u32\s*=\s*(\d+);",
+          "LOGO_GLYPH_DOT_SIZE",
+      )
+  )
+  dot_rx = _extract_rust_const(
+      text,
+      r'pub\(crate\) const LOGO_GLYPH_DOT_RX:\s*&str\s*=\s*"([^"]+)";',
+      "LOGO_GLYPH_DOT_RX",
+  )
+  flag_box = _extract_rust_rect(text, "FLAG_BOX")
+  stem_box = _extract_rust_rect(text, "STEM_BOX")
+
+  c_int = int(canvas) if canvas.is_integer() else canvas
+  r_int = int(tile_rx) if tile_rx.is_integer() else tile_rx
+  svg = (
+      f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {c_int} {c_int}"'
+      ' width="64" height="64">\n  <title>Impromptu</title>\n  <rect'
+      f' width="{c_int}" height="{c_int}" rx="{r_int}" fill="{bg_hex}"/>\n '
+      f' <rect x="{dot_x}" y="{dot_y}" width="{dot_size}" height="{dot_size}"'
+      f' rx="{dot_rx}" fill="{accent_hex}"/>\n  <path d="{body_path}"'
+      f' fill="{fg_hex}"/>\n</svg>\n'
+  )
+
+  return {
+      "fg": fg_hex,
+      "bg": bg_hex,
+      "accent": accent_hex,
+      "canvas": canvas,
+      "tile_radius": tile_rx,
+      "body_path": body_path,
+      "dot_x": dot_x,
+      "dot_y": dot_y,
+      "dot_size": dot_size,
+      "dot_rx": dot_rx,
+      "flag_box": list(flag_box),
+      "stem_box": list(stem_box),
+      "svg": svg,
+  }
+
+
+def build_launch_background_json(theme: dict[str, Any]) -> bytes:
+  """Builds Xcode Assets.xcassets LaunchBackground.colorset/Contents.json from --imp-surface-1."""
+
+  def components(rgb: list[int]) -> dict[str, str]:
+    return {
+        "alpha": "1.000",
+        "blue": f"0x{rgb[2]:02X}",
+        "green": f"0x{rgb[1]:02X}",
+        "red": f"0x{rgb[0]:02X}",
+    }
+
+  payload = {
+      "colors": [
+          {
+              "color": {
+                  "color-space": "srgb",
+                  "components": components(theme["light_surface_1_rgb"]),
+              },
+              "idiom": "universal",
+          },
+          {
+              "appearances": [{"appearance": "luminosity", "value": "dark"}],
+              "color": {
+                  "color-space": "srgb",
+                  "components": components(theme["dark_surface_1_rgb"]),
+              },
+              "idiom": "universal",
+          },
+      ],
+      "info": {"author": "xcode", "version": 1},
+  }
+  return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+  crc = binascii.crc32(tag + data) & 0xFFFFFFFF
+  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def _rounded_rect_coverage(
+    px: int,
+    py: int,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    radius: float,
+    samples: int,
+) -> float:
+  """Return sub-pixel anti-aliased coverage for a rounded rectangle."""
+  cx = 0.5 * (x0 + x1)
+  cy = 0.5 * (y0 + y1)
+  hx = max(0.0, 0.5 * (x1 - x0) - radius)
+  hy = max(0.0, 0.5 * (y1 - y0) - radius)
+  r2 = radius * radius
+  inside = 0
+  step = 1.0 / samples
+  for sy in range(samples):
+    yy = abs((py + (sy + 0.5) * step) - cy) - hy
+    oy = yy if yy > 0.0 else 0.0
+    oy2 = oy * oy
+    for sx in range(samples):
+      xx = abs((px + (sx + 0.5) * step) - cx) - hx
+      ox = xx if xx > 0.0 else 0.0
+      if ox * ox + oy2 <= r2:
+        inside += 1
+  return inside / (samples * samples)
+
+
+def render_app_icon_png(
+    logo: dict[str, Any], size: int = APP_ICON_SIZE
+) -> bytes:
+  """Renders deterministic opaque 8-bit RGB PNG (no alpha) of Concept B5 from ui/src/logo.rs."""
+  bg = parse_hex_rgb(logo["bg"])
+  fg = parse_hex_rgb(logo["fg"])
+  accent = parse_hex_rgb(logo["accent"])
+  bg_lin = tuple(srgb_to_linear(c) for c in bg)
+  ac_lin = tuple(srgb_to_linear(c) for c in accent)
+
+  scale = size / float(logo["canvas"])
+  dx0 = round(logo["dot_x"] * scale)
+  dy0 = round(logo["dot_y"] * scale)
+  dx1 = round((logo["dot_x"] + logo["dot_size"]) * scale)
+  dy1 = round((logo["dot_y"] + logo["dot_size"]) * scale)
+  dr = float(logo["dot_rx"]) * scale
+  dr_ceil = int(math.ceil(dr))
+
+  fx0, fy0, fx1, fy1 = (round(v * scale) for v in logo["flag_box"])
+  sx0, sy0, sx1, sy1 = (round(v * scale) for v in logo["stem_box"])
+
+  bg_px = bytes(bg)
+  fg_px = bytes(fg)
+  ac_px = bytes(accent)
+
+  bg_row = b"\x00" + bg_px * size
+  dot_mid_row = (
+      b"\x00" + bg_px * dx0 + ac_px * (dx1 - dx0) + bg_px * (size - dx1)
+  )
+  f_lo, f_hi = min(fx0, sx0), max(fx1, sx1)
+  flag_row = (
+      b"\x00" + bg_px * f_lo + fg_px * (f_hi - f_lo) + bg_px * (size - f_hi)
+  )
+  stem_row = b"\x00" + bg_px * sx0 + fg_px * (sx1 - sx0) + bg_px * (size - sx1)
+
+  def blend_accent(alpha: float) -> bytes:
+    if alpha <= 0.0:
+      return bg_px
+    if alpha >= 1.0:
+      return ac_px
+    inv = 1.0 - alpha
+    return bytes(
+        linear_to_srgb_u8(bg_lin[i] * inv + ac_lin[i] * alpha) for i in range(3)
+    )
+
+  def build_dot_corner_row(py: int) -> bytes:
+    left_end = min(dx0 + dr_ceil, dx1)
+    right_start = max(dx1 - dr_ceil, left_end)
+    parts = [b"\x00", bg_px * dx0]
+    for px in range(dx0, left_end):
+      cov = _rounded_rect_coverage(px, py, dx0, dy0, dx1, dy1, dr, APP_ICON_AA)
+      parts.append(blend_accent(cov))
+    if right_start > left_end:
+      parts.append(ac_px * (right_start - left_end))
+    for px in range(right_start, dx1):
+      cov = _rounded_rect_coverage(px, py, dx0, dy0, dx1, dy1, dr, APP_ICON_AA)
+      parts.append(blend_accent(cov))
+    parts.append(bg_px * (size - dx1))
+    return b"".join(parts)
+
+  rows: list[bytes] = []
+  for py in range(size):
+    if dy0 <= py < dy1:
+      if py < dy0 + dr_ceil or py >= dy1 - dr_ceil:
+        rows.append(build_dot_corner_row(py))
+      else:
+        rows.append(dot_mid_row)
+    elif fy0 <= py < fy1:
+      rows.append(flag_row)
+    elif sy0 <= py < sy1:
+      rows.append(stem_row)
+    else:
+      rows.append(bg_row)
+
+  raw = b"".join(rows)
+  ihdr = struct.pack(
+      ">IIBBBBB", size, size, 8, 2, 0, 0, 0
+  )  # 8-bit truecolor RGB (no alpha)
+  idat = zlib.compress(raw, level=9)
+  return (
+      b"\x89PNG\r\n\x1a\n"
+      + _png_chunk(b"IHDR", ihdr)
+      + _png_chunk(b"IDAT", idat)
+      + _png_chunk(b"IEND", b"")
+  )
+
+
+def inspect_png_ihdr(data: bytes) -> tuple[int, int, int, int] | None:
+  if (
+      len(data) < 33
+      or data[:8] != b"\x89PNG\r\n\x1a\n"
+      or data[12:16] != b"IHDR"
+  ):
+    return None
+  w, h, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", data[16:29])
+  return (w, h, bit_depth, color_type)
+
+
+def _write_if_changed(path: pathlib.Path, data: bytes) -> bool:
+  if path.is_file() and path.read_bytes() == data:
+    return False
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp = path.with_name(f".{path.name}.tmp")
+  tmp.write_bytes(data)
+  tmp.replace(path)
+  return True
+
+
+def sync_assets(root: pathlib.Path) -> list[str]:
+  theme = read_theme_spec(root)
+  logo = read_logo_spec(root)
+  changed: list[str] = []
+  if _write_if_changed(
+      root / LAUNCH_BG_REL, build_launch_background_json(theme)
+  ):
+    changed.append(LAUNCH_BG_REL)
+  if _write_if_changed(root / APP_ICON_REL, render_app_icon_png(logo)):
+    changed.append(APP_ICON_REL)
+  return changed
+
+
+def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
+  """Audit mobile theme, brand mark, native chrome, and CI tethering parity."""
+  findings: list[str] = []
+  try:
+    theme = read_theme_spec(root)
+    logo = read_logo_spec(root)
+  except ThemeSyncError as exc:
+    return [str(exc)]
+
+  default_id: str = theme["default_theme_id"]
+  default_scheme: str = theme["default_color_scheme"]
+  builtin_ids: list[str] = theme["builtin_theme_ids"]
+
+  # 1. Server SSR settings.rs <-> ui/theme/theme.ts default parity.
+  settings_rs = root / "ui/src/settings.rs"
+  if settings_rs.is_file():
+    st = settings_rs.read_text(encoding="utf-8")
+    m_tid = re.search(
+        r'pub const DEFAULT_UI_THEME_ID:\s*&str\s*=\s*"([^"]+)";', st
+    )
+    m_tsc = re.search(
+        r'pub const DEFAULT_UI_COLOR_SCHEME:\s*&str\s*=\s*"([^"]+)";', st
+    )
+    if m_tid and m_tid.group(1) != default_id:
+      findings.append(
+          f"ui/src/settings.rs DEFAULT_UI_THEME_ID={m_tid.group(1)!r} !="
+          f" ui/theme/theme.ts {default_id!r}"
+      )
+    if m_tsc and m_tsc.group(1) != default_scheme:
+      findings.append(
+          f"ui/src/settings.rs DEFAULT_UI_COLOR_SCHEME={m_tsc.group(1)!r} !="
+          f" ui/theme/theme.ts {default_scheme!r}"
+      )
+
+  # 2. Generated iOS Assets.xcassets drift (LaunchBackground + AppIcon.png).
+  launch_path = root / LAUNCH_BG_REL
+  expected_launch = build_launch_background_json(theme)
+  if not launch_path.is_file():
+    findings.append(
+        f"{LAUNCH_BG_REL}: missing (run `python3 mobile/scripts/sync_theme.py`)"
+    )
+  elif launch_path.read_bytes() != expected_launch:
+    findings.append(
+        f"{LAUNCH_BG_REL}: out of sync with `{default_id}` --imp-surface-1"
+        f" (expected light={theme['light_surface_1']},"
+        f" dark={theme['dark_surface_1']}; run `python3"
+        " mobile/scripts/sync_theme.py`)"
+    )
+
+  icon_path = root / APP_ICON_REL
+  expected_icon = render_app_icon_png(logo)
+  if not icon_path.is_file():
+    findings.append(
+        f"{APP_ICON_REL}: missing (run `python3 mobile/scripts/sync_theme.py`)"
+    )
+  else:
+    actual_icon = icon_path.read_bytes()
+    ihdr = inspect_png_ihdr(actual_icon)
+    if ihdr != (APP_ICON_SIZE, APP_ICON_SIZE, 8, 2):
+      findings.append(
+          f"{APP_ICON_REL}: must be {APP_ICON_SIZE}x{APP_ICON_SIZE} 8-bit"
+          f" opaque RGB (color_type=2, no alpha), got {ihdr}"
+      )
+    elif actual_icon != expected_icon:
+      findings.append(
+          f"{APP_ICON_REL}: out of sync with canonical Concept B5 logo in"
+          " ui/src/logo.rs (run `python3 mobile/scripts/sync_theme.py`)"
+      )
+
+  icon_meta = root / APP_ICON_META_REL
+  if icon_meta.is_file():
+    try:
+      imgs = json.loads(icon_meta.read_text(encoding="utf-8")).get("images", [])
+      if not any(
+          i.get("filename") == "AppIcon.png"
+          and i.get("size") == "1024x1024"
+          and i.get("platform") == "ios"
+          for i in imgs
+      ):
+        findings.append(
+            f"{APP_ICON_META_REL}: missing 1024x1024 ios AppIcon.png entry"
+        )
+    except (ValueError, AttributeError) as exc:
+      findings.append(f"{APP_ICON_META_REL}: invalid JSON ({exc})")
+  else:
+    findings.append(f"{APP_ICON_META_REL}: missing")
+
+  # 3. Zone A CSS hygiene: zero raw colors, non-token fonts/radii, !important.
+  for css_path in sorted((root / "mobile/src").glob("*.css")):
+    rel = css_path.relative_to(root).as_posix()
+    raw_css = CSS_COMMENT_RE.sub("", css_path.read_text(encoding="utf-8"))
+    if "@layer widgets" not in raw_css:
+      findings.append(f"{rel}: must wrap all rules in `@layer widgets`")
+    for idx, line in enumerate(raw_css.splitlines(), 1):
+      if RAW_CSS_COLOR_RE.search(line):
+        findings.append(
+            f"{rel}:{idx}: hardcoded color forbidden (use `var(--imp-*)`):"
+            f" {line.strip()}"
+        )
+      if "!important" in line:
+        findings.append(f"{rel}:{idx}: `!important` forbidden: {line.strip()}")
+      fm = re.search(r"font-family\s*:\s*([^;]+);", line)
+      if fm:
+        fv = fm.group(1).strip()
+        if fv != "inherit" and not re.fullmatch(
+            r"var\(--imp-font-[a-z0-9-]+\)", fv
+        ):
+          findings.append(
+              f"{rel}:{idx}: non-token font-family `{fv}` (use"
+              " `var(--imp-font-*)`)"
+          )
+      rm = re.search(r"border-radius\s*:\s*([^;]+);", line)
+      if rm:
+        rv = rm.group(1).strip()
+        if rv not in ("0", "inherit") and not re.fullmatch(
+            r"var\(--imp-radius-[a-z0-9-]+\)", rv
+        ):
+          findings.append(
+              f"{rel}:{idx}: non-token border-radius `{rv}` (use"
+              " `var(--imp-radius-*)`)"
+          )
+
+  # 4. Zone A TS & sync_web.sh: zero hardcoded themes/hex; logo & defaults live.
+  non_generic_theme_ids = [tid for tid in builtin_ids if tid != "default"]
+  theme_lit_re: re.Pattern[str] | None = None
+  if non_generic_theme_ids:
+    joined = "|".join(re.escape(t) for t in non_generic_theme_ids)
+    theme_lit_re = re.compile(r"""['"](?:""" + joined + r""")['"]""")
+  hex_lit_re = re.compile(r"""['"]#[0-9a-fA-F]{3,8}['"]""")
+
+  guarded_sources = sorted((root / "mobile/src").glob("*.ts"))
+  sync_web = root / "mobile/scripts/sync_web.sh"
+  if sync_web.is_file():
+    guarded_sources.append(sync_web)
+  for src_path in guarded_sources:
+    rel = src_path.relative_to(root).as_posix()
+    for idx, line in enumerate(
+        src_path.read_text(encoding="utf-8").splitlines(), 1
+    ):
+      stripped = line.lstrip()
+      if stripped.startswith(("//", "#", "*")):
+        continue
+      if theme_lit_re and theme_lit_re.search(line):
+        findings.append(
+            f"{rel}:{idx}: hardcoded theme preset ID forbidden (derive from"
+            " `@imp/theme` / `sync_theme.py`)"
+        )
+      if hex_lit_re.search(line):
+        findings.append(
+            f"{rel}:{idx}: hardcoded hex color forbidden (derive from"
+            " `@imp/theme` / `sync_theme.py`)"
+        )
+
+  app_ts = root / "mobile/src/app.ts"
+  if app_ts.is_file():
+    at = app_ts.read_text(encoding="utf-8")
+    for needle, desc in (
+        (
+            "DEFAULT_THEME_ID",
+            "canonical DEFAULT_THEME_ID import from @imp/theme",
+        ),
+        (
+            "DEFAULT_COLOR_SCHEME",
+            "canonical DEFAULT_COLOR_SCHEME import from @imp/theme",
+        ),
+        ("listThemes", "dynamic listThemes() preset selector from @imp/theme"),
+    ):
+      if needle not in at:
+        findings.append(f"mobile/src/app.ts: missing {desc}")
+    m_bp = re.search(r"const\s+LOGO_GLYPH_BODY_PATH\s*=\s*'([^']+)'", at)
+    if not m_bp or m_bp.group(1) != logo["body_path"]:
+      findings.append(
+          "mobile/src/app.ts: LOGO_GLYPH_BODY_PATH must match ui/src/logo.rs"
+          f" ({logo['body_path']!r})"
+      )
+    for const_name, key in (
+        ("LOGO_GLYPH_DOT_X", "dot_x"),
+        ("LOGO_GLYPH_DOT_Y", "dot_y"),
+        ("LOGO_GLYPH_DOT_SIZE", "dot_size"),
+        ("LOGO_GLYPH_DOT_RX", "dot_rx"),
+    ):
+      mc = re.search(rf"const\s+{const_name}\s*=\s*'([^']+)'", at)
+      if not mc or mc.group(1) != str(logo[key]):
+        findings.append(
+            f"mobile/src/app.ts: {const_name} must match ui/src/logo.rs"
+            f" ({str(logo[key])!r})"
+        )
+
+  reg_ts = root / "mobile/src/registry.ts"
+  if reg_ts.is_file():
+    rt = reg_ts.read_text(encoding="utf-8")
+    if "theme: DEFAULT_COLOR_SCHEME" not in rt:
+      findings.append(
+          "mobile/src/registry.ts: DEFAULT_PREFS.theme must bind to"
+          " DEFAULT_COLOR_SCHEME"
+      )
+
+  # 5. Native iOS default preference, launch screen, and container background.
+  reg_swift = (
+      root / "mobile/ios/Sources/ImpromptuIOSCore/InstanceRegistry.swift"
+  )
+  if reg_swift.is_file():
+    rs = reg_swift.read_text(encoding="utf-8")
+    if f"theme: ThemePreference = .{default_scheme}" not in rs:
+      findings.append(
+          "mobile/ios/Sources/ImpromptuIOSCore/InstanceRegistry.swift:"
+          f" RegistryPrefs default theme must be `.{default_scheme}` to match"
+          " ui/theme/theme.ts DEFAULT_COLOR_SCHEME"
+      )
+
+  info_plist = root / "mobile/ios/Info.plist"
+  if info_plist.is_file():
+    ip = info_plist.read_text(encoding="utf-8")
+    if "<string>LaunchBackground</string>" not in ip:
+      findings.append(
+          "mobile/ios/Info.plist: UILaunchScreen must reference"
+          " LaunchBackground"
+      )
+
+  for swift_rel in (
+      "mobile/ios/App/RootViewController.swift",
+      "mobile/ios/App/InstanceViewManager.swift",
+      "mobile/ios/App/SSOAuthController.swift",
+  ):
+    sp = root / swift_rel
+    if not sp.is_file():
+      continue
+    st = sp.read_text(encoding="utf-8")
+    if 'UIColor(named: "LaunchBackground")' not in st:
+      findings.append(
+          f"{swift_rel}: must bind container background to `UIColor(named:"
+          ' "LaunchBackground")`'
+      )
+    for idx, line in enumerate(st.splitlines(), 1):
+      if re.search(r"backgroundColor\s*=\s*\.systemBackground\b", line):
+        findings.append(
+            f"{swift_rel}:{idx}: bare `.systemBackground` causes dark/light"
+            " flash; use LaunchBackground"
+        )
+
+  # 6. Auto-release tethering: ui/{theme,components,core} triggers mobile CI.
+  rm_py = root / "mobile/scripts/release_meta.py"
+  if rm_py.is_file():
+    rmt = rm_py.read_text(encoding="utf-8")
+    for req_path in (
+        "ui/theme/",
+        "ui/components/",
+        "ui/core/",
+        "ui/scripts/build_frontend.sh",
+    ):
+      if f'"{req_path}"' not in rmt:
+        findings.append(
+            f"mobile/scripts/release_meta.py: must include `{req_path}` in"
+            " shared mobile change triggers"
+        )
+
+  # 7. Optional synced Zone A bundle (`mobile/www/`) parity check.
+  index_html = root / "mobile/www/index.html"
+  if check_bundle:
+    if not index_html.is_file():
+      findings.append(
+          "mobile/www/index.html: missing (run `bash"
+          " mobile/scripts/sync_web.sh`)"
+      )
+    else:
+      html = index_html.read_text(encoding="utf-8")
+      expected_html_tag = f'<html lang="en" data-theme="{default_id}">'
+      if default_scheme in ("light", "dark"):
+        expected_html_tag = (
+            f'<html lang="en" data-theme="{default_id}"'
+            f' data-scheme="{default_scheme}">'
+        )
+      if expected_html_tag not in html:
+        findings.append(
+            f"mobile/www/index.html: expected `{expected_html_tag}`"
+        )
+      if (
+          f'<meta name="color-scheme" content="{theme["color_scheme_meta"]}">'
+          not in html
+      ):
+        findings.append(
+            "mobile/www/index.html: expected color-scheme"
+            f" `{theme['color_scheme_meta']}`"
+        )
+      if (
+          f'<meta name="theme-color" content="{theme["default_theme_color"]}">'
+          not in html
+      ):
+        findings.append(
+            "mobile/www/index.html: expected theme-color"
+            f" `{theme['default_theme_color']}`"
+        )
+      for req_css in ["ui/theme.css", "ui/boot.css"] + [
+          f"ui/theme/themes/{tid}.css"
+          for tid in builtin_ids
+          if tid != "default"
+      ]:
+        if f'/{req_css}"' not in html:
+          findings.append(
+              f"mobile/www/index.html: missing stylesheet link for `{req_css}`"
+          )
+      icon_svg = root / "mobile/www/icon.svg"
+      if (
+          not icon_svg.is_file()
+          or icon_svg.read_text(encoding="utf-8") != logo["svg"]
+      ):
+        findings.append(
+            "mobile/www/icon.svg: missing or out of sync with ui/src/logo.rs"
+        )
+
+  return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument(
+      "--root",
+      type=pathlib.Path,
+      default=pathlib.Path(__file__).resolve().parents[2],
+      help="Repository root directory.",
+  )
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument(
+      "--sync",
+      action="store_true",
+      help="Regenerate mobile theme & icon assets (default).",
+  )
+  mode.add_argument(
+      "--check",
+      action="store_true",
+      help="Verify zero drift without modifying files.",
+  )
+  mode.add_argument(
+      "--json",
+      action="store_true",
+      help="Print canonical theme + logo metadata JSON.",
+  )
+  parser.add_argument(
+      "--check-bundle",
+      action="store_true",
+      help=(
+          "With --check, also verify synced mobile/www/index.html & icon.svg"
+          " match canonical defaults."
+      ),
+  )
+  args = parser.parse_args(argv)
+  root = args.root.resolve()
+
+  if args.json:
+    out = read_theme_spec(root)
+    out["logo"] = read_logo_spec(root)
+    json.dump(out, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+  if args.check:
+    findings = audit_parity(root, check_bundle=args.check_bundle)
+    if findings:
+      for item in findings:
+        sys.stderr.write(f"[sync_theme] drift: {item}\n")
+      return 1
+    return 0
+
+  changed = sync_assets(root)
+  if changed:
+    sys.stdout.write(f"[sync_theme] updated {', '.join(changed)}\n")
+  else:
+    sys.stdout.write(
+        "[sync_theme] mobile theme and Concept B5 icon assets already up to"
+        " date\n"
+    )
+  return 0
+
+
+if __name__ == "__main__":
+  try:
+    raise SystemExit(main())
+  except ThemeSyncError as err:
+    sys.stderr.write(f"[sync_theme] error: {err}\n")
+    raise SystemExit(1) from err

@@ -42,11 +42,10 @@ use crate::actors::{actor_get, canonical_actor_id, strip_agent_prefix};
 use crate::edges::{is_node_ready, EDGE_KIND_ASSIGNED_TO, EVENT_KIND_STEER};
 use crate::process::opt_trimmed;
 use crate::role_fork::{
-    collect_turn_start_appended_messages, consume_pending_tail_receipts,
-    extract_turn_active_threads, extract_turn_tape_pointers, format_tail_receipts_message,
-    is_fork_actor, is_fork_process_env, load_fork_prefix_snapshot_for_actor,
-    record_actor_turn_checkpoint, resolve_actor_role, resolve_committed_turn_id,
-    verify_hydrated_fork_prefix_parity, write_fork_prefix_snapshot, ForkHydrationState,
+    collect_turn_start_appended_messages, extract_turn_active_threads,
+    extract_turn_tape_parent_node, extract_turn_tape_pointers, is_fork_actor, is_fork_process_env,
+    load_fork_prefix_snapshot_for_actor, record_actor_turn_checkpoint,
+    record_actor_turn_checkpoint_inner, resolve_actor_role, write_fork_prefix_snapshot,
     ForkPrefixSnapshot, RoleForkConfig, RoleForkCoordinator, TurnCheckpoint, WakeForkDecision,
 };
 use crate::spawn::{
@@ -57,7 +56,7 @@ use crate::task_dispatch::{
     TAG_STATUS_DONE, TAG_STATUS_IN_PROGRESS, TAG_STATUS_IN_REVIEW, TAG_TASK,
 };
 use impromptu_core::{Context, Event, EventQueue, Func, Input, Output, Plugin};
-use impromptu_turn::{ContextTurnExt, FuncToolExt, Message, OutputTurnExt, StatePatch};
+use impromptu_turn::{ContextTurnExt, Message, OutputTurnExt, StatePatch};
 use impromptu_store::{
     epoch_now_ms, watcher::truncate_preview_chars, Handle, Node, Store, StoreEvent,
 };
@@ -187,6 +186,7 @@ struct BridgeRuntimeState {
     fresh_spawn_principals: BTreeSet<String>,
     page_in_retries: BTreeMap<String, PageInRetryState>,
     last_pm_tasks_index: BTreeMap<String, String>,
+    self_watcher_unwrapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,6 +623,14 @@ impl ActorBridge {
         self.runtime.lock().unwrap_or_else(|e| e.into_inner()).page_in_retries.remove(actor_id);
     }
 
+    pub(super) fn set_self_watcher_unwrapped(&self, unwrapped: bool) {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).self_watcher_unwrapped = unwrapped;
+    }
+
+    pub(super) fn self_watcher_unwrapped(&self) -> bool {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).self_watcher_unwrapped
+    }
+
     pub(super) fn local_turn_active(&self, actor_id: &str) -> Option<bool> {
         self.runtime
             .lock()
@@ -664,12 +672,16 @@ impl ActorBridge {
     }
 
     fn reset_actor_session(&self, actor_id: &str) {
-        let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = st.actors.get_mut(actor_id) {
-            rec.turn_active = None;
-            rec.briefed = false;
-            rec.last_turn_was_nudge = false;
+        {
+            let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = st.actors.get_mut(actor_id) {
+                rec.turn_active = None;
+                rec.briefed = false;
+                rec.last_turn_was_nudge = false;
+            }
         }
+        self.role_fork.clear_local_active_threads(actor_id);
+        self.role_fork.set_local_session(actor_id, None, None);
     }
 
     fn prune_nudged_tasks(&self, actor_id: &str, active_cards: &[InProgressCard]) {
@@ -916,11 +928,19 @@ impl ActorBridge {
                 let is_nudge = source == IN_PROGRESS_NUDGE_SOURCE;
                 let is_resume = source == "resume" || trigger == "resume";
                 if self.role_fork.config().any_enabled() {
-                    // Populate active session_id and all active root threads (including coalesced
+                    // Populate active session/tape and all active root threads (including coalesced
                     // `items[]`) before flipping `turn_active = true` so a racing wake cannot
                     // double-fork or fork from a stale prior-session checkpoint.
-                    let (sid, _, _) = extract_turn_tape_pointers(inp.ctx.as_deref());
-                    self.role_fork.set_local_session_id(&actor_id, sid.as_deref());
+                    if !is_inproc_child {
+                        let (sid, tp, _) = extract_turn_tape_pointers(inp.ctx.as_deref());
+                        if sid.is_some() || tp.is_some() {
+                            self.role_fork.set_local_session(
+                                &actor_id,
+                                sid.as_deref(),
+                                tp.as_deref(),
+                            );
+                        }
+                    }
                     let st_th = store.clone();
                     let pl_th = inp.event.payload.clone();
                     if let Ok(threads) = tokio::task::spawn_blocking(move || {
@@ -928,7 +948,7 @@ impl ActorBridge {
                     })
                     .await
                     {
-                        self.role_fork.set_local_active_threads(&actor_id, threads);
+                        self.role_fork.add_local_active_threads(&actor_id, threads);
                     }
                 }
                 let (should_brief, has_nudged) = {
@@ -1010,6 +1030,7 @@ impl ActorBridge {
                 Output { emit: vec![ev], ..Default::default() }
             }
             "turn.done" => {
+                self.role_fork.clear_local_active_threads(&actor_id);
                 let (was_nudge, has_nudged) = {
                     let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let rec = st.actors.entry(actor_id.clone()).or_default();
@@ -1097,35 +1118,9 @@ impl ActorBridge {
             .await
     }
 
-    /// Rejects calls from a hydrated prefix fork to a tool schema that was retained strictly for
-    /// trunk KV-cache prefix parity (e.g. a host/UI-only plugin tool not installed in the fork).
-    fn check_fork_host_only_tool(&self, inp: &Input) -> Result<(), String> {
-        let Some(tool_name) = inp.event.payload.get("name").and_then(Value::as_str).map(str::trim)
-        else {
-            return Ok(());
-        };
-        if tool_name.is_empty() {
-            return Ok(());
-        }
-        let fallback = self.cfg.spawn.config().self_principal;
-        let (_, caller) = self.resolve_sender_store_and_caller(inp.ctx.as_deref(), &fallback);
-        let bare = strip_agent_prefix(&caller.principal);
-        let Ok(actor_id) = canonical_actor_id(bare) else {
-            return Ok(());
-        };
-        if let Some(trunk) = self.role_fork.host_only_tool_trunk(&actor_id, tool_name) {
-            return Err(format!(
-                "tool '{tool_name}' is only available on the standing '{trunk}' host process, not in ephemeral prefix fork '{bare}'; defer or route this action back to '{trunk}' via store_reply"
-            ));
-        }
-        Ok(())
-    }
-
     /// Runs at `priority = i32::MAX` (strictly after `oop.tape` at `i32::MAX - 1`) so:
     /// - on `turn.start`, ephemeral prefix forks hydrate their trunk's authoritative committed
-    ///   [`ForkPrefixSnapshot`] (`system + tools + turns[0..k]` + compaction state), while standing
-    ///   trunks append unconsumed [`crate::role_fork::ForkReceipt`]s strictly at the tail after any
-    ///   tape-restored `turns[0..k]` without mutating the KV-cache prefix;
+    ///   [`ForkPrefixSnapshot`] (`system + tools + turns[0..k]` + compaction state);
     /// - on `turn.done`, standing trunks atomically persist a [`ForkPrefixSnapshot`] before
     ///   recording `last_committed_turn_id` (only after `tape` has flushed the completed turn).
     async fn handle_fork_tail(&self, inp: &Input) -> Result<Output, String> {
@@ -1144,51 +1139,58 @@ impl ActorBridge {
             inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id"));
         let (session_id, tape_path, trace_id) = extract_turn_tape_pointers(inp.ctx.as_deref());
         let any_enabled = self.role_fork.config().any_enabled();
-        let max_tail = self.role_fork.config().max_tail_receipts;
         let env_fork = is_fork_process_env() || self.role_fork.is_tracked_fork(&bare);
         let payload = inp.event.payload.clone();
 
         match inp.event.kind.as_str() {
-            "step.start" | "model.call" => {
-                if !is_inproc_child {
-                    if let ForkHydrationState::Pinned(pinned) =
-                        self.role_fork.hydrated_fork_prefix_for(&actor_id)
-                    {
-                        if let Some(ctx) = inp.ctx.as_deref() {
-                            verify_hydrated_fork_prefix_parity(&pinned, &ctx.turn_state())?;
-                        }
-                    }
+            "app.start" => {
+                if !any_enabled || is_inproc_child || env_fork {
+                    return Ok(Output::default());
+                }
+                if session_id.is_some() || tape_path.is_some() {
+                    let resume_head = extract_turn_tape_parent_node(inp.ctx.as_deref());
+                    self.role_fork.set_local_session(
+                        &actor_id,
+                        session_id.as_deref(),
+                        tape_path.as_deref(),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = record_actor_turn_checkpoint_inner(
+                            &store,
+                            &bare,
+                            &TurnCheckpoint {
+                                session_id,
+                                tape_path,
+                                trace_id,
+                                ..TurnCheckpoint::default()
+                            },
+                            resume_head.as_deref(),
+                            |_, _| None,
+                        );
+                    })
+                    .await;
                 }
                 Ok(Output::default())
             }
             "turn.start" => {
-                if any_enabled && !is_inproc_child {
-                    self.role_fork.set_local_session_id(&actor_id, session_id.as_deref());
+                if any_enabled && !is_inproc_child && (session_id.is_some() || tape_path.is_some())
+                {
+                    self.role_fork.set_local_session(
+                        &actor_id,
+                        session_id.as_deref(),
+                        tape_path.as_deref(),
+                    );
                 }
-                let hydration_state = if is_inproc_child {
-                    ForkHydrationState::Absent
-                } else {
-                    self.role_fork.hydrated_fork_prefix_for(&actor_id)
-                };
-                let need_snapshot = matches!(hydration_state, ForkHydrationState::Unchecked);
-                let already_hydrated = match hydration_state {
-                    ForkHydrationState::Pinned(pinned) => Some(pinned),
-                    ForkHydrationState::Unchecked | ForkHydrationState::Absent => None,
-                };
+                let need_snapshot =
+                    !is_inproc_child && self.role_fork.claim_first_turn_hydration(&actor_id);
                 let st = store.clone();
                 let bare_c = bare.clone();
-                let caller_c = caller.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let actor = actor_get(&st, &bare_c).ok().flatten();
                     let is_fork = env_fork || actor.as_ref().is_some_and(is_fork_actor);
                     let active_threads = extract_turn_active_threads(&st, &payload);
                     let fork_snap = if is_fork && need_snapshot {
-                        load_fork_prefix_snapshot_for_actor(
-                            &bare_c,
-                            actor.as_ref(),
-                            tape_path.as_deref(),
-                            spawn_state_dir.as_deref(),
-                        )
+                        load_fork_prefix_snapshot_for_actor(actor.as_ref())
                     } else {
                         None
                     };
@@ -1206,20 +1208,6 @@ impl ActorBridge {
                             },
                         );
                     }
-                    let batch = if is_fork || actor.is_none() {
-                        None
-                    } else {
-                        match consume_pending_tail_receipts(&st, &caller_c, &bare_c, max_tail) {
-                            Ok(b) if !b.receipts.is_empty() || b.older_deferred > 0 => Some(b),
-                            Ok(_) => None,
-                            Err(err) => {
-                                eprintln!(
-                                    "[actor_bridge] fork receipt drain failed for {bare_c}: {err}"
-                                );
-                                None
-                            }
-                        }
-                    };
                     let is_lead_actor = bare_c.eq_ignore_ascii_case("lead")
                         || actor.as_ref().is_some_and(|a| {
                             a.tags
@@ -1246,13 +1234,13 @@ impl ActorBridge {
                     } else {
                         None
                     };
-                    (active_threads, batch, is_fork, fork_snap, pm_index)
+                    (active_threads, fork_snap, pm_index)
                 })
                 .await;
-                let Ok((active_threads, batch, is_fork, fork_snap, pm_index)) = res else {
+                let Ok((active_threads, fork_snap, pm_index)) = res else {
                     return Ok(Output::default());
                 };
-                self.role_fork.set_local_active_threads(&actor_id, active_threads);
+                self.role_fork.add_local_active_threads(&actor_id, active_threads);
                 let pm_index_msg = pm_index.and_then(|rendered| {
                     let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let prev = rt.last_pm_tasks_index.get(&actor_id).cloned();
@@ -1271,44 +1259,16 @@ impl ActorBridge {
                     None
                 });
                 if let (Some(snap), Some(ctx)) = (fork_snap, inp.ctx.as_deref()) {
-                    let installed_tools: BTreeSet<String> = ctx
-                        .funcs
-                        .iter()
-                        .filter(|f| f.is_tool() && !f.name.is_empty())
-                        .map(|f| f.name.clone())
-                        .collect();
                     let mut trailing = collect_turn_start_appended_messages(ctx);
                     if let Some(msg) = pm_index_msg {
                         trailing.push(msg);
                     }
                     let next = snap.apply_to_fork_turn_state(ctx.turn_state(), trailing);
-                    self.role_fork.record_hydrated_fork_prefix(&actor_id, &snap, &installed_tools);
                     return Ok(Output::default().with_next(next));
-                }
-                if is_fork && need_snapshot {
-                    self.role_fork.record_fork_hydration_absent(&actor_id);
-                }
-                if let (Some(pinned), Some(ctx)) = (already_hydrated, inp.ctx.as_deref()) {
-                    let mut next = ctx.turn_state();
-                    next.system_prompt = pinned.system_prompt;
-                    next.tool_specs = pinned.tool_specs;
-                    next.preserve_wire_tool_specs = true;
-                    next.tainted |= pinned.tainted;
-                    if let Some(msg) = pm_index_msg {
-                        std::sync::Arc::make_mut(&mut next.messages).push(msg);
-                    }
-                    return Ok(Output::default().with_next(next));
-                }
-                let mut append_messages = Vec::new();
-                if let Some(b) = batch {
-                    append_messages.push(Message::user(format_tail_receipts_message(&b)));
                 }
                 if let Some(msg) = pm_index_msg {
-                    append_messages.push(msg);
-                }
-                if !append_messages.is_empty() {
                     return Ok(Output::default().with_patch(StatePatch {
-                        append_messages,
+                        append_messages: vec![msg],
                         ..Default::default()
                     }));
                 }
@@ -1337,16 +1297,6 @@ impl ActorBridge {
                     }
                 };
                 let turn = payload.get("turn").and_then(Value::as_u64);
-                let summary = if is_err {
-                    payload.get("summary").or_else(|| payload.get("error"))
-                } else {
-                    payload
-                        .get("final_text")
-                        .or_else(|| payload.get("reply"))
-                        .or_else(|| payload.get("error"))
-                }
-                .and_then(Value::as_str)
-                .and_then(|s| opt_trimmed(Some(s)));
                 let snapshot_state = if any_enabled
                     && !env_fork
                     && !is_inproc_child
@@ -1357,60 +1307,54 @@ impl ActorBridge {
                     None
                 };
                 let rf_cfg = self.role_fork.config().clone();
-                let pinned_turns = if snapshot_state.is_some() {
-                    self.role_fork.active_fork_turn_ids_for(&bare)
-                } else {
-                    BTreeSet::new()
-                };
-                let mut cp = TurnCheckpoint {
+                let cp = TurnCheckpoint {
                     status,
                     turn,
                     session_id,
                     tape_path,
                     trace_id,
-                    summary,
                     prefix_path: None,
                 };
                 let _ = tokio::task::spawn_blocking(move || {
                     let actor = actor_get(&store, &bare).ok().flatten();
                     let is_fork = env_fork || actor.as_ref().is_some_and(is_fork_actor);
-                    if let (Some(ts), Some(ref a)) = (snapshot_state, &actor) {
-                        let role = resolve_actor_role(a);
-                        let eligible_trunk = !is_fork
-                            && !a.offline
-                            && !crate::actors::is_retired_actor(a)
-                            && !crate::actors::is_ephemeral_actor(a)
-                            && rf_cfg.is_enabled_for_role(role.as_deref());
-                        if eligible_trunk {
-                            if let Some(turn_id) = resolve_committed_turn_id(&cp) {
-                                let snap = ForkPrefixSnapshot::capture(
-                                    &bare,
-                                    &turn_id,
-                                    cp.session_id.as_deref(),
-                                    &ts,
-                                );
-                                match write_fork_prefix_snapshot(
-                                    &snap,
-                                    cp.tape_path.as_deref(),
-                                    spawn_state_dir.as_deref(),
-                                    &pinned_turns,
-                                ) {
-                                    Ok(Some(path)) => {
-                                        cp.prefix_path = Some(path.to_string_lossy().into_owned());
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        eprintln!(
-                                            "[role_fork] failed writing prefix snapshot for '{bare}' ({turn_id}): {err}"
-                                        );
-                                    }
+                    if !(any_enabled || is_fork) {
+                        return;
+                    }
+                    let eligible_ts = snapshot_state.filter(|_| {
+                        actor.as_ref().is_some_and(|a| {
+                            let role = resolve_actor_role(a);
+                            !is_fork
+                                && !a.offline
+                                && !crate::actors::is_retired_actor(a)
+                                && !crate::actors::is_ephemeral_actor(a)
+                                && rf_cfg.is_enabled_for_role(role.as_deref())
+                        })
+                    });
+                    let _ = record_actor_turn_checkpoint_inner(
+                        &store,
+                        &bare,
+                        &cp,
+                        None,
+                        |turn_id, resolved_tape_path| {
+                            let ts = eligible_ts.as_ref()?;
+                            let snap = ForkPrefixSnapshot::capture(&bare, turn_id, ts);
+                            match write_fork_prefix_snapshot(
+                                &snap,
+                                Some(resolved_tape_path),
+                                spawn_state_dir.as_deref(),
+                            ) {
+                                Ok(Some(path)) => Some(path.to_string_lossy().into_owned()),
+                                Ok(None) => None,
+                                Err(err) => {
+                                    eprintln!(
+                                        "[role_fork] failed writing prefix snapshot for '{bare}' ({turn_id}): {err}"
+                                    );
+                                    None
                                 }
                             }
-                        }
-                    }
-                    if any_enabled || is_fork {
-                        let _ = record_actor_turn_checkpoint(&store, &bare, &cp);
-                    }
+                        },
+                    );
                 })
                 .await;
                 Ok(Output::default())
@@ -1439,8 +1383,17 @@ impl Plugin for ActorBridge {
             );
         }
         self.cfg.spawn.set_extension(Some(Arc::new(self.clone())));
-        if let Some(slot) = ctx.extensions.get::<store_wiring::RoleForkWatcherSlot>() {
-            slot.bind(self.clone());
+        let slot = match ctx.extensions.get::<store_wiring::RoleForkWatcherSlot>() {
+            Some(existing) => (*existing).clone(),
+            None => {
+                let s = store_wiring::RoleForkWatcherSlot::default();
+                ctx.extensions.insert(s.clone());
+                s
+            }
+        };
+        slot.bind(self.clone());
+        if ctx.extensions.get::<store_wiring::UnwrappedPrimaryWatcher>().is_some() {
+            self.set_self_watcher_unwrapped(true);
         }
 
         // Register symmetric `human://<id>` route on `ctx.emit_router` (`agent://<id>` is owned
@@ -1537,12 +1490,7 @@ impl Plugin for ActorBridge {
                 ["turn.start", "step.start", "tool.call", "turn.parked", "turn.resumed", "turn.error", "turn.done"],
                 move |inp: Input, _| {
                     let ab_turn = ab_turn.clone();
-                    async move {
-                        if inp.event.kind == "tool.call" {
-                            ab_turn.check_fork_host_only_tool(&inp)?;
-                        }
-                        Ok(ab_turn.handle_turn_lifecycle(&inp).await)
-                    }
+                    async move { Ok(ab_turn.handle_turn_lifecycle(&inp).await) }
                 },
             ),
             "Track per-actor active turns for mid-turn preview routing and inject [in_progress_card] briefings and single-shot nudges.",
@@ -1558,7 +1506,7 @@ impl Plugin for ActorBridge {
         ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 "actor_bridge.fork_tail",
-                ["turn.start", "step.start", "model.call", "turn.error", "turn.done"],
+                ["app.start", "turn.start", "step.start", "model.call", "turn.error", "turn.done"],
                 move |inp: Input, _| {
                     let ab_fork = ab_fork.clone();
                     async move { ab_fork.handle_fork_tail(&inp).await }

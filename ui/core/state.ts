@@ -4,16 +4,19 @@ import { type ReadonlySignal, type Signal, batch, isTracking, signal, untrack } 
 import { type Queue, createQueue } from './queue.js';
 import { type OpBag, stateOps as SO } from './state_ops.js';
 import {
-  type CachedBlobRecord, type CommitErrorKind, type CommitOp, type EdgeRecord, type EntityKey,
-  type Handle, type JsonObject, type JsonValue, type MergePolicy, type NodeRecord,
-  type OutboxAction, type OutboxEntry, type OutboxEntryExt, type PendingStatus, type Precondition,
+  CANONICAL_WRITE_EDGE_KINDS, type CachedBlobRecord, type CanonicalWriteEdgeKind,
+  type CommitErrorKind, type CommitOp, type EdgeRecord, type EntityKey, type Handle,
+  type JsonObject, type JsonValue, type MergePolicy, type NodeRecord, type OutboxAction,
+  type OutboxEntry, type OutboxEntryExt, type PendingStatus, type Precondition, type PutEdgeOp,
   type SaveOutboxOptions, type SqlScalar, type TableRowRecord, createLeaderLock,
+  isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge,
 } from './idb.js';
 
+export { CANONICAL_WRITE_EDGE_KINDS, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge };
 export type {
-  CachedBlobRecord, CommitErrorKind, CommitOp, EdgeRecord, EntityKey, Handle, JsonObject, JsonValue,
-  MergePolicy, NodeRecord, OutboxAction, OutboxEntry, OutboxEntryExt, PendingStatus, Precondition,
-  SaveOutboxOptions, SqlScalar, TableRowRecord,
+  CachedBlobRecord, CanonicalWriteEdgeKind, CommitErrorKind, CommitOp, EdgeRecord, EntityKey,
+  Handle, JsonObject, JsonValue, MergePolicy, NodeRecord, OutboxAction, OutboxEntry, OutboxEntryExt,
+  PendingStatus, Precondition, PutEdgeOp, SaveOutboxOptions, SqlScalar, TableRowRecord,
 };
 export interface NodeQuerySpec {
   readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[];
@@ -111,7 +114,7 @@ export interface LockProvider {
 }
 export interface TabChannel { onmessage: ((ev: { readonly data: unknown }) => void) | null; postMessage(msg: unknown): void; close(): void; }
 export interface UrlAdapter { read(key: string): string | null; write(key: string, value: string | null): void; subscribe?(cb: () => void): () => void; }
-export type ConflictChoice = 'keep-mine' | 'take-server' | { readonly merged: readonly CommitOp[] };
+export type ConflictChoice = 'keep-mine' | 'take-server' | { readonly merged: readonly CommitOp[]; readonly payload?: JsonObject };
 export interface OutboxActionContext {
   readonly storeId: string; readonly signal: AbortSignal;
   getBlob(id: string): Promise<CachedBlobRecord | null>;
@@ -131,7 +134,7 @@ export interface EditQueuedPatch {
 export type EditQueuedResult =
   | { readonly ok: true; readonly entry: OutboxEntry }
   | { readonly ok: false; readonly reason: 'already_sending' | 'not_found' };
-export interface CancelQueuedOptions { readonly cascade?: boolean; }
+export interface CancelQueuedOptions { readonly cascade?: boolean; readonly force?: boolean; }
 export type CancelQueuedResult =
   | { readonly ok: true; readonly cancelled: readonly OutboxEntry[] }
   | { readonly ok: false; readonly reason: 'already_sending' | 'not_found' | 'has_dependents'; readonly dependents?: readonly string[] };
@@ -691,14 +694,14 @@ export function createState(cfg: StateOptions): StateController {
       if (!s.pw && !done && !noK) kick();
       return nx ?? final;
     },
-    wQ = async <T>(cid: string, fn: (s: Slot) => Promise<T>): Promise<T | typeof AS | { readonly ok: false; readonly reason: 'not_found' }> => {
+    wQ = async <T>(cid: string, fn: (s: Slot) => Promise<T>, ok: (s: Slot) => boolean = uns): Promise<T | typeof AS | { readonly ok: false; readonly reason: 'not_found' }> => {
       let s0 = eSl(cid), g = gen, run = async () => {
         if (stg?.loadOutbox && !stg.degraded) await recOb(g);
         if (!okG(g)) die('E_DISPOSED');
         let s = eSl(cid); if (s?.pw) { await safe(obW); s = eSl(cid); }
-        return !s ? { ok: !1 as false, reason: 'not_found' as const } : uns(s) && !s.pw ? fn(s) : AS;
+        return !s ? { ok: !1 as false, reason: 'not_found' as const } : ok(s) && !s.pw ? fn(s) : AS;
       };
-      if (s0 && !uns(s0)) return AS;
+      if (s0 && !ok(s0)) return AS;
       if (phase !== LV) return run();
       let r = await tLk(run);
       return r.acquired ? (kick(), r.value) : AS;
@@ -822,8 +825,10 @@ export function createState(cfg: StateOptions): StateController {
           nx: OutboxEntry = { ...e, ops: pr.ops, baseSnapshot: pr.base, preconditions: pr.pre, dependsOn: deps, ...(action && { action }), ...(pt.blobRefs && { blobRefs: [...new Set(pt.blobRefs)] }), ...(pt.label !== U && { label: pt.label }) };
         return { ok: !0 as true, entry: await fin(s, nx, e, 0, !1, e, U, !1, !0) };
       }),
-      cancelQueued: (cid, opts) => wQ(cid, async (s) => {
-        let { drop, deps, busy } = SO.planDrop(sl, s.e.clientOpId, can, (o) => uns(o) && !o.pw);
+      cancelQueued: (cid, opts) => {
+        let ok = (o: Slot) => opts?.force ? o !== inf && o.e.status === QD : uns(o);
+        return wQ(cid, async (s) => {
+        let { drop, deps, busy } = SO.planDrop(sl, s.e.clientOpId, can, (o) => ok(o) && !o.pw);
         if (deps.length && !opts?.cascade) return { ok: !1 as false, reason: 'has_dependents' as const, dependents: deps };
         if (busy) return AS;
         let pv = [...sl], rm = sl.filter((o) => drop.has(o.e.clientOpId)),
@@ -833,7 +838,8 @@ export function createState(cfg: StateOptions): StateController {
         if (cl) die('E_DISPOSED');
         for (let o of rm) { resW(o, o.e); post({ tab, id: o.e.clientOpId, entry: N, final: o.e }); }
         return { ok: !0 as true, cancelled: rm.map((o) => o.e) };
-      }),
+      }, ok);
+      },
       registerActionExecutor(kind, fn, sig) {
         if (cl || sig?.aborted) return () => {};
         execs.set(kind, fn); kick();
@@ -846,15 +852,16 @@ export function createState(cfg: StateOptions): StateController {
         let s = eSl(cid);
         if (!s || s.e.status !== 'conflict') return;
         if (choice === 'take-server') return rmSl(s);
-        let cf = s.e.conflict, del = !!cf?.serverFields.__deleted, src = choice === 'keep-mine' ? s.e.ops.map((op) => {
+        let cf = s.e.conflict, del = !!cf?.serverFields.__deleted, mg = choice === 'keep-mine' ? U : choice, src = mg ? mg.merged : s.e.ops.map((op) => {
           let [, p, k, pt] = oOf(op), sp = k ? sn.get(k) : U;
           return k && pt && (!en.has(k) || del) ? mkPut(p, mp((fOf(sp) ?? s.e.baseSnapshot[k]) ?? {}, pt, !p.patch), (sp as NodeRecord)?.tags) : op;
-        }) : choice.merged;
+        });
         if (!src.length && !s.e.action) die('E_INVALID_OP');
-        let { ops, base, pre } = prep(src, !s.e.action, U, !0);
+        let { ops, base, pre } = prep(src, !s.e.action, U, !0),
+          ap = mg && s.e.action && isO(mg.payload) ? { action: { kind: s.e.action.kind, payload: SC(mg.payload) } } : U;
         if (cf && pre.length === 1 && s.e.ops.length === 1) { let [, p, k] = oOf(pre[0]!); if (k === oOf(s.e.ops[0]!)[2]) pre = [SO.vPre(p, del ? 0 : mx(p.expected!, cf.serverVersion))]; }
         s.rb = 0;
-        await qSl(s, { ops, baseSnapshot: base, preconditions: pre }, !0);
+        await qSl(s, { ops, baseSnapshot: base, preconditions: pre, ...ap }, !0);
       },
       dismissOp(cid) { let s = fSl(cid); if (!cl && s && RK[s.e.status] > 2 && RK[s.e.status] < 5) rmSl(s); },
       checkUnknown: async (cid) => { await probe(fSl(cid)); return fSl(cid)?.e; },

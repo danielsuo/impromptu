@@ -13,8 +13,12 @@ and `plugins/models/ui/quota_drawer.ts`):
 
 1.  **Overview & Running Config (`*-detail`)**: Identity header, status badge,
     running endpoints/targets, `<dl>` / `<imp-row>` configuration/provenance
-    pairs, and progressive `<details>` drawers for local/monitoring source links
-    (`renderSourceLinks`).
+    pairs, and incremental-disclosure rows (`attachRowDisclosure` +
+    `createDisclosureState` in `ui/components/row_helpers.ts`, styled in
+    `ui/components/row.css`) so compact rows expand inline (`disclosure-banner`,
+    `disclosure-prose`, `disclosure-kv`, `disclosure-list`,
+    `disclosure-actions`) without colliding with sibling click-through links or
+    collapsing across live SSE refreshes.
 2.  **Usage & Telemetry (`*-usage`)**: Window pills (`15m`, `1h`, `6h`, `24h`,
     `All`), side-by-side aligned comparisons (`Mine` vs `All Users`), KPI
     strips, and SVG charts (`renderMultiSeriesSvg`) with metric/entity filters.

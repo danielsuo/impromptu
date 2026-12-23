@@ -1,6 +1,6 @@
 //! Swarm domain Store-routed agent tools (`node_readiness`, `store_reply`, `store_conversation`,
 //! `store_fork`, `store_branch_lineage`, `tags_merge`, `tags_similar`, `node_merge`,
-//! `goal_upsert`, `channel_subscribe`, `channel_unsubscribe`, `store_react`, `set_waiting_on`).
+//! `channel_subscribe`, `channel_unsubscribe`, `store_react`, `set_waiting_on`, `store_migrate`).
 //!
 //! Task tools (`task_create`, `task_update`, `task_list`, `task_get`, `task_review`,
 //! `task_propose`, `task_readiness`, `task_rollup`) are owned solely by `plugins/tasks`.
@@ -15,7 +15,7 @@ use crate::dedup::{
 use crate::edges::{
     channel_subscribe, channel_unsubscribe, node_readiness, workflow_caller, ChannelSubReq,
 };
-use crate::goal_sync::{goal_upsert, map_goal_sync_commit_error, GoalUpsertReq};
+use crate::migrate::{migrate_store_graph, StoreMigrateReq};
 use crate::reactions::{apply_reaction, ReactReq};
 use crate::waiting::{
     collect_waiting_for_pulse, set_waiting_on, waiting_pulse_store_hint, SetWaitingOnReq,
@@ -101,7 +101,7 @@ fn reject_store_principal(c: &Caller) -> Result<(), String> {
 }
 
 fn format_workflow_error(err: CommitError) -> String {
-    match map_goal_sync_commit_error(err) {
+    match err {
         CommitError::PreconditionFailed(msg) => format!("PreconditionFailed: {msg}"),
         CommitError::PermissionDenied(msg) => format!("PermissionDenied: {msg}"),
         other => other.to_string(),
@@ -117,11 +117,11 @@ pub const SWARM_DOMAIN_TOOL_NAMES: &[&str] = &[
     "tags_merge",
     "tags_similar",
     "node_merge",
-    "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
     "store_react",
     "set_waiting_on",
+    "store_migrate",
 ];
 
 pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
@@ -133,11 +133,11 @@ pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
         | "store_fork"
         | "tags_merge"
         | "node_merge"
-        | "goal_upsert"
         | "channel_subscribe"
         | "channel_unsubscribe"
         | "store_react"
-        | "set_waiting_on" => Some(DoorClass::TwoWay),
+        | "set_waiting_on"
+        | "store_migrate" => Some(DoorClass::TwoWay),
         _ => None,
     }
 }
@@ -145,7 +145,9 @@ pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
 fn swarm_domain_tool_description(name: &'static str) -> &'static str {
     match name {
         "node_readiness" => "Compute dependency readiness for a Store graph node",
-        "store_reply" => "Post a message reply to the Store main channel or a thread",
+        "store_reply" => {
+            "Post a message reply to the Store main channel or a thread (pass waiting_on=[\"human:<id>\"] when asking a human a question, confirmation, or decision; pass waiting_on=[] for non-blocking asks)"
+        }
         "store_conversation" => "Read messages from the Store main channel or a thread conversation",
         "store_fork" => {
             "Fork a lightweight thread branch anchored to a parent node with optional BranchSummary and isolated wake routing"
@@ -160,9 +162,6 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
         "node_merge" => {
             "CAS-guarded structural node merge copying tags, repointing edges, and recording a superseded_by edge"
         }
-        "goal_upsert" => {
-            "Create or update a typed goal node and its task --step_of--> node:<goal> and derived_from provenance edges over the Store graph with CAS (pass origin_message_id on human-originated goals)"
-        }
         "channel_subscribe" => {
             "Subscribe the caller to the main channel or a thread via a subscribes edge and clear any sticky opt-out"
         }
@@ -174,6 +173,9 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
         }
         "set_waiting_on" => {
             "Add, remove, set, or clear canonical waiting:<target> tags on any existing Store node with optional CAS and paired wait.opened/wait.resolved events"
+        }
+        "store_migrate" => {
+            "Idempotently audit (dry_run=true default) and clean up legacy untyped/retired reply edges, dangling edges, stale terminal parked/circuit-open tags, and Store graph anomalies"
         }
         _ => name,
     }
@@ -217,6 +219,8 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
             move |a, inp| {
                 let reg = reg.clone();
                 let trusted = inp.ctx().map(|c| c.trusted().clone());
+                let waiting_on_explicit =
+                    inp.payload().get("waiting_on").is_some_and(|v| !v.is_null());
                 async move {
                     let ctx_peers = match trusted.as_deref() {
                         Some(t) => crate::spawn::read_trusted_allowed_peers(t)?,
@@ -237,6 +241,9 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
                     let s = slot.store;
                     let out = tokio::task::spawn_blocking(move || {
                         reject_store_principal(&c)?;
+                        if !waiting_on_explicit {
+                            crate::waiting_sync::check_untagged_human_decision_reply(&s, &c, &a)?;
+                        }
                         reply_in_store_with_peers(&s, &c, a, ctx_peers.as_deref())
                             .map_err(String::from)
                     })
@@ -332,13 +339,6 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
     add_swarm_tool(
         ctx,
         tools,
-        "goal_upsert",
-        |a: &GoalUpsertReq| a.store.as_deref(),
-        |s, c, a| goal_upsert(&s, &c, a).map_err(format_workflow_error),
-    );
-    add_swarm_tool(
-        ctx,
-        tools,
         "channel_subscribe",
         |a: &ChannelSubReq| a.store.as_deref(),
         |s, c, a| channel_subscribe(&s, &c, a).map_err(format_workflow_error),
@@ -365,6 +365,16 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
         |s, c, a| {
             reject_store_principal(&c)?;
             set_waiting_on(&s, &c, a)
+        },
+    );
+    add_swarm_tool(
+        ctx,
+        tools,
+        "store_migrate",
+        |a: &StoreMigrateReq| a.store.as_deref(),
+        |s, c, a| {
+            reject_store_principal(&c)?;
+            migrate_store_graph(&s, &c, a)
         },
     );
     for f in &mut ctx.funcs {

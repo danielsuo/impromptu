@@ -168,8 +168,18 @@ impl SpawnExtension for ActorBridge {
                                 "agent type '{cid}' is not permitted to resolve enclosing-scope type '{r}' (set allow_parent_types to opt in)"
                             ));
                         }
+                        let declared_pool = cp.exists()
+                            && impromptu_core::config::load_config_json(cp)
+                                .and_then(|root| {
+                                    crate::role_pool::parse_role_pools_from_root(&root, cp)
+                                })
+                                .map(|pools| {
+                                    impromptu_core::config::match_role_iter(pools.iter(), Some(r))
+                                        .is_some()
+                                })
+                                .unwrap_or(false);
                         if !agent_type.is_builtin()
-                            && !crate::role_fork::config_declares_pool_role(cp, r)?
+                            && !declared_pool
                             && self.role_fork.config().policy_for_role(Some(r)).is_none()
                         {
                             return Err(msg);
@@ -275,9 +285,6 @@ impl SpawnExtension for ActorBridge {
                 }
             }
             extra_args = pending.extra_args;
-            if pending.detach_on_shutdown {
-                resolved.detach_on_shutdown = true;
-            }
         }
         if let Some(ref sock) = self.cfg.store_socket {
             env.insert(STORE_SOCKET_ENV.into(), sock.to_string_lossy().into_owned());
@@ -599,11 +606,7 @@ impl SpawnExtension for ActorBridge {
                 }
             }
             let plan = if is_fork {
-                this.role_fork.finalize_fork_exit_sync(
-                    &this.cfg.store,
-                    &info_c,
-                    existing_actor.as_ref(),
-                )
+                this.role_fork.finalize_fork_exit(&info_c, existing_actor.as_ref())
             } else {
                 None
             };
@@ -629,7 +632,7 @@ impl SpawnExtension for ActorBridge {
         .await
         .unwrap_or_else(|_| (AfterExitReport::default(), None));
         if let Some(plan) = fork_plan {
-            self.deliver_fork_exit_plan(plan).await;
+            self.deliver_fork_exit_plan(&info.spec.principal, plan).await;
         }
         report
     }
@@ -699,10 +702,7 @@ impl SpawnExtension for ActorBridge {
             else {
                 return Ok(None);
             };
-            if let Some(trunk) = crate::role_fork::fork_parent_of_actor(&actor) {
-                if crate::role_fork::terminate_detached_fork_pid(pid, &bare, Some(&trunk), grace) {
-                    return Ok(Some(pid));
-                }
+            if crate::role_fork::is_fork_actor(&actor) {
                 return Ok(None);
             }
             let trace_id = actor

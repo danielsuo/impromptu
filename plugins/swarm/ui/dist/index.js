@@ -51,7 +51,7 @@ function clipText(raw, max) {
     return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}\u2026`;
 }
 function humanNodeRef(id) {
-    return /^(?:task-|goal-|post-|channel:)/.test(id) ? id.replace(/^channel:/, '#') : '';
+    return /^(?:task-|goal-|post-|channel:)/.test(id) ? id.replace(/^channel:/, '> ') : '';
 }
 /**
  * Creates the opt-in `swarm.omnibox.store` provider (`?`), incrementally indexing
@@ -187,7 +187,7 @@ export function createSwarmOmniboxProvider(state, opts) {
                     kind: 'channel',
                     item: {
                         id: `swarm.store:${node.id}`,
-                        label: `#${parsed.label}`,
+                        label: `> ${parsed.label}`,
                         description: clipText(parsed.description || 'Plugin channel', 72),
                         category: 'Channels',
                         icon: 'inbox',
@@ -207,7 +207,7 @@ export function createSwarmOmniboxProvider(state, opts) {
                     kind: 'channel',
                     item: {
                         id: `swarm.store:${node.id}`,
-                        label: `#${parsed.label}`,
+                        label: `> ${parsed.label}`,
                         description: clipText(parsed.description || 'Channel', 72),
                         category: 'Channels',
                         icon: 'inbox',
@@ -227,7 +227,7 @@ export function createSwarmOmniboxProvider(state, opts) {
                 kind: 'channel',
                 item: {
                     id: `swarm.store:${node.id}`,
-                    label: `#${ch}`,
+                    label: `> ${ch}`,
                     description: clipText(desc, 72),
                     category: 'Channels',
                     icon: 'inbox',
@@ -266,7 +266,7 @@ export function createSwarmOmniboxProvider(state, opts) {
                 item: {
                     id: `swarm.store:${node.id}`,
                     label: clipText(text, 64),
-                    description: [author ? `@${author}` : '', displayCh ? `#${displayCh}` : '', humanNodeRef(node.id)].filter(Boolean).join(' \u00b7 ') || 'Conversation thread',
+                    description: [author ? `@${author}` : '', displayCh ? `> ${displayCh}` : '', humanNodeRef(node.id)].filter(Boolean).join(' \u00b7 ') || 'Conversation thread',
                     category: 'Threads',
                     icon: 'message-circle',
                     badge: 'thread',
@@ -310,6 +310,94 @@ export function createSwarmOmniboxProvider(state, opts) {
         id: 'swarm.omnibox.store',
         triggers: ['?'],
         query: ({ signal }) => (signal.aborted || opts.signal.aborted ? [] : getCached()),
+    };
+}
+const AGENT_GO_FILTERS = [
+    ['all', 'All agents', 'Show the full agent roster'],
+    ['attention', 'Needs attention', 'Agents waiting on input or stalled'],
+    ['working', 'Working', 'Agents running an active turn'],
+    ['idle', 'Idle', 'Online agents ready for work'],
+    ['offline', 'Offline', 'Stopped or disconnected agents'],
+];
+/**
+ * Creates the opt-in `swarm.omnibox.go` provider (`>`) exposing visible Chat channels
+ * (`main`, user, and plugin channels) plus Agents status filters and live agents.
+ */
+export function createSwarmGoProvider(state, opts) {
+    if (opts.omniboxConfig?.enabled !== true) {
+        return { id: 'swarm.omnibox.go', triggers: ['>'], query: () => [] };
+    }
+    const bus = opts.document ? acquireSwarmBus(opts.document, opts.signal) : null;
+    const chSig = queryNodes(state, undefined, opts.signal, CHANNEL_QUERY_TAGS);
+    const actorSig = queryNodes(state, undefined, opts.signal, ['actor', 'agent']);
+    return {
+        id: 'swarm.omnibox.go',
+        triggers: ['>'],
+        query: ({ query, signal }) => {
+            if (signal.aborted || opts.signal.aborted)
+                return [];
+            const activeView = (opts.view?.peek() ?? bus?.route.peek().view ?? '').trim().toLowerCase();
+            const inChat = activeView === 'chat';
+            const inAgents = activeView === 'agents';
+            const hasQuery = query.trim().length > 0;
+            const chNodes = bus ? mergeChannelNodes(chSig.peek().items, bus.channelOverlay.peek()) : chSig.peek().items;
+            const visible = buildVisibleChannels(projectPluginChannels(chNodes), projectUserChannels(chNodes));
+            const activeCh = inChat && bus ? (bus.activeChannel.peek() || MAIN_CHANNEL) : '';
+            const out = visible.map((ch, idx) => ({
+                id: `swarm.go:channel:${ch.id}`,
+                label: `> ${ch.label}`,
+                description: clipText(ch.description || (ch.source === 'plugin' ? 'Plugin channel' : 'Channel'), 72),
+                category: 'Channels',
+                icon: 'inbox',
+                badge: activeCh === ch.id ? 'Current' : 'channel',
+                keywords: [ch.id, ch.label, ...(ch.plugin ? [ch.plugin] : []), 'channel'],
+                scoreBoost: (inChat ? 560 : 260) - Math.min(40, idx),
+                onSelect: () => { opts.navigate?.({ view: 'chat', channel: ch.id === MAIN_CHANNEL ? '' : ch.id, thread: '' }); },
+            }));
+            if (inAgents || hasQuery) {
+                AGENT_GO_FILTERS.forEach(([status, label, description], idx) => {
+                    out.push({
+                        id: `swarm.go:agents:${status}`,
+                        label,
+                        description,
+                        category: 'Agent filters',
+                        icon: 'filter',
+                        badge: 'Filter',
+                        keywords: [status, label, 'agent', 'agents', 'filter'],
+                        scoreBoost: (inAgents ? 560 : 120) - idx,
+                        onSelect: () => { opts.navigate?.({ view: 'agents', status, q: '', agent: '', human: '', focus: '' }); },
+                    });
+                });
+                const seen = new Set();
+                for (const node of actorSig.peek().items) {
+                    if (seen.size >= 60)
+                        break;
+                    const tags = Array.isArray(node.tags) ? node.tags : [];
+                    if (node.deleted || !tags.includes('agent') || tags.includes('human') || node.id.startsWith('human:'))
+                        continue;
+                    const body = recOf(node.body);
+                    const name = stripAgentPrincipal(node.id || strOf(body, 'name'));
+                    if (!name || seen.has(name))
+                        continue;
+                    seen.add(name);
+                    const role = strOf(body, 'role') || strOf(recOf(body?.['spec']), 'role') || tags.find((t) => t.startsWith('role:'))?.slice(5) || '';
+                    const status = strOf(body, 'status') || strOf(recOf(body?.['meta']), 'status') || (tags.includes('stopped') ? 'offline' : 'online');
+                    const live = status === 'online' || status === 'working';
+                    out.push({
+                        id: `swarm.go:agent:${name}`,
+                        label: `@${name}`,
+                        description: [role, status].filter(Boolean).join(' \u00b7 ') || 'Agent',
+                        category: 'Agents',
+                        icon: 'bot',
+                        badge: status,
+                        keywords: [name, role, status, 'agent'],
+                        scoreBoost: (inAgents ? 480 : 110) + (live ? 15 : 0),
+                        onSelect: () => { opts.navigate?.({ view: 'agents', agent: name, human: '', focus: '' }); },
+                    });
+                }
+            }
+            return out;
+        },
     };
 }
 /**
@@ -571,6 +659,13 @@ export function registerWidgets(registry, host) {
                 ...(host.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
             });
             host.registerOmniboxProvider(storeProv, signal);
+            host.registerOmniboxProvider(createSwarmGoProvider(state, {
+                signal,
+                document: bgDoc,
+                ...(host.view ? { view: host.view } : {}),
+                omniboxConfig: host.omniboxConfig,
+                ...(host.navigate ? { navigate: host.navigate } : {}),
+            }), signal);
         }
         if (host.registerCommand) {
             const doc = host.document ?? (typeof document !== 'undefined' ? document : null);

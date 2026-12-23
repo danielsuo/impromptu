@@ -243,6 +243,7 @@ fn elevation_lifecycle_audit_events_expiry_drop_and_tool_policy_precedence() {
             effect: Some(ToolGrantEffect::Deny),
             reason: Some("freeze shell".into()),
             ttl_ms: None,
+            ..Default::default()
         },
     )
     .unwrap();

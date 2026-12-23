@@ -29,7 +29,7 @@ pub const METHOD_GIT_FORMAT_PATCH_PARSE: &str = "git/format_patch_parse";
 /// Maximum rendered line length in bytes before marking `truncated = true`.
 pub const MAX_DIFF_LINE_BYTES: usize = 4_096;
 /// Maximum changed lines in a single file before setting `collapsed_reason`.
-pub const COLLAPSE_FILE_CHANGED_LINES: u64 = 1_500;
+pub const COLLAPSE_FILE_CHANGED_LINES: u32 = 1_500;
 /// Maximum file/patch byte size before setting `collapsed_reason`.
 pub const COLLAPSE_FILE_BYTES: u64 = 256 * 1024;
 /// Default maximum files indexed in a single `ChangeSnapshot` manifest.
@@ -212,13 +212,6 @@ pub enum DiffLineKind {
     Del,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffSpanKind {
-    Add,
-    Del,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "snake_case")]
 pub struct DiffProviderCaps {
@@ -330,11 +323,22 @@ pub struct InterdiffMeta {
 pub struct ChangeStackEntry {
     pub change_ref: String,
     pub title: String,
-    pub label: String,
     pub rev_id: String,
+    #[serde(default)]
+    pub ordinal: u32,
+    pub state: ChangeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_rev: Option<String>,
-    pub state: ChangeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub deleted: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -351,13 +355,12 @@ pub struct ChangeStack {
 #[serde(default, rename_all = "snake_case")]
 pub struct SnapshotStats {
     pub files: u32,
+    pub added: u32,
+    pub deleted: u32,
+    pub generated_lines: u32,
+    pub orphan_dist_only: bool,
     pub hunks: u32,
     pub file_only: u32,
-    pub added: u64,
-    pub deleted: u64,
-    pub generated: u64,
-    pub generated_files: u32,
-    pub orphan_dist_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -368,13 +371,13 @@ pub struct FileDiffMeta {
     pub old_path: Option<String>,
     pub status: FileStatus,
     pub category: FileCategory,
-    pub added: u64,
-    pub deleted: u64,
+    pub added: u32,
+    pub deleted: u32,
     #[serde(default)]
     pub hunk_ids: Vec<String>,
     pub file_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub size_bytes: u64,
     pub is_file_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapsed_reason: Option<String>,
@@ -382,18 +385,24 @@ pub struct FileDiffMeta {
     pub old_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct MediaReceiptRef {
-    pub name: String,
-    pub path: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub sha256: String,
+    pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_ref: Option<String>,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
     pub safe_inline_image: bool,
 }
 
@@ -401,12 +410,14 @@ pub struct MediaReceiptRef {
 #[serde(rename_all = "snake_case")]
 pub struct TruncationInfo {
     pub reason: String,
-    pub indexed_files: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub total_files: Option<u32>,
-    pub indexed_bytes: u64,
-    pub max_files: u32,
+    pub max_files: usize,
     pub max_bytes: u64,
+    pub indexed_files: usize,
+    pub indexed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_files: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -445,7 +456,6 @@ pub struct ChangeSnapshot {
 pub struct DiffSpan {
     pub start: u32,
     pub end: u32,
-    pub kind: DiffSpanKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -488,7 +498,6 @@ pub struct DiffHunk {
 #[serde(rename_all = "snake_case")]
 pub struct BinaryDiffMeta {
     pub mime_type: String,
-    pub safe_inline_image: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +506,12 @@ pub struct BinaryDiffMeta {
     pub old_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_blob_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_blob_ref: Option<String>,
+    #[serde(default)]
+    pub safe_inline_image: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -541,6 +556,8 @@ pub struct ContextLines {
     pub total_lines: u32,
     #[serde(default)]
     pub lines: Vec<ContextLine>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

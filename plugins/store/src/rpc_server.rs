@@ -7,7 +7,7 @@ mod auth;
 use auth::read_store_path_from_config;
 use auth::SessionScopedBackend;
 pub use auth::{
-    SessionReadPolicy, StoreServerAuth, StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB,
+    SessionReadPolicy, StoreInitFn, StoreServerAuth, StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB,
     DEFAULT_STORE_CRON_TICK_INTERVAL, STORE_ALLOWED_SIBLINGS_ENV, STORE_AUTH_SCOPE_ENV,
     STORE_RESTRICTED_TABLES_ENV,
 };
@@ -27,13 +27,15 @@ use crate::rpc::{
     StoreOpStatusParams, StoreOpStatusResult, StoreOpenParams, StoreOpenResult,
     StoreOpenSiblingParams, StoreOpenSiblingResult, StorePruneEventsParams,
     StorePruneEventsResult, StoreReadParams, StoreReserveOpParams, StoreSimulateScratchParams,
-    StoreTaggedPageParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
+    StoreActiveNodesPageParams, StoreTaggedPageParams, StoreTryReadTableParams,
+    StoreTryReadTableResult, StoreWatchEnded,
     StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
     METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
     METHOD_STORE_FILE_ACTION, METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN,
     METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS,
     METHOD_STORE_READ, METHOD_STORE_RESERVE_OP, METHOD_STORE_SIMULATE_SCRATCH,
-    METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+    METHOD_STORE_ACTIVE_NODES_PAGE, METHOD_STORE_TAGGED_PAGE, METHOD_STORE_TRY_READ_TABLE,
+    METHOD_STORE_WATCH,
 };
 use crate::scratch::simulate_scratch_commit;
 #[cfg(feature = "sqlite")]
@@ -183,6 +185,11 @@ async fn build_authoritative_store_inner(
             s.ensure_hooks(store_key.clone())?
         }
     };
+    if !disable_protected_writes {
+        if let (Some(init), Some(hooks)) = (auth.store_initializer(), store.hooks()) {
+            hooks.run_initializer_once(|| init(&store, pw_cfg_path))?;
+        }
+    }
     if !read_only && (cfg_path.is_some() || !auth.plugin_roots().is_empty()) {
         let roots = auth.plugin_roots().to_vec();
         let host_ctx = HostContext {
@@ -1274,7 +1281,7 @@ fn register_open_close(
                 return Ok(StoreOpenSiblingResult { opened: None });
             };
             let sib_store = Store::from_backend(sib_backend)
-                .with_protected_writes(primary_store.protected_writes().clone());
+                .with_protected_writes(primary_store.clone_live_protected_writes());
             let isolated_edge_kinds = sib_store.backend().isolated_edge_kinds();
             let read_only = primary_ro || unauth;
             let store_id = t.insert(None, sib_store, read_only).await;
@@ -1366,6 +1373,25 @@ fn register_rw_methods(
             }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || policy.execute_read(b.as_ref(), p.req)).await
+        }
+    })?;
+
+    let (t_apage, s_apage) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_ACTIVE_NODES_PAGE, move |p: StoreActiveNodesPageParams| {
+        let (t, s) = (t_apage.clone(), s_apage.clone());
+        async move {
+            let policy = s.read_policy();
+            if matches!(policy, SessionReadPolicy::DenyAll) {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: unauthenticated store client cannot read nodes",
+                ));
+            }
+            let b = t.get(&p.store_id).await?;
+            run_blocking(move || {
+                policy.execute_active_nodes_page(b.as_ref(), p.after_id.as_deref(), p.limit)
+            })
+            .await
         }
     })?;
 
@@ -1667,7 +1693,38 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let auth = StoreServerAuth::from_env_map(env);
+    run_io_store_server_with_env_and_init(
+        plugin_name,
+        plugin_version,
+        opener,
+        env,
+        None,
+        reader,
+        writer,
+    )
+    .await
+}
+
+/// Variant of [`run_io_store_server_with_env`] attaching an authoritative [`StoreInitFn`] (e.g.
+/// registering first-party graph schemas and strict `GraphSchemaRegistry` enforcement on opened
+/// stores).
+pub async fn run_io_store_server_with_env_and_init<R, W>(
+    plugin_name: &'static str,
+    plugin_version: Option<&'static str>,
+    opener: Arc<dyn StoreServerOpener>,
+    env: &std::collections::BTreeMap<String, String>,
+    store_initializer: Option<StoreInitFn>,
+    reader: R,
+    writer: W,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut auth = StoreServerAuth::from_env_map(env);
+    if let Some(init) = store_initializer {
+        auth = auth.with_store_initializer(init);
+    }
     let shutdown = CancellationToken::new();
     let reg = build_store_registry_with_auth(
         plugin_name,
@@ -1687,7 +1744,19 @@ pub async fn run_stdio_store_server(
     plugin_version: Option<&'static str>,
     opener: Arc<dyn StoreServerOpener>,
 ) -> Result<(), String> {
-    let auth = StoreServerAuth::from_env();
+    run_stdio_store_server_with_init(plugin_name, plugin_version, opener, None).await
+}
+
+pub async fn run_stdio_store_server_with_init(
+    plugin_name: &'static str,
+    plugin_version: Option<&'static str>,
+    opener: Arc<dyn StoreServerOpener>,
+    store_initializer: Option<StoreInitFn>,
+) -> Result<(), String> {
+    let mut auth = StoreServerAuth::from_env();
+    if let Some(init) = store_initializer {
+        auth = auth.with_store_initializer(init);
+    }
     let shutdown = CancellationToken::new();
     let sig_task = spawn_signal_shutdown(&shutdown);
     arm_parent_death_signal(&shutdown);
@@ -1800,13 +1869,34 @@ pub async fn run_unix_store_server(
     opener: Arc<dyn StoreServerOpener>,
     socket_path: &Path,
 ) -> Result<(), String> {
+    run_unix_store_server_with_init(plugin_name, plugin_version, opener, socket_path, None).await
+}
+
+/// Runs a multi-client NDJSON `core::rpc` server over `socket_path` with an optional host-supplied
+/// [`StoreInitFn`] applied to every opened authoritative hooked [`Store`].
+#[cfg(unix)]
+pub async fn run_unix_store_server_with_init(
+    plugin_name: &'static str,
+    plugin_version: Option<&'static str>,
+    opener: Arc<dyn StoreServerOpener>,
+    socket_path: &Path,
+    store_initializer: Option<StoreInitFn>,
+) -> Result<(), String> {
     let die_with_parent = is_die_with_parent_enabled();
     let opts = UnixStoreServerOpts {
         watch_interval: DEFAULT_UNIX_STORE_WATCH_INTERVAL,
         idle_timeout: (!die_with_parent && is_temp_socket_path(socket_path))
             .then_some(DEFAULT_TEMP_STORE_IDLE_TIMEOUT),
     };
-    run_unix_store_server_with_opts(plugin_name, plugin_version, opener, socket_path, opts).await
+    run_unix_store_server_inner(
+        plugin_name,
+        plugin_version,
+        opener,
+        socket_path,
+        opts,
+        store_initializer,
+    )
+    .await
 }
 
 /// Runs a multi-client NDJSON `core::rpc` server over a Unix domain socket at `socket_path`
@@ -1818,6 +1908,18 @@ pub async fn run_unix_store_server_with_opts(
     opener: Arc<dyn StoreServerOpener>,
     socket_path: &Path,
     opts: UnixStoreServerOpts,
+) -> Result<(), String> {
+    run_unix_store_server_inner(plugin_name, plugin_version, opener, socket_path, opts, None).await
+}
+
+#[cfg(unix)]
+async fn run_unix_store_server_inner(
+    plugin_name: &'static str,
+    plugin_version: Option<&'static str>,
+    opener: Arc<dyn StoreServerOpener>,
+    socket_path: &Path,
+    opts: UnixStoreServerOpts,
+    store_initializer: Option<StoreInitFn>,
 ) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let initial_ppid = parent_pid();
@@ -1832,7 +1934,10 @@ pub async fn run_unix_store_server_with_opts(
         }
         let _ = std::fs::remove_file(socket_path);
     }
-    let (server_auth, created_tok_path) = StoreServerAuth::for_unix_socket(socket_path)?;
+    let (mut server_auth, created_tok_path) = StoreServerAuth::for_unix_socket(socket_path)?;
+    if let Some(init) = store_initializer {
+        server_auth = server_auth.with_store_initializer(init);
+    }
     let created_tok = created_tok_path.map(|p| {
         let id = file_identity(&p);
         (p, id)
@@ -1964,6 +2069,17 @@ pub async fn run_unix_store_server(
     _plugin_version: Option<&'static str>,
     _opener: Arc<dyn StoreServerOpener>,
     _socket_path: &Path,
+) -> Result<(), String> {
+    Err("unix socket store server is only supported on unix platforms".into())
+}
+
+#[cfg(not(unix))]
+pub async fn run_unix_store_server_with_init(
+    _plugin_name: &'static str,
+    _plugin_version: Option<&'static str>,
+    _opener: Arc<dyn StoreServerOpener>,
+    _socket_path: &Path,
+    _store_initializer: Option<StoreInitFn>,
 ) -> Result<(), String> {
     Err("unix socket store server is only supported on unix platforms".into())
 }

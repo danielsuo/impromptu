@@ -17,6 +17,7 @@ import {
   type SyncStatus,
   type TransportCommitResult,
   mintUuidV7,
+  putEdge,
 } from '@imp/core/state';
 
 import {
@@ -110,13 +111,38 @@ export interface TaskUpdateInput {
   readonly description?: string;
   readonly status?: TaskStatus;
   readonly priority?: number;
+  readonly parked_reason?: string;
   readonly add_tags?: readonly string[];
   readonly remove_tags?: readonly string[];
   readonly comment?: string;
+  readonly reply?: string;
   readonly parent_id?: string;
   readonly add_depends_on?: readonly string[];
   readonly remove_depends_on?: readonly string[];
   readonly client_op_id?: string;
+}
+
+const UNPARK_REMOVE_TAGS: readonly string[] = ['parked', 'circuit-open'];
+
+/** Canonical task-retry mutation: requeues to `todo` and clears `parked` + `circuit-open` state. */
+export function buildTaskRetryUpdate(expectedVersion?: number): TaskUpdateInput {
+  return {
+    ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+    status: 'todo',
+    parked_reason: '',
+    remove_tags: UNPARK_REMOVE_TAGS,
+    comment: 'Retry requested',
+  };
+}
+
+/** Canonical task-unblock mutation: moves to `in_progress` and clears `parked` + `circuit-open`. */
+export function buildTaskUnblockUpdate(expectedVersion?: number): TaskUpdateInput {
+  return {
+    ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+    status: 'in_progress',
+    parked_reason: '',
+    remove_tags: UNPARK_REMOVE_TAGS,
+  };
 }
 
 export interface TaskDecideInput {
@@ -483,15 +509,15 @@ function buildCreateOps(body: JsonObject, now: number): CommitOp[] {
     ...(parentId ? { parent_id: parentId } : {}),
   };
   const ops: CommitOp[] = [{ PutNode: { id, tags, body: nodeBody } }];
-  if (parentId) ops.push({ PutEdge: { src: id, dst: `node:${parentId}`, kind: 'subtask_of' } });
+  if (parentId) ops.push(putEdge(id, `node:${parentId}`, 'subtask_of'));
   for (const dep of asStrList(body['depends_on'])) {
-    ops.push({ PutEdge: { src: id, dst: `node:${dep}`, kind: 'depends_on' } });
+    ops.push(putEdge(id, `node:${dep}`, 'depends_on'));
   }
   const origs = new Set<string>(asStrList(body['origins']));
   const origMsg = asStr(body['origin_message_id']).trim();
   if (origMsg) origs.add(origMsg);
   for (const o of origs) {
-    ops.push({ PutEdge: { src: id, dst: `node:${o.replace(/^node:/, '')}`, kind: 'derived_from' } });
+    ops.push(putEdge(id, `node:${o.replace(/^node:/, '')}`, 'derived_from'));
   }
   return ops;
 }
@@ -545,7 +571,9 @@ function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
   if (input.description !== undefined) body['description'] = input.description;
   if (input.status !== undefined) body['status'] = input.status;
   if (input.priority !== undefined) body['priority'] = input.priority;
+  if (input.parked_reason !== undefined) body['parked_reason'] = input.parked_reason;
   if (input.comment !== undefined) body['comment'] = input.comment;
+  if (input.reply !== undefined) body['reply'] = input.reply;
   const addT = input.add_tags ? safeTags(input.add_tags) : [];
   const remT = input.remove_tags ? safeTags(input.remove_tags) : [];
   if (addT.length > 0) body['add_tags'] = addT;
@@ -569,9 +597,9 @@ function buildUpdateOps(taskId: string, body: JsonObject, link: boolean, now: nu
   if (link) {
     const ops: CommitOp[] = [{ PatchNode: { id: taskId, patch: { updated_at_ms: now } } }];
     const parentId = typeof body['parent_id'] === 'string' ? body['parent_id'].trim() : undefined;
-    if (parentId) ops.push({ PutEdge: { src: taskId, dst: `node:${parentId}`, kind: 'subtask_of' } });
+    if (parentId) ops.push(putEdge(taskId, `node:${parentId}`, 'subtask_of'));
     for (const d of asStrList(body['add_depends_on'])) {
-      ops.push({ PutEdge: { src: taskId, dst: `node:${d}`, kind: 'depends_on' } });
+      ops.push(putEdge(taskId, `node:${d}`, 'depends_on'));
     }
     for (const d of asStrList(body['remove_depends_on'])) {
       ops.push({ DeleteEdge: { src: taskId, dst: `node:${d}`, kind: 'depends_on' } });
@@ -582,11 +610,40 @@ function buildUpdateOps(taskId: string, body: JsonObject, link: boolean, now: nu
   for (const k of ['title', 'summary', 'description', 'status', 'priority'] as const) {
     if (body[k] !== undefined) patch[k] = body[k]!;
   }
-  const ops: CommitOp[] = [{ PatchNode: { id: taskId, patch } }];
+  const parkedReason = typeof body['parked_reason'] === 'string' ? body['parked_reason'].trim() : undefined;
   const add = new Set(safeTags(asStrList(body['add_tags'])));
   const rem = new Set(safeTags(asStrList(body['remove_tags'])));
-  if (typeof body['status'] === 'string') {
-    const nextTag = `status:${normalizeTaskStatus(body['status'])}`;
+  if (parkedReason !== undefined) {
+    patch['parked_reason'] = parkedReason.length > 0 ? parkedReason : null;
+    if (parkedReason.length > 0) {
+      rem.delete('parked');
+      add.add('parked');
+    } else {
+      add.delete('parked');
+      rem.add('parked');
+    }
+  }
+  const explicitPark = (parkedReason !== undefined && parkedReason.length > 0)
+    || add.has('parked')
+    || add.has('circuit-open');
+  const nextStatus = typeof body['status'] === 'string' ? normalizeTaskStatus(body['status']) : undefined;
+  if (nextStatus === 'todo' && !explicitPark) {
+    rem.add('parked');
+    rem.add('circuit-open');
+    patch['parked_reason'] = null;
+  }
+  if (rem.has('parked') && !add.has('circuit-open')) rem.add('circuit-open');
+  if (rem.has('parked')) {
+    patch['parked'] = null;
+    patch['parked_stage'] = null;
+    if (nextStatus !== undefined && nextStatus !== 'blocked' && patch['blocked_kind'] === undefined) {
+      patch['blocked_kind'] = null;
+    }
+  }
+  if (rem.has('circuit-open')) patch['circuit_open'] = null;
+  const ops: CommitOp[] = [{ PatchNode: { id: taskId, patch } }];
+  if (nextStatus !== undefined) {
+    const nextTag = `status:${nextStatus}`;
     for (const st of ALL_STATUS_TAGS) if (st !== nextTag) rem.add(st);
     add.add(nextTag);
   }
@@ -1088,18 +1145,53 @@ function patchTaskRow(cur: TaskRow, entry: OutboxEntry, index: ReadonlyMap<strin
       return { id: d, exists: true, title: hit?.title ?? d, status: hit?.status ?? null, resolved: hit?.status === 'done' };
     });
     const parentId = typeof body['parent_id'] === 'string' ? (body['parent_id'].trim() || null) : cur.parent_id;
-    return { ...cur, parent_id: parentId ?? null, depends_on: deps, prerequisites, updated_at: updatedAt };
+    return {
+      ...cur,
+      parent_id: parentId ?? null,
+      depends_on: deps,
+      prerequisites,
+      ...(cur.blocker?.category === 'dependency' ? { blocker: null } : {}),
+      updated_at: updatedAt,
+    };
   }
   const tagSet = new Set(cur.tags);
-  for (const t of asStrList(body['remove_tags'])) tagSet.delete(t);
-  for (const t of asStrList(body['add_tags'])) tagSet.add(t);
-  const status = typeof body['status'] === 'string' ? normalizeTaskStatus(body['status']) : cur.status;
-  if (typeof body['status'] === 'string') {
+  const remTags = asStrList(body['remove_tags']);
+  const addTags = asStrList(body['add_tags']);
+  for (const t of remTags) tagSet.delete(t);
+  for (const t of addTags) tagSet.add(t);
+  const rawParked = typeof body['parked_reason'] === 'string' ? body['parked_reason'].trim() : undefined;
+  const explicitPark = (rawParked !== undefined && rawParked.length > 0)
+    || addTags.some((t) => t === 'parked' || t === 'circuit-open');
+  const requestedStatus = typeof body['status'] === 'string' ? normalizeTaskStatus(body['status']) : undefined;
+  const status = requestedStatus ?? cur.status;
+  const clearsPark = !explicitPark && (
+    requestedStatus === 'todo'
+    || (cur.status === 'blocked' && requestedStatus === 'in_progress')
+    || (rawParked !== undefined && rawParked.length === 0)
+    || remTags.includes('parked')
+  );
+  const clearsCircuit = !addTags.includes('circuit-open') && (
+    clearsPark
+    || remTags.includes('circuit-open')
+  );
+  if (rawParked !== undefined && rawParked.length > 0) tagSet.add('parked');
+  if (clearsPark) tagSet.delete('parked');
+  if (clearsCircuit) tagSet.delete('circuit-open');
+  if (requestedStatus !== undefined) {
     for (const st of ALL_STATUS_TAGS) tagSet.delete(st);
     tagSet.add(`status:${status}`);
   }
+  const { circuit_open: prevCircuitOpen, parked_stage: prevParkedStage, ...base } = cur;
+  const nextParkedReason = rawParked !== undefined
+    ? (rawParked.length > 0 ? rawParked : null)
+    : (clearsPark ? null : cur.parked_reason);
+  const clearBlocker = (clearsPark || clearsCircuit) && status !== 'blocked';
   return {
-    ...cur,
+    ...base,
+    ...(!clearsCircuit && prevCircuitOpen === true ? { circuit_open: true } : {}),
+    ...(!clearsPark && prevParkedStage !== undefined ? { parked_stage: prevParkedStage } : {}),
+    ...(nextParkedReason !== undefined ? { parked_reason: nextParkedReason } : {}),
+    ...(clearBlocker ? { blocker: null, attention: null } : {}),
     ...(typeof body['title'] === 'string' ? { title: body['title'] } : {}),
     ...(typeof body['summary'] === 'string' ? { summary: body['summary'] } : {}),
     ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),

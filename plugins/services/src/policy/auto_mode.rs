@@ -4,7 +4,9 @@
 //! and Tier-3 checks pass, and ONLY for non-Tier-3 `DoorClass::OneWay` calls. Defaults to
 //! `enabled = false`, preserving existing `confirm_one_way` behavior with zero LLM calls.
 
-use super::policy_resources::{ResourceAction, ToolResourceAccess};
+use super::policy_resources::{
+    normalize_net_grant_target, scrub_url_userinfo, ResourceAction, ToolResourceAccess,
+};
 use super::{allows_tool_patterns, anti_circumvention_denial, extract_tool_resource_access};
 use crate::tool_access::tool_access_aod::is_tool_tier3_in_store;
 use crate::tool_access::{is_roster_admin_tier3_tool, ToolAccessRuntime};
@@ -527,23 +529,66 @@ fn is_outbound_side_effect(call: &ToolCall, resource: Option<&ToolResourceAccess
     )
 }
 
-fn shell_command_has_outbound_network(cmd: &str) -> bool {
+fn first_non_flag_subcommand(toks: &[String]) -> Option<&str> {
+    toks.iter()
+        .skip(1)
+        .map(String::as_str)
+        .find(|t| !t.starts_with('-') && !t.starts_with('+'))
+}
+
+fn shell_command_has_outbound_network_inner(cmd: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
     let (clauses, nested) = extract_shell_clauses(cmd);
-    clauses.into_iter().chain(nested).any(|clause| {
+    let clause_hit = clauses.into_iter().any(|clause| {
         let toks = normalized_clause_words(clause);
         let Some(first) = toks.first().map(String::as_str) else {
             return false;
         };
-        if matches!(first, "curl" | "wget" | "nc" | "ncat" | "ssh" | "scp" | "rsync" | "gh") {
+        if matches!(
+            first,
+            "curl"
+                | "wget"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "ftp"
+                | "telnet"
+                | "rsync"
+                | "gh"
+        ) {
             return true;
         }
-        if first == "git" {
-            if let Some((sub, _)) = git_subcommand_and_args(&toks) {
-                return matches!(sub, "push" | "fetch" | "pull" | "clone");
-            }
+        match first {
+            "git" => git_subcommand_and_args(&toks)
+                .is_some_and(|(sub, _)| matches!(sub, "push" | "fetch" | "pull" | "clone" | "ls-remote")),
+            "cargo" => first_non_flag_subcommand(&toks).is_some_and(|sub| {
+                matches!(sub, "publish" | "install" | "fetch" | "update" | "add" | "search" | "login")
+            }),
+            "npm" => first_non_flag_subcommand(&toks).is_some_and(|sub| {
+                matches!(
+                    sub,
+                    "publish" | "install" | "i" | "ci" | "update" | "add" | "login" | "view" | "search" | "audit"
+                )
+            }),
+            "pip" | "pip3" => first_non_flag_subcommand(&toks)
+                .is_some_and(|sub| matches!(sub, "install" | "download" | "index" | "search")),
+            _ => false,
         }
-        false
-    })
+    });
+    clause_hit
+        || nested
+            .into_iter()
+            .any(|sub| shell_command_has_outbound_network_inner(sub, depth - 1))
+}
+
+fn shell_command_has_outbound_network(cmd: &str) -> bool {
+    shell_command_has_outbound_network_inner(cmd, 8)
 }
 
 fn is_env_assignment(word: &str) -> bool {
@@ -808,7 +853,9 @@ pub fn canonicalize_tool_args(call: &ToolCall) -> Value {
                 }
             }
             ResourceAction::Net => {
-                out.insert("domain".into(), json!(truncate_chars(&res.raw_target, 256)));
+                let domain = normalize_net_grant_target(&res.raw_target)
+                    .unwrap_or_else(|_| scrub_url_userinfo(&res.raw_target));
+                out.insert("domain".into(), json!(truncate_chars(&domain, 256)));
             }
         }
     }
@@ -1260,12 +1307,19 @@ pub fn classify_auto_mode_ineligible(
     }
     if matches!(
         name_lc.as_str(),
-        "node_put" | "node_delete" | "store_commit" | "table_put" | "table_patch" | "table_delete"
+        "node_put"
+            | "node_delete"
+            | "commit"
+            | "store_commit"
+            | "table_put"
+            | "table_patch"
+            | "table_delete"
     ) && (args_lc.contains("\"policy:")
         || args_lc.contains("\"rbac:")
         || args_lc.contains("\"elev:")
         || args_lc.contains("\"human:")
         || args_lc.contains("tool_grants")
+        || args_lc.contains("tool_access.resolved")
         || args_lc.contains("elevations")
         || args_lc.contains("channel_acls")
         || args_lc.contains("policy_audit"))

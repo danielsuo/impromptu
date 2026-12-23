@@ -428,3 +428,45 @@ fn host_remote_target_validation_blocks_injection_and_builds_safe_argv() {
     assert_eq!(sargv.last().map(String::as_str), Some("cd '/remote/ws/sub' && ls"));
 }
 
+#[cfg(unix)]
+#[test]
+fn open_pty_pair_sets_cloexec_and_round_trips_bytes() {
+    use impromptu_shell::process_env::{open_pty_pair, poll_fd_readable, tty_cooked_flags};
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    let (mut primary, mut secondary) = open_pty_pair().expect("open_pty_pair");
+    for (label, fd) in [
+        ("primary", primary.as_fd()),
+        ("secondary", secondary.as_fd()),
+    ] {
+        let flags = fcntl(fd, FcntlArg::F_GETFD).unwrap_or_else(|e| panic!("F_GETFD {label}: {e}"));
+        assert!(
+            FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC),
+            "{label} PTY fd must have FD_CLOEXEC set"
+        );
+    }
+
+    assert_eq!(
+        tty_cooked_flags(secondary.as_fd()).expect("tty_cooked_flags"),
+        (true, true)
+    );
+    secondary
+        .write_all(b"ping")
+        .expect("write to PTY secondary");
+    secondary.flush().expect("flush PTY secondary");
+
+    let mut got = Vec::new();
+    let mut buf = [0u8; 16];
+    while got.len() < 4 {
+        assert!(
+            poll_fd_readable(primary.as_fd(), 2_000),
+            "PTY primary should become readable"
+        );
+        let n = primary.read(&mut buf).expect("read from PTY primary");
+        assert!(n > 0, "unexpected EOF reading PTY primary");
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"ping");
+}

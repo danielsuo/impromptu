@@ -1,0 +1,2347 @@
+//! Full native PostgreSQL implementation of [`impromptu_store::StoreBackend`].
+
+use crate::config::{validate_scope, PostgresConfig};
+use crate::driver::{
+    CommitTxFailure, PgDriver, PgError, PgIsolation, PgRow, PgTx, PgValue, ReadTxFailure,
+    StatementCacheStats,
+};
+use crate::listen::{ListenParams, ListenState, ListenStats, NotifyPayload};
+use crate::orm::{
+    apply_table_delete_tx, apply_table_patch_tx, apply_table_put_tx, check_table_version_tx,
+    drop_table_tx, ensure_table_tx, load_table_spec_tx, reject_nul_json, reject_nul_text,
+    table_get_projected_tx, table_query_projected_tx, TableScope,
+};
+#[path = "queries.rs"]
+mod queries;
+
+use self::queries::{
+    advance_meta_u64_tx, bump_schema_version_tx, load_dedupe_tx, lock_dedupe_key,
+    parse_bounded_json, prune_op_dedupe_tx, query_dedupe_driver, read_head_seq_tx,
+    read_meta_u64_for_update, read_single_tx, read_sync_meta_tx, row_to_node,
+};
+use crate::schema::{
+    advisory_lock_key, qualify_table, run_migrations, validate_dynamic_table_name,
+    validate_pg_schema, POSTGRES_SCHEMA_VERSION,
+};
+#[cfg(feature = "postgres-client")]
+use crate::tokio_driver::TokioPostgresDriver;
+use impromptu_core::lock_or_recover;
+use impromptu_store::backend::{
+    decode_commit_outcome, encode_bounded_commit_outcome, encode_bounded_op_outcome,
+};
+use impromptu_store::scratch::{
+    simulate_scratch_commit, ScratchCommitRequest, ScratchCommitResponse,
+};
+use impromptu_store::{
+    apply_json_merge_patch, cas_conflict, compute_commit_request_hash, edge_event_payload,
+    epoch_now_ms, has_create_if_absent_node_pre, id_event_payload, next_node_id,
+    node_put_event_payload, node_tags_delta_payload, normalize_filter_tags, normalize_tag,
+    normalize_tags, opt_trimmed, opt_trimmed_str, resolve_op_status, resolve_put_node_owner,
+    validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
+    validate_id, validate_request_hash, validate_snapshot_reads, validate_store_relative_path,
+    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
+    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
+    Store, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
+    StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TableRowResult, TableSchema,
+    TableSpec, TagCount, DEFAULT_HUMAN_PRINCIPAL, MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR,
+    OP_DEDUPE_PRUNE_BATCH,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::{Builder as RtBuilder, Handle as RtHandle, Runtime, RuntimeFlavor};
+
+struct PendingEvent {
+    kind: String,
+    actor: String,
+    target: String,
+    payload: Value,
+    created_at: i64,
+}
+
+pub(crate) struct DedupeRow {
+    request_hash: String,
+    status: OpStatusKind,
+    seq: Option<u64>,
+    outcome: Option<Value>,
+    error: Option<String>,
+    boot_id: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl DedupeRow {
+    fn to_status_record(&self, client_op_id: &str, current_boot_id: &str) -> OpStatusRecord {
+        OpStatusRecord {
+            client_op_id: client_op_id.to_string(),
+            status: resolve_op_status(self.status, &self.boot_id, current_boot_id),
+            seq: self.seq,
+            outcome: self.outcome.clone(),
+            error: self.error.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    fn eval_commit(
+        &self,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<CommitResult, CommitError> {
+        if !self.boot_id.is_empty() {
+            return Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already reserved as a two-phase operation"
+            )));
+        }
+        if self.request_hash != request_hash {
+            return Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already used with a different request payload"
+            )));
+        }
+        match self.status {
+            OpStatusKind::Committed => {
+                let raw = self
+                    .outcome
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "{}".to_string());
+                Ok(decode_commit_outcome(
+                    raw.as_str(),
+                    self.seq.unwrap_or(0),
+                    client_op_id,
+                ))
+            }
+            OpStatusKind::Pending => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' is currently pending"
+            ))),
+            OpStatusKind::Rejected => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already rejected: {}",
+                self.error.as_deref().unwrap_or("rejected")
+            ))),
+            OpStatusKind::Unknown => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' has unknown outcome from a prior server boot"
+            ))),
+        }
+    }
+}
+
+/// Refcounted lease guarding a shared `(PgDriver, tokio::runtime::Runtime)` pair across a parent
+/// [`PostgresBackend`] and any sibling scopes opened via [`PostgresBackend::with_scope`], ensuring
+/// [`PgDriver::close`] runs once and only once when the last sharing handle drops.
+struct SharedDriverRuntime {
+    driver: Arc<dyn PgDriver>,
+    rt: Mutex<Option<Runtime>>,
+    rt_handle: RtHandle,
+}
+
+impl Drop for SharedDriverRuntime {
+    fn drop(&mut self) {
+        let driver = Arc::clone(&self.driver);
+        if let Some(rt) = lock_or_recover(&self.rt).take() {
+            let shutdown = move || {
+                rt.block_on(async move {
+                    driver.close().await;
+                });
+                rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            };
+            if RtHandle::try_current().is_ok() {
+                // Dropping or blocking on a Tokio Runtime directly inside an async context panics;
+                // hand pool teardown off to a short-lived OS thread.
+                let _ = std::thread::Builder::new()
+                    .name("imp-pg-shutdown".into())
+                    .spawn(shutdown);
+            } else {
+                shutdown();
+            }
+        }
+    }
+}
+
+struct PostgresInner {
+    cfg: PostgresConfig,
+    driver: Arc<dyn PgDriver>,
+    rt_handle: RtHandle,
+    _driver_lease: Arc<SharedDriverRuntime>,
+    listen: Arc<ListenState>,
+    clock: Mutex<ClockFn>,
+    dedupe_limits: Mutex<OpDedupeLimits>,
+}
+
+impl PostgresInner {
+    /// Bridges an async driver future onto the backend's dedicated Tokio runtime safely from
+    /// sync callers, multi-thread Tokio workers (`block_in_place`), and current-thread Tokio tests.
+    fn block_on<F, T>(&self, fut: F) -> T
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        match RtHandle::try_current() {
+            Err(_) => self.rt_handle.block_on(fut),
+            Ok(cur) if cur.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.rt_handle.block_on(fut))
+            }
+            Ok(_) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let handle = self.rt_handle.clone();
+                handle.spawn(async move {
+                    let _ = tx.send(fut.await);
+                });
+                match rx.recv() {
+                    Ok(val) => val,
+                    Err(e) => panic!("postgres_store runtime worker terminated mid-request: {e}"),
+                }
+            }
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        (lock_or_recover(&self.clock))()
+    }
+
+    fn dedupe_limits(&self) -> OpDedupeLimits {
+        *lock_or_recover(&self.dedupe_limits)
+    }
+}
+
+impl Drop for PostgresInner {
+    fn drop(&mut self) {
+        // Cancel only this scope's `LISTEN/NOTIFY` task; the shared connection pool and runtime in
+        // `_driver_lease` close automatically once the last `PostgresInner` sharing them drops.
+        self.listen.shutdown.cancel();
+    }
+}
+
+/// First-class OSS PostgreSQL [`StoreBackend`] supporting multi-tenant `scope`, native `JSONB` &
+/// `TEXT[]` GIN indexes, atomic `UPDATE ... WHERE version = $N RETURNING version` CAS, `op_dedupe`,
+/// `blobs` (`file_action`), dynamic `TableSpec` ORM tables, and live `LISTEN/NOTIFY` push with
+/// automatic exponential-backoff reconnect + sequence catch-up.
+#[derive(Clone)]
+pub struct PostgresBackend {
+    inner: Arc<PostgresInner>,
+}
+
+impl PostgresBackend {
+    /// Opens a pooled PostgreSQL backend, running idempotent core DDL migrations automatically when
+    /// `config.auto_migrate` is `true` (default).
+    #[cfg(feature = "postgres-client")]
+    pub fn open(config: PostgresConfig) -> Result<Self, String> {
+        let driver = Arc::new(TokioPostgresDriver::new(config.clone())?);
+        Self::from_driver(driver, config)
+    }
+
+    /// Fail-closed stub when built without the `tokio-pg` live network driver feature.
+    #[cfg(not(feature = "postgres-client"))]
+    pub fn open(config: PostgresConfig) -> Result<Self, String> {
+        validate_pg_schema(&config.pg_schema)?;
+        let _ = validate_scope(&config.scope)?;
+        Err(format!(
+            "cannot connect to '{}': impromptu_postgres_store was compiled without the 'postgres-client' driver feature (build with Cargo default features to enable live tokio-postgres + rustls connections)",
+            config.redacted_url()
+        ))
+    }
+
+    /// Convenience constructor parsing a `postgres://` or `postgresql://` DSN (with optional
+    /// `scope` override).
+    pub fn open_dsn(dsn: &str, scope_override: Option<&str>) -> Result<Self, String> {
+        let mut cfg = PostgresConfig::parse(dsn)?;
+        if let Some(s) = scope_override {
+            cfg.scope = validate_scope(s)?;
+        }
+        Self::open(cfg)
+    }
+
+    /// Constructs a [`PostgresBackend`] over any injected [`PgDriver`] (used both in production via
+    /// [`TokioPostgresDriver`] and in deterministic fault-injection / disconnect unit tests).
+    pub fn from_driver(driver: Arc<dyn PgDriver>, config: PostgresConfig) -> Result<Self, String> {
+        let rt = RtBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("imp-pg-store")
+            .build()
+            .map_err(|e| format!("failed to build postgres_store tokio runtime: {e}"))?;
+        let rt_handle = rt.handle().clone();
+        let lease = Arc::new(SharedDriverRuntime {
+            driver,
+            rt: Mutex::new(Some(rt)),
+            rt_handle,
+        });
+        Self::from_shared_lease(lease, config)
+    }
+
+    fn from_shared_lease(
+        lease: Arc<SharedDriverRuntime>,
+        mut config: PostgresConfig,
+    ) -> Result<Self, String> {
+        validate_pg_schema(&config.pg_schema)?;
+        config.scope = validate_scope(&config.scope)?;
+        let driver = Arc::clone(&lease.driver);
+        let rt_handle = lease.rt_handle.clone();
+
+        let now = epoch_now_ms();
+        let initial_seq = {
+            let drv = Arc::clone(&driver);
+            let sch = config.pg_schema.clone();
+            let scp = config.scope.clone();
+            run_on_handle(&rt_handle, async move {
+                run_migrations(drv.as_ref(), &sch, &scp, now).await
+            })?
+        };
+
+        let listen = Arc::new(ListenState::new(
+            Arc::clone(&driver),
+            ListenParams {
+                pg_schema: config.pg_schema.clone(),
+                scope: config.scope.clone(),
+                channel: config.notify_channel.clone(),
+                listen_enabled: config.listen_enabled,
+                reconnect_base: config.listen_reconnect_base,
+                reconnect_max: config.listen_reconnect_max,
+                catchup_poll: config.catchup_poll_interval,
+                initial_seq,
+            },
+        ));
+
+        let inner = Arc::new(PostgresInner {
+            cfg: config,
+            driver,
+            rt_handle,
+            _driver_lease: lease,
+            listen,
+            clock: Mutex::new(Arc::new(epoch_now_ms)),
+            dedupe_limits: Mutex::new(OpDedupeLimits::default()),
+        });
+        Ok(Self { inner })
+    }
+
+    /// Opens a sibling [`PostgresBackend`] sharing the same connection pool, Tokio runtime, and
+    /// schema under a distinct logical `scope` (zero extra pools; dropping the child keeps the
+    /// parent and other siblings live until the final handle drops).
+    pub fn with_scope(&self, scope: &str) -> Result<Self, String> {
+        let mut cfg = self.inner.cfg.clone();
+        cfg.scope = validate_scope(scope)?;
+        Self::from_shared_lease(Arc::clone(&self.inner._driver_lease), cfg)
+    }
+
+    /// Overrides the wall-clock provider (for deterministic TTL/timestamp tests).
+    pub fn with_clock(self, clock: ClockFn) -> Self {
+        *lock_or_recover(&self.inner.clock) = clock;
+        self
+    }
+
+    /// Overrides `op_dedupe` TTL and max-row pruning bounds.
+    pub fn set_dedupe_limits(&self, limits: OpDedupeLimits) {
+        *lock_or_recover(&self.inner.dedupe_limits) = limits;
+    }
+
+    pub fn config(&self) -> &PostgresConfig {
+        &self.inner.cfg
+    }
+
+    pub fn scope(&self) -> &str {
+        &self.inner.cfg.scope
+    }
+
+    pub fn pg_schema(&self) -> &str {
+        &self.inner.cfg.pg_schema
+    }
+
+    pub fn redacted_url(&self) -> String {
+        self.inner.cfg.redacted_url()
+    }
+
+    pub fn statement_cache_stats(&self) -> StatementCacheStats {
+        self.inner.driver.statement_cache_stats()
+    }
+
+    pub fn listen_stats(&self) -> ListenStats {
+        self.inner.listen.stats()
+    }
+
+    /// Forces an immediate sequence catch-up sweep from `events` into active subscribers.
+    pub fn catchup_notifications(&self) -> Result<u64, String> {
+        let listen = Arc::clone(&self.inner.listen);
+        self.inner.block_on(async move { listen.catchup().await })
+    }
+
+    /// Explicitly runs idempotent core schema migrations for this `(schema, scope)`.
+    pub fn migrate(&self) -> Result<u64, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let now = self.inner.now_ms();
+        self.inner
+            .block_on(async move { run_migrations(drv.as_ref(), &sch, &scp, now).await })
+    }
+
+    /// Returns the live count of `op_dedupe` entries in this `scope`.
+    pub fn op_dedupe_len(&self) -> Result<usize, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let tbl = qualify_table(&self.inner.cfg.pg_schema, "op_dedupe")?;
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            let sql = format!("SELECT COUNT(*) FROM {tbl} WHERE scope = $1");
+            let rows = drv
+                .query(&sql, &[PgValue::text(scp)])
+                .await
+                .map_err(String::from)?;
+            let n = rows.first().map(|r| r.get_i64(0)).transpose()?.unwrap_or(0);
+            Ok(usize::try_from(n.max(0)).unwrap_or(usize::MAX))
+        })
+    }
+
+    /// Native PostgreSQL `JSONB` containment query (`body @> $filter`) backed by
+    /// `idx_nodes_body_gin` (`USING GIN (body jsonb_path_ops)`) and `idx_nodes_tags_gin`.
+    pub fn query_nodes_jsonb_contains(
+        &self,
+        body_contains: &Value,
+        required_tags: &[String],
+        limit: Option<usize>,
+    ) -> Result<Vec<Node>, String> {
+        reject_nul_json(body_contains)?;
+        let req_tags = normalize_filter_tags(required_tags)?;
+        let lim = i64::try_from(limit.unwrap_or(100).clamp(1, 500)).unwrap_or(100);
+        let nodes_tbl = qualify_table(&self.inner.cfg.pg_schema, "nodes")?;
+        let scp = self.inner.cfg.scope.clone();
+        let filter = body_contains.clone();
+        let drv = Arc::clone(&self.inner.driver);
+        self.inner.block_on(async move {
+            let mut sql = format!(
+                "SELECT id, tags, owner, body, version, updated_at, deleted \
+                 FROM {nodes_tbl} WHERE scope = $1 AND NOT deleted AND body @> $2"
+            );
+            let mut params = vec![PgValue::text(scp), PgValue::jsonb(filter)];
+            if !req_tags.is_empty() {
+                params.push(PgValue::text_array(req_tags));
+                sql.push_str(&format!(" AND tags @> ${}", params.len()));
+            }
+            params.push(PgValue::int64(lim));
+            sql.push_str(&format!(
+                " ORDER BY updated_at DESC, id ASC LIMIT ${}",
+                params.len()
+            ));
+            let rows = drv.query(&sql, &params).await.map_err(String::from)?;
+            rows.iter().map(row_to_node).collect()
+        })
+    }
+}
+
+fn run_on_handle<F, T>(handle: &RtHandle, fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match RtHandle::try_current() {
+        Err(_) => handle.block_on(fut),
+        Ok(cur) if cur.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(_) => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let h = handle.clone();
+            h.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            match rx.recv() {
+                Ok(v) => v,
+                Err(e) => panic!("postgres_store init worker terminated: {e}"),
+            }
+        }
+    }
+}
+
+impl StoreBackend for PostgresBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.ensure_table_spec(&TableSpec::from(schema))
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        spec.validate()?;
+        validate_dynamic_table_name(&spec.name)?;
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let owned = spec.clone();
+        let now = self.inner.now_ms();
+        self.inner.block_on(async move {
+            retry_read_tx("ensure_table", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                let (_eff, changed) = ensure_table_tx(tx.as_mut(), &sch, &scp, &owned, now).await?;
+                if changed {
+                    bump_schema_version_tx(tx.as_mut(), &sch, &scp).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn commit(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        self.commit_with_meta(
+            DEFAULT_HUMAN_PRINCIPAL,
+            preconditions,
+            ops,
+            &CommitMeta::default(),
+        )
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        let dedupe_key = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
+                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                    None => compute_commit_request_hash(preconditions, ops, None),
+                };
+                Some((c_id.to_owned(), op_id, req_hash))
+            }
+            None => None,
+        };
+        validate_commit_inputs(preconditions, ops)?;
+        validate_pg_commit_strings(ops)?;
+
+        let drv = Arc::clone(&self.inner.driver);
+        let listen = Arc::clone(&self.inner.listen);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let channel = self.inner.cfg.notify_channel.clone();
+        // `SELECT pg_notify($1, $2)` is transaction-scoped and transaction-pooler-safe, so emit it
+        // whenever a notify channel is configured — even on transaction-pooled writers with
+        // `listen_enabled == false` — to wake direct/session-pooled `LISTEN` peers immediately.
+        let notify_on_commit = !channel.is_empty();
+        let pre = preconditions.to_vec();
+        let ops_owned = ops.to_vec();
+        let now = self.inner.now_ms();
+        let limits = self.inner.dedupe_limits();
+
+        self.inner.block_on(async move {
+            let req = CommitTxReq {
+                pg_schema: &sch,
+                scope: &scp,
+                notify_channel: notify_on_commit.then_some(channel.as_str()),
+                pre: &pre,
+                ops: &ops_owned,
+                dedupe_key,
+                limits,
+                now_ms: now,
+            };
+            let res = commit_tx_with_retry(drv.as_ref(), req).await?;
+            if !res.deduped && !res.events.is_empty() {
+                listen.publish_local_commit(&res.events, res.head_seq).await;
+            }
+            Ok(res)
+        })
+    }
+
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        let caller = validate_id("caller", caller)
+            .map_err(CommitError::Validation)?
+            .to_owned();
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            let row = query_dedupe_driver(drv.as_ref(), &sch, &scp, &caller, &op_id)
+                .await
+                .map_err(|e| CommitError::Backend(e.to_string()))?;
+            row.map(|r| r.eval_commit(&op_id, &req_hash)).transpose()
+        })
+    }
+
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        let caller = validate_id("caller", caller)
+            .map_err(CommitError::Validation)?
+            .to_owned();
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let now = self.inner.now_ms();
+        let limits = self.inner.dedupe_limits();
+        self.inner.block_on(async move {
+            let tbl = qualify_table(&sch, "op_dedupe").map_err(CommitError::Validation)?;
+            retry_commit_tx("reserve_op", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                lock_dedupe_key(tx.as_mut(), &sch, &scp, &caller, &op_id).await?;
+                if let Some(mut existing) =
+                    load_dedupe_tx(tx.as_mut(), &tbl, &scp, &caller, &op_id).await?
+                {
+                    if existing.boot_id.is_empty() {
+                        return Err(CommitError::IdempotencyConflict(format!(
+                            "client_op_id '{op_id}' was already used for a store commit"
+                        ))
+                        .into());
+                    }
+                    if existing.request_hash != req_hash {
+                        return Err(CommitError::IdempotencyConflict(format!(
+                            "client_op_id '{op_id}' was already used with a different request payload"
+                        ))
+                        .into());
+                    }
+                    let resolved = resolve_op_status(existing.status, &existing.boot_id, &boot_id);
+                    if existing.status == OpStatusKind::Pending && resolved == OpStatusKind::Unknown
+                    {
+                        let upd = format!(
+                            "UPDATE {tbl} SET status = 'unknown', updated_at = $4 \
+                             WHERE scope = $1 AND caller = $2 AND client_op_id = $3 AND status = 'pending'"
+                        );
+                        tx.execute(
+                            &upd,
+                            &[
+                                PgValue::text(&scp),
+                                PgValue::text(&caller),
+                                PgValue::text(&op_id),
+                                PgValue::int64(now),
+                            ],
+                        )
+                        .await?;
+                        existing.status = OpStatusKind::Unknown;
+                        existing.updated_at = now;
+                    }
+                    tx.commit().await?;
+                    return Ok(OpReserveResult::Existing {
+                        record: existing.to_status_record(&op_id, &boot_id),
+                    });
+                }
+
+                prune_op_dedupe_tx(tx.as_mut(), &tbl, &scp, limits, now).await?;
+                let ins = format!(
+                    "INSERT INTO {tbl} \
+                     (scope, caller, client_op_id, request_hash, status, seq, outcome_json, error, boot_id, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, 'pending', NULL, NULL, NULL, $5, $6, $6)"
+                );
+                tx.execute(
+                    &ins,
+                    &[
+                        PgValue::text(&scp),
+                        PgValue::text(&caller),
+                        PgValue::text(&op_id),
+                        PgValue::text(&req_hash),
+                        PgValue::text(&boot_id),
+                        PgValue::int64(now),
+                    ],
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(OpReserveResult::Reserved)
+            })
+            .await
+        })
+    }
+
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        let caller = validate_id("caller", caller)
+            .map_err(CommitError::Validation)?
+            .to_owned();
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let now = self.inner.now_ms();
+        self.inner.block_on(async move {
+            let tbl = qualify_table(&sch, "op_dedupe").map_err(CommitError::Validation)?;
+            let (new_status, new_seq, new_outcome, new_error) = match completion {
+                OpCompletion::Committed { seq, outcome } => {
+                    let bounded = parse_bounded_json(&encode_bounded_op_outcome(&outcome));
+                    (OpStatusKind::Committed, seq, Some(bounded), None)
+                }
+                OpCompletion::Rejected { error, outcome } => {
+                    let bounded = outcome
+                        .as_ref()
+                        .map(|v| parse_bounded_json(&encode_bounded_op_outcome(v)));
+                    let mut trunc_err: String = error.chars().take(2048).collect();
+                    if trunc_err.contains('\0') {
+                        trunc_err = trunc_err.replace('\0', "");
+                    }
+                    (OpStatusKind::Rejected, None, bounded, Some(trunc_err))
+                }
+            };
+            let tbl_ref = tbl.as_str();
+            let outcome_ref = &new_outcome;
+            let error_ref = &new_error;
+            retry_commit_tx("complete_op", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                lock_dedupe_key(tx.as_mut(), &sch, &scp, &caller, &op_id).await?;
+                let mut existing = load_dedupe_tx(tx.as_mut(), tbl_ref, &scp, &caller, &op_id)
+                    .await?
+                    .ok_or_else(|| {
+                        CommitError::PreconditionFailed(format!(
+                            "operation '{op_id}' is not reserved"
+                        ))
+                    })?;
+                if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+                    return Err(CommitError::IdempotencyConflict(format!(
+                        "operation '{op_id}' cannot be finalized (status={}, boot mismatch={})",
+                        existing.status.as_str(),
+                        existing.boot_id != boot_id
+                    ))
+                    .into());
+                }
+                let upd = format!(
+                    "UPDATE {tbl_ref} SET status = $5, seq = $6, outcome_json = $7, error = $8, updated_at = $9 \
+                     WHERE scope = $1 AND caller = $2 AND client_op_id = $3 AND status = 'pending' AND boot_id = $4"
+                );
+                let seq_pg = PgValue::Int64(new_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX)));
+                tx.execute(
+                    &upd,
+                    &[
+                        PgValue::text(&scp),
+                        PgValue::text(&caller),
+                        PgValue::text(&op_id),
+                        PgValue::text(&boot_id),
+                        PgValue::text(new_status.as_str()),
+                        seq_pg,
+                        PgValue::Jsonb(outcome_ref.clone()),
+                        PgValue::Text(error_ref.clone()),
+                        PgValue::int64(now),
+                    ],
+                )
+                .await?;
+                tx.commit().await?;
+                existing.status = new_status;
+                existing.seq = new_seq;
+                existing.outcome = outcome_ref.clone();
+                existing.error = error_ref.clone();
+                existing.updated_at = now;
+                Ok(existing.to_status_record(&op_id, &boot_id))
+            })
+            .await
+        })
+    }
+
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        let caller = validate_id("caller", caller)
+            .map_err(CommitError::Validation)?
+            .to_owned();
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let now = self.inner.now_ms();
+        self.inner.block_on(async move {
+            let tbl = qualify_table(&sch, "op_dedupe").map_err(CommitError::Validation)?;
+            retry_commit_tx("fail_op_unknown", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                lock_dedupe_key(tx.as_mut(), &sch, &scp, &caller, &op_id).await?;
+                let Some(mut existing) =
+                    load_dedupe_tx(tx.as_mut(), &tbl, &scp, &caller, &op_id).await?
+                else {
+                    return Ok(None);
+                };
+                if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+                    return Ok(None);
+                }
+                let upd = format!(
+                    "UPDATE {tbl} SET status = 'unknown', updated_at = $5 \
+                     WHERE scope = $1 AND caller = $2 AND client_op_id = $3 AND status = 'pending' AND boot_id = $4"
+                );
+                tx.execute(
+                    &upd,
+                    &[
+                        PgValue::text(&scp),
+                        PgValue::text(&caller),
+                        PgValue::text(&op_id),
+                        PgValue::text(&boot_id),
+                        PgValue::int64(now),
+                    ],
+                )
+                .await?;
+                tx.commit().await?;
+                existing.status = OpStatusKind::Unknown;
+                existing.updated_at = now;
+                Ok(Some(existing.to_status_record(&op_id, &boot_id)))
+            })
+            .await
+        })
+    }
+
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        let caller = validate_id("caller", caller)?.to_owned();
+        let op_id = validate_client_op_id(client_op_id)?;
+        if !current_boot_id.is_empty() {
+            validate_boot_id(current_boot_id)?;
+        }
+        let cur_boot = current_boot_id.to_owned();
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            let row = query_dedupe_driver(drv.as_ref(), &sch, &scp, &caller, &op_id)
+                .await
+                .map_err(String::from)?;
+            Ok(row.map(|r| r.to_status_record(&op_id, &cur_boot)))
+        })
+    }
+
+    fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            let meta_tbl = qualify_table(&sch, "store_meta")?;
+            let ev_tbl = qualify_table(&sch, "events")?;
+            retry_read_tx("prune_events", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                let head =
+                    read_meta_u64_for_update(tx.as_mut(), &meta_tbl, &scp, "head_seq", 0).await?;
+                let floor =
+                    read_meta_u64_for_update(tx.as_mut(), &meta_tbl, &scp, "events_floor_seq", 0)
+                        .await?;
+                let target = through_seq.min(head.max(floor));
+                let target_i64 = i64::try_from(target).unwrap_or(i64::MAX);
+                let del_sql = format!("DELETE FROM {ev_tbl} WHERE scope = $1 AND seq <= $2");
+                let deleted = tx
+                    .execute(&del_sql, &[PgValue::text(&scp), PgValue::int64(target_i64)])
+                    .await?;
+                if target > floor {
+                    advance_meta_u64_tx(tx.as_mut(), &meta_tbl, &scp, "events_floor_seq", target)
+                        .await?;
+                }
+                tx.commit().await?;
+                Ok(deleted)
+            })
+            .await
+        })
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        match req {
+            StoreRead::Snapshot { reads } => {
+                validate_snapshot_reads(&reads)?;
+                self.inner.block_on(async move {
+                    retry_read_tx("snapshot read", || async {
+                        let mut tx = drv.begin_tx(PgIsolation::RepeatableRead).await?;
+                        let meta = read_sync_meta_tx(tx.as_mut(), &sch, &scp).await?;
+                        let mut results = Vec::with_capacity(reads.len());
+                        for sub in &reads {
+                            results
+                                .push(read_single_tx(tx.as_mut(), &sch, &scp, sub.clone()).await?);
+                        }
+                        tx.commit().await?;
+                        Ok(StoreReadResult::Snapshot(StoreSnapshot {
+                            store_uid: meta.store_uid,
+                            schema_version: meta.schema_version,
+                            seq: meta.head_seq,
+                            events_floor_seq: meta.events_floor_seq,
+                            results,
+                        }))
+                    })
+                    .await
+                })
+            }
+            single => self.inner.block_on(async move {
+                retry_read_tx("read", || async {
+                    let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                    let res = read_single_tx(tx.as_mut(), &sch, &scp, single.clone()).await?;
+                    tx.commit().await?;
+                    Ok(res)
+                })
+                .await
+            }),
+        }
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        spec.validate()?;
+        let req_table = match &req {
+            StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => table,
+            _ => return Err("try_read_table only supports TableGet and TableQuery".into()),
+        };
+        if *req_table != spec.name {
+            return Err(format!(
+                "table mismatch: expected '{}', got '{req_table}'",
+                spec.name
+            ));
+        }
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let requested = spec.clone();
+        self.inner.block_on(async move {
+            retry_read_tx("try_read_table", || {
+                let req = req.clone();
+                async {
+                    let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                    // Load `store_tables` inside the read transaction (never from a stale local
+                    // cache) so columns added or tables dropped by distributed peer writers are
+                    // immediately visible without masking committed values as NULL/default.
+                    let Some((stored, _ver)) =
+                        load_table_spec_tx(tx.as_mut(), &sch, &scp, &requested.name).await?
+                    else {
+                        tx.commit().await?;
+                        return Ok(None);
+                    };
+                    let out = match req {
+                        StoreRead::TableGet { pk, .. } => {
+                            let row = table_get_projected_tx(
+                                tx.as_mut(),
+                                &sch,
+                                &scp,
+                                &requested,
+                                &stored,
+                                pk,
+                            )
+                            .await?;
+                            StoreReadResult::TableRow(row)
+                        }
+                        StoreRead::TableQuery { query, .. } => {
+                            let rows = table_query_projected_tx(
+                                tx.as_mut(),
+                                &sch,
+                                &scp,
+                                &requested,
+                                &stored,
+                                &query,
+                            )
+                            .await?;
+                            StoreReadResult::TableRows(rows)
+                        }
+                        _ => {
+                            return Err(ReadTxFailure::Fatal(
+                                "try_read_table only supports TableGet and TableQuery".into(),
+                            ));
+                        }
+                    };
+                    tx.commit().await?;
+                    Ok(Some(out))
+                }
+            })
+            .await
+        })
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        let sub = self.inner.listen.hub.subscribe(handles, false);
+        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        sub
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        let sub = self.inner.listen.hub.subscribe(&[], true);
+        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        sub
+    }
+
+    fn isolate_edge_kind(&self, kind: &str) {
+        self.inner.listen.hub.isolate_edge_kind(kind);
+    }
+
+    fn isolated_edge_kinds(&self) -> Vec<String> {
+        self.inner.listen.hub.isolated_edge_kinds()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let meta_tbl = qualify_table(&self.inner.cfg.pg_schema, "store_meta")?;
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            retry_read_tx("advance_after_cursor", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                let next =
+                    advance_meta_u64_tx(tx.as_mut(), &meta_tbl, &scp, "after_cursor", seq).await?;
+                tx.commit().await?;
+                Ok(next)
+            })
+            .await
+        })
+    }
+
+    fn is_distributed(&self) -> bool {
+        true
+    }
+
+    fn simulate_scratch(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        let source = Store::from_backend(Arc::new(self.clone()));
+        simulate_scratch_commit(Some(&source), known_tables, req)
+    }
+
+    fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        simulate_scratch_commit(None, known_tables, req)
+    }
+
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let rel = validate_store_relative_path(path)?;
+        let blobs_tbl = qualify_table(&self.inner.cfg.pg_schema, "blobs")?;
+        let drv = Arc::clone(&self.inner.driver);
+        let scp = self.inner.cfg.scope.clone();
+        let now = self.inner.now_ms();
+        self.inner.block_on(async move {
+            match action {
+                StoreFileAction::Write { data, overwrite } => {
+                    if data.len() > MAX_STORE_FILE_ACTION_BYTES {
+                        return Err(format!(
+                            "store file_action write exceeds {MAX_STORE_FILE_ACTION_BYTES} bytes limit (got {})",
+                            data.len()
+                        ));
+                    }
+                    let size_u64 = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    let size_i64 = i64::try_from(data.len()).unwrap_or(i64::MAX);
+                    let sha = hex::encode(Sha256::digest(&data));
+                    if overwrite {
+                        let sql = format!(
+                            "INSERT INTO {blobs_tbl} (scope, path, sha256, data, size_bytes, created_at, updated_at) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $6) \
+                             ON CONFLICT (scope, path) DO UPDATE SET \
+                               sha256 = EXCLUDED.sha256, \
+                               data = EXCLUDED.data, \
+                               size_bytes = EXCLUDED.size_bytes, \
+                               updated_at = EXCLUDED.updated_at"
+                        );
+                        drv.execute(
+                            &sql,
+                            &[
+                                PgValue::text(&scp),
+                                PgValue::text(&rel),
+                                PgValue::text(sha),
+                                PgValue::bytes(data),
+                                PgValue::int64(size_i64),
+                                PgValue::int64(now),
+                            ],
+                        )
+                        .await
+                        .map_err(String::from)?;
+                        Ok(StoreFileResult::Written {
+                            wrote: true,
+                            size_bytes: size_u64,
+                        })
+                    } else {
+                        let sql = format!(
+                            "INSERT INTO {blobs_tbl} (scope, path, sha256, data, size_bytes, created_at, updated_at) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $6) \
+                             ON CONFLICT (scope, path) DO NOTHING RETURNING size_bytes"
+                        );
+                        let rows = drv
+                            .query(
+                                &sql,
+                                &[
+                                    PgValue::text(&scp),
+                                    PgValue::text(&rel),
+                                    PgValue::text(sha),
+                                    PgValue::bytes(data),
+                                    PgValue::int64(size_i64),
+                                    PgValue::int64(now),
+                                ],
+                            )
+                            .await
+                            .map_err(String::from)?;
+                        if !rows.is_empty() {
+                            return Ok(StoreFileResult::Written {
+                                wrote: true,
+                                size_bytes: size_u64,
+                            });
+                        }
+                        let sel = format!(
+                            "SELECT size_bytes FROM {blobs_tbl} WHERE scope = $1 AND path = $2"
+                        );
+                        let cur = drv
+                            .query(&sel, &[PgValue::text(&scp), PgValue::text(&rel)])
+                            .await
+                            .map_err(String::from)?;
+                        let existing_size = cur
+                            .first()
+                            .map(|r| r.get_u64(0))
+                            .transpose()?
+                            .unwrap_or(0);
+                        Ok(StoreFileResult::Written {
+                            wrote: false,
+                            size_bytes: existing_size,
+                        })
+                    }
+                }
+                StoreFileAction::Read => {
+                    let sql =
+                        format!("SELECT data FROM {blobs_tbl} WHERE scope = $1 AND path = $2");
+                    let rows = drv
+                        .query(&sql, &[PgValue::text(&scp), PgValue::text(&rel)])
+                        .await
+                        .map_err(String::from)?;
+                    let data = rows.first().map(|r| r.get_bytes(0)).transpose()?;
+                    Ok(StoreFileResult::Bytes { data })
+                }
+                StoreFileAction::Delete => {
+                    let sql = format!("DELETE FROM {blobs_tbl} WHERE scope = $1 AND path = $2");
+                    let n = drv
+                        .execute(&sql, &[PgValue::text(&scp), PgValue::text(&rel)])
+                        .await
+                        .map_err(String::from)?;
+                    Ok(StoreFileResult::Deleted { deleted: n > 0 })
+                }
+                StoreFileAction::Exists => {
+                    let sql =
+                        format!("SELECT 1 FROM {blobs_tbl} WHERE scope = $1 AND path = $2");
+                    let rows = drv
+                        .query(&sql, &[PgValue::text(&scp), PgValue::text(&rel)])
+                        .await
+                        .map_err(String::from)?;
+                    Ok(StoreFileResult::Exists {
+                        exists: !rows.is_empty(),
+                    })
+                }
+            }
+        })
+    }
+
+    fn drop_table(&self, table: &str) -> Result<bool, String> {
+        let name = validate_dynamic_table_name(table)?.to_string();
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        self.inner.block_on(async move {
+            retry_read_tx("drop_table", || async {
+                let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
+                let removed = drop_table_tx(tx.as_mut(), &sch, &scp, &name).await?;
+                if removed {
+                    bump_schema_version_tx(tx.as_mut(), &sch, &scp).await?;
+                }
+                tx.commit().await?;
+                Ok(removed)
+            })
+            .await
+        })
+    }
+
+    fn cancel_reconnect(&self) {
+        self.inner.listen.shutdown.cancel();
+    }
+}
+
+fn validate_pg_commit_strings(ops: &[CommitOp]) -> Result<(), CommitError> {
+    for op in ops {
+        match op {
+            CommitOp::PutNode { body, .. } => {
+                reject_nul_json(body).map_err(CommitError::Validation)?;
+            }
+            CommitOp::PatchNode { patch, .. } => {
+                reject_nul_json(patch).map_err(CommitError::Validation)?;
+            }
+            CommitOp::EmitEvent {
+                kind,
+                target,
+                payload,
+                ..
+            } => {
+                reject_nul_text(kind).map_err(CommitError::Validation)?;
+                reject_nul_text(target).map_err(CommitError::Validation)?;
+                reject_nul_json(payload).map_err(CommitError::Validation)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct CommitTxReq<'a> {
+    pg_schema: &'a str,
+    scope: &'a str,
+    notify_channel: Option<&'a str>,
+    pre: &'a [Precondition],
+    ops: &'a [CommitOp],
+    dedupe_key: Option<(String, String, String)>,
+    limits: OpDedupeLimits,
+    now_ms: i64,
+}
+
+const MAX_PG_SERIALIZATION_RETRIES: usize = 4;
+
+async fn retry_commit_tx<T, F, Fut>(label: &str, mut op: F) -> Result<T, CommitError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, CommitTxFailure>>,
+{
+    for attempt in 0..=MAX_PG_SERIALIZATION_RETRIES {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(CommitTxFailure::Retryable(_)) if attempt < MAX_PG_SERIALIZATION_RETRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(2u64 << attempt)).await;
+            }
+            Err(other) => return Err(other.into_commit_error()),
+        }
+    }
+    Err(CommitError::Backend(format!(
+        "postgres {label} exhausted serialization retries"
+    )))
+}
+
+async fn retry_read_tx<T, F, Fut>(label: &str, mut op: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ReadTxFailure>>,
+{
+    for attempt in 0..=MAX_PG_SERIALIZATION_RETRIES {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(ReadTxFailure::Retryable(_)) if attempt < MAX_PG_SERIALIZATION_RETRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(2u64 << attempt)).await;
+            }
+            Err(other) => return Err(other.into_string()),
+        }
+    }
+    Err(format!("postgres {label} exhausted serialization retries"))
+}
+
+async fn commit_tx_with_retry(
+    driver: &dyn PgDriver,
+    req: CommitTxReq<'_>,
+) -> Result<CommitResult, CommitError> {
+    retry_commit_tx("commit", || commit_tx_once(driver, &req)).await
+}
+
+pub(crate) fn map_tx_pg_err(err: PgError) -> CommitTxFailure {
+    CommitTxFailure::from(err)
+}
+
+async fn commit_tx_once(
+    driver: &dyn PgDriver,
+    req: &CommitTxReq<'_>,
+) -> Result<CommitResult, CommitTxFailure> {
+    let mut tx = driver
+        .begin_tx(PgIsolation::ReadCommitted)
+        .await
+        .map_err(map_tx_pg_err)?;
+
+    let pg_schema = req.pg_schema;
+    let scope = req.scope;
+    let dedupe_tbl = qualify_table(pg_schema, "op_dedupe").map_err(CommitError::Validation)?;
+
+    if let Some((ref c_id, ref op_id, ref req_hash)) = req.dedupe_key {
+        lock_dedupe_key(tx.as_mut(), pg_schema, scope, c_id, op_id).await?;
+        if let Some(existing) = load_dedupe_tx(tx.as_mut(), &dedupe_tbl, scope, c_id, op_id).await?
+        {
+            let res = existing.eval_commit(op_id, req_hash)?;
+            tx.commit().await.map_err(map_tx_pg_err)?;
+            return Ok(res);
+        }
+    }
+
+    // Acquire any advisory locks in deterministic sorted key order to prevent deadlocks when two
+    // multi-op transactions touch overlapping keys in opposite order.
+    let mut lock_keys: BTreeSet<i64> = BTreeSet::new();
+    for p in req.pre {
+        match p {
+            Precondition::NodeVersion { id, .. } => {
+                lock_keys.insert(advisory_lock_key(&["node", pg_schema, scope, id.trim()]));
+            }
+            Precondition::EdgeExists { src, dst, kind, .. } => {
+                let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+                lock_keys.insert(advisory_lock_key(&[
+                    "edge",
+                    pg_schema,
+                    scope,
+                    src.trim(),
+                    &dst.as_str(),
+                    &k,
+                ]));
+            }
+            Precondition::TableVersion { table, pk, .. } => {
+                lock_keys.insert(advisory_lock_key(&[
+                    "table_row",
+                    pg_schema,
+                    scope,
+                    table,
+                    &pk.display_key(),
+                ]));
+            }
+        }
+    }
+    for key in lock_keys {
+        tx.query("SELECT pg_advisory_xact_lock($1)", &[PgValue::int64(key)])
+            .await
+            .map_err(map_tx_pg_err)?;
+    }
+
+    let mut state = CommitTxState::default();
+    for p in req.pre {
+        check_precondition_tx(tx.as_mut(), pg_schema, scope, p, &mut state).await?;
+    }
+
+    let op_ctx = ApplyOpCtx {
+        pg_schema,
+        scope,
+        pre: req.pre,
+        now_ms: req.now_ms,
+    };
+
+    for op in req.ops {
+        apply_op_tx(tx.as_mut(), op_ctx, op, &mut state).await?;
+    }
+    let mut out = state.out;
+    let pending_events = state.events;
+
+    let meta_tbl = qualify_table(pg_schema, "store_meta").map_err(CommitError::Validation)?;
+    let events_tbl = qualify_table(pg_schema, "events").map_err(CommitError::Validation)?;
+    let active_op_id = req.dedupe_key.as_ref().map(|(_, id, _)| id.clone());
+
+    if pending_events.is_empty() {
+        out.head_seq = read_head_seq_tx(tx.as_mut(), pg_schema, scope).await?;
+    } else {
+        let count_i64 = i64::try_from(pending_events.len()).unwrap_or(i64::MAX);
+        let bump_sql = format!(
+            "UPDATE {meta_tbl} SET value = (value::BIGINT + $2)::TEXT \
+             WHERE scope = $1 AND key = 'head_seq' RETURNING value"
+        );
+        let rows = tx
+            .query(
+                &bump_sql,
+                &[PgValue::text(scope), PgValue::int64(count_i64)],
+            )
+            .await
+            .map_err(map_tx_pg_err)?;
+        let new_head = match rows.first() {
+            Some(r) => r
+                .get_text(0)
+                .map_err(CommitError::Backend)?
+                .parse::<u64>()
+                .map_err(|e| CommitError::Backend(format!("corrupt head_seq: {e}")))?,
+            None => {
+                // Scope row was never seeded (e.g. `auto_migrate = false` on a new scope): seed & allocate.
+                crate::schema::seed_scope_meta_tx(tx.as_mut(), pg_schema, scope)
+                    .await
+                    .map_err(map_tx_pg_err)?;
+                let retry = tx
+                    .query(
+                        &bump_sql,
+                        &[PgValue::text(scope), PgValue::int64(count_i64)],
+                    )
+                    .await
+                    .map_err(map_tx_pg_err)?;
+                retry
+                    .first()
+                    .ok_or_else(|| CommitError::Backend("missing store_meta.head_seq".into()))?
+                    .get_text(0)
+                    .map_err(CommitError::Backend)?
+                    .parse::<u64>()
+                    .map_err(|e| CommitError::Backend(format!("corrupt head_seq: {e}")))?
+            }
+        };
+        let first_seq = new_head + 1 - (pending_events.len() as u64);
+        let ins_ev = format!(
+            "INSERT INTO {events_tbl} (scope, seq, kind, actor, target, payload, created_at, client_op_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+        );
+        for (offset, pev) in pending_events.into_iter().enumerate() {
+            let seq = first_seq + (offset as u64);
+            let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+            tx.execute(
+                &ins_ev,
+                &[
+                    PgValue::text(scope),
+                    PgValue::int64(seq_i64),
+                    PgValue::text(&pev.kind),
+                    PgValue::text(&pev.actor),
+                    PgValue::text(&pev.target),
+                    PgValue::jsonb(pev.payload.clone()),
+                    PgValue::int64(pev.created_at),
+                    PgValue::Text(active_op_id.clone()),
+                ],
+            )
+            .await
+            .map_err(map_tx_pg_err)?;
+            out.events.push(StoreEvent {
+                seq,
+                kind: pev.kind,
+                actor: pev.actor,
+                target: pev.target,
+                payload: pev.payload,
+                created_at: pev.created_at,
+                client_op_id: active_op_id.clone(),
+            });
+        }
+        out.head_seq = new_head;
+
+        if let Some(ch) = req.notify_channel {
+            let payload = NotifyPayload::encode(scope, new_head).map_err(CommitError::Backend)?;
+            tx.query(
+                "SELECT pg_notify($1, $2)",
+                &[PgValue::text(ch), PgValue::text(payload)],
+            )
+            .await
+            .map_err(map_tx_pg_err)?;
+        }
+    }
+
+    if let Some((ref c_id, ref op_id, ref req_hash)) = req.dedupe_key {
+        out.client_op_id = Some(op_id.clone());
+        prune_op_dedupe_tx(tx.as_mut(), &dedupe_tbl, scope, req.limits, req.now_ms).await?;
+        let bounded = parse_bounded_json(&encode_bounded_commit_outcome(&out));
+        let ins_dedupe = format!(
+            "INSERT INTO {dedupe_tbl} \
+             (scope, caller, client_op_id, request_hash, status, seq, outcome_json, error, boot_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'committed', $5, $6, NULL, '', $7, $7)"
+        );
+        let head_i64 = i64::try_from(out.head_seq).unwrap_or(i64::MAX);
+        tx.execute(
+            &ins_dedupe,
+            &[
+                PgValue::text(scope),
+                PgValue::text(c_id),
+                PgValue::text(op_id),
+                PgValue::text(req_hash),
+                PgValue::int64(head_i64),
+                PgValue::jsonb(bounded),
+                PgValue::int64(req.now_ms),
+            ],
+        )
+        .await
+        .map_err(map_tx_pg_err)?;
+    }
+
+    tx.commit().await.map_err(map_tx_pg_err)?;
+    Ok(out)
+}
+
+#[derive(Default)]
+struct CommitTxState {
+    table_specs: HashMap<String, TableSpec>,
+    cas_nodes: BTreeMap<String, u64>,
+    cas_tables: BTreeMap<(String, String), u64>,
+    out: CommitResult,
+    events: Vec<PendingEvent>,
+}
+
+async fn check_precondition_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    p: &Precondition,
+    st: &mut CommitTxState,
+) -> Result<(), CommitTxFailure> {
+    let table_specs = &mut st.table_specs;
+    let cas_nodes = &mut st.cas_nodes;
+    let cas_tables = &mut st.cas_tables;
+    match p {
+        Precondition::NodeVersion { id, expected } => {
+            let id = id.trim();
+            let cur = match load_node_for_update_tx(tx, pg_schema, scope, id).await? {
+                Some(n) if !n.deleted => n.version,
+                _ => 0,
+            };
+            if cur != *expected {
+                return Err(CommitError::PreconditionFailed(cas_conflict(
+                    "node", id, *expected, cur,
+                ))
+                .into());
+            }
+            cas_nodes.insert(id.to_string(), *expected);
+            Ok(())
+        }
+        Precondition::EdgeExists {
+            src,
+            dst,
+            kind,
+            exists,
+        } => {
+            let src = src.trim();
+            let dst_s = dst.as_str();
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            let edges_tbl = qualify_table(pg_schema, "edges").map_err(CommitError::Validation)?;
+            let sql = format!(
+                "SELECT 1 FROM {edges_tbl} \
+                 WHERE scope = $1 AND src = $2 AND dst = $3 AND kind = $4 FOR UPDATE"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        PgValue::text(scope),
+                        PgValue::text(src),
+                        PgValue::text(&dst_s),
+                        PgValue::text(&k),
+                    ],
+                )
+                .await?;
+            let found = !rows.is_empty();
+            if found != *exists {
+                return Err(CommitError::PreconditionFailed(format!(
+                    "edge {src} -> {dst_s} ({k}) exists={found}, expected {exists}"
+                ))
+                .into());
+            }
+            Ok(())
+        }
+        Precondition::TableVersion {
+            table,
+            pk,
+            expected,
+        } => {
+            let spec = require_table_spec_tx(tx, pg_schema, scope, table, table_specs).await?;
+            check_table_version_tx(tx, pg_schema, scope, &spec, pk, *expected).await?;
+            let norm_pk = spec
+                .validate_pk(pk.clone())
+                .map_err(CommitError::Validation)?;
+            cas_tables.insert((table.clone(), norm_pk.display_key()), *expected);
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ApplyOpCtx<'a> {
+    pg_schema: &'a str,
+    scope: &'a str,
+    pre: &'a [Precondition],
+    now_ms: i64,
+}
+
+async fn apply_op_tx(
+    tx: &mut dyn PgTx,
+    ctx: ApplyOpCtx<'_>,
+    op: &CommitOp,
+    st: &mut CommitTxState,
+) -> Result<(), CommitTxFailure> {
+    let table_specs = &mut st.table_specs;
+    let cas_nodes = &mut st.cas_nodes;
+    let cas_tables = &mut st.cas_tables;
+    let out = &mut st.out;
+    let events = &mut st.events;
+    use StoreEventKind::*;
+    let pg_schema = ctx.pg_schema;
+    let scope = ctx.scope;
+    let now = ctx.now_ms;
+    let ts = TableScope { pg_schema, scope };
+
+    match op {
+        CommitOp::PutNode {
+            id,
+            tags,
+            owner,
+            body,
+        } => {
+            let id = opt_trimmed(id.as_deref()).unwrap_or_else(|| next_node_id(now));
+            let cas = cas_nodes.remove(&id);
+            let raw_owner = owner.trim();
+            let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let prev = load_node_for_update_tx(tx, pg_schema, scope, &id).await?;
+            let (next_tags, eff_owner, event_actor, was_deleted_ver) = match &prev {
+                Some(p) => {
+                    let nt = if !norm_tags.is_empty() {
+                        norm_tags
+                    } else if p.deleted {
+                        Vec::new()
+                    } else {
+                        p.tags.clone()
+                    };
+                    let eo = if !p.deleted {
+                        p.owner.clone()
+                    } else if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
+                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                    } else {
+                        raw_owner.to_string()
+                    };
+                    let act = if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
+                        eo.clone()
+                    } else {
+                        raw_owner.to_string()
+                    };
+                    (nt, eo, act, p.deleted.then_some(p.version))
+                }
+                None => {
+                    let eo = resolve_put_node_owner(raw_owner, DEFAULT_HUMAN_PRINCIPAL, None)
+                        .to_string();
+                    let act = if raw_owner == OMITTED_ACTOR {
+                        eo.clone()
+                    } else {
+                        raw_owner.to_string()
+                    };
+                    (norm_tags, eo, act, None)
+                }
+            };
+
+            let version = write_node_cas_tx(
+                tx,
+                ts,
+                NodeWrite {
+                    id: &id,
+                    tags: &next_tags,
+                    owner: &eff_owner,
+                    body,
+                    now_ms: now,
+                    cas_expected: cas,
+                    tombstone_version: was_deleted_ver,
+                },
+            )
+            .await?;
+            sync_node_tags_tx(tx, pg_schema, scope, &id, &next_tags, &event_actor, now).await?;
+            let node = Node {
+                id: id.clone(),
+                tags: next_tags,
+                owner: eff_owner,
+                body: body.clone(),
+                version,
+                updated_at: now,
+                deleted: false,
+            };
+            let pl =
+                node_put_event_payload(&node.id, &node.tags, &node.owner, node.version, &node.body);
+            push_ev(events, NodePut.as_str(), &event_actor, &node.id, pl, now);
+            out.nodes.push(node);
+        }
+        CommitOp::PatchNode { id, patch, actor } => {
+            let id = id.trim().to_string();
+            let cas = cas_nodes.remove(&id);
+            let raw_actor = actor.trim();
+            let prev = load_node_for_update_tx(tx, pg_schema, scope, &id).await?;
+            let node = match prev {
+                Some(mut cur) if !cur.deleted => {
+                    apply_json_merge_patch(&mut cur.body, patch)
+                        .map_err(CommitError::Validation)?;
+                    let expected = cas.unwrap_or(cur.version);
+                    let new_ver = write_node_cas_tx(
+                        tx,
+                        ts,
+                        NodeWrite {
+                            id: &id,
+                            tags: &cur.tags,
+                            owner: &cur.owner,
+                            body: &cur.body,
+                            now_ms: now,
+                            cas_expected: Some(expected),
+                            tombstone_version: None,
+                        },
+                    )
+                    .await?;
+                    cur.version = new_ver;
+                    cur.updated_at = now;
+                    cur
+                }
+                tomb => {
+                    if !has_create_if_absent_node_pre(ctx.pre, &id) {
+                        return Err(CommitError::PreconditionFailed(format!(
+                            "node '{id}' does not exist"
+                        ))
+                        .into());
+                    }
+                    let mut body = json!({});
+                    apply_json_merge_patch(&mut body, patch).map_err(CommitError::Validation)?;
+                    let eff_owner = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                    } else {
+                        raw_actor.to_string()
+                    };
+                    let new_ver = write_node_cas_tx(
+                        tx,
+                        ts,
+                        NodeWrite {
+                            id: &id,
+                            tags: &[],
+                            owner: &eff_owner,
+                            body: &body,
+                            now_ms: now,
+                            cas_expected: Some(0),
+                            tombstone_version: tomb.as_ref().map(|d| d.version),
+                        },
+                    )
+                    .await?;
+                    purge_node_tags_tx(tx, pg_schema, scope, &id).await?;
+                    Node {
+                        id: id.clone(),
+                        tags: Vec::new(),
+                        owner: eff_owner,
+                        body,
+                        version: new_ver,
+                        updated_at: now,
+                        deleted: false,
+                    }
+                }
+            };
+            let event_actor = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                node.owner.clone()
+            } else {
+                raw_actor.to_string()
+            };
+            let pl =
+                node_put_event_payload(&node.id, &node.tags, &node.owner, node.version, &node.body);
+            push_ev(events, NodePut.as_str(), &event_actor, &node.id, pl, now);
+            out.nodes.push(node);
+        }
+        CommitOp::DeleteNode { id, actor } => {
+            let id = id.trim();
+            let cas = cas_nodes.remove(id);
+            let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
+            let deleted = match cas {
+                Some(0) => false,
+                Some(expected) => {
+                    let exp_i64 = i64::try_from(expected).unwrap_or(i64::MAX);
+                    let sql = format!(
+                        "UPDATE {nodes_tbl} SET deleted = TRUE, version = version + 1, updated_at = $3 \
+                         WHERE scope = $1 AND id = $2 AND NOT deleted AND version = $4 RETURNING version"
+                    );
+                    let rows = tx
+                        .query(
+                            &sql,
+                            &[
+                                PgValue::text(scope),
+                                PgValue::text(id),
+                                PgValue::int64(now),
+                                PgValue::int64(exp_i64),
+                            ],
+                        )
+                        .await?;
+                    if rows.is_empty() {
+                        let cur = current_live_node_version_tx(tx, pg_schema, scope, id).await?;
+                        return Err(CommitError::PreconditionFailed(cas_conflict(
+                            "node", id, expected, cur,
+                        ))
+                        .into());
+                    }
+                    true
+                }
+                None => {
+                    let sql = format!(
+                        "UPDATE {nodes_tbl} SET deleted = TRUE, version = version + 1, updated_at = $3 \
+                         WHERE scope = $1 AND id = $2 AND NOT deleted"
+                    );
+                    tx.execute(
+                        &sql,
+                        &[PgValue::text(scope), PgValue::text(id), PgValue::int64(now)],
+                    )
+                    .await?
+                        > 0
+                }
+            };
+            if deleted {
+                purge_node_tags_tx(tx, pg_schema, scope, id).await?;
+                push_ev(
+                    events,
+                    NodeDeleted.as_str(),
+                    actor.trim(),
+                    id,
+                    id_event_payload(id, None),
+                    now,
+                );
+            }
+        }
+        CommitOp::AddTags { id, tags, actor } => {
+            let id = id.trim();
+            let cas = cas_nodes.remove(id);
+            let actor = actor.trim();
+            let add = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let cur = load_node_for_update_tx(tx, pg_schema, scope, id)
+                .await?
+                .filter(|n| !n.deleted)
+                .ok_or_else(|| CommitError::Validation(format!("node '{id}' does not exist")))?;
+            let mut added = Vec::new();
+            let mut merged = cur.tags.clone();
+            for t in add {
+                if !merged.contains(&t) {
+                    added.push(t.clone());
+                    merged.push(t);
+                }
+            }
+            merged.sort();
+            merged.dedup();
+            if added.is_empty() {
+                out.nodes.push(cur);
+            } else {
+                let expected = cas.unwrap_or(cur.version);
+                let new_ver =
+                    update_node_tags_cas_tx(tx, pg_schema, scope, id, &merged, expected, now)
+                        .await?;
+                let idx_tbl =
+                    qualify_table(pg_schema, "node_tag_index").map_err(CommitError::Validation)?;
+                let ins = format!(
+                    "INSERT INTO {idx_tbl} (scope, tag, node_id, source, created_at) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (scope, tag, node_id) DO UPDATE SET \
+                       source = EXCLUDED.source, created_at = EXCLUDED.created_at"
+                );
+                for t in &added {
+                    tx.execute(
+                        &ins,
+                        &[
+                            PgValue::text(scope),
+                            PgValue::text(t),
+                            PgValue::text(id),
+                            PgValue::text(actor),
+                            PgValue::int64(now),
+                        ],
+                    )
+                    .await?;
+                }
+                let node = Node {
+                    tags: merged,
+                    version: new_ver,
+                    updated_at: now,
+                    ..cur
+                };
+                let pl = node_tags_delta_payload(&node.id, &added, &node.tags, node.version);
+                push_ev(events, NodeTagsAdded.as_str(), actor, &node.id, pl, now);
+                out.nodes.push(node);
+            }
+        }
+        CommitOp::RemoveTags { id, tags, actor } => {
+            let id = id.trim();
+            let cas = cas_nodes.remove(id);
+            let actor = actor.trim();
+            let rem = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let cur = load_node_for_update_tx(tx, pg_schema, scope, id)
+                .await?
+                .filter(|n| !n.deleted)
+                .ok_or_else(|| CommitError::Validation(format!("node '{id}' does not exist")))?;
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(cur.tags.len());
+            for t in &cur.tags {
+                if rem.contains(t) {
+                    removed.push(t.clone());
+                } else {
+                    kept.push(t.clone());
+                }
+            }
+            if removed.is_empty() {
+                out.nodes.push(cur);
+            } else {
+                let expected = cas.unwrap_or(cur.version);
+                let new_ver =
+                    update_node_tags_cas_tx(tx, pg_schema, scope, id, &kept, expected, now).await?;
+                let idx_tbl =
+                    qualify_table(pg_schema, "node_tag_index").map_err(CommitError::Validation)?;
+                let del = format!(
+                    "DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2 AND tag = ANY($3)"
+                );
+                tx.execute(
+                    &del,
+                    &[
+                        PgValue::text(scope),
+                        PgValue::text(id),
+                        PgValue::text_array(removed.clone()),
+                    ],
+                )
+                .await?;
+                let node = Node {
+                    tags: kept,
+                    version: new_ver,
+                    updated_at: now,
+                    ..cur
+                };
+                let pl = node_tags_delta_payload(&node.id, &removed, &node.tags, node.version);
+                push_ev(events, NodeTagsRemoved.as_str(), actor, &node.id, pl, now);
+                out.nodes.push(node);
+            }
+        }
+        CommitOp::PutEdge {
+            actor,
+            src,
+            dst,
+            kind,
+        } => {
+            let s = src.trim().to_string();
+            let d = dst.as_str();
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            let edges_tbl = qualify_table(pg_schema, "edges").map_err(CommitError::Validation)?;
+            let sql = format!(
+                "INSERT INTO {edges_tbl} (scope, src, dst, kind, created_at) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (scope, src, dst, kind) DO UPDATE SET created_at = EXCLUDED.created_at"
+            );
+            tx.execute(
+                &sql,
+                &[
+                    PgValue::text(scope),
+                    PgValue::text(&s),
+                    PgValue::text(&d),
+                    PgValue::text(&k),
+                    PgValue::int64(now),
+                ],
+            )
+            .await?;
+            let edge = Edge {
+                src: s,
+                dst: d.clone(),
+                kind: k,
+                created_at: now,
+            };
+            let pl = edge_event_payload(&edge.src, &edge.dst, &edge.kind);
+            push_ev(events, EdgePut.as_str(), actor.trim(), &d, pl, now);
+            out.edges.push(edge);
+        }
+        CommitOp::DeleteEdge {
+            actor,
+            src,
+            dst,
+            kind,
+        } => {
+            let s = src.trim();
+            let d = dst.as_str();
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            let edges_tbl = qualify_table(pg_schema, "edges").map_err(CommitError::Validation)?;
+            let sql = format!(
+                "DELETE FROM {edges_tbl} WHERE scope = $1 AND src = $2 AND dst = $3 AND kind = $4"
+            );
+            let n = tx
+                .execute(
+                    &sql,
+                    &[
+                        PgValue::text(scope),
+                        PgValue::text(s),
+                        PgValue::text(&d),
+                        PgValue::text(&k),
+                    ],
+                )
+                .await?;
+            if n > 0 {
+                let pl = edge_event_payload(s, &d, &k);
+                push_ev(events, EdgeDeleted.as_str(), actor.trim(), &d, pl, now);
+            }
+        }
+        CommitOp::EmitEvent {
+            kind,
+            actor,
+            target,
+            payload,
+        } => {
+            push_ev(events, kind, actor, target, payload.clone(), now);
+        }
+        CommitOp::TablePut {
+            table,
+            pk,
+            values,
+            actor,
+            silent,
+        } => {
+            let spec = require_table_spec_tx(tx, pg_schema, scope, table, table_specs).await?;
+            let norm_pk = spec
+                .validate_pk(pk.clone())
+                .map_err(CommitError::Validation)?;
+            let cas = cas_tables.remove(&(table.clone(), norm_pk.display_key()));
+            let (row, pl, tgt) =
+                apply_table_put_tx(tx, ts, &spec, &norm_pk, values, cas, now).await?;
+            if !silent {
+                push_ev(events, TablePut.as_str(), actor.trim(), &tgt, pl, now);
+            }
+            out.table_rows.push(TableRowResult {
+                table: table.clone(),
+                row,
+            });
+        }
+        CommitOp::TablePatch {
+            table,
+            pk,
+            fields,
+            actor,
+            silent,
+        } => {
+            let spec = require_table_spec_tx(tx, pg_schema, scope, table, table_specs).await?;
+            let norm_pk = spec
+                .validate_pk(pk.clone())
+                .map_err(CommitError::Validation)?;
+            let cas = cas_tables.remove(&(table.clone(), norm_pk.display_key()));
+            let (row, pl, tgt) =
+                apply_table_patch_tx(tx, ts, &spec, &norm_pk, fields, cas, now).await?;
+            if !silent {
+                push_ev(events, TablePatch.as_str(), actor.trim(), &tgt, pl, now);
+            }
+            out.table_rows.push(TableRowResult {
+                table: table.clone(),
+                row,
+            });
+        }
+        CommitOp::TableDelete {
+            table,
+            pk,
+            actor,
+            silent,
+        } => {
+            let spec = require_table_spec_tx(tx, pg_schema, scope, table, table_specs).await?;
+            let norm_pk = spec
+                .validate_pk(pk.clone())
+                .map_err(CommitError::Validation)?;
+            let cas = cas_tables.remove(&(table.clone(), norm_pk.display_key()));
+            if let Some(deleted) =
+                apply_table_delete_tx(tx, pg_schema, scope, &spec, &norm_pk, cas).await?
+            {
+                if !silent {
+                    let pl = impromptu_store::table_event_payload(table, &deleted.pk, None, None);
+                    let tgt = impromptu_store::table_event_target(table, &deleted.pk);
+                    push_ev(events, TableDeleted.as_str(), actor.trim(), &tgt, pl, now);
+                }
+                out.deleted_rows.push(deleted);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_ev(
+    events: &mut Vec<PendingEvent>,
+    kind: &str,
+    actor: &str,
+    target: &str,
+    payload: Value,
+    created_at: i64,
+) {
+    events.push(PendingEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        target: target.to_string(),
+        payload,
+        created_at,
+    });
+}
+
+struct NodeWrite<'a> {
+    id: &'a str,
+    tags: &'a [String],
+    owner: &'a str,
+    body: &'a Value,
+    now_ms: i64,
+    cas_expected: Option<u64>,
+    tombstone_version: Option<u64>,
+}
+
+/// Writes a node row using PostgreSQL atomic `UPDATE ... WHERE version = $N RETURNING version`
+/// (or `INSERT ... ON CONFLICT (scope, id) DO NOTHING RETURNING version` for create-if-absent).
+async fn write_node_cas_tx(
+    tx: &mut dyn PgTx,
+    ts: TableScope<'_>,
+    w: NodeWrite<'_>,
+) -> Result<u64, CommitTxFailure> {
+    let nodes_tbl = qualify_table(ts.pg_schema, "nodes").map_err(CommitError::Validation)?;
+    match w.cas_expected {
+        Some(0) => {
+            if let Some(tomb_ver) = w.tombstone_version {
+                let tv = i64::try_from(tomb_ver).unwrap_or(i64::MAX);
+                let sql = format!(
+                    "UPDATE {nodes_tbl} \
+                     SET tags = $3, owner = $4, body = $5, version = version + 1, updated_at = $6, deleted = FALSE \
+                     WHERE scope = $1 AND id = $2 AND deleted AND version = $7 \
+                     RETURNING version"
+                );
+                let rows = tx
+                    .query(
+                        &sql,
+                        &[
+                            PgValue::text(ts.scope),
+                            PgValue::text(w.id),
+                            PgValue::text_array(w.tags.to_vec()),
+                            PgValue::text(w.owner),
+                            PgValue::jsonb(w.body.clone()),
+                            PgValue::int64(w.now_ms),
+                            PgValue::int64(tv),
+                        ],
+                    )
+                    .await?;
+                if let Some(r) = rows.first() {
+                    return r
+                        .get_u64(0)
+                        .map_err(|e| CommitTxFailure::from(CommitError::Backend(e)));
+                }
+            } else {
+                let sql = format!(
+                    "INSERT INTO {nodes_tbl} (scope, id, tags, owner, body, version, updated_at, deleted) \
+                     VALUES ($1, $2, $3, $4, $5, 1, $6, FALSE) \
+                     ON CONFLICT (scope, id) DO NOTHING RETURNING version"
+                );
+                let rows = tx
+                    .query(
+                        &sql,
+                        &[
+                            PgValue::text(ts.scope),
+                            PgValue::text(w.id),
+                            PgValue::text_array(w.tags.to_vec()),
+                            PgValue::text(w.owner),
+                            PgValue::jsonb(w.body.clone()),
+                            PgValue::int64(w.now_ms),
+                        ],
+                    )
+                    .await?;
+                if let Some(r) = rows.first() {
+                    return r
+                        .get_u64(0)
+                        .map_err(|e| CommitTxFailure::from(CommitError::Backend(e)));
+                }
+            }
+            let cur = current_live_node_version_tx(tx, ts.pg_schema, ts.scope, w.id).await?;
+            Err(CommitError::PreconditionFailed(cas_conflict("node", w.id, 0, cur)).into())
+        }
+        Some(expected) => {
+            let exp_i64 = i64::try_from(expected).unwrap_or(i64::MAX);
+            let sql = format!(
+                "UPDATE {nodes_tbl} \
+                 SET tags = $3, owner = $4, body = $5, version = version + 1, updated_at = $6, deleted = FALSE \
+                 WHERE scope = $1 AND id = $2 AND NOT deleted AND version = $7 \
+                 RETURNING version"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        PgValue::text(ts.scope),
+                        PgValue::text(w.id),
+                        PgValue::text_array(w.tags.to_vec()),
+                        PgValue::text(w.owner),
+                        PgValue::jsonb(w.body.clone()),
+                        PgValue::int64(w.now_ms),
+                        PgValue::int64(exp_i64),
+                    ],
+                )
+                .await?;
+            match rows.first() {
+                Some(r) => r
+                    .get_u64(0)
+                    .map_err(|e| CommitTxFailure::from(CommitError::Backend(e))),
+                None => {
+                    let cur =
+                        current_live_node_version_tx(tx, ts.pg_schema, ts.scope, w.id).await?;
+                    Err(
+                        CommitError::PreconditionFailed(cas_conflict("node", w.id, expected, cur))
+                            .into(),
+                    )
+                }
+            }
+        }
+        None => {
+            let sql = format!(
+                "INSERT INTO {nodes_tbl} (scope, id, tags, owner, body, version, updated_at, deleted) \
+                 VALUES ($1, $2, $3, $4, $5, 1, $6, FALSE) \
+                 ON CONFLICT (scope, id) DO UPDATE SET \
+                   tags = EXCLUDED.tags, \
+                   owner = EXCLUDED.owner, \
+                   body = EXCLUDED.body, \
+                   version = {nodes_tbl}.version + 1, \
+                   updated_at = EXCLUDED.updated_at, \
+                   deleted = FALSE \
+                 RETURNING version"
+            );
+            let rows = tx
+                .query(
+                    &sql,
+                    &[
+                        PgValue::text(ts.scope),
+                        PgValue::text(w.id),
+                        PgValue::text_array(w.tags.to_vec()),
+                        PgValue::text(w.owner),
+                        PgValue::jsonb(w.body.clone()),
+                        PgValue::int64(w.now_ms),
+                    ],
+                )
+                .await?;
+            rows.first()
+                .ok_or_else(|| CommitError::Backend("node upsert returned no version".into()))?
+                .get_u64(0)
+                .map_err(|e| CommitTxFailure::from(CommitError::Backend(e)))
+        }
+    }
+}
+
+async fn update_node_tags_cas_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    id: &str,
+    tags: &[String],
+    expected: u64,
+    now_ms: i64,
+) -> Result<u64, CommitTxFailure> {
+    let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
+    let exp_i64 = i64::try_from(expected).unwrap_or(i64::MAX);
+    let sql = format!(
+        "UPDATE {nodes_tbl} SET tags = $3, version = version + 1, updated_at = $4 \
+         WHERE scope = $1 AND id = $2 AND NOT deleted AND version = $5 RETURNING version"
+    );
+    let rows = tx
+        .query(
+            &sql,
+            &[
+                PgValue::text(scope),
+                PgValue::text(id),
+                PgValue::text_array(tags.to_vec()),
+                PgValue::int64(now_ms),
+                PgValue::int64(exp_i64),
+            ],
+        )
+        .await?;
+    match rows.first() {
+        Some(r) => r
+            .get_u64(0)
+            .map_err(|e| CommitTxFailure::from(CommitError::Backend(e))),
+        None => {
+            let cur = current_live_node_version_tx(tx, pg_schema, scope, id).await?;
+            Err(CommitError::PreconditionFailed(cas_conflict("node", id, expected, cur)).into())
+        }
+    }
+}
+
+async fn sync_node_tags_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    node_id: &str,
+    tags: &[String],
+    source: &str,
+    now_ms: i64,
+) -> Result<(), CommitTxFailure> {
+    let idx_tbl = qualify_table(pg_schema, "node_tag_index").map_err(CommitError::Validation)?;
+    if tags.is_empty() {
+        return purge_node_tags_tx(tx, pg_schema, scope, node_id).await;
+    }
+    let del_sql =
+        format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2 AND NOT (tag = ANY($3))");
+    tx.execute(
+        &del_sql,
+        &[
+            PgValue::text(scope),
+            PgValue::text(node_id),
+            PgValue::text_array(tags.to_vec()),
+        ],
+    )
+    .await?;
+
+    let ins_sql = format!(
+        "INSERT INTO {idx_tbl} (scope, tag, node_id, source, created_at) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (scope, tag, node_id) DO NOTHING"
+    );
+    for tag in tags {
+        tx.execute(
+            &ins_sql,
+            &[
+                PgValue::text(scope),
+                PgValue::text(tag),
+                PgValue::text(node_id),
+                PgValue::text(source),
+                PgValue::int64(now_ms),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn purge_node_tags_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    node_id: &str,
+) -> Result<(), CommitTxFailure> {
+    let idx_tbl = qualify_table(pg_schema, "node_tag_index").map_err(CommitError::Validation)?;
+    let sql = format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2");
+    tx.execute(&sql, &[PgValue::text(scope), PgValue::text(node_id)])
+        .await?;
+    Ok(())
+}
+
+async fn load_node_for_update_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    id: &str,
+) -> Result<Option<Node>, CommitTxFailure> {
+    let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
+    let sql = format!(
+        "SELECT id, tags, owner, body, version, updated_at, deleted \
+         FROM {nodes_tbl} WHERE scope = $1 AND id = $2 FOR UPDATE"
+    );
+    let rows = tx
+        .query(&sql, &[PgValue::text(scope), PgValue::text(id)])
+        .await?;
+    rows.first()
+        .map(row_to_node)
+        .transpose()
+        .map_err(|e| CommitTxFailure::from(CommitError::Backend(e)))
+}
+
+async fn current_live_node_version_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    id: &str,
+) -> Result<u64, CommitTxFailure> {
+    let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
+    let sql =
+        format!("SELECT version FROM {nodes_tbl} WHERE scope = $1 AND id = $2 AND NOT deleted");
+    let rows = tx
+        .query(&sql, &[PgValue::text(scope), PgValue::text(id)])
+        .await?;
+    match rows.first() {
+        Some(r) => r
+            .get_u64(0)
+            .map_err(|e| CommitTxFailure::from(CommitError::Backend(e))),
+        None => Ok(0),
+    }
+}
+
+async fn require_table_spec_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    table: &str,
+    cache: &mut HashMap<String, TableSpec>,
+) -> Result<TableSpec, CommitTxFailure> {
+    if let Some(spec) = cache.get(table) {
+        return Ok(spec.clone());
+    }
+    let loaded = load_table_spec_tx(tx, pg_schema, scope, table).await?;
+    match loaded {
+        Some((spec, _)) => {
+            cache.insert(table.to_string(), spec.clone());
+            Ok(spec)
+        }
+        None => Err(CommitError::Validation(format!(
+            "table '{table}' is not registered; call ensure_table first"
+        ))
+        .into()),
+    }
+}

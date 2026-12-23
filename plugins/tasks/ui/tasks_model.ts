@@ -1,7 +1,7 @@
-// Pure data model, ranking, semantic-zoom projection & Kahn topological waves for `tasks.board`
-// (`specs/tasks.md` §§7.1, 7.2, 7.4, 10.1 M2.2, 11.3). Zero DOM, zero legacy symbols, zero raw `"waiting:"` parsing.
+// Pure data model, parsers, markdown/principal helpers & filter matching for `plugins/tasks/ui`
+// (`specs/tasks.md` §§3.3, 7.1, 7.2, 7.4, 7.5). Zero DOM, zero raw wait-tag parsing.
 
-import type { IconName } from '@imp/components/icon';
+import { formatDuration, isSafeUrl } from '@imp/core/format';
 import {
   type PageSearchItem,
   type PageSearchTag,
@@ -9,10 +9,20 @@ import {
   isSearchTagBody,
   sanitizeNodeSearchTag,
 } from '@imp/components/omnibox_helpers';
-import type { TasksBadgePreset, TasksSummarySnapshot } from './index.js';
 
 export const TASKS_LIST_PATH: string = ['', 'api', 'tasks'].join('/');
 export const TASKS_PROPOSAL_RESOLVE_PREFIX: string = ['', 'api', 'tasks', 'proposals'].join('/');
+export const TASKS_INBOX_PREFIX: string = ['', 'api', 'inbox'].join('/');
+export const TASKS_TOOL_ACCESS_KIND = 'tool_access_request' as const;
+export const TASKS_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync' as const;
+export const TASKS_DEFAULT_APPROVAL_TTL_SECS = 1800;
+export const TASKS_MAX_NET_APPROVAL_TTL_SECS = 14400;
+export const TASKS_SHELL_NET_SCOPE_NOTE =
+  'Lifts shell network isolation for matching commands (other sandbox guards stay on).';
+export const DEFAULT_TASK_DEFER_MS = 4 * 60 * 60 * 1_000;
+export const DONE_WINDOW_30M_MS = 30 * 60 * 1_000;
+export const DONE_WINDOW_24H_MS = 24 * 60 * 60 * 1_000;
+export const DONE_WINDOW_WEEK_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export type TaskStatus =
   | 'todo'
@@ -25,8 +35,320 @@ export type TaskStatus =
   | 'archived';
 
 export type BlockedKind = 'dependency' | 'external' | 'parked' | 'owner';
-export type TaskTab = 'attention' | 'global';
-export type TaskDefaultTabSetting = 'auto' | 'attention' | 'global';
+export type TaskResolutionBadgeKind = 'superseded' | 'already_shipped' | 'duplicate';
+export type TaskTab = 'global' | 'explore';
+export type TaskDefaultTabSetting = 'global' | 'explore';
+export type AttentionReason = 'decision' | 'review' | 'triage' | 'stalled';
+export type StallKind = 'retry_capped' | 'conflict_peeled' | 'idle_past_sla';
+export type WorkstreamKind = 'container' | 'thread' | 'chain' | 'standalone';
+export type TaskStageFilter = 'queued' | 'in_progress' | 'in_review' | 'merge_train' | 'done' | 'blocked';
+
+export const ATTENTION_REASONS: readonly AttentionReason[] = Object.freeze([
+  'decision',
+  'review',
+  'triage',
+  'stalled',
+]);
+
+export interface TaskSlaThresholds {
+  readonly in_progress_ms: number;
+  readonly in_review_ms: number;
+  readonly approved_ms: number;
+  readonly external_ms: number;
+  readonly peel_threshold: number;
+}
+
+export const DEFAULT_TASK_SLA: TaskSlaThresholds = Object.freeze({
+  in_progress_ms: 1_800_000,
+  in_review_ms: 1_800_000,
+  approved_ms: 900_000,
+  external_ms: 0,
+  peel_threshold: 2,
+});
+
+export type StallActorState = 'working' | 'idle' | 'stale' | 'offline';
+
+export interface TaskStallInfo {
+  readonly stage?: string | null;
+  readonly label?: string | null;
+  readonly cause?: string | null;
+  readonly count?: number | null;
+  readonly limit?: number | null;
+  readonly sla_ms?: number | null;
+  readonly circuit_open?: boolean;
+  readonly conflict_files?: readonly string[];
+  readonly actor?: string | null;
+  readonly actor_state?: StallActorState | null;
+  readonly actor_tool?: string | null;
+  readonly actor_last_seen_ms?: number | null;
+}
+
+export type TaskStallPrimaryAction = 'retry' | 'unblock' | 'defer' | 'inspect';
+
+export interface TaskStallDiagnosis {
+  readonly kind: StallKind;
+  readonly tone: 'danger' | 'warn';
+  readonly badgeLabel: string;
+  readonly headline: string;
+  readonly causeLabel: 'Why' | 'Prior error' | 'Last error' | null;
+  readonly cause: string | null;
+  readonly conflicts: string | null;
+  readonly actorRole: 'Worker' | 'Reviewer';
+  readonly actor: string | null;
+  readonly actorState: StallActorState | null;
+  readonly actorStatusText: string | null;
+  readonly progress: string | null;
+  readonly guidance: string;
+  readonly primaryAction: TaskStallPrimaryAction;
+  readonly canRetry: boolean;
+  readonly canUnblock: boolean;
+  readonly detail: string | null;
+}
+
+export interface TaskAttention {
+  readonly reason: AttentionReason;
+  readonly ask: string;
+  readonly unblocks_count: number;
+  readonly since_ms: number;
+  readonly stall_kind?: StallKind | null;
+  readonly stall?: TaskStallInfo | null;
+  readonly inline_actions: readonly string[];
+}
+
+export interface NeedsYouCounts {
+  readonly total: number;
+  readonly decision: number;
+  readonly review: number;
+  readonly triage: number;
+  readonly stalled: number;
+}
+
+export interface StageCounts {
+  readonly blocked: number;
+  readonly in_progress: number;
+  readonly in_review: number;
+  readonly approved: number;
+  readonly todo: number;
+  readonly done: number;
+}
+
+export interface TaskReviewView {
+  readonly reviewers: readonly string[];
+  readonly round: number;
+  readonly approvals: number;
+  readonly required_approvals: number;
+}
+
+export interface TaskReviewRecord {
+  readonly reviewer: string;
+  readonly verdict: string;
+  readonly comment?: string | null;
+  readonly at: number;
+}
+
+export interface TaskDiffStat {
+  readonly additions: number;
+  readonly deletions: number;
+  readonly files?: number | null;
+}
+
+export interface TaskChangeView {
+  readonly pending_change?: string | null;
+  readonly submitted_change?: string | null;
+  readonly promoted_rev?: string | null;
+  readonly state?: string | null;
+  readonly batch_id?: string | null;
+  readonly batch_phase?: string | null;
+  readonly batch_tier?: string | null;
+  readonly peel_count?: number | null;
+  readonly conflict_files: readonly string[];
+  readonly diff_stat?: TaskDiffStat | null;
+  readonly review_url?: string | null;
+}
+
+export interface TaskEdgesView {
+  readonly parent_id?: string | null;
+  readonly child_ids: readonly string[];
+  readonly depends_on: readonly string[];
+  readonly unblocks: readonly string[];
+  readonly derived_from: readonly string[];
+  readonly relates_to: readonly string[];
+  readonly assigned_to: readonly string[];
+  readonly review_by: readonly string[];
+  readonly working_on: readonly string[];
+}
+
+export interface MergeTrainBatch {
+  readonly batch_id: string;
+  readonly phase: string;
+  readonly tier?: string | null;
+  readonly task_ids: readonly string[];
+  readonly count: number;
+  readonly base_rev?: string | null;
+  readonly target_rev?: string | null;
+  readonly started_at_ms: number;
+}
+
+export interface MergeTrainSummary {
+  readonly in_train_count: number;
+  readonly unbatched_count: number;
+  readonly batches: readonly MergeTrainBatch[];
+}
+
+export interface TaskTriageFinding {
+  readonly summary: string;
+  readonly location?: string | null;
+  readonly detail?: string | null;
+}
+
+export interface TaskTriageRelatedTask {
+  readonly id: string;
+  readonly exists: boolean;
+  readonly title?: string | null;
+  readonly status?: TaskStatus | null;
+}
+
+export interface TaskTriageLink {
+  readonly label: string;
+  readonly view: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly plugin?: string | null;
+}
+
+export interface TaskTriageContext {
+  readonly kind_label?: string | null;
+  readonly source_label?: string | null;
+  readonly source_description?: string | null;
+  readonly automated: boolean;
+  readonly blocks_landing?: boolean | null;
+  readonly rule_id?: string | null;
+  readonly rule_label?: string | null;
+  readonly severity?: string | null;
+  readonly headline?: string | null;
+  readonly summary?: string | null;
+  readonly why_it_matters?: string | null;
+  readonly recommendation?: string | null;
+  readonly caveat?: string | null;
+  readonly scope_label?: string | null;
+  readonly finding_count?: number | null;
+  readonly occurrence?: number | null;
+  readonly findings: readonly TaskTriageFinding[];
+  readonly detail?: string | null;
+  readonly file_scopes: readonly string[];
+  readonly related_tasks: readonly TaskTriageRelatedTask[];
+  readonly related_links: readonly TaskTriageLink[];
+  readonly re_triage_reason?: string | null;
+  readonly last_seen_at?: number | null;
+  readonly accept_hint?: string | null;
+  readonly reject_hint?: string | null;
+}
+
+export interface TaskTriageItem {
+  readonly id: string;
+  readonly title: string;
+  readonly ask: string;
+  readonly source: string;
+  readonly kind: string;
+  readonly author?: string | null;
+  readonly trusted: boolean;
+  readonly priority: number;
+  readonly areas: readonly string[];
+  readonly url?: string | null;
+  readonly action_path?: string | null;
+  readonly expected_revision?: string | null;
+  readonly updated_at: number;
+  readonly context?: TaskTriageContext | null;
+}
+
+export interface TaskInboxItem {
+  readonly id: string;
+  readonly reason: 'decision' | 'review';
+  readonly kind: string;
+  readonly title: string;
+  readonly ask: string;
+  readonly options: readonly string[];
+  readonly requester: string;
+  readonly since_ms: number;
+  readonly one_way: boolean;
+}
+
+export type TaskApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
+
+export interface TaskPendingApproval {
+  readonly id: string;
+  readonly node_version: number;
+  readonly status: string;
+  readonly agent: string;
+  readonly tool: string | null;
+  readonly scope: string | null;
+  readonly action: string | null;
+  readonly target: string | null;
+  readonly domain: string | null;
+  readonly command: string | null;
+  readonly reason: string;
+  readonly ttl_secs: number | null;
+  readonly task_id: string | null;
+  readonly task_title: string | null;
+  readonly updated_ms: number;
+}
+
+export interface WorkstreamOriginThread {
+  readonly id: string;
+  readonly channel?: string | null;
+  readonly title?: string | null;
+}
+
+export interface CriticalBlockerView {
+  readonly task_id: string;
+  readonly title: string;
+  readonly status?: TaskStatus | null;
+  readonly attention_reason?: AttentionReason | null;
+  readonly unblocks_count: number;
+  readonly chain_len: number;
+  readonly external: boolean;
+  readonly missing: boolean;
+}
+
+export interface WorkstreamView {
+  readonly id: string;
+  readonly kind: WorkstreamKind;
+  readonly title: string;
+  readonly done_count: number;
+  readonly total_count: number;
+  readonly leaf_counts: Readonly<Record<string, number>>;
+  readonly active_agents: readonly string[];
+  readonly critical_blocker: CriticalBlockerView | null;
+  readonly areas: readonly string[];
+  readonly origin_thread?: WorkstreamOriginThread | null;
+  readonly completed: boolean;
+  readonly task_ids: readonly string[];
+  readonly updated_at: number;
+  readonly priority: number;
+}
+
+export interface TaskThreadMessage {
+  readonly id: string;
+  readonly author: string;
+  readonly body: string;
+  readonly thread_id?: string | null;
+  readonly node_id?: string | null;
+  readonly waiting_on: readonly TaskWaitingEntry[];
+  readonly created_at: number;
+}
+
+export type TaskBlockerCategory = 'waiting' | 'dependency' | 'parked' | 'failure' | 'other';
+
+/** Resolved, UI-ready blocker explanation for a blocked or prerequisite-gated task. */
+export interface TaskBlocker {
+  readonly category: TaskBlockerCategory;
+  readonly label: string;
+  readonly summary: string;
+  readonly stage?: string | null;
+  readonly target?: string | null;
+  readonly dependency_count?: number;
+  readonly circuit_open?: boolean;
+  readonly detail?: string | null;
+}
 
 export interface TaskDecision {
   readonly id: string;
@@ -66,6 +388,8 @@ export interface TaskOriginEntry {
   readonly title?: string | null;
   readonly text?: string | null;
   readonly author?: string | null;
+  readonly channel?: string | null;
+  readonly thread_id?: string | null;
   readonly stub?: string | null;
 }
 
@@ -116,7 +440,15 @@ export interface TaskRow {
   readonly blocked_kind?: BlockedKind | null;
   readonly blocked_reason?: string | null;
   readonly parked_reason?: string | null;
+  readonly parked_stage?: string | null;
+  readonly circuit_open?: boolean;
+  readonly last_promote_error?: string | null;
+  readonly last_canary_error?: string | null;
+  readonly last_submit_error?: string | null;
+  readonly last_dispatch_error?: string | null;
+  readonly blocker?: TaskBlocker | null;
   readonly resolution?: string | null;
+  readonly superseded_by?: string | null;
   readonly acceptance?: readonly string[];
   readonly steps?: readonly string[];
   readonly file_scopes?: readonly string[];
@@ -124,7 +456,17 @@ export interface TaskRow {
   readonly tags: readonly string[];
   readonly version: number;
   readonly updated_at: number;
+  readonly created_ms?: number | null;
+  readonly active_form_at_ms?: number | null;
+  readonly stage_entered_ms?: number | null;
+  readonly completed_at_ms?: number | null;
+  readonly deferred_until_ms?: number | null;
+  readonly origin_message_id?: string | null;
+  readonly origin_thread_id?: string | null;
+  readonly discussion_thread_id?: string | null;
+  readonly thread_id?: string | null;
   readonly parent_id?: string | null;
+  readonly parent_title?: string | null;
   readonly children_ids: readonly string[];
   readonly depends_on: readonly string[];
   readonly derived_from: readonly string[];
@@ -136,6 +478,12 @@ export interface TaskRow {
   readonly waiting_on?: readonly TaskWaitingEntry[];
   readonly descendant_waiting?: readonly TaskWaitingEntry[];
   readonly unblocks_count?: number | null;
+  readonly attention_reason?: AttentionReason | null;
+  readonly attention?: TaskAttention | null;
+  readonly areas?: readonly string[];
+  readonly review?: TaskReviewView | null;
+  readonly change?: TaskChangeView | null;
+  readonly edges?: TaskEdgesView | null;
 }
 
 export interface TaskTimelineEvent {
@@ -152,6 +500,12 @@ export interface TaskDetailPayload {
   readonly children: readonly TaskRow[];
   readonly ancestors: readonly TaskRow[];
   readonly relates_to: readonly string[];
+  readonly related?: readonly TaskPrereqEntry[];
+  readonly unblocks?: readonly TaskPrereqEntry[];
+  readonly edges?: TaskEdgesView | null;
+  readonly review_history?: readonly TaskReviewRecord[];
+  readonly thread_id?: string | null;
+  readonly thread?: readonly TaskThreadMessage[];
   readonly readiness_ready: boolean;
   readonly readiness_unblocks_count: number;
   readonly timeline: readonly TaskTimelineEvent[];
@@ -184,6 +538,14 @@ export interface TasksListResponse {
   readonly next_cursor_ts: number | null;
   readonly next_cursor_id: string | null;
   readonly proposals: readonly TaskProposal[];
+  readonly triage_items: readonly TaskTriageItem[];
+  readonly inbox_items: readonly TaskInboxItem[];
+  readonly pending_approvals: readonly TaskPendingApproval[];
+  readonly pending_tool_access_count: number;
+  readonly merge_train: MergeTrainSummary | null;
+  readonly default_defer_ms: number | null;
+  readonly workstreams?: readonly WorkstreamView[];
+  readonly completed_workstream_count?: number;
   readonly dag_epoch: number;
 }
 
@@ -192,68 +554,35 @@ export interface TasksBoardRouteParams {
   readonly focus: string;
   readonly scope: string;
   readonly status: string;
+  readonly filter: string;
   readonly q: string;
   readonly task: string;
+  readonly needsTabRedirect?: boolean;
 }
 
-export interface AttentionItem {
-  readonly kind: 'waiting' | 'blocked_escalation';
-  readonly task: TaskRow;
-  readonly parentTitle: string | null;
-  readonly unblocksCount: number;
-  readonly oldestMs: number;
-  readonly promptSnippet: string;
+export interface ParsedTaskFilterTokens {
+  readonly needsYou: boolean;
+  readonly reasons: readonly AttentionReason[];
+  readonly owner: string;
+  readonly role: string;
+  readonly completed: boolean;
+  readonly batch: string;
+  readonly stage: TaskStageFilter | '';
 }
 
-export interface AttentionQueue {
-  readonly waitingOnYou: readonly AttentionItem[];
-  readonly blockedEscalations: readonly AttentionItem[];
-  readonly proposals: readonly TaskProposal[];
-  readonly activeCount: number;
-  readonly achievedTodayCount: number;
+export interface TaskFilterInput {
+  readonly scope: string;
+  readonly status: string;
+  readonly q: string;
+  readonly filter?: string;
 }
 
-export type AchievedRecencyBucket = 'today' | 'week' | 'older';
-
-export interface AchievedGroup {
-  readonly bucket: AchievedRecencyBucket;
-  readonly label: string;
-  readonly items: readonly ProjectedGlobalItem[];
-}
-
-export interface ProjectedGlobalItem {
-  readonly task: TaskRow;
-  readonly ancestorTrail: readonly { readonly id: string; readonly title: string }[];
-  readonly unresolvedPrereqs: readonly TaskPrereqEntry[];
-  readonly primaryArea: string | null;
-}
-
-export interface GlobalRootLanes {
-  readonly live: readonly ProjectedGlobalItem[];
-  readonly upNext: readonly ProjectedGlobalItem[];
-  readonly achieved: readonly AchievedGroup[];
-  readonly achievedTotal: number;
-}
-
-export interface WaveItem {
-  readonly task: TaskRow;
-  readonly crossBranchDeps: readonly TaskPrereqEntry[];
-  readonly primaryArea: string | null;
-}
-
-export interface KahnWave {
-  readonly index: number;
-  readonly label: string;
-  readonly items: readonly WaveItem[];
-}
-
-export interface DrilledContainerView {
-  readonly focusId: string;
-  readonly focusTask: TaskRow | null;
-  readonly ancestors: readonly { readonly id: string; readonly title: string }[];
-  readonly waves: readonly KahnWave[];
-  readonly achieved: readonly AchievedGroup[];
-  readonly achievedTotal: number;
+export interface TaskFilterState {
+  readonly tab: TaskTab;
+  readonly scope: string;
+  readonly status: string;
+  readonly filter: string;
+  readonly q: string;
 }
 
 export interface ScopeFacetPill {
@@ -336,11 +665,18 @@ const VALID_BLOCKED_KINDS: ReadonlySet<BlockedKind> = new Set([
   'owner',
 ]);
 
-const LIVE_LEAF_STATUSES: ReadonlySet<TaskStatus> = new Set([
-  'in_progress',
-  'in_review',
-  'approved',
-  'needs_decision',
+const VALID_ATTENTION_REASONS: ReadonlySet<AttentionReason> = new Set(ATTENTION_REASONS);
+const VALID_STAGE_FILTERS: ReadonlySet<TaskStageFilter> = new Set([
+  'queued', 'in_progress', 'in_review', 'merge_train', 'done', 'blocked',
+]);
+const KNOWN_AREA_SLUGS: ReadonlySet<string> = new Set([
+  'agents', 'core', 'cron', 'docs', 'eval', 'feedback', 'flywheel', 'fs', 'gemini', 'imp',
+  'knowledge', 'mobile', 'models', 'net', 'pulse', 'services', 'shell', 'skills', 'spawn',
+  'specs', 'speech2text', 'store', 'swarm', 'tape', 'tasks', 'telemetry', 'turn', 'ui',
+  'verifiers', 'workbench',
+]);
+const TOP_LEVEL_SCOPE_AREAS: ReadonlySet<string> = new Set([
+  'agents', 'core', 'docs', 'eval', 'imp', 'mobile', 'skills', 'specs', 'ui', 'verifiers',
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -351,6 +687,11 @@ function asString(v: unknown): string | null {
   return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
 }
 
+function asRefString(v: unknown): string | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return asString(v);
+}
+
 function asStringList(v: unknown): readonly string[] {
   if (!Array.isArray(v)) return [];
   return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim());
@@ -358,6 +699,29 @@ function asStringList(v: unknown): readonly string[] {
 
 function asFiniteNumber(v: unknown, fallback = 0): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function asOptNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function asNonNegInt(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
+}
+
+function parseCountsMap(obj: unknown): Readonly<Record<string, number>> {
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  if (!isRecord(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== '__proto__' && typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return Object.freeze(out);
+}
+
+export function normalizeAttentionReason(raw: unknown): AttentionReason | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase() as AttentionReason;
+  return VALID_ATTENTION_REASONS.has(clean) ? clean : null;
 }
 
 export function normalizeTaskStatus(raw: unknown): TaskStatus {
@@ -372,79 +736,179 @@ export function normalizeBlockedKind(raw: unknown): BlockedKind | null {
   return VALID_BLOCKED_KINDS.has(clean) ? clean : null;
 }
 
+const RESOLUTION_BADGE_LABELS: Readonly<Record<TaskResolutionBadgeKind, string>> = Object.freeze({
+  superseded: 'Superseded',
+  already_shipped: 'Already shipped',
+  duplicate: 'Duplicate',
+});
+
+/** Normalizes a canonical terminal-done resolution marker (`superseded`, `already_shipped`, `duplicate`). */
+export function normalizeTaskResolutionBadge(raw: unknown): TaskResolutionBadgeKind | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'superseded' || clean === 'already_shipped' || clean === 'duplicate') return clean;
+  return null;
+}
+
+/** Returns the human-readable badge label for a canonical terminal-done resolution, or `null`. */
+export function taskResolutionLabel(raw: unknown): string | null {
+  const kind = normalizeTaskResolutionBadge(raw);
+  return kind ? RESOLUTION_BADGE_LABELS[kind] : null;
+}
+
+/** Resolves a `status:done` task's displayable resolution badge kind (never shown on non-done rows). */
+export function doneTaskResolutionKind(
+  task: Pick<TaskRow, 'status' | 'resolution' | 'superseded_by'>,
+): TaskResolutionBadgeKind | null {
+  if (task.status !== 'done') return null;
+  return normalizeTaskResolutionBadge(task.resolution)
+    ?? (normalizeTaskRefId(task.superseded_by) ? 'superseded' : null);
+}
+
+/** Normalizes an optional `superseded_by` task ID or `node:<id>` handle to a bare ID. */
+export function normalizeTaskRefId(raw: unknown): string | null {
+  const s = asString(raw);
+  if (!s) return null;
+  const bare = (s.startsWith('node:') ? s.slice(5) : s).trim();
+  return bare.length > 0 ? bare : null;
+}
+
 export function isTerminalStatus(status: TaskStatus): boolean {
   return status === 'done' || status === 'archived';
 }
 
+/** Normalizes `[plugins.tasks].default_tab` (`auto`, `attention`, `pipeline`, unknown -> `global`). */
 export function normalizeDefaultTabSetting(raw: unknown): TaskDefaultTabSetting {
-  if (typeof raw !== 'string') return 'auto';
-  const clean = raw.trim().toLowerCase();
-  if (clean === 'attention' || clean === 'global') return clean;
-  return 'auto';
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'explore' ? 'explore' : 'global';
 }
 
+/** Normalizes URL `tab` param: empty stays `''`, `explore` -> `explore`, legacy/unknown -> `global`. */
 export function normalizeTaskTabParam(raw: unknown): TaskTab | '' {
   if (typeof raw !== 'string') return '';
   const clean = raw.trim().toLowerCase();
-  if (clean === 'attention' || clean === 'global') return clean;
-  return '';
+  if (!clean) return '';
+  return clean === 'explore' ? 'explore' : 'global';
+}
+
+export function isBatchFocus(focus: string | null | undefined): boolean {
+  return typeof focus === 'string' && focus.trim().toLowerCase().startsWith('batch:');
+}
+
+export function parseBatchFocusId(focus: string | null | undefined): string {
+  if (!isBatchFocus(focus)) return '';
+  return focus!.trim().slice('batch:'.length).trim();
 }
 
 /**
- * Computes the initial active tab under `default_tab="auto"` (`specs/tasks.md` §§7, 11.3):
- * - Explicit `param.tab` (`attention` | `global`) always wins.
- * - Non-empty `focus` with empty `param.tab` opens `global` (focused container drill-in).
- * - Explicit `defaultTab` (`attention` | `global`, from config or `summary.defaultTab`) wins when `param.tab` is empty.
- * - When `defaultTab === 'auto'`:
- *   - For `needs_decision` / `attention` presets, open `attention` iff `badgeCount > 0`.
- *   - For `in_progress` / `active` / `open` / `none` / `custom` presets, open `attention` iff `attentionCount > 0`.
+ * Resolves the initial active tab (`Global` | `Explore`, `specs/tasks.md` §7):
+ * - Explicit `paramTab` wins (after mapping legacy `attention`/`pipeline`/unknown -> `global`).
+ * - Empty `paramTab` with a non-`batch:` `focus` opens `explore`.
+ * - Otherwise uses `defaultTab` (or `summary.defaultTab`), defaulting to `global`.
  */
 export function resolveInitialTasksTab(
-  paramTab: TaskTab | '' | undefined,
-  defaultTab: TaskDefaultTabSetting,
-  summary: TasksSummarySnapshot | null,
-  badgeCount: number,
-  preset?: TasksBadgePreset | null,
+  paramTab: string | undefined,
+  defaultTab: string | null | undefined,
+  summary?: { readonly defaultTab?: TaskDefaultTabSetting | null } | null,
   focus?: string | null,
 ): TaskTab {
-  if (paramTab === 'attention' || paramTab === 'global') return paramTab;
-  if (typeof focus === 'string' && focus.trim().length > 0) return 'global';
-  const effDefault =
-    defaultTab === 'attention' || defaultTab === 'global'
-      ? defaultTab
-      : summary?.defaultTab === 'attention' || summary?.defaultTab === 'global'
-        ? summary.defaultTab
-        : 'auto';
-  if (effDefault === 'attention' || effDefault === 'global') return effDefault;
-  const effPreset = preset ?? summary?.preset ?? 'in_progress';
-  if (effPreset !== 'needs_decision' && effPreset !== 'attention') {
-    const att = summary?.attentionCount ?? 0;
-    return att > 0 ? 'attention' : 'global';
+  const normParam = normalizeTaskTabParam(paramTab);
+  if (normParam) return normParam;
+  if (typeof focus === 'string' && focus.trim().length > 0 && !isBatchFocus(focus)) return 'explore';
+  if (defaultTab && defaultTab.trim().length > 0) return normalizeDefaultTabSetting(defaultTab);
+  if (summary?.defaultTab) return normalizeDefaultTabSetting(summary.defaultTab);
+  return 'global';
+}
+
+export function parseTaskFilterTokens(raw: string | null | undefined): ParsedTaskFilterTokens {
+  let needsYou = false;
+  const reasons = new Set<AttentionReason>();
+  let owner = '';
+  let role = '';
+  let completed = false;
+  let batch = '';
+  let stage: TaskStageFilter | '' = '';
+  for (const part of (raw ?? '').split(',')) {
+    const t = part.trim();
+    if (!t) continue;
+    const lc = t.toLowerCase();
+    if (lc === 'needs_you') needsYou = true;
+    else if (lc === 'completed') completed = true;
+    else if (lc === 'waiting_on_me') {
+      reasons.add('decision');
+      reasons.add('review');
+    } else if (lc.startsWith('reason:')) {
+      const r = normalizeAttentionReason(lc.slice(7));
+      if (r) reasons.add(r);
+    } else if (lc.startsWith('owner:')) {
+      owner = lc.slice(6).trim();
+    } else if (lc.startsWith('role:')) {
+      role = lc.slice(5).trim();
+    } else if (lc.startsWith('batch:')) {
+      batch = t.slice(6).trim();
+    } else if (lc.startsWith('stage:')) {
+      const st = lc.slice(6).trim() as TaskStageFilter;
+      if (VALID_STAGE_FILTERS.has(st)) stage = st;
+    }
   }
-  return badgeCount > 0 ? 'attention' : 'global';
+  return Object.freeze({
+    needsYou,
+    reasons: Object.freeze(ATTENTION_REASONS.filter((r) => reasons.has(r))),
+    owner,
+    role,
+    completed,
+    batch,
+    stage,
+  });
+}
+
+export function serializeTaskFilterTokens(tokens: Partial<ParsedTaskFilterTokens>): string {
+  const out: string[] = [];
+  if (tokens.needsYou) out.push('needs_you');
+  const seen = new Set(tokens.reasons ?? []);
+  for (const r of ATTENTION_REASONS) {
+    if (seen.has(r)) out.push(`reason:${r}`);
+  }
+  if (tokens.owner?.trim()) out.push(`owner:${tokens.owner.trim().toLowerCase()}`);
+  if (tokens.role?.trim()) out.push(`role:${tokens.role.trim().toLowerCase().replace(/^role:/, '')}`);
+  if (tokens.batch?.trim()) out.push(`batch:${tokens.batch.trim().replace(/^batch:/i, '')}`);
+  if (tokens.stage) out.push(`stage:${tokens.stage}`);
+  if (tokens.completed) out.push('completed');
+  return out.join(',');
 }
 
 export function parseTasksBoardParams(raw: Readonly<Record<string, unknown>>): TasksBoardRouteParams {
   const str = (k: string): string => (typeof raw[k] === 'string' ? raw[k].trim() : '');
+  const rawTab = str('tab').toLowerCase();
+  const tab = normalizeTaskTabParam(rawTab);
+  const rawScope = str('scope');
   const rawStatus = str('status').toLowerCase();
+  const needsTabRedirect = rawTab.length > 0 && rawTab !== tab;
   return Object.freeze({
-    tab: normalizeTaskTabParam(raw['tab']),
+    tab,
     focus: str('focus'),
-    scope: str('scope'),
+    scope: rawScope.toLowerCase() === 'all' ? '' : rawScope,
     status: rawStatus === 'all' ? '' : rawStatus,
+    filter: serializeTaskFilterTokens(parseTaskFilterTokens(str('filter'))),
     q: typeof raw['q'] === 'string' ? raw['q'] : '',
     task: str('task'),
+    ...(needsTabRedirect ? { needsTabRedirect: true } : {}),
   });
 }
 
 export interface TasksListQueryOptions {
-  readonly view?: 'attention' | 'global' | 'all' | 'archive';
+  readonly view?: 'global' | 'explore' | 'needs_you' | 'attention' | 'all' | 'archive';
   readonly focus?: string;
-  readonly scope?: 'leaves' | 'roots' | 'all';
+  readonly scope?: string;
+  readonly area?: string;
+  readonly attentionReason?: string;
+  readonly owner?: string;
+  readonly role?: string;
+  readonly batchId?: string;
   readonly status?: string;
   readonly channel?: string;
   readonly tag?: string;
   readonly q?: string;
+  readonly includeCompleted?: boolean;
   readonly includeArchived?: boolean;
   readonly includeProposals?: boolean;
   readonly limit?: number;
@@ -458,10 +922,16 @@ export function buildTasksListUrl(opts: TasksListQueryOptions = {}): string {
   if (opts.view) params.set('view', opts.view);
   if (opts.focus) params.set('focus', opts.focus);
   if (opts.scope) params.set('scope', opts.scope);
+  if (opts.area) params.set('area', opts.area);
+  if (opts.attentionReason) params.set('attention_reason', opts.attentionReason);
+  if (opts.owner) params.set('owner', opts.owner);
+  if (opts.role) params.set('role', opts.role);
+  if (opts.batchId) params.set('batch_id', opts.batchId);
   if (opts.status) params.set('status', opts.status);
   if (opts.channel) params.set('channel', opts.channel);
   if (opts.tag) params.set('tag', opts.tag);
   if (opts.q && opts.q.trim()) params.set('q', opts.q.trim());
+  if (opts.includeCompleted !== undefined) params.set('include_completed', opts.includeCompleted ? 'true' : 'false');
   if (opts.includeArchived !== undefined) params.set('include_archived', opts.includeArchived ? 'true' : 'false');
   if (opts.includeProposals !== undefined) params.set('include_proposals', opts.includeProposals ? 'true' : 'false');
   if (opts.limit !== undefined) params.set('limit', String(opts.limit));
@@ -502,7 +972,7 @@ function parseWaitingEntries(raw: unknown): readonly TaskWaitingEntry[] {
   const out: TaskWaitingEntry[] = [];
   for (const item of raw) {
     if (!isRecord(item)) continue;
-    const target = asString(item['target']) ?? asString(item['id']) ?? '';
+    const target = asString(item['wait_target']) ?? asString(item['target']) ?? asString(item['id']) ?? '';
     if (!target) continue;
     const rawKind = asString(item['kind'])?.toLowerCase();
     const kind: TaskWaitingEntry['kind'] =
@@ -572,6 +1042,482 @@ function parseDecision(raw: unknown): TaskDecision | null {
   });
 }
 
+function parsePrereqEntries(raw: unknown): readonly TaskPrereqEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TaskPrereqEntry[] = [];
+  for (const p of raw) {
+    if (!isRecord(p)) continue;
+    const pid = asString(p['id']);
+    if (!pid) continue;
+    const exists = p['exists'] !== false;
+    const deleted = Boolean(p['deleted']);
+    const status = p['status'] !== undefined && p['status'] !== null ? normalizeTaskStatus(p['status']) : null;
+    const stateStr = asString(p['state']);
+    const resolved =
+      typeof p['resolved'] === 'boolean'
+        ? p['resolved']
+        : stateStr !== null
+          ? stateStr === 'done'
+          : status === 'done';
+    out.push(
+      Object.freeze({
+        id: pid,
+        exists,
+        deleted,
+        title: asString(p['title']),
+        status,
+        resolved,
+        stub: asString(p['stub']),
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function parseStallInfo(raw: unknown): TaskStallInfo | null {
+  if (!isRecord(raw)) return null;
+  const stage = asString(raw['stage']);
+  const label = asString(raw['label']);
+  const cause = asString(raw['cause']);
+  const count = asOptNumber(raw['count']);
+  const limit = asOptNumber(raw['limit']);
+  const slaMs = asOptNumber(raw['sla_ms']);
+  const conflicts = asStringList(raw['conflict_files']);
+  const actor = asString(raw['actor']);
+  const stRaw = asString(raw['actor_state']);
+  const actorState: StallActorState | null =
+    stRaw === 'working' || stRaw === 'idle' || stRaw === 'stale' || stRaw === 'offline' ? stRaw : null;
+  const actorTool = asString(raw['actor_tool']);
+  const actorLastSeen = asOptNumber(raw['actor_last_seen_ms']);
+  return Object.freeze({
+    ...(stage ? { stage } : {}),
+    ...(label ? { label } : {}),
+    ...(cause ? { cause } : {}),
+    ...(count !== null && count > 0 ? { count: Math.floor(count) } : {}),
+    ...(limit !== null && limit > 0 ? { limit: Math.floor(limit) } : {}),
+    ...(slaMs !== null && slaMs > 0 ? { sla_ms: Math.floor(slaMs) } : {}),
+    ...(raw['circuit_open'] === true ? { circuit_open: true } : {}),
+    ...(conflicts.length > 0 ? { conflict_files: Object.freeze([...conflicts]) } : {}),
+    ...(actor ? { actor } : {}),
+    ...(actorState ? { actor_state: actorState } : {}),
+    ...(actorTool ? { actor_tool: actorTool } : {}),
+    ...(actorLastSeen !== null && actorLastSeen > 0 ? { actor_last_seen_ms: actorLastSeen } : {}),
+  });
+}
+
+function parseAttention(raw: unknown): TaskAttention | null {
+  if (!isRecord(raw)) return null;
+  const reason = normalizeAttentionReason(raw['reason']);
+  if (!reason) return null;
+  const sk = asString(raw['stall_kind']);
+  const stall_kind: StallKind | null =
+    sk === 'retry_capped' || sk === 'conflict_peeled' || sk === 'idle_past_sla' ? sk : null;
+  const stall = parseStallInfo(raw['stall']);
+  return Object.freeze({
+    reason,
+    ask: asString(raw['ask']) ?? '',
+    unblocks_count: asNonNegInt(raw['unblocks_count'], 0),
+    since_ms: asFiniteNumber(raw['since_ms'], 0),
+    ...(stall_kind ? { stall_kind } : {}),
+    ...(stall ? { stall } : {}),
+    inline_actions: Object.freeze([...asStringList(raw['inline_actions'])]),
+  });
+}
+
+function parseReviewView(raw: unknown): TaskReviewView | null {
+  if (!isRecord(raw)) return null;
+  return Object.freeze({
+    reviewers: Object.freeze([...asStringList(raw['reviewers'])]),
+    round: Math.max(1, asNonNegInt(raw['round'], 1)),
+    approvals: asNonNegInt(raw['approvals'], 0),
+    required_approvals: Math.max(1, asNonNegInt(raw['required_approvals'], 1)),
+  });
+}
+
+function parseChangeView(raw: unknown): TaskChangeView | null {
+  if (!isRecord(raw)) return null;
+  const dsRaw = isRecord(raw['diff_stat']) ? raw['diff_stat'] : null;
+  const diff_stat: TaskDiffStat | null = dsRaw
+    ? Object.freeze({
+        additions: asNonNegInt(dsRaw['additions'], 0),
+        deletions: asNonNegInt(dsRaw['deletions'], 0),
+        files: asOptNumber(dsRaw['files']),
+      })
+    : null;
+  return Object.freeze({
+    pending_change: asRefString(raw['pending_change']),
+    submitted_change: asRefString(raw['submitted_change']),
+    promoted_rev: asRefString(raw['promoted_rev']),
+    state: asString(raw['state']),
+    batch_id: asRefString(raw['batch_id']),
+    batch_phase: asString(raw['batch_phase']),
+    batch_tier: asString(raw['batch_tier']),
+    peel_count: asOptNumber(raw['peel_count']),
+    conflict_files: Object.freeze([...asStringList(raw['conflict_files'])]),
+    diff_stat,
+    review_url: asString(raw['review_url']),
+  });
+}
+
+function parseEdgesView(raw: unknown): TaskEdgesView | null {
+  if (!isRecord(raw)) return null;
+  return Object.freeze({
+    parent_id: asString(raw['parent_id']),
+    child_ids: Object.freeze([...asStringList(raw['child_ids'])]),
+    depends_on: Object.freeze([...asStringList(raw['depends_on'])]),
+    unblocks: Object.freeze([...asStringList(raw['unblocks'])]),
+    derived_from: Object.freeze([...asStringList(raw['derived_from'])]),
+    relates_to: Object.freeze([...asStringList(raw['relates_to'])]),
+    assigned_to: Object.freeze([...asStringList(raw['assigned_to'])]),
+    review_by: Object.freeze([...asStringList(raw['review_by'])]),
+    working_on: Object.freeze([...asStringList(raw['working_on'])]),
+  });
+}
+
+export function parseNeedsYouCounts(raw: unknown): NeedsYouCounts | null {
+  if (!isRecord(raw)) return null;
+  const decision = asNonNegInt(raw['decision'], 0);
+  const review = asNonNegInt(raw['review'], 0);
+  const triage = asNonNegInt(raw['triage'], 0);
+  const stalled = asNonNegInt(raw['stalled'], 0);
+  return Object.freeze({
+    total: asNonNegInt(raw['total'], decision + review + triage + stalled),
+    decision,
+    review,
+    triage,
+    stalled,
+  });
+}
+
+export function parseStageCounts(raw: unknown): StageCounts | null {
+  if (!isRecord(raw)) return null;
+  return Object.freeze({
+    blocked: asNonNegInt(raw['blocked'], 0),
+    in_progress: asNonNegInt(raw['in_progress'], 0),
+    in_review: asNonNegInt(raw['in_review'], 0),
+    approved: asNonNegInt(raw['approved'], 0),
+    todo: asNonNegInt(raw['todo'], 0),
+    done: asNonNegInt(raw['done'], 0),
+  });
+}
+
+export function parseMergeTrainSummary(raw: unknown): MergeTrainSummary | null {
+  if (!isRecord(raw)) return null;
+  const batches: MergeTrainBatch[] = [];
+  if (Array.isArray(raw['batches'])) {
+    for (const b of raw['batches']) {
+      if (!isRecord(b)) continue;
+      const batch_id = asRefString(b['batch_id']);
+      if (!batch_id) continue;
+      const task_ids = Object.freeze([...asStringList(b['task_ids'])]);
+      batches.push(
+        Object.freeze({
+          batch_id,
+          phase: asString(b['phase']) ?? 'assembling/verifying',
+          tier: asString(b['tier']),
+          task_ids,
+          count: asNonNegInt(b['count'], task_ids.length),
+          base_rev: asRefString(b['base_rev']),
+          target_rev: asRefString(b['target_rev']),
+          started_at_ms: asFiniteNumber(b['started_at_ms'], 0),
+        }),
+      );
+    }
+  }
+  const unbatched_count = asNonNegInt(raw['unbatched_count'], 0);
+  const batchedSum = batches.reduce((acc, b) => acc + b.count, 0);
+  return Object.freeze({
+    in_train_count: asNonNegInt(raw['in_train_count'], batchedSum + unbatched_count),
+    unbatched_count,
+    batches: Object.freeze(batches),
+  });
+}
+
+const TRIAGE_VIEW_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const TRIAGE_RESERVED_PARAMS = new Set(['view', 'replace', '__proto__', 'constructor', 'prototype']);
+
+/** Validates an external triage source URL strictly as credential-free `https://`. */
+export function isSafeTriageHttpsUrl(raw: string | null | undefined): raw is string {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s.startsWith('https://') || s.length > 2048 || !isSafeUrl(s)) return false;
+  if (/[\s\u0000-\u001f\u007f]/.test(s)) return false;
+  const host = s.slice('https://'.length).split(/[/?#]/, 1)[0] ?? '';
+  return host.length > 0 && !host.includes('@');
+}
+
+function parseTriageContext(raw: unknown, trusted: boolean): TaskTriageContext | null {
+  if (!isRecord(raw)) return null;
+  const findings: TaskTriageFinding[] = [];
+  if (Array.isArray(raw['findings'])) {
+    for (const f of raw['findings'].slice(0, 12)) {
+      if (!isRecord(f)) continue;
+      const summary = asString(f['summary']);
+      if (!summary) continue;
+      findings.push(Object.freeze({
+        summary,
+        location: asString(f['location']),
+        detail: asString(f['detail']),
+      }));
+    }
+  }
+  const related_tasks: TaskTriageRelatedTask[] = [];
+  if (trusted && Array.isArray(raw['related_tasks'])) {
+    for (const rt of raw['related_tasks'].slice(0, 16)) {
+      if (!isRecord(rt)) continue;
+      const id = asString(rt['id']);
+      if (!id) continue;
+      const rawStatus = asString(rt['status']);
+      const status = rawStatus && VALID_STATUSES.has(rawStatus.toLowerCase() as TaskStatus)
+        ? (rawStatus.toLowerCase() as TaskStatus)
+        : null;
+      related_tasks.push(Object.freeze({
+        id,
+        exists: Boolean(rt['exists']),
+        title: asString(rt['title']),
+        status,
+      }));
+    }
+  }
+  const related_links: TaskTriageLink[] = [];
+  if (Array.isArray(raw['related_links'])) {
+    for (const lk of raw['related_links'].slice(0, 4)) {
+      if (!isRecord(lk)) continue;
+      const label = asString(lk['label']);
+      const view = asString(lk['view']);
+      if (!label || !view || !TRIAGE_VIEW_ID_RE.test(view)) continue;
+      const params: Record<string, string> = Object.create(null) as Record<string, string>;
+      if (isRecord(lk['params'])) {
+        for (const [k, v] of Object.entries(lk['params'])) {
+          if (!TRIAGE_VIEW_ID_RE.test(k) || TRIAGE_RESERVED_PARAMS.has(k)) continue;
+          if (typeof v !== 'string' || v.length > 256 || /[\u0000-\u001f\u007f]/.test(v)) continue;
+          params[k] = v;
+        }
+      }
+      related_links.push(Object.freeze({
+        label,
+        view,
+        params: Object.freeze(params),
+        plugin: asString(lk['plugin']),
+      }));
+    }
+  }
+  const rawCount = asOptNumber(raw['finding_count']);
+  const rawOcc = asOptNumber(raw['occurrence']);
+  const rawSeen = asOptNumber(raw['last_seen_at']);
+  return Object.freeze({
+    kind_label: asString(raw['kind_label']),
+    source_label: asString(raw['source_label']),
+    source_description: asString(raw['source_description']),
+    automated: trusted && raw['automated'] === true,
+    blocks_landing: typeof raw['blocks_landing'] === 'boolean' ? raw['blocks_landing'] : null,
+    rule_id: asString(raw['rule_id']),
+    rule_label: asString(raw['rule_label']),
+    severity: asString(raw['severity']),
+    headline: asString(raw['headline']),
+    summary: asString(raw['summary']),
+    why_it_matters: asString(raw['why_it_matters']),
+    recommendation: asString(raw['recommendation']),
+    caveat: asString(raw['caveat']),
+    scope_label: asString(raw['scope_label']),
+    finding_count: rawCount !== null && rawCount >= 0 ? Math.floor(rawCount) : null,
+    occurrence: rawOcc !== null && rawOcc >= 1 ? Math.floor(rawOcc) : null,
+    findings: Object.freeze(findings),
+    detail: asString(raw['detail']),
+    file_scopes: Object.freeze(asStringList(raw['file_scopes']).slice(0, 12)),
+    related_tasks: Object.freeze(related_tasks),
+    related_links: Object.freeze(related_links),
+    re_triage_reason: asString(raw['re_triage_reason']),
+    last_seen_at: rawSeen !== null && rawSeen > 0 ? rawSeen : null,
+    accept_hint: asString(raw['accept_hint']),
+    reject_hint: asString(raw['reject_hint']),
+  });
+}
+
+function parseTriageItem(raw: unknown): TaskTriageItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const title = asString(raw['title']) ?? id;
+  const trusted = Boolean(raw['trusted']);
+  const rawUrl = asString(raw['url']);
+  const context = parseTriageContext(raw['context'], trusted);
+  return Object.freeze({
+    id,
+    title,
+    ask: asString(raw['ask']) ?? title,
+    source: asString(raw['source']) ?? 'external',
+    kind: asString(raw['kind']) ?? 'issue',
+    author: asString(raw['author']),
+    trusted,
+    priority: Math.max(0, Math.min(4, Math.floor(asFiniteNumber(raw['priority'], 2)))),
+    areas: Object.freeze([...asStringList(raw['areas'])]),
+    url: isSafeTriageHttpsUrl(rawUrl) ? rawUrl.trim() : null,
+    action_path: asString(raw['action_path']),
+    expected_revision: asString(raw['expected_revision']),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    ...(context ? { context } : {}),
+  });
+}
+
+function parseInboxItem(raw: unknown): TaskInboxItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const reason = raw['reason'] === 'review' ? 'review' : 'decision';
+  const ask = asString(raw['ask']) ?? asString(raw['title']) ?? 'Pending request';
+  return Object.freeze({
+    id,
+    reason,
+    kind: asString(raw['kind']) ?? 'input_request',
+    title: asString(raw['title']) ?? ask,
+    ask,
+    options: Object.freeze([...asStringList(raw['options'])]),
+    requester: asString(raw['requester']) ?? '',
+    since_ms: asFiniteNumber(raw['since_ms'], 0),
+    one_way: Boolean(raw['one_way']),
+  });
+}
+
+function isUnsafeApprovalCodePoint(cp: number): boolean {
+  return (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x00ad ||
+    cp === 0x061c ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0000 && cp <= 0xe007f)
+  );
+}
+
+/** Escapes ASCII control, Unicode bidi, and invisible format characters for safe textContent display. */
+export function escapeTaskApprovalText(raw: string): string {
+  if (!raw) return '';
+  let out = '';
+  let dirty = false;
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || !isUnsafeApprovalCodePoint(cp)) {
+      out += ch;
+      continue;
+    }
+    dirty = true;
+    if (cp === 0x09) out += '\\t';
+    else if (cp === 0x0a) out += '\\n';
+    else if (cp === 0x0d) out += '\\r';
+    else out += `\\u{${cp.toString(16).toUpperCase()}}`;
+  }
+  return dirty ? out : raw;
+}
+
+export function isNetTaskApproval(ap: Pick<TaskPendingApproval, 'action' | 'scope' | 'domain'>): boolean {
+  if (ap.action?.toLowerCase() === 'net') return true;
+  if (ap.scope && ap.scope.toLowerCase().startsWith('net:')) return true;
+  return Boolean(ap.domain);
+}
+
+export function formatTaskApprovalTtl(ttlSecs: number | null | undefined, isNet: boolean): string {
+  const raw = typeof ttlSecs === 'number' && Number.isFinite(ttlSecs)
+    ? Math.floor(ttlSecs)
+    : TASKS_DEFAULT_APPROVAL_TTL_SECS;
+  const clamped = isNet ? Math.min(TASKS_MAX_NET_APPROVAL_TTL_SECS, Math.max(1, raw)) : Math.max(1, raw);
+  return formatDuration(clamped * 1000, { maxDecimals: 0 });
+}
+
+export function taskApprovalSubject(ap: TaskPendingApproval): string {
+  if (isNetTaskApproval(ap)) {
+    const scopeNet = ap.scope && ap.scope.toLowerCase().startsWith('net:') ? ap.scope.slice(4).trim() : '';
+    return ap.domain ?? ap.target ?? (scopeNet || ap.tool || 'network');
+  }
+  return ap.target ?? ap.scope ?? ap.tool ?? 'tool';
+}
+
+export function isApprovalOnlyAttention(att: TaskAttention | null | undefined): boolean {
+  if (!att || att.reason !== 'decision') return false;
+  const acts = att.inline_actions;
+  return acts.length === 3 && acts.includes('allow_once') && acts.includes('allow_session') && acts.includes('deny');
+}
+
+export function parseTaskPendingApproval(raw: unknown): TaskPendingApproval | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']) ?? asString(raw['inbox_node_id']) ?? asString(raw['node_id']);
+  if (!id) return null;
+  const kind = (asString(raw['inbox_kind']) ?? asString(raw['kind']) ?? TASKS_TOOL_ACCESS_KIND).toLowerCase();
+  if (kind !== TASKS_TOOL_ACCESS_KIND) return null;
+  const status = (asString(raw['status']) ?? 'pending').toLowerCase();
+  const scope = asString(raw['scope']);
+  const scopeNet = scope && scope.toLowerCase().startsWith('net:') ? scope.slice(4).trim() : '';
+  const action = asString(raw['action'])?.toLowerCase() ?? (scopeNet ? 'net' : null);
+  const target = asString(raw['target']);
+  const domain = asString(raw['domain']) ?? (action === 'net' ? (scopeNet || target) : null);
+  const rawTtl = asOptNumber(raw['ttl_secs']);
+  const ttl_secs = rawTtl !== null && rawTtl >= 0 ? Math.trunc(rawTtl) : null;
+  return Object.freeze({
+    id,
+    node_version: Math.max(0, Math.trunc(asFiniteNumber(raw['node_version'], 0))),
+    status,
+    agent: asString(raw['agent']) ?? asString(raw['principal']) ?? asString(raw['requester']) ?? 'agent',
+    tool: asString(raw['tool']),
+    scope,
+    action,
+    target,
+    domain,
+    command: asString(raw['command']),
+    reason: asString(raw['reason']) ?? asString(raw['prompt']) ?? asString(raw['ask']) ?? '',
+    ttl_secs,
+    task_id: asString(raw['task_id']),
+    task_title: asString(raw['task_title']),
+    updated_ms: asFiniteNumber(raw['updated_ms'] ?? raw['since_ms'], 0),
+  });
+}
+
+function parseWorkstream(raw: unknown): WorkstreamView | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const rk = asString(raw['kind']);
+  const kind: WorkstreamKind =
+    rk === 'container' || rk === 'thread' || rk === 'chain' || rk === 'standalone' ? rk : 'standalone';
+  const cbRaw = isRecord(raw['critical_blocker']) ? raw['critical_blocker'] : null;
+  const cbId = cbRaw ? asString(cbRaw['task_id']) : null;
+  const critical_blocker: CriticalBlockerView | null = cbRaw && cbId
+    ? Object.freeze({
+        task_id: cbId,
+        title: asString(cbRaw['title']) ?? cbId,
+        status: cbRaw['status'] != null ? normalizeTaskStatus(cbRaw['status']) : null,
+        attention_reason: normalizeAttentionReason(cbRaw['attention_reason']),
+        unblocks_count: asNonNegInt(cbRaw['unblocks_count'], 0),
+        chain_len: asNonNegInt(cbRaw['chain_len'], 1),
+        external: Boolean(cbRaw['external']),
+        missing: Boolean(cbRaw['missing']),
+      })
+    : null;
+  const otRaw = isRecord(raw['origin_thread']) ? raw['origin_thread'] : null;
+  const otId = otRaw ? asString(otRaw['id']) : null;
+  const origin_thread: WorkstreamOriginThread | null = otRaw && otId
+    ? Object.freeze({ id: otId, channel: asString(otRaw['channel']), title: asString(otRaw['title']) })
+    : null;
+  return Object.freeze({
+    id,
+    kind,
+    title: asString(raw['title']) ?? id,
+    done_count: asNonNegInt(raw['done_count'], 0),
+    total_count: asNonNegInt(raw['total_count'], 0),
+    leaf_counts: parseCountsMap(raw['leaf_counts']),
+    active_agents: Object.freeze([...asStringList(raw['active_agents'])]),
+    critical_blocker,
+    areas: Object.freeze([...asStringList(raw['areas'])]),
+    origin_thread,
+    completed: Boolean(raw['completed']),
+    task_ids: Object.freeze([...asStringList(raw['task_ids'])]),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    priority: Math.max(0, Math.min(4, Math.floor(asFiniteNumber(raw['priority'], 2)))),
+  });
+}
+
 export function parseTaskRow(raw: unknown): TaskRow | null {
   if (!isRecord(raw)) return null;
   const id = asString(raw['id']);
@@ -591,38 +1537,13 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
         title: asString(o['title']),
         text: asString(o['text']),
         author: asString(o['author']),
+        channel: asString(o['channel']),
+        thread_id: asString(o['thread_id']),
         stub: asString(o['stub']),
       }),
     );
   }
-  const prereqsRaw = Array.isArray(raw['prerequisites']) ? raw['prerequisites'] : [];
-  const prerequisites: TaskPrereqEntry[] = [];
-  for (const p of prereqsRaw) {
-    if (!isRecord(p)) continue;
-    const pid = asString(p['id']);
-    if (!pid) continue;
-    const exists = p['exists'] !== false;
-    const deleted = Boolean(p['deleted']);
-    const status = p['status'] !== undefined && p['status'] !== null ? normalizeTaskStatus(p['status']) : null;
-    const stateStr = asString(p['state']);
-    const resolved =
-      typeof p['resolved'] === 'boolean'
-        ? p['resolved']
-        : stateStr !== null
-          ? stateStr === 'done'
-          : status === 'done';
-    prerequisites.push(
-      Object.freeze({
-        id: pid,
-        exists,
-        deleted,
-        title: asString(p['title']),
-        status,
-        resolved,
-        stub: asString(p['stub']),
-      }),
-    );
-  }
+  const prerequisites = parsePrereqEntries(raw['prerequisites']);
   const histRaw = Array.isArray(raw['decision_history']) ? raw['decision_history'] : [];
   const decision_history: TaskDecisionRecord[] = [];
   for (const h of histRaw) {
@@ -656,6 +1577,13 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
   const dispatchedAgent = pickStr('dispatched_agent');
   const dispatchedPm = pickStr('dispatched_pm');
   const reviewers = pickList('reviewers');
+  const parkedStage = pickStr('parked_stage');
+  const circuitOpen = raw['circuit_open'] === true || rawBody?.['circuit_open'] === true;
+  const lastPromoteError = pickStr('last_promote_error');
+  const lastCanaryError = pickStr('last_canary_error');
+  const lastSubmitError = pickStr('last_submit_error');
+  const lastDispatchError = pickStr('last_dispatch_error');
+  const blocker = parseTaskBlocker(raw['blocker']);
   return Object.freeze({
     id,
     title: asString(raw['title']) ?? id,
@@ -674,10 +1602,18 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     ...(reviewers.length > 0 ? { reviewers: Object.freeze([...reviewers]) } : {}),
     channel: asString(raw['channel']),
     active_form: asString(raw['active_form']),
-    blocked_kind: normalizeBlockedKind(raw['blocked_kind']),
-    blocked_reason: asString(raw['blocked_reason']),
-    parked_reason: asString(raw['parked_reason']),
+    blocked_kind: normalizeBlockedKind(raw['blocked_kind'] ?? rawBody?.['blocked_kind']),
+    blocked_reason: pickStr('blocked_reason'),
+    parked_reason: pickStr('parked_reason'),
+    ...(parkedStage ? { parked_stage: parkedStage } : {}),
+    ...(circuitOpen ? { circuit_open: true } : {}),
+    ...(lastPromoteError ? { last_promote_error: lastPromoteError } : {}),
+    ...(lastCanaryError ? { last_canary_error: lastCanaryError } : {}),
+    ...(lastSubmitError ? { last_submit_error: lastSubmitError } : {}),
+    ...(lastDispatchError ? { last_dispatch_error: lastDispatchError } : {}),
+    ...(blocker ? { blocker } : {}),
     resolution: asString(raw['resolution']),
+    superseded_by: normalizeTaskRefId(pickStr('superseded_by')),
     acceptance: Object.freeze([...asStringList(raw['acceptance'])]),
     steps: Object.freeze([...asStringList(raw['steps'])]),
     file_scopes: Object.freeze([...asStringList(raw['file_scopes'])]),
@@ -685,12 +1621,22 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     tags: Object.freeze([...asStringList(raw['tags'])]),
     version: asFiniteNumber(raw['version'], 1),
     updated_at: asFiniteNumber(raw['updated_at'], 0),
+    created_ms: asOptNumber(raw['created_ms']),
+    active_form_at_ms: asOptNumber(raw['active_form_at_ms']),
+    stage_entered_ms: asOptNumber(raw['stage_entered_ms']),
+    completed_at_ms: asOptNumber(raw['completed_at_ms']),
+    deferred_until_ms: asOptNumber(raw['deferred_until_ms']),
+    origin_message_id: pickStr('origin_message_id'),
+    origin_thread_id: pickStr('origin_thread_id'),
+    discussion_thread_id: pickStr('discussion_thread_id'),
+    thread_id: pickStr('thread_id'),
     parent_id: asString(raw['parent_id']),
+    parent_title: asString(raw['parent_title']),
     children_ids: Object.freeze([...asStringList(raw['children_ids'])]),
     depends_on: Object.freeze([...asStringList(raw['depends_on'])]),
     derived_from: Object.freeze([...asStringList(raw['derived_from'])]),
     origins: Object.freeze(origins),
-    prerequisites: Object.freeze(prerequisites),
+    prerequisites,
     rollup: parseRollup(raw['rollup']),
     decision: parseDecision(raw['decision']),
     decision_history: Object.freeze(decision_history),
@@ -699,6 +1645,12 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     unblocks_count: typeof raw['unblocks_count'] === 'number' && Number.isFinite(raw['unblocks_count'])
       ? Math.max(0, Math.floor(raw['unblocks_count']))
       : null,
+    ...(Object.hasOwn(raw, 'attention_reason') ? { attention_reason: normalizeAttentionReason(raw['attention_reason']) } : {}),
+    ...(Object.hasOwn(raw, 'attention') ? { attention: parseAttention(raw['attention']) } : {}),
+    ...(Array.isArray(raw['areas']) ? { areas: Object.freeze([...asStringList(raw['areas'])]) } : {}),
+    review: parseReviewView(raw['review']),
+    change: parseChangeView(raw['change']),
+    edges: parseEdgesView(raw['edges']),
   });
 }
 
@@ -711,6 +1663,7 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
   const task: TaskRow = Object.freeze({
     ...baseTask,
     parent_id: asString(raw['parent_id']) ?? baseTask.parent_id ?? null,
+    superseded_by: normalizeTaskRefId(raw['superseded_by']) ?? baseTask.superseded_by ?? null,
     children_ids: asStringList(raw['children_ids']).length > 0 ? Object.freeze([...asStringList(raw['children_ids'])]) : baseTask.children_ids,
     depends_on: asStringList(raw['depends_on']).length > 0 ? Object.freeze([...asStringList(raw['depends_on'])]) : baseTask.depends_on,
     derived_from: asStringList(raw['derived_from']).length > 0 ? Object.freeze([...asStringList(raw['derived_from'])]) : baseTask.derived_from,
@@ -750,12 +1703,54 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
       timeline.push(Object.freeze({ id: evId, kind, actor, ts, summary }));
     }
   }
+  const review_history: TaskReviewRecord[] = [];
+  if (Array.isArray(raw['review_history'])) {
+    for (const r of raw['review_history']) {
+      if (!isRecord(r)) continue;
+      const verdict = asString(r['verdict']);
+      if (!verdict) continue;
+      review_history.push(
+        Object.freeze({
+          reviewer: asString(r['reviewer']) ?? 'unknown',
+          verdict,
+          comment: asString(r['comment']),
+          at: asFiniteNumber(r['at'], 0),
+        }),
+      );
+    }
+  }
+  const thread: TaskThreadMessage[] = [];
+  if (Array.isArray(raw['thread'])) {
+    for (const m of raw['thread']) {
+      if (!isRecord(m)) continue;
+      const mid = asString(m['id']);
+      const body = typeof m['body'] === 'string' ? m['body'] : '';
+      if (!mid || !body.trim()) continue;
+      thread.push(
+        Object.freeze({
+          id: mid,
+          author: asString(m['author']) ?? 'unknown',
+          body,
+          thread_id: asString(m['thread_id']),
+          node_id: asString(m['node_id']),
+          waiting_on: parseWaitingEntries(m['waiting_on']),
+          created_at: asFiniteNumber(m['created_at'], 0),
+        }),
+      );
+    }
+  }
   return Object.freeze({
     store_id: asString(raw['store_id']) ?? 'default',
     task,
     children: Object.freeze(children),
     ancestors: Object.freeze(ancestors),
     relates_to: Object.freeze([...asStringList(raw['relates_to'])]),
+    related: parsePrereqEntries(raw['related']),
+    unblocks: parsePrereqEntries(raw['unblocks']),
+    edges: parseEdgesView(raw['edges']) ?? task.edges ?? null,
+    review_history: Object.freeze(review_history),
+    thread_id: asString(raw['thread_id']) ?? task.discussion_thread_id ?? task.thread_id ?? task.origin_thread_id ?? null,
+    thread: Object.freeze(thread),
     readiness_ready: readiness ? readiness['ready'] !== false : true,
     readiness_unblocks_count: readiness ? asFiniteNumber(readiness['unblocks_count'], 0) : 0,
     timeline: Object.freeze(timeline),
@@ -1073,20 +2068,92 @@ export function parseTasksListResponse(raw: unknown): TasksListResponse | null {
     const parsed = parseTaskProposal(p);
     if (parsed) proposals.push(parsed);
   }
+  const triage_items: TaskTriageItem[] = [];
+  if (Array.isArray(raw['triage_items'])) {
+    for (const it of raw['triage_items']) {
+      const parsed = parseTriageItem(it);
+      if (parsed) triage_items.push(parsed);
+    }
+  }
+  const pending_approvals: TaskPendingApproval[] = [];
+  const approvalIds = new Set<string>();
+  if (Array.isArray(raw['pending_approvals'])) {
+    for (const it of raw['pending_approvals']) {
+      const parsed = parseTaskPendingApproval(it);
+      if (!parsed || parsed.status !== 'pending' || approvalIds.has(parsed.id)) continue;
+      approvalIds.add(parsed.id);
+      pending_approvals.push(parsed);
+    }
+  }
+  const rawApprovalCount = asOptNumber(raw['pending_tool_access_count']);
+  const pending_tool_access_count = rawApprovalCount !== null && rawApprovalCount >= 0
+    ? Math.floor(rawApprovalCount)
+    : pending_approvals.length;
+  const inbox_items: TaskInboxItem[] = [];
+  if (Array.isArray(raw['inbox_items'])) {
+    for (const it of raw['inbox_items']) {
+      const parsed = parseInboxItem(it);
+      if (parsed && !approvalIds.has(parsed.id)) inbox_items.push(parsed);
+    }
+  }
+  let workstreams: readonly WorkstreamView[] | undefined;
+  if (Array.isArray(raw['workstreams'])) {
+    const ws: WorkstreamView[] = [];
+    for (const w of raw['workstreams']) {
+      const parsed = parseWorkstream(w);
+      if (parsed) ws.push(parsed);
+    }
+    workstreams = Object.freeze(ws);
+  }
+  const completedCount = asOptNumber(raw['completed_workstream_count']);
   return Object.freeze({
     ok: raw['ok'] !== false,
     store_id: asString(raw['store_id']) ?? 'default',
     tasks: Object.freeze(tasks),
     total: asFiniteNumber(raw['total'], tasks.length),
-    next_cursor_ts: typeof raw['next_cursor_ts'] === 'number' && Number.isFinite(raw['next_cursor_ts']) ? raw['next_cursor_ts'] : null,
+    next_cursor_ts: asOptNumber(raw['next_cursor_ts']),
     next_cursor_id: asString(raw['next_cursor_id']),
     proposals: Object.freeze(proposals),
+    triage_items: Object.freeze(triage_items),
+    inbox_items: Object.freeze(inbox_items),
+    pending_approvals: Object.freeze(pending_approvals),
+    pending_tool_access_count,
+    merge_train: parseMergeTrainSummary(raw['merge_train']),
+    default_defer_ms: asOptNumber(raw['default_defer_ms']),
+    ...(workstreams !== undefined ? { workstreams } : {}),
+    ...(completedCount !== null ? { completed_workstream_count: Math.max(0, Math.floor(completedCount)) } : {}),
     dag_epoch: asFiniteNumber(raw['dag_epoch'], 0),
   });
 }
 
 export function isContainerTask(task: TaskRow): boolean {
   return task.is_container || task.children_ids.length > 0;
+}
+
+export function extractTaskAreas(task: TaskRow): readonly string[] {
+  if (task.areas && task.areas.length > 0) return task.areas;
+  const out = new Set<string>();
+  for (const raw of task.tags) {
+    const lc = raw.trim().toLowerCase();
+    if (lc.startsWith('area:')) {
+      const slug = lc.slice(5).trim();
+      if (slug) out.add(slug);
+    } else if (KNOWN_AREA_SLUGS.has(lc)) {
+      out.add(lc);
+    }
+  }
+  for (const raw of task.file_scopes ?? []) {
+    const parts = raw.trim().replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase().split('/').filter(Boolean);
+    const first = parts[0];
+    if (!first) continue;
+    if (first === 'plugins') {
+      const slug = parts[1];
+      if (slug && !slug.includes('*') && !slug.includes('.')) out.add(slug);
+    } else if (TOP_LEVEL_SCOPE_AREAS.has(first)) {
+      out.add(first);
+    }
+  }
+  return [...out].sort();
 }
 
 export function primaryAreaOfTask(task: TaskRow): string | null {
@@ -1096,19 +2163,45 @@ export function primaryAreaOfTask(task: TaskRow): string | null {
       if (rest) return rest;
     }
   }
+  const areas = extractTaskAreas(task);
+  if (areas.length > 0) return areas[0]!;
   return task.channel ?? null;
+}
+
+export function isViewerHumanTarget(target: string, viewerHandle?: string): boolean {
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (!cleanViewer) return true;
+  const tgt = normalizeHumanHandle(target);
+  return tgt === cleanViewer || tgt === 'owner' || tgt === 'human';
+}
+
+export function canonicalWaitTarget(entry: TaskWaitingEntry): string {
+  const kind = resolveWaitingEntryKind(entry);
+  const bare = stripAt(entry.target).replace(/^(?:human|agent|role|external):/i, '').trim().toLowerCase();
+  return bare ? `${kind}:${bare}` : '';
+}
+
+export function viewerWaitTargetsOf(task: TaskRow, viewerHandle?: string): readonly string[] {
+  const out: string[] = [];
+  for (const w of task.waiting_on ?? []) {
+    if (resolveWaitingEntryKind(w) !== 'human' || !isViewerHumanTarget(w.target, viewerHandle)) continue;
+    const ct = canonicalWaitTarget(w);
+    if (ct && !out.includes(ct)) out.push(ct);
+  }
+  return out;
 }
 
 export function hasHumanWaiting(task: TaskRow, viewerHandle?: string): boolean {
   const entries = task.waiting_on ?? [];
-  if (entries.length === 0) return false;
+  return entries.some((w) => resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, viewerHandle));
+}
+
+export function hasOtherHumanWaiting(task: TaskRow, viewerHandle?: string): boolean {
   const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
-  return entries.some((w) => {
-    if (resolveWaitingEntryKind(w) !== 'human') return false;
-    if (!cleanViewer) return true;
-    const tgt = normalizeHumanHandle(w.target);
-    return tgt === cleanViewer || tgt === 'owner' || tgt === 'human';
-  });
+  if (!cleanViewer) return false;
+  return (task.waiting_on ?? []).some(
+    (w) => resolveWaitingEntryKind(w) === 'human' && !isViewerHumanTarget(w.target, viewerHandle),
+  );
 }
 
 export function hasAnyWaitingOn(task: TaskRow): boolean {
@@ -1117,19 +2210,17 @@ export function hasAnyWaitingOn(task: TaskRow): boolean {
 
 export function hasDescendantHumanWaiting(task: TaskRow, viewerHandle?: string): boolean {
   const entries = task.descendant_waiting ?? [];
-  if (entries.length === 0) return false;
-  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
-  return entries.some((w) => {
-    if (resolveWaitingEntryKind(w) !== 'human') return false;
-    if (!cleanViewer) return true;
-    const tgt = normalizeHumanHandle(w.target);
-    return tgt === cleanViewer || tgt === 'owner' || tgt === 'human';
-  });
+  return entries.some((w) => resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, viewerHandle));
+}
+
+export function isParkedTask(task: TaskRow): boolean {
+  return task.blocked_kind === 'parked' || task.tags.some((t) => t.toLowerCase() === 'parked');
 }
 
 export function isWaitingOnYouTask(task: TaskRow, viewerHandle?: string): boolean {
   if (isTerminalStatus(task.status)) return false;
   if (hasHumanWaiting(task, viewerHandle)) return true;
+  if (hasOtherHumanWaiting(task, viewerHandle)) return false;
   if (task.decision != null) return true;
   if (!isContainerTask(task) && task.status === 'needs_decision') return true;
   if (!isContainerTask(task) && task.status === 'blocked' && task.blocked_kind === 'owner') return true;
@@ -1139,9 +2230,172 @@ export function isWaitingOnYouTask(task: TaskRow, viewerHandle?: string): boolea
 export function isBlockedEscalationTask(task: TaskRow, viewerHandle?: string): boolean {
   if (isTerminalStatus(task.status)) return false;
   if (isWaitingOnYouTask(task, viewerHandle)) return false;
-  if (task.tags.some((t) => t.toLowerCase() === 'parked')) return false;
+  if (isParkedTask(task)) return false;
   if (task.tags.some((t) => t.toLowerCase() === 'circuit-open')) return true;
   return !isContainerTask(task) && task.status === 'blocked' && task.blocked_kind === 'external';
+}
+
+/** Formats a positive millisecond duration compactly (`30m`, `4h`, `1h 30m`, `2d`). */
+export function formatTaskCompactDuration(ms: number): string {
+  const mins = Math.max(1, Math.floor(ms / 60_000));
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 && hrs < 48 ? `${hrs}h ${rem}m` : hrs < 48 ? `${hrs}h` : `${Math.floor(hrs / 24)}d`;
+}
+
+const formatCompactDuration = formatTaskCompactDuration;
+
+/**
+ * Resolves a task's typed `TaskAttention` (`specs/tasks.md` §3.3).
+ * Trusts server-projected `task.attention` whenever present (including explicit `null`);
+ * falls back to typed `waiting_on` / task-field classification for minimal payloads.
+ */
+export function resolveTaskAttention(
+  task: TaskRow,
+  opts: {
+    readonly viewerHandle?: string;
+    readonly nowMs?: number;
+    readonly unblocksCount?: number;
+    readonly sla?: TaskSlaThresholds;
+  } = {},
+): TaskAttention | null {
+  if (task.attention !== undefined) return task.attention;
+  if (task.attention_reason === null) return null;
+  if (isTerminalStatus(task.status) || task.tags.some((t) => t.toLowerCase() === 'superseded')) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  if (typeof task.deferred_until_ms === 'number' && task.deferred_until_ms > nowMs) return null;
+
+  const parked = isParkedTask(task);
+  const container = isContainerTask(task);
+  const unblocks = opts.unblocksCount ?? task.unblocks_count ?? 0;
+  const waits = task.waiting_on ?? [];
+  const hasViewer = hasHumanWaiting(task, opts.viewerHandle);
+  const hasOther = hasOtherHumanWaiting(task, opts.viewerHandle);
+  const otherOnly = hasOther && !hasViewer;
+  const hasAuto = waits.some((w) => {
+    const k = resolveWaitingEntryKind(w);
+    return k === 'agent' || k === 'role';
+  });
+  const extWaits = waits.filter((w) => resolveWaitingEntryKind(w) === 'external');
+  const stageMs = task.stage_entered_ms && task.stage_entered_ms > 0 ? task.stage_entered_ms : task.updated_at;
+  const oldestViewerWait = waits
+    .filter((w) => resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, opts.viewerHandle) && (w.since_ms ?? 0) > 0)
+    .reduce<number | null>((acc, w) => (acc === null || w.since_ms! < acc ? w.since_ms! : acc), null);
+  const waitSince = oldestViewerWait ?? stageMs;
+  const reviewByViewer = (task.edges?.review_by ?? []).some(
+    (r) => r.toLowerCase().startsWith('human:') && isViewerHumanTarget(r, opts.viewerHandle),
+  );
+  const ownDecision = !otherOnly && (task.decision != null || (!container && task.status === 'needs_decision'));
+  const ownerHold = !container && !parked && task.status === 'blocked' && task.blocked_kind === 'owner'
+    && (hasViewer || (!hasOther && !hasAuto));
+  const isReview = task.attention_reason === 'review'
+    || (hasViewer && (task.status === 'in_review' || reviewByViewer));
+  const isTriage = task.attention_reason === 'triage'
+    || (!parked && task.status === 'todo' && task.tags.some((t) => t.toLowerCase() === 'triage') && hasViewer);
+  const isDecision = task.attention_reason === 'decision'
+    || ownDecision || ownerHold || (hasViewer && !isReview && !isTriage);
+
+  if (isDecision) {
+    const since = task.decision?.requested_at_ms && task.decision.requested_at_ms > 0
+      ? task.decision.requested_at_ms
+      : waitSince;
+    const ask = task.decision?.question || task.blocked_reason || task.summary || task.origins.find((o) => o.exists && o.text)?.text || 'Decision needed from you';
+    return Object.freeze({ reason: 'decision', ask, unblocks_count: unblocks, since_ms: since, inline_actions: ['decide', 'defer'] });
+  }
+  if (isReview) {
+    const ref = task.change?.pending_change;
+    const ask = task.summary || (ref ? `Review and sign off on ${ref}` : 'Awaiting your review');
+    return Object.freeze({ reason: 'review', ask, unblocks_count: unblocks, since_ms: waitSince, inline_actions: ['approve', 'decide', 'defer'] });
+  }
+  if (isTriage) {
+    return Object.freeze({
+      reason: 'triage',
+      ask: task.summary || task.title || 'Intake item awaiting triage',
+      unblocks_count: unblocks,
+      since_ms: waitSince,
+      inline_actions: ['accept', 'reject', 'defer'],
+    });
+  }
+  if (parked || container) return null;
+  const lastProg = Math.max(task.updated_at || 0, task.active_form_at_ms || 0, task.stage_entered_ms || 0);
+  if (task.tags.some((t) => t.toLowerCase() === 'circuit-open')) {
+    return Object.freeze({
+      reason: 'stalled',
+      ask: task.blocked_reason ? `circuit-open · ${task.blocked_reason}` : 'circuit-open',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'retry_capped',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  if (task.status === 'blocked' && task.blocked_kind === 'external') {
+    return Object.freeze({
+      reason: 'stalled',
+      ask: task.blocked_reason || 'blocked on external failure',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'retry_capped',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  const peelThresh = opts.sla?.peel_threshold ?? DEFAULT_TASK_SLA.peel_threshold;
+  const peels = task.change?.peel_count ?? 0;
+  if (peelThresh > 0 && peels >= peelThresh) {
+    const topFile = task.change?.conflict_files[0];
+    return Object.freeze({
+      reason: 'stalled',
+      ask: topFile ? `peeled ${peels}x · ${topFile}` : `peeled ${peels}x`,
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'conflict_peeled',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  if (task.attention_reason === 'stalled') {
+    return Object.freeze({
+      reason: 'stalled',
+      ask: task.blocked_reason || 'Stalled — needs review',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'idle_past_sla',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  const sla = opts.sla;
+  if (!sla || otherOnly || lastProg <= 0) return null;
+  if (extWaits.length > 0) {
+    if (sla.external_ms <= 0) return null;
+    const extSince = extWaits.reduce((acc, w) => (w.since_ms && w.since_ms > 0 ? Math.min(acc, w.since_ms) : acc), lastProg);
+    const elapsed = nowMs - extSince;
+    if (elapsed >= sla.external_ms) {
+      return Object.freeze({
+        reason: 'stalled',
+        ask: `idle ${formatCompactDuration(elapsed)} on external wait`,
+        unblocks_count: unblocks,
+        since_ms: extSince,
+        stall_kind: 'idle_past_sla',
+        inline_actions: ['decide', 'defer'],
+      });
+    }
+    return null;
+  }
+  const stageSla =
+    task.status === 'in_progress' ? [sla.in_progress_ms, 'in progress'] as const
+    : task.status === 'in_review' ? [sla.in_review_ms, 'in review'] as const
+    : task.status === 'approved' ? [sla.approved_ms, 'in approved'] as const
+    : null;
+  if (stageSla && stageSla[0] > 0 && nowMs - lastProg >= stageSla[0]) {
+    return Object.freeze({
+      reason: 'stalled',
+      ask: `idle ${formatCompactDuration(nowMs - lastProg)} ${stageSla[1]}`,
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'idle_past_sla',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  return null;
 }
 
 export function computeTransitiveUnblocksMap(tasks: readonly TaskRow[]): ReadonlyMap<string, number> {
@@ -1186,118 +2440,842 @@ export function buildTaskIndex(tasks: readonly TaskRow[]): ReadonlyMap<string, T
   return map;
 }
 
-export function buildAttentionQueue(
-  tasks: readonly TaskRow[],
-  proposals: readonly TaskProposal[],
-  opts: { readonly nowMs?: number; readonly viewerHandle?: string } = {},
-): AttentionQueue {
-  const nowMs = opts.nowMs ?? Date.now();
-  const byId = buildTaskIndex(tasks);
-  const unblocksMap = computeTransitiveUnblocksMap(tasks);
-  const dayStart = startOfLocalDayMs(nowMs);
+const MAX_BLOCKER_SUMMARY_CHARS = 160;
+const MAX_BLOCKER_DETAIL_CHARS = 16_384;
+const VALID_BLOCKER_CATEGORIES: ReadonlySet<TaskBlockerCategory> = new Set([
+  'waiting',
+  'dependency',
+  'parked',
+  'failure',
+  'other',
+]);
+const BLOCKER_STAGE_LABELS: Readonly<Record<string, readonly [string, string]>> = Object.freeze({
+  promote: ['promote', 'Promote failed'],
+  canary: ['canary', 'Promote failed'],
+  submit: ['submit', 'Submit failed'],
+  dispatch: ['dispatch', 'Dispatch failed'],
+});
+const EMPTY_TASK_INDEX: ReadonlyMap<string, TaskRow> = new Map();
 
-  const waitingOnYou: AttentionItem[] = [];
-  const blockedEscalations: AttentionItem[] = [];
-  let activeCount = 0;
-  let achievedTodayCount = 0;
+function nonNegInt(n: number): number {
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 
-  for (const t of tasks) {
-    if (t.status === 'done' && t.updated_at >= dayStart) achievedTodayCount += 1;
-    if (!isContainerTask(t) && (t.status === 'in_progress' || t.status === 'in_review' || t.status === 'approved')) {
-      activeCount += 1;
+/** Formats an aggregate blocked-task count (`1 task blocked`, `3 tasks blocked`). */
+export function formatTasksBlocked(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? '1 task blocked' : `${n} tasks blocked`;
+}
+
+/** Formats a per-task prerequisite count (`Blocked by 1 task`, `Blocked by 3 tasks`). */
+export function formatBlockedByTasks(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? 'Blocked by 1 task' : `Blocked by ${n} tasks`;
+}
+
+/** Formats a per-task downstream unblock count (`Unblocks 1 task`, `Unblocks 3 tasks`). */
+export function formatUnblocksTasks(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? 'Unblocks 1 task' : `Unblocks ${n} tasks`;
+}
+
+function clipChars(raw: string, max: number): string {
+  const t = raw.trim();
+  if (max <= 0) return '';
+  const chars = Array.from(t);
+  if (chars.length <= max) return t;
+  return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+function oneLineBlocker(raw: string, max: number): string {
+  return clipChars(raw.replace(/\s+/g, ' '), max);
+}
+
+function shortTargetName(tok: string): string {
+  const t = tok.trim().replace(/^[`"',;]+|[`"',;]+$/g, '');
+  const ci = t.lastIndexOf(':');
+  if (ci >= 0 && ci + 1 < t.length) return t.slice(ci + 1);
+  const si = t.lastIndexOf('/');
+  return si >= 0 && si + 1 < t.length ? t.slice(si + 1) : t;
+}
+
+function stripStagePrefix(raw: string): string {
+  let s = raw.trimStart();
+  const re = /^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;
+  while (re.test(s)) {
+    s = s.replace(re, '').trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1);
+    else if (s.startsWith('"')) s = s.slice(1);
+    s = s.trimStart();
+  }
+  return s;
+}
+
+function trimLogNoise(raw: string): string {
+  let s = raw.trim();
+  for (const marker of ['; server log tail:', '; run `', '; dev lkg rollback:', ' (initial submit error:']) {
+    const idx = s.toLowerCase().indexOf(marker);
+    if (idx > 0) s = s.slice(0, idx).trim();
+  }
+  return s.replace(/"$/, '').trim();
+}
+
+/** Condenses a multi-line or escaped execution/submit/promote error into one plain line. */
+export function summarizeTaskErrorLine(raw: string, maxChars = MAX_BLOCKER_SUMMARY_CHARS): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const rawLines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const focusRaw = rawLines.find((l) => /^error:/i.test(l))
+    ?? rawLines.find((l) => l.toLowerCase().includes(': error:'))
+    ?? rawLines[0]
+    ?? trimmed;
+  const unescaped = focusRaw.includes('\\n') || focusRaw.includes('\\"')
+    ? focusRaw.replace(/\\n/g, '\n').replace(/\\"/g, '"')
+    : focusRaw;
+  const focusLines = unescaped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = focusLines.length <= 1 && rawLines.length > 1 ? rawLines : focusLines;
+  const first = focusLines[0] ?? focusRaw;
+  const errIdx = first.toLowerCase().indexOf(': error:');
+  const afterErr = stripStagePrefix(errIdx >= 0 ? first.slice(errIdx + 2) : first);
+
+  const mcIdx = afterErr.toLowerCase().indexOf('merge conflict');
+  if (mcIdx >= 0) {
+    const clause = (afterErr.slice(mcIdx).split(';')[0] ?? '').trim();
+    const ci = clause.indexOf(':');
+    if (ci >= 0) {
+      const files = clause.slice(ci + 1).split(',').map(shortTargetName).filter(Boolean);
+      if (files.length > 0) {
+        const shown = files.length <= 2 ? files.join(', ') : `${files[0]}, ${files[1]} (+${files.length - 2} more)`;
+        return oneLineBlocker(`merge conflict in ${shown}`, maxChars);
+      }
     }
-    const parentTitle = t.parent_id ? (byId.get(t.parent_id)?.title ?? t.parent_id) : null;
-    const unblocksCount = unblocksMap.get(t.id) ?? 0;
-    const oldestHumanWait = (t.waiting_on ?? [])
-      .filter((w) => resolveWaitingEntryKind(w) === 'human' && typeof w.since_ms === 'number' && w.since_ms > 0)
-      .reduce<number | null>((acc, w) => (acc === null || (w.since_ms as number) < acc ? (w.since_ms as number) : acc), null);
-    const oldestMs = oldestHumanWait ?? (t.decision?.requested_at_ms && t.decision.requested_at_ms > 0 ? t.decision.requested_at_ms : t.updated_at);
-    const promptSnippet =
-      t.decision?.question ||
-      t.blocked_reason ||
-      t.parked_reason ||
-      t.summary ||
-      t.active_form ||
-      t.origins.find((o) => o.exists && o.text)?.text ||
-      '';
+    return oneLineBlocker(clause, maxChars);
+  }
+  const hpIdx = afterErr.toLowerCase().indexOf('failed health probe');
+  if (hpIdx >= 0) {
+    const clause = afterErr.slice(hpIdx).split(';')[0] ?? '';
+    const ci = clause.indexOf(':');
+    const cause = ci >= 0 ? clause.slice(ci + 1).trim().replace(/[")]+$/, '') : '';
+    if (cause) return oneLineBlocker(cause, maxChars);
+  }
+  const scIdx = afterErr.toLowerCase().indexOf('turn step cap reached');
+  if (scIdx >= 0) {
+    const tail = afterErr.slice(scIdx);
+    const end = tail.indexOf(']');
+    const clean = (end >= 0 ? tail.slice(0, end) : tail).trim();
+    if (clean) return oneLineBlocker(clean, maxChars);
+  }
+  const handoffMarker = 'exited without completing review handoff:';
+  const hoIdx = afterErr.toLowerCase().indexOf(handoffMarker);
+  if (hoIdx >= 0) {
+    const rest = afterErr.slice(hoIdx + handoffMarker.length).trim();
+    const inner = rest.startsWith('[') ? rest.slice(1) : rest;
+    const closeIdx = rest.startsWith('[') ? inner.lastIndexOf(']') : -1;
+    const clean = trimLogNoise(closeIdx >= 0 ? inner.slice(0, closeIdx) : inner);
+    if (clean) return oneLineBlocker(clean, maxChars);
+  }
 
-    if (isWaitingOnYouTask(t, opts.viewerHandle)) {
-      waitingOnYou.push(
-        Object.freeze({ kind: 'waiting', task: t, parentTitle, unblocksCount, oldestMs, promptSnippet }),
-      );
-    } else if (isBlockedEscalationTask(t, opts.viewerHandle)) {
-      blockedEscalations.push(
-        Object.freeze({ kind: 'blocked_escalation', task: t, parentTitle, unblocksCount, oldestMs, promptSnippet }),
-      );
+  const targets: string[] = [];
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    const p0 = parts[0] ?? '';
+    const p1 = parts[1] ?? '';
+    if ((p1 === 'FAILED' || p1 === 'TIMEOUT') && (p0.includes(':') || p0.includes('/'))) {
+      const name = shortTargetName(p0);
+      if (name && !targets.includes(name)) targets.push(name);
+    } else if (p0 === 'test' && line.endsWith('... FAILED')) {
+      const name = shortTargetName(p1);
+      if (name && !targets.includes(name)) targets.push(name);
+    }
+    if (targets.length >= 4) break;
+  }
+  let countLine = '';
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i]!.replace(/"$/, '').trim();
+    if (/^executed /i.test(t) && /tests:/i.test(t)) {
+      const ci = t.indexOf(':');
+      if (ci >= 0) { countLine = t.slice(ci + 1).trim().replace(/\.$/, ''); break; }
+    } else if (/^test result: failed\./i.test(t)) {
+      countLine = t.replace(/^test result: failed\./i, '').split(';').map((s) => s.trim()).filter(Boolean).slice(0, 2).join(', ');
+      if (countLine) break;
+    }
+  }
+  if (targets.length > 0) {
+    const shown = targets.length <= 2 ? `${targets.join(', ')} failed` : `${targets[0]} (+${targets.length - 1} more) failed`;
+    return oneLineBlocker(countLine ? `${shown} (${countLine})` : shown, maxChars);
+  }
+  if (countLine) return oneLineBlocker(countLine, maxChars);
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^invocation failed with message:(.*)$/i.exec(lines[i]!);
+    if (m) {
+      const clean = trimLogNoise(m[1] ?? '');
+      if (clean) return oneLineBlocker(clean, maxChars);
     }
   }
 
-  const cmpAttention = (a: AttentionItem, b: AttentionItem): number =>
-    b.unblocksCount - a.unblocksCount ||
-    a.task.priority - b.task.priority ||
-    a.oldestMs - b.oldestMs ||
-    a.task.id.localeCompare(b.task.id);
+  let candidate = trimLogNoise(afterErr);
+  const feIdx = afterErr.toLowerCase().indexOf('failed (exit');
+  if (feIdx >= 0) {
+    const tail = afterErr.slice(feIdx);
+    const cmd = afterErr.slice(0, feIdx).trim().split(/\s+/)[0] ?? '';
+    const sep = tail.indexOf('):');
+    if (sep >= 0) {
+      const rest = trimLogNoise(tail.slice(sep + 2));
+      const exitPart = `${tail.slice(0, sep)})`;
+      candidate = rest && !rest.includes('PASSED in') ? rest : (cmd ? `${cmd} ${exitPart}` : exitPart);
+    } else if (cmd && feIdx > 48) {
+      candidate = `${cmd} ${trimLogNoise(tail)}`;
+    }
+  }
+  const cleaned = stripStagePrefix(candidate);
+  return oneLineBlocker(cleaned || trimmed, maxChars);
+}
 
-  waitingOnYou.sort(cmpAttention);
-  blockedEscalations.sort(cmpAttention);
+/** Parses a server-projected `TaskBlocker` payload. */
+export function parseTaskBlocker(raw: unknown): TaskBlocker | null {
+  if (!isRecord(raw)) return null;
+  const cat = (asString(raw['category']) ?? '').toLowerCase() as TaskBlockerCategory;
+  const summary = asString(raw['summary']);
+  if (!VALID_BLOCKER_CATEGORIES.has(cat) || !summary) return null;
+  const stage = asString(raw['stage']);
+  const target = asString(raw['target']);
+  const detail = asString(raw['detail']);
+  const depCount = typeof raw['dependency_count'] === 'number' ? nonNegInt(raw['dependency_count']) : 0;
+  return Object.freeze({
+    category: cat,
+    label: asString(raw['label']) ?? 'Blocked',
+    summary,
+    ...(stage ? { stage } : {}),
+    ...(target ? { target } : {}),
+    ...(depCount > 0 ? { dependency_count: depCount } : {}),
+    ...(raw['circuit_open'] === true ? { circuit_open: true } : {}),
+    ...(detail ? { detail } : {}),
+  });
+}
 
-  const sortedProposals = [...proposals].sort(
-    (a, b) => (b.score ?? 0) - (a.score ?? 0) || b.updated_at - a.updated_at || a.id.localeCompare(b.id),
-  );
+function formatPrefixedBlocker(prefix: string, body: string): string {
+  const clean = body.trim();
+  if (!clean) return clipChars(prefix, MAX_BLOCKER_SUMMARY_CHARS);
+  const head = `${prefix}: `;
+  const rem = MAX_BLOCKER_SUMMARY_CHARS - Array.from(head).length;
+  return rem < 12 ? clipChars(`${head}${clean}`, MAX_BLOCKER_SUMMARY_CHARS) : `${head}${oneLineBlocker(clean, rem)}`;
+}
+
+function formatBlockerWaitTarget(entry: TaskWaitingEntry, viewerHandle?: string): string {
+  const kind = resolveWaitingEntryKind(entry);
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (kind === 'human') {
+    const bare = normalizeHumanHandle(entry.target);
+    if (!bare || bare === 'owner' || bare === 'human') return 'owner';
+    if (cleanViewer && bare === cleanViewer) return 'you';
+    return `@${bare}`;
+  }
+  if (kind === 'agent') return `@${stripAgentPrincipal(entry.target)}`;
+  if (kind === 'role') return `role:${entry.target.trim().replace(/^@+/, '').replace(/^role:/i, '')}`;
+  return entry.target.trim().replace(/^external:/i, '');
+}
+
+function formatWaitingSummary(target: string, ask: string | null): string {
+  const prefix = `Waiting on ${target}`;
+  const clean = ask?.trim() ?? '';
+  if (!clean) return clipChars(prefix, MAX_BLOCKER_SUMMARY_CHARS);
+  if (clean.toLowerCase().startsWith(prefix.toLowerCase())) return oneLineBlocker(clean, MAX_BLOCKER_SUMMARY_CHARS);
+  if ((target === 'owner' || target === 'you' || target === 'external') && /^waiting on /i.test(clean)) {
+    return oneLineBlocker(clean, MAX_BLOCKER_SUMMARY_CHARS);
+  }
+  return formatPrefixedBlocker(prefix, clean);
+}
+
+function formatDepBlockerSummary(deps: readonly TaskPrereqEntry[]): string {
+  const head = formatBlockedByTasks(deps.length);
+  const shown = deps.slice(0, 2).map((d) => oneLineBlocker(d.title?.trim() || d.id.trim(), 56)).filter(Boolean);
+  if (shown.length === 0) return head;
+  const suffix = deps.length > shown.length ? ` (+${deps.length - shown.length} more)` : '';
+  return formatPrefixedBlocker(head, `${shown.join(', ')}${suffix}`);
+}
+
+function buildBlockerDetail(
+  fields: {
+    blockedReason: string | null;
+    parkedReason: string | null;
+    parkedStage: string | null;
+    circuitOpen: boolean;
+    promote: string | null;
+    canary: string | null;
+    submit: string | null;
+    dispatch: string | null;
+    deps: readonly TaskPrereqEntry[];
+  },
+  summary: string,
+): string | null {
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  const push = (heading: string, raw: string | null): void => {
+    const v = raw?.trim() ?? '';
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    const fmt = v.includes('\\n') ? v.replace(/\\n/g, '\n').replace(/\\"/g, '"') : v;
+    sections.push(`${heading}:\n${fmt}`);
+  };
+  const rawErrs = new Set([fields.promote, fields.canary, fields.submit, fields.dispatch].map((s) => s?.trim() ?? '').filter(Boolean));
+  if (fields.blockedReason && !rawErrs.has(fields.blockedReason.trim())) push('Blocked reason', fields.blockedReason);
+  if (fields.parkedReason && !rawErrs.has(fields.parkedReason.trim())) push('Parked reason', fields.parkedReason);
+  if (fields.deps.length > 0) {
+    const rows = fields.deps.map((d) => (d.title && d.title !== d.id ? `- ${d.id}: ${d.title}` : `- ${d.id}`));
+    sections.push(`Unresolved prerequisites (${fields.deps.length}):\n${rows.join('\n')}`);
+  }
+  push('Last promote error', fields.promote);
+  push('Last canary error', fields.canary);
+  push('Last submit error', fields.submit);
+  push('Last dispatch error', fields.dispatch);
+  const flags: string[] = [];
+  if (fields.parkedStage) flags.push(`stage=${fields.parkedStage}`);
+  if (fields.circuitOpen) flags.push('circuit_open=true (retry limit reached)');
+  if (flags.length > 0) sections.push(`State: ${flags.join(', ')}`);
+  if (sections.length === 0) return null;
+  const joined = sections.join('\n\n');
+  if (sections.length === 1) {
+    const idx = joined.indexOf(':\n');
+    if (idx >= 0) {
+      const body = joined.slice(idx + 2);
+      if (!body.includes('\n') && summary.includes(body.trim())) return null;
+    }
+  }
+  return clipChars(joined, MAX_BLOCKER_DETAIL_CHARS);
+}
+
+/**
+ * Resolves the canonical typed blocker explanation for a blocked or prerequisite-gated task.
+ * Mirrors `plugins/tasks/src/blocker.rs`; never falls back to stale `active_form`.
+ */
+export function resolveTaskBlocker(
+  task: TaskRow,
+  opts: {
+    readonly unresolvedPrereqs?: readonly TaskPrereqEntry[] | undefined;
+    readonly byId?: ReadonlyMap<string, TaskRow> | undefined;
+    readonly viewerHandle?: string | undefined;
+    readonly includeDetail?: boolean | undefined;
+    readonly overlayBody?: Readonly<Record<string, unknown>> | null | undefined;
+  } = {},
+): TaskBlocker | null {
+  if (isTerminalStatus(task.status)) return null;
+  const ov = opts.overlayBody ?? null;
+  const pick = (v: string | null | undefined, k: string): string | null =>
+    asString(v) ?? (ov ? asString(ov[k]) : null);
+  const tags = task.tags.map((t) => t.toLowerCase());
+  const blockedReasonRaw = pick(task.blocked_reason, 'blocked_reason');
+  const parkedReasonRaw = pick(task.parked_reason, 'parked_reason');
+  const parkedStage = pick(task.parked_stage, 'parked_stage');
+  const promote = pick(task.last_promote_error, 'last_promote_error');
+  const canary = pick(task.last_canary_error, 'last_canary_error');
+  const submit = pick(task.last_submit_error, 'last_submit_error');
+  const dispatch = pick(task.last_dispatch_error, 'last_dispatch_error');
+  const circuitOpen = task.circuit_open === true || ov?.['circuit_open'] === true || tags.includes('circuit-open');
+  const deps = opts.unresolvedPrereqs ?? unresolvedPrereqsOf(task, opts.byId ?? EMPTY_TASK_INDEX);
+  const detailFields = {
+    blockedReason: blockedReasonRaw, parkedReason: parkedReasonRaw, parkedStage,
+    circuitOpen, promote, canary, submit, dispatch, deps,
+  };
+
+  if (task.blocker && task.blocker.summary.trim() && (task.status === 'blocked' || task.blocker.category === 'dependency')) {
+    let summary = task.blocker.summary;
+    let target = task.blocker.target;
+    const cleanViewer = normalizeHumanHandle(opts.viewerHandle ?? '');
+    if (task.blocker.category === 'waiting' && cleanViewer && target === `@${cleanViewer}`) {
+      const from = `Waiting on @${cleanViewer}`;
+      if (summary.startsWith(from)) summary = `Waiting on you${summary.slice(from.length)}`;
+      target = 'you';
+    }
+    const detail = opts.includeDetail
+      ? (task.blocker.detail ?? buildBlockerDetail(detailFields, summary))
+      : task.blocker.detail;
+    return Object.freeze({
+      ...task.blocker,
+      summary,
+      ...(target ? { target } : {}),
+      ...(detail ? { detail } : {}),
+    });
+  }
+
+  if (task.status !== 'blocked') {
+    if (deps.length === 0) return null;
+    const summary = formatDepBlockerSummary(deps);
+    const detail = opts.includeDetail && deps.length > 2 ? buildBlockerDetail(detailFields, summary) : null;
+    return Object.freeze({
+      category: 'dependency',
+      label: 'Dependency',
+      summary,
+      dependency_count: deps.length,
+      ...(detail ? { detail } : {}),
+    });
+  }
+
+  const rawErrors = [promote, canary, submit, dispatch].filter((e): e is string => Boolean(e));
+  const isStopped = parkedStage?.toLowerCase() === 'stopped';
+  const hasCancelled = tags.includes('cancelled') || tags.includes('canceled');
+  const stageMeta = parkedStage ? BLOCKER_STAGE_LABELS[parkedStage.toLowerCase()] : undefined;
+  const explicitParked = parkedReasonRaw && (
+    isStopped || hasCancelled || (!rawErrors.includes(parkedReasonRaw) && !(circuitOpen && stageMeta && rawErrors.length === 0))
+  ) ? parkedReasonRaw : null;
+  const explicitBlocked = blockedReasonRaw && !rawErrors.includes(blockedReasonRaw) ? blockedReasonRaw : null;
+  const decisionQ = asString(task.decision?.question);
+
+  const failure = pickTaskFailure({
+    parkedStage, parkedReason: parkedReasonRaw, circuitOpen, hasCancelled,
+    promote, canary, submit, dispatch, includeDispatch: true,
+  });
+  const failureSummary = failure
+    ? (() => {
+      const rem = MAX_BLOCKER_SUMMARY_CHARS - failure.label.length - 2;
+      let cause: string;
+      if (failure.raw) {
+        const short = summarizeTaskErrorLine(failure.raw, rem);
+        cause = failure.stage === 'canary' && short && !/canary/i.test(short) ? `canary — ${short}` : short;
+      } else if (circuitOpen) cause = 'retry limit reached (circuit open)';
+      else if (failure.stage === 'canary') cause = 'canary check failed';
+      else cause = 'stopped after stage error';
+      return formatPrefixedBlocker(failure.label, cause);
+    })()
+    : null;
+
+  const finish = (
+    category: TaskBlockerCategory,
+    label: string,
+    summary: string,
+    stage?: string | null,
+    target?: string | null,
+  ): TaskBlocker => {
+    const detail = opts.includeDetail ? buildBlockerDetail(detailFields, summary) : null;
+    return Object.freeze({
+      category,
+      label,
+      summary,
+      ...(stage ? { stage } : {}),
+      ...(target ? { target } : {}),
+      ...(deps.length > 0 ? { dependency_count: deps.length } : {}),
+      ...(circuitOpen ? { circuit_open: true } : {}),
+      ...(detail ? { detail } : {}),
+    });
+  };
+
+  const rank: Record<string, number> = { human: 0, external: 1, role: 2, agent: 3 };
+  const pickWaits = (includeAgents: boolean): TaskWaitingEntry[] =>
+    (task.waiting_on ?? [])
+      .filter((w) => w.target.trim().length > 0 && (includeAgents || resolveWaitingEntryKind(w) !== 'agent'))
+      .sort((a, b) => (rank[resolveWaitingEntryKind(a)] ?? 4) - (rank[resolveWaitingEntryKind(b)] ?? 4));
+  const fmtWaits = (list: readonly TaskWaitingEntry[]): string => {
+    const first = formatBlockerWaitTarget(list[0]!, opts.viewerHandle);
+    if (list.length === 1) return first;
+    if (list.length === 2) return `${first}, ${formatBlockerWaitTarget(list[1]!, opts.viewerHandle)}`;
+    return `${first} (+${list.length - 1} more)`;
+  };
+
+  const waits = pickWaits(false);
+  if (waits.length > 0) {
+    const target = fmtWaits(waits);
+    const ask = decisionQ ?? explicitBlocked ?? explicitParked ?? failureSummary;
+    return finish('waiting', 'Waiting', formatWaitingSummary(target, ask), null, target);
+  }
+  if (decisionQ) {
+    return finish('waiting', 'Waiting', formatWaitingSummary('owner', decisionQ), null, 'owner');
+  }
+  const bk = task.blocked_kind ?? normalizeBlockedKind(ov?.['blocked_kind']);
+  if (explicitBlocked) {
+    if (bk === 'owner') return finish('waiting', 'Waiting', formatWaitingSummary('owner', explicitBlocked), null, 'owner');
+    if (bk === 'external') return finish('waiting', 'Waiting', formatWaitingSummary('external', explicitBlocked), null, 'external');
+    if (bk === 'parked') return finish('parked', 'Parked', formatPrefixedBlocker('Parked', explicitBlocked.replace(/^parked:/i, '')), parkedStage);
+    if (bk === 'dependency') {
+      const s = deps.length > 0 ? formatDepBlockerSummary(deps) : formatPrefixedBlocker('Blocked by dependency', explicitBlocked);
+      return finish('dependency', 'Dependency', s);
+    }
+    return finish('other', 'Blocked', oneLineBlocker(explicitBlocked, MAX_BLOCKER_SUMMARY_CHARS));
+  }
+  if (isStopped || hasCancelled) {
+    const r = (explicitParked ?? (isStopped ? 'stopped by operator' : 'cancelled')).replace(/^parked:/i, '');
+    return finish('parked', 'Parked', formatPrefixedBlocker('Parked', r), isStopped ? 'stopped' : null);
+  }
+  if (deps.length > 0) {
+    return finish('dependency', 'Dependency', formatDepBlockerSummary(deps));
+  }
+  if (explicitParked) {
+    return finish('parked', 'Parked', formatPrefixedBlocker('Parked', explicitParked.replace(/^parked:/i, '')), parkedStage);
+  }
+  if (failure && failureSummary) {
+    return finish('failure', failure.label, failureSummary, failure.stage);
+  }
+  const agentWaits = pickWaits(true);
+  if (agentWaits.length > 0) {
+    const target = fmtWaits(agentWaits);
+    return finish('waiting', 'Waiting', formatWaitingSummary(target, null), null, target);
+  }
+  if (tags.includes('parked') || bk === 'parked') {
+    return finish('parked', 'Parked', 'Parked: no reason recorded', parkedStage);
+  }
+  if (bk === 'owner') return finish('waiting', 'Waiting', 'Waiting on owner: decision or input needed', null, 'owner');
+  if (bk === 'external') return finish('waiting', 'Waiting', 'Waiting on external input', null, 'external');
+  if (bk === 'dependency') return finish('dependency', 'Dependency', 'Blocked by prerequisite task');
+  const blockedSub = task.rollup?.leaf_counts['blocked'] ?? 0;
+  if (isContainerTask(task) && blockedSub > 0) {
+    return finish('dependency', 'Dependency', blockedSub === 1 ? '1 subtask blocked' : `${blockedSub} subtasks blocked`);
+  }
+  return finish('other', 'Blocked', 'Blocked — no reason recorded');
+}
+
+function pickTaskFailure(fields: {
+  parkedStage: string | null;
+  parkedReason: string | null;
+  circuitOpen: boolean;
+  hasCancelled: boolean;
+  promote: string | null;
+  canary: string | null;
+  submit: string | null;
+  dispatch: string | null;
+  includeDispatch: boolean;
+}): { stage: string; label: string; raw: string | null } | null {
+  const dispatch = fields.includeDispatch ? fields.dispatch : null;
+  const stageMeta = fields.parkedStage ? BLOCKER_STAGE_LABELS[fields.parkedStage.toLowerCase()] : undefined;
+  let picked: { stage: string; label: string; raw: string | null } | null = null;
+  if (stageMeta) {
+    const [st, label] = stageMeta;
+    const matched = st === 'promote' ? (fields.promote ?? fields.canary)
+      : st === 'canary' ? (fields.canary ?? fields.promote)
+        : st === 'submit' ? fields.submit : dispatch;
+    if (matched) picked = { stage: st, label, raw: matched };
+  }
+  if (!picked) {
+    if (fields.promote) picked = { stage: 'promote', label: 'Promote failed', raw: fields.promote };
+    else if (fields.canary) picked = { stage: 'canary', label: 'Promote failed', raw: fields.canary };
+    else if (fields.submit) picked = { stage: 'submit', label: 'Submit failed', raw: fields.submit };
+    else if (dispatch) picked = { stage: 'dispatch', label: 'Dispatch failed', raw: dispatch };
+    else if (stageMeta) {
+      picked = {
+        stage: stageMeta[0],
+        label: stageMeta[1],
+        raw: fields.circuitOpen && !fields.hasCancelled ? fields.parkedReason : null,
+      };
+    } else if (fields.circuitOpen) {
+      picked = { stage: 'dispatch', label: 'Dispatch failed', raw: null };
+    }
+  }
+  if (!fields.includeDispatch && picked?.stage === 'dispatch') return null;
+  return picked;
+}
+
+const STEP_DONE_RE = /^\s*(?:[-*]\s*)?\[[xX]\]/;
+const STEP_CAP_CAUSE_RE = /^turn step cap reached:\s*step\s+(\d+)\s+exceeds\s+max_steps_per_turn\s+(\d+)$/i;
+const STEP_ABORT_CAUSE_RE = /^step aborted:\s*(.+)$/i;
+const LEGACY_RETRY_ASK_RE = /^retry-capped\s*\((\d+)\/(\d+)(?:\s+(submit))?/i;
+const LEGACY_CIRCUIT_ASK_RE = /^circuit-open\s*[·:]\s*(.+)$/i;
+const LEGACY_PEEL_ASK_RE = /^peeled\s+(\d+)x(?:\s*·\s*(.+))?$/i;
+const LEGACY_IDLE_ASK_RE = /^idle\s+(\d+[mhd](?:\s+\d+m)?)\b/i;
+
+function humanizeStallCause(raw: string): string {
+  const clean = raw.trim();
+  const cap = STEP_CAP_CAUSE_RE.exec(clean);
+  if (cap) return `Hit the ${cap[2]}-step turn limit (step ${cap[1]}) before handing off for review.`;
+  const abort = STEP_ABORT_CAUSE_RE.exec(clean);
+  if (abort) return `Step aborted: ${abort[1]!.trim()}`;
+  return clean;
+}
+
+function formatStallProgress(task: TaskRow): string | null {
+  const steps = task.steps ?? [];
+  const total = steps.length;
+  const done = total > 0 ? steps.filter((s) => STEP_DONE_RE.test(s)).length : 0;
+  const stepPart = total > 0 ? `${done}/${total} ${total === 1 ? 'step' : 'steps'} done` : '';
+  let activePart = '';
+  if (task.status === 'approved' && task.change?.state?.trim()) {
+    activePart = oneLineBlocker(task.change.state, 120);
+  } else if (task.status !== 'blocked' && task.active_form?.trim()) {
+    activePart = oneLineBlocker(task.active_form, 120);
+  }
+  const joined = [stepPart, activePart].filter(Boolean).join(' · ');
+  return joined || null;
+}
+
+function formatStallActorStatus(state: StallActorState, tool: string | null): string {
+  if (state === 'working') return tool ? `still running (${tool})` : 'still running';
+  if (state === 'idle') return 'online, idle';
+  if (state === 'stale') return 'no recent heartbeat';
+  return 'stopped (offline)';
+}
+
+/**
+ * Builds a plain-English, UI-ready diagnosis and contextual action recommendation for a
+ * `stalled` task card or detail banner, including legacy/minimal payloads lacking `attention.stall`.
+ */
+export function resolveTaskStallDiagnosis(
+  task: TaskRow,
+  attention: TaskAttention | null | undefined,
+  opts: {
+    readonly nowMs?: number | undefined;
+    readonly deferMs?: number | undefined;
+    readonly includeDetail?: boolean | undefined;
+    readonly overlayBody?: Readonly<Record<string, unknown>> | null | undefined;
+  } = {},
+): TaskStallDiagnosis | null {
+  if (!attention || attention.reason !== 'stalled') return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  const deferMs = typeof opts.deferMs === 'number' && Number.isFinite(opts.deferMs) && opts.deferMs >= 60_000
+    ? Math.floor(opts.deferMs)
+    : DEFAULT_TASK_DEFER_MS;
+  const deferLabel = `Defer ${formatTaskCompactDuration(deferMs)}`;
+  const stall = attention.stall ?? null;
+  const kind: StallKind = attention.stall_kind ?? 'idle_past_sla';
+  const ov = opts.overlayBody ?? null;
+  const pick = (v: string | null | undefined, k: string): string | null =>
+    asString(v) ?? (ov ? asString(ov[k]) : null);
+  const tags = task.tags.map((t) => t.toLowerCase());
+  const blockedReason = pick(task.blocked_reason, 'blocked_reason');
+  const parkedReason = pick(task.parked_reason, 'parked_reason');
+  const parkedStage = pick(task.parked_stage, 'parked_stage');
+  const promote = pick(task.last_promote_error, 'last_promote_error');
+  const canary = pick(task.last_canary_error, 'last_canary_error');
+  const submit = pick(task.last_submit_error, 'last_submit_error');
+  const dispatch = pick(task.last_dispatch_error, 'last_dispatch_error');
+  const circuitOpen = stall?.circuit_open === true
+    || task.circuit_open === true
+    || ov?.['circuit_open'] === true
+    || tags.includes('circuit-open');
+  const hasCancelled = tags.includes('cancelled') || tags.includes('canceled');
+  const hasSubmitted = Boolean(task.change?.submitted_change);
+  const canRetry = !hasSubmitted
+    && !(kind === 'idle_past_sla' && (task.status === 'in_review' || task.status === 'approved'));
+  const canUnblock = task.status === 'blocked' && !hasSubmitted;
+
+  const actor = stall?.actor ?? null;
+  const actorState = stall?.actor_state ?? null;
+  const actorTool = stall?.actor_tool ?? null;
+  const actorRole: 'Worker' | 'Reviewer' = task.status === 'in_review' ? 'Reviewer' : 'Worker';
+  const actorStatusText = actorState ? formatStallActorStatus(actorState, actorTool) : null;
+  const progress = formatStallProgress(task);
+  const ask = attention.ask.trim();
+
+  const pickFail = (includeDispatch: boolean) => pickTaskFailure({
+    parkedStage, parkedReason, circuitOpen, hasCancelled,
+    promote, canary, submit, dispatch, includeDispatch,
+  });
+
+  let tone: 'danger' | 'warn' = 'danger';
+  let badgeLabel = stall?.label ?? 'Stalled';
+  let headline = '';
+  let causeLabel: 'Why' | 'Prior error' | 'Last error' | null = null;
+  let cause: string | null = null;
+  let conflicts: string | null = null;
+  let primaryAction: TaskStallPrimaryAction = 'retry';
+  let guidance = '';
+  let allConflicts: readonly string[] = [];
+
+  if (kind === 'retry_capped') {
+    const legacy = LEGACY_RETRY_ASK_RE.exec(ask);
+    const count = stall?.count ?? (legacy ? Number(legacy[1]) : null);
+    const limit = stall?.limit ?? (legacy ? Number(legacy[2]) : null);
+    const isExternal = stall?.stage === 'external'
+      || (task.status === 'blocked' && task.blocked_kind === 'external' && !tags.includes('circuit-open'));
+    const fail = pickFail(true);
+    const preferSubmit = (stall?.stage === 'submit' || Boolean(legacy?.[3]))
+      && (!fail || fail.stage === 'dispatch');
+    const stage = stall?.stage ?? (isExternal ? 'external' : preferSubmit ? 'submit' : (fail?.stage ?? 'dispatch'));
+    const failCause = (!preferSubmit && fail?.raw) ? summarizeTaskErrorLine(fail.raw, 200) : null;
+    const blockedCause = blockedReason ? summarizeTaskErrorLine(blockedReason, 200) : null;
+    let rawCause = stall?.cause ?? (isExternal || tags.includes('circuit-open')
+      ? (blockedCause ?? failCause)
+      : (failCause ?? blockedCause));
+    if (!rawCause && ask) {
+      const cm = LEGACY_CIRCUIT_ASK_RE.exec(ask);
+      if (cm) {
+        rawCause = cm[1]!.trim();
+      } else if (
+        !/^(?:circuit-open|retry-capped\b|blocked on (?:an )?external failure|stopped after |stalled\s*[—-])/i.test(ask)
+      ) {
+        rawCause = ask;
+      }
+    }
+    if (isExternal) {
+      badgeLabel = stall?.label ?? 'External failure';
+      headline = 'Blocked on an external failure';
+    } else {
+      const noun = stage === 'submit' ? 'submit'
+        : stage === 'promote' ? 'promote'
+          : stage === 'canary' ? 'canary'
+            : 'worker';
+      badgeLabel = stall?.label
+        ?? (stage === 'submit' ? 'Submit failed'
+          : stage === 'promote' || stage === 'canary' ? 'Promote failed'
+            : 'Dispatch failed');
+      headline = count && limit
+        ? `Stopped after ${count} of ${limit} ${noun} ${limit === 1 ? 'attempt' : 'attempts'}`
+        : `Stopped after repeated ${noun} failures`;
+    }
+    causeLabel = 'Why';
+    cause = rawCause
+      ? humanizeStallCause(rawCause)
+      : 'No error message was recorded. Open Details to check the thread and timeline.';
+    if (hasSubmitted) {
+      primaryAction = 'inspect';
+      guidance = 'Change is already submitted. Open Details to inspect the failure, defer, or park to hold.';
+    } else if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = `A worker is still running. ${deferLabel} to let it finish, or inspect before retrying.`;
+    } else if (isExternal && canUnblock) {
+      primaryAction = 'unblock';
+      guidance = 'Unblock once the external issue clears, retry to requeue, or park to hold.';
+    } else {
+      primaryAction = 'retry';
+      guidance = 'Auto-retries are paused. Retry to run another attempt, inspect to split or debug, or park to hold.';
+    }
+  } else if (kind === 'conflict_peeled') {
+    const legacy = LEGACY_PEEL_ASK_RE.exec(ask);
+    const count = stall?.count ?? (task.change?.peel_count && task.change.peel_count > 0 ? task.change.peel_count : null)
+      ?? (legacy ? Number(legacy[1]) : null);
+    const changeFiles = task.change?.conflict_files ?? [];
+    const stallFiles = stall?.conflict_files ?? [];
+    allConflicts = changeFiles.length > 0
+      ? changeFiles
+      : stallFiles.length > 0
+        ? stallFiles
+        : (legacy?.[2]?.trim() ? [legacy[2].trim()] : []);
+    if (allConflicts.length > 0) {
+      const shown = allConflicts.slice(0, 3).join(', ');
+      conflicts = allConflicts.length > 3 ? `${shown} (+${allConflicts.length - 3} more)` : shown;
+    }
+    badgeLabel = stall?.label ?? 'Merge conflict';
+    headline = count && count > 0
+      ? `Pulled from merge train ${count} ${count === 1 ? 'time' : 'times'} due to conflicts`
+      : 'Pulled from merge train due to conflicts';
+    const fail = pickFail(false);
+    const rawCause = stall?.cause ?? (fail?.raw ? summarizeTaskErrorLine(fail.raw, 200) : null);
+    if (rawCause) {
+      causeLabel = 'Last error';
+      cause = humanizeStallCause(rawCause);
+    }
+    if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = `A worker is still running. ${deferLabel} to let it finish, or inspect conflicts.`;
+    } else if (canRetry) {
+      primaryAction = 'retry';
+      guidance = 'Retry to requeue for rebase, inspect conflicting files, or park until overlapping work lands.';
+    } else {
+      primaryAction = 'inspect';
+      guidance = 'Open Details to inspect conflicting files, defer, or park until overlapping work lands.';
+    }
+  } else {
+    tone = 'warn';
+    const hasExtWait = (task.waiting_on ?? []).some((w) => resolveWaitingEntryKind(w) === 'external');
+    const stage = stall?.stage ?? (hasExtWait ? 'external' : task.status);
+    const elapsedMs = attention.since_ms > 0 ? Math.max(0, nowMs - attention.since_ms) : 0;
+    const elapsedStr = elapsedMs > 0
+      ? formatTaskCompactDuration(elapsedMs)
+      : (LEGACY_IDLE_ASK_RE.exec(ask)?.[1] ?? '');
+    const forPart = elapsedStr ? ` for ${elapsedStr}` : '';
+    const slaPart = stall?.sla_ms && stall.sla_ms > 0
+      ? ` (${formatTaskCompactDuration(stall.sla_ms)} threshold)`
+      : '';
+    if (stage === 'external') {
+      badgeLabel = stall?.label ?? 'External wait';
+      headline = `Waiting on external dependency${forPart}${slaPart}`;
+      const rawCause = stall?.cause ?? (blockedReason ? oneLineBlocker(blockedReason, 200) : null);
+      if (rawCause) {
+        causeLabel = 'Why';
+        cause = humanizeStallCause(rawCause);
+      }
+    } else if (stage === 'in_review') {
+      badgeLabel = stall?.label ?? 'Quiet in review';
+      headline = `No task update${forPart} while in review${slaPart}`;
+    } else if (stage === 'approved') {
+      badgeLabel = stall?.label ?? 'Waiting to land';
+      headline = `No task update${forPart} while approved${slaPart}`;
+      const fail = pickFail(false);
+      const rawCause = stall?.cause ?? (fail?.raw ? summarizeTaskErrorLine(fail.raw, 200) : null);
+      if (rawCause) {
+        causeLabel = 'Last error';
+        cause = humanizeStallCause(rawCause);
+      }
+    } else {
+      badgeLabel = stall?.label ?? 'No recent update';
+      headline = `No task update${forPart} while in progress${slaPart}`;
+      const fail = pickFail(true);
+      const rawCause = stall?.cause ?? (fail?.raw ? summarizeTaskErrorLine(fail.raw, 200) : null);
+      if (rawCause) {
+        causeLabel = 'Prior error';
+        cause = humanizeStallCause(rawCause);
+      }
+    }
+    if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = canRetry
+        ? `${actorRole} is still active — no update was posted yet. ${deferLabel} to keep waiting, or check Details before retrying.`
+        : `${actorRole} is still active — no update was posted yet. ${deferLabel} to keep waiting, or open Details to check progress.`;
+    } else if (task.status === 'in_review') {
+      primaryAction = 'inspect';
+      guidance = `Check Details for review status, ${deferLabel.toLowerCase()} to wait longer, or park to hold.`;
+    } else if (task.status === 'approved') {
+      primaryAction = 'inspect';
+      guidance = `Check Details for landing status, ${deferLabel.toLowerCase()} to wait longer, or park to hold.`;
+    } else if (stage === 'external') {
+      primaryAction = 'defer';
+      guidance = `${deferLabel} while waiting, check Details, or park to hold.`;
+    } else if (actorState === 'offline' || actorState === 'stale') {
+      primaryAction = canRetry ? 'retry' : 'inspect';
+      guidance = 'No active worker update. Retry to requeue, check Details, or park to hold.';
+    } else {
+      primaryAction = 'inspect';
+      guidance = canRetry
+        ? `Check Details to see if work is stuck, retry to requeue, or ${deferLabel.toLowerCase()} to wait.`
+        : `Check Details to see if work is stuck, ${deferLabel.toLowerCase()} to wait, or park to hold.`;
+    }
+  }
+
+  let detail: string | null = null;
+  if (opts.includeDetail) {
+    const includeDispatchDetail = !(kind === 'idle_past_sla'
+      && (task.status === 'in_review' || task.status === 'approved'));
+    const baseDetail = buildBlockerDetail(
+      {
+        blockedReason, parkedReason, parkedStage, circuitOpen,
+        promote, canary, submit, dispatch: includeDispatchDetail ? dispatch : null, deps: [],
+      },
+      cause ?? headline,
+    );
+    const conflictSec = allConflicts.length > 0
+      ? `Conflicting files (${allConflicts.length}):\n${allConflicts.map((f) => `- ${f}`).join('\n')}`
+      : null;
+    const parts = [conflictSec, baseDetail].filter((p): p is string => Boolean(p));
+    detail = parts.length > 0 ? clipChars(parts.join('\n\n'), MAX_BLOCKER_DETAIL_CHARS) : null;
+  }
 
   return Object.freeze({
-    waitingOnYou: Object.freeze(waitingOnYou),
-    blockedEscalations: Object.freeze(blockedEscalations),
-    proposals: Object.freeze(sortedProposals),
-    activeCount,
-    achievedTodayCount,
+    kind,
+    tone,
+    badgeLabel,
+    headline,
+    causeLabel,
+    cause,
+    conflicts,
+    actorRole,
+    actor,
+    actorState,
+    actorStatusText,
+    progress,
+    guidance,
+    primaryAction,
+    canRetry,
+    canUnblock,
+    detail,
   });
+}
+
+/** Returns the secondary card subtitle for a task, never exposing stale `active_form` on blocked tasks. */
+export function resolveTaskSubtitle(task: TaskRow): string {
+  if (task.status === 'blocked') return '';
+  return task.active_form || task.summary || '';
 }
 
 export function startOfLocalDayMs(nowMs: number): number {
   const d = new Date(nowMs);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
-}
-
-export function bucketAchievedRecency(updatedAtMs: number, nowMs: number): AchievedRecencyBucket {
-  const todayStart = startOfLocalDayMs(nowMs);
-  if (updatedAtMs >= todayStart) return 'today';
-  const weekStart = todayStart - 6 * 86_400_000;
-  if (updatedAtMs >= weekStart) return 'week';
-  return 'older';
-}
-
-function buildAchievedGroups(
-  items: readonly ProjectedGlobalItem[],
-  nowMs: number,
-): { readonly groups: readonly AchievedGroup[]; readonly total: number } {
-  const byBucket: Record<AchievedRecencyBucket, ProjectedGlobalItem[]> = {
-    today: [],
-    week: [],
-    older: [],
-  };
-  for (const item of items) {
-    byBucket[bucketAchievedRecency(item.task.updated_at, nowMs)].push(item);
-  }
-  const cmpDone = (a: ProjectedGlobalItem, b: ProjectedGlobalItem): number =>
-    b.task.updated_at - a.task.updated_at || a.task.id.localeCompare(b.task.id);
-  byBucket.today.sort(cmpDone);
-  byBucket.week.sort(cmpDone);
-  byBucket.older.sort(cmpDone);
-
-  const labels: readonly [AchievedRecencyBucket, string][] = [
-    ['today', 'Today'],
-    ['week', 'This week'],
-    ['older', 'Older'],
-  ];
-  const groups: AchievedGroup[] = [];
-  for (const [bucket, label] of labels) {
-    if (byBucket[bucket].length > 0) {
-      groups.push(Object.freeze({ bucket, label, items: Object.freeze(byBucket[bucket]) }));
-    }
-  }
-  return Object.freeze({ groups: Object.freeze(groups), total: items.length });
 }
 
 export function unresolvedPrereqsOf(
@@ -1342,12 +3320,17 @@ const TASK_TAG_EXCLUDE: SearchTagExclude = {
 
 /** Declared `#<tag>` facets surfaced by `tasks.board` inside `<imp-omnibox mode="search">`. */
 export const TASK_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
+  { tag: 'needs_you', description: 'Needs your action', icon: 'inbox', alwaysShow: true },
   { tag: 'attention', description: 'Needs decision or blocked escalation', icon: 'alert-circle', alwaysShow: true },
   { tag: 'waiting:me', description: 'Waiting on you', icon: 'user', alwaysShow: true },
   { tag: 'waiting', description: 'Has active wait', icon: 'user' },
+  { tag: 'reason:decision', description: 'Decision needed', icon: 'alert-circle' },
+  { tag: 'reason:review', description: 'Awaiting your review', icon: 'eye' },
+  { tag: 'reason:triage', description: 'Awaiting triage', icon: 'inbox' },
+  { tag: 'reason:stalled', description: 'Stalled or failed', icon: 'alert-triangle' },
   { tag: 'in_progress', description: 'In progress', icon: 'bot', alwaysShow: true },
   { tag: 'in_review', description: 'In review', icon: 'eye', alwaysShow: true },
-  { tag: 'blocked', description: 'Blocked', icon: 'alert-triangle', alwaysShow: true },
+  { tag: 'blocked', description: 'Blocked tasks', icon: 'alert-triangle', alwaysShow: true },
   { tag: 'todo', description: 'Todo', icon: 'square' },
   { tag: 'approved', description: 'Approved', icon: 'check' },
   { tag: 'needs_decision', description: 'Needs decision', icon: 'alert-circle' },
@@ -1385,7 +3368,12 @@ export function collectTaskSearchTags(task: TaskRow, viewerHandle?: string): rea
   out.add(`status:${task.status}`);
   if (Number.isFinite(task.priority)) out.add(`priority:${Math.trunc(task.priority)}`);
   const waitMe = isWaitingOnYouTask(task, viewerHandle);
-  if (waitMe || isBlockedEscalationTask(task, viewerHandle)) out.add('attention');
+  const att = resolveTaskAttention(task, viewerHandle ? { viewerHandle } : {});
+  if (att) {
+    out.add('needs_you');
+    out.add(`reason:${att.reason}`);
+  }
+  if (waitMe || isBlockedEscalationTask(task, viewerHandle) || att !== null) out.add('attention');
   if (task.status === 'in_progress' || (task.rollup?.active_leaves ?? 0) > 0) out.add('working');
   const entries = [...(task.waiting_on ?? []), ...(task.descendant_waiting ?? [])];
   if (waitMe || entries.length > 0) out.add('waiting');
@@ -1437,40 +3425,141 @@ function matchesTaskWaitingToken(task: TaskRow, tok: string, viewerHandle?: stri
   return entries.some((w) => w.target.toLowerCase().includes(rest));
 }
 
+export function collectTaskActors(task: TaskRow): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string | null | undefined): void => {
+    const clean = raw?.trim() ?? '';
+    if (!clean) return;
+    const lc = clean.toLowerCase();
+    if (seen.has(lc)) return;
+    seen.add(lc);
+    out.push(clean);
+  };
+  for (const a of task.edges?.assigned_to ?? []) push(a);
+  for (const a of task.edges?.working_on ?? []) push(a);
+  for (const a of task.edges?.review_by ?? []) push(a);
+  push(task.dispatched_worker);
+  push(task.dispatched_reviewer);
+  push(task.assignee);
+  push(task.owner);
+  for (const r of task.reviewers ?? []) push(r);
+  for (const r of task.review?.reviewers ?? []) push(r);
+  return out;
+}
+
+export function matchesTaskOwner(task: TaskRow, wantRaw: string, viewerHandle?: string): boolean {
+  const want = wantRaw.trim().toLowerCase();
+  if (!want) return true;
+  const actors = collectTaskActors(task);
+  if (want === 'unassigned') {
+    return actors.every((a) => a.toLowerCase().startsWith('role:') || isSyntheticTaskPrincipal(a));
+  }
+  if (want === 'me') {
+    return actors.some((a) => {
+      const lc = a.toLowerCase();
+      if (lc.startsWith('human:')) return isViewerHumanTarget(a, viewerHandle);
+      if (lc.includes(':')) return false;
+      const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+      const bare = normalizeHumanHandle(a);
+      return bare === 'owner' || bare === 'human' || (Boolean(cleanViewer) && bare === cleanViewer);
+    });
+  }
+  const bare = want.replace(/^@+/, '');
+  return actors.some((a) => {
+    const al = a.toLowerCase();
+    return al === bare
+      || al.replace(/^agent:/, '') === bare
+      || al.replace(/^human:/, '') === bare;
+  });
+}
+
+export function matchesTaskRole(task: TaskRow, wantRaw: string): boolean {
+  const bare = wantRaw.trim().toLowerCase().replace(/^role:/, '');
+  if (!bare) return true;
+  const full = `role:${bare}`;
+  const inActors = [
+    ...(task.edges?.assigned_to ?? []),
+    ...(task.edges?.review_by ?? []),
+    ...(task.reviewers ?? []),
+    ...(task.review?.reviewers ?? []),
+  ].some((a) => a.trim().toLowerCase() === full);
+  if (inActors) return true;
+  return (task.waiting_on ?? []).some(
+    (w) => resolveWaitingEntryKind(w) === 'role' && stripAt(w.target).replace(/^role:/i, '').toLowerCase() === bare,
+  );
+}
+
+export function matchesTaskStage(task: TaskRow, stage: TaskStageFilter, att: TaskAttention | null): boolean {
+  switch (stage) {
+    case 'queued':
+      return task.status === 'todo';
+    case 'in_progress':
+      return task.status === 'in_progress';
+    case 'in_review':
+      return task.status === 'in_review';
+    case 'merge_train':
+      return task.status === 'approved';
+    case 'done':
+      return task.status === 'done';
+    case 'blocked':
+      return task.status === 'blocked' || att?.reason === 'stalled';
+  }
+}
+
 const clipSearchText = (raw: string, max: number): string => {
   const s = raw.replace(/\s+/g, ' ').trim();
   return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}\u2026`;
 };
 
-/** Builds page-scoped search entries for visible `tasks.board` rows and optional grouping proposals. */
+/** Builds page-scoped search entries for `tasks.board` rows (incl. collapsed batches/workstreams) & peer items. */
 export function buildTaskSearchItems(
-  entries: readonly { readonly task: TaskRow; readonly category: string }[],
+  entries: readonly { readonly task: TaskRow; readonly category: string; readonly workstream?: string }[],
   opts: {
     readonly viewerHandle?: string;
     readonly proposals?: readonly TaskProposal[];
+    readonly triageItems?: readonly TaskTriageItem[];
+    readonly inboxItems?: readonly TaskInboxItem[];
     readonly formatStatus?: (status: TaskStatus) => string;
     readonly resolveTaskTarget?: (taskId: string) => HTMLElement | null;
     readonly resolveProposalTarget?: (proposalId: string) => HTMLElement | null;
+    readonly resolvePeerTarget?: (navKey: string) => HTMLElement | null;
+    readonly onSelectTask?: (taskId: string) => void;
   } = {},
 ): readonly PageSearchItem[] {
   const out: PageSearchItem[] = [];
   const seen = new Set<string>();
-  for (const { task: t, category } of entries) {
+  for (const { task: t, category, workstream } of entries) {
     if (seen.has(t.id) || out.length >= 500) continue;
     seen.add(t.id);
     const assignee = resolveTaskAssignee(t);
+    const areas = extractTaskAreas(t);
     const area = primaryAreaOfTask(t) ?? '';
     const st = opts.formatStatus ? opts.formatStatus(t.status) : t.status;
     const prio = `P${Math.trunc(t.priority)}`;
     const realTags = collectRealTaskTags(t);
+    const att = resolveTaskAttention(t, opts.viewerHandle ? { viewerHandle: opts.viewerHandle } : {});
+    const reviewers = t.review?.reviewers ?? t.reviewers ?? [];
+    const changeRef = t.change?.pending_change ?? t.change?.submitted_change ?? '';
+    const blocker = t.status === 'blocked' ? resolveTaskBlocker(t, { viewerHandle: opts.viewerHandle }) : null;
+    const line = t.status === 'blocked'
+      ? (blocker?.summary ?? 'Blocked — no reason recorded')
+      : (t.active_form ?? t.summary ?? '');
     const desc = clipSearchText(
-      [st, t.id, assignee, area, t.active_form ?? t.summary ?? ''].filter(Boolean).join(' \u00b7 '),
+      [st, t.id, assignee, area, workstream ?? '', changeRef, line].filter(Boolean).join(' \u00b7 '),
       200,
     );
     const kws = new Set<string>([
       t.id, t.status, st, prio,
       t.owner ?? '', assignee, assignee ? `@${stripAgentPrincipal(assignee)}` : '',
-      t.channel ?? '', area, t.active_form ?? '', t.summary ?? '',
+      ...reviewers,
+      t.channel ?? '', area, ...areas, ...areas.map((a) => `area:${a}`),
+      workstream ?? '', t.parent_title ?? '',
+      att?.reason ?? '', att ? `reason:${att.reason}` : '',
+      t.change?.pending_change ?? '', t.change?.submitted_change ?? '',
+      t.change?.batch_id ? `batch:${t.change.batch_id}` : '',
+      t.status === 'blocked' ? '' : (t.active_form ?? ''),
+      blocker?.label ?? '', blocker?.summary ?? '', t.summary ?? '',
       ...realTags,
     ].map((s) => s.trim()).filter(Boolean));
     out.push({
@@ -1483,11 +3572,12 @@ export function buildTaskSearchItems(
       keywords: [...kws],
       tags: collectTaskSearchTags(t, opts.viewerHandle),
       ...(opts.resolveTaskTarget ? { resolveTarget: () => opts.resolveTaskTarget!(t.id) } : {}),
+      ...(opts.onSelectTask ? { onSelect: () => opts.onSelectTask!(t.id) } : {}),
     });
   }
   for (const p of opts.proposals ?? []) {
     if (out.length >= 500) break;
-    const pTags = ['proposal', 'attention'];
+    const pTags = ['proposal', 'attention', 'needs_you', 'reason:triage'];
     if (p.area) {
       const at = sanitizeNodeSearchTag(`area:${p.area}`, TASK_TAG_EXCLUDE);
       if (at) pTags.push(at);
@@ -1497,12 +3587,55 @@ export function buildTaskSearchItems(
       id: `item:${p.id}`,
       label: clipSearchText(p.title || p.id, 120),
       ...(desc ? { description: desc } : {}),
-      category: 'Proposed groupings',
+      category: 'Triage',
       badge: 'Proposal',
       icon: 'folder',
-      keywords: [p.id, p.area ?? '', p.rule, ...p.members.map((m) => m.title ?? m.id)].filter(Boolean),
+      keywords: [p.id, 'triage', p.area ?? '', p.rule, ...p.members.map((m) => m.title ?? m.id)].filter(Boolean),
       tags: pTags,
       ...(opts.resolveProposalTarget ? { resolveTarget: () => opts.resolveProposalTarget!(p.id) } : {}),
+    });
+  }
+  for (const tr of opts.triageItems ?? []) {
+    if (out.length >= 500) break;
+    const tc = tr.context;
+    const label = tc?.headline || tr.title || tr.id;
+    const desc = [
+      tc?.kind_label || tr.kind,
+      tc?.source_label || tr.source,
+      tc?.rule_label ?? '',
+      ...tr.areas,
+      tc?.summary || tc?.why_it_matters || tr.ask,
+    ].filter(Boolean).join(' \u00b7 ');
+    out.push({
+      id: `item:triage:${tr.id}`,
+      label: clipSearchText(label, 120),
+      description: clipSearchText(desc, 200),
+      category: 'Triage',
+      badge: `P${tr.priority}`,
+      icon: 'inbox',
+      keywords: [
+        tr.id, 'triage', tr.title, tr.kind, tr.source, tr.author ?? '', ...tr.areas, tr.ask,
+        tc?.kind_label ?? '', tc?.source_label ?? '', tc?.rule_id ?? '', tc?.rule_label ?? '',
+        tc?.why_it_matters ?? '', tc?.scope_label ?? '',
+        ...(tc?.file_scopes ?? []),
+        ...(tc?.related_tasks.flatMap((rt) => [rt.id, rt.title ?? '']) ?? []),
+      ].filter(Boolean),
+      tags: ['attention', 'needs_you', 'reason:triage', ...tr.areas.map((a) => `area:${a}`)],
+      ...(opts.resolvePeerTarget ? { resolveTarget: () => opts.resolvePeerTarget!(`triage:${tr.id}`) } : {}),
+    });
+  }
+  for (const ib of opts.inboxItems ?? []) {
+    if (out.length >= 500) break;
+    out.push({
+      id: `item:inbox:${ib.id}`,
+      label: clipSearchText(ib.title || ib.id, 120),
+      description: clipSearchText([ib.kind, ib.requester, ib.ask].filter(Boolean).join(' \u00b7 '), 200),
+      category: ib.reason === 'review' ? 'Review' : 'Decision',
+      badge: ib.reason === 'review' ? 'Review' : 'Decision',
+      icon: ib.reason === 'review' ? 'eye' : 'alert-circle',
+      keywords: [ib.id, ib.reason, ib.kind, ib.requester, ib.ask].filter(Boolean),
+      tags: ['attention', 'needs_you', `reason:${ib.reason}`],
+      ...(opts.resolvePeerTarget ? { resolveTarget: () => opts.resolvePeerTarget!(`inbox:${ib.id}`) } : {}),
     });
   }
   return out;
@@ -1510,26 +3643,67 @@ export function buildTaskSearchItems(
 
 export function matchesTaskFilter(
   task: TaskRow,
-  filter: Pick<TasksBoardRouteParams, 'scope' | 'status' | 'q'>,
+  filter: TaskFilterInput,
   viewerHandle?: string,
+  opts: {
+    readonly attention?: TaskAttention | null;
+    readonly nowMs?: number;
+    readonly sla?: TaskSlaThresholds;
+    readonly batchId?: string | null;
+  } = {},
 ): boolean {
+  let cachedAreas: readonly string[] | null = null;
+  const areasOf = (): readonly string[] => (cachedAreas ??= extractTaskAreas(task));
+  let attResolved = opts.attention !== undefined;
+  let cachedAtt: TaskAttention | null = opts.attention ?? null;
+  const attOf = (): TaskAttention | null => {
+    if (!attResolved) {
+      attResolved = true;
+      cachedAtt = resolveTaskAttention(task, {
+        ...(viewerHandle ? { viewerHandle } : {}),
+        ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+        ...(opts.sla ? { sla: opts.sla } : {}),
+      });
+    }
+    return cachedAtt;
+  };
+  const taskBatch = (opts.batchId !== undefined ? opts.batchId : task.change?.batch_id)?.trim().toLowerCase() ?? '';
+
   const scope = filter.scope.trim().toLowerCase();
-  if (scope) {
+  if (scope && scope !== 'all') {
     if (scope === 'waiting:me') {
       if (!isWaitingOnYouTask(task, viewerHandle)) return false;
     } else if (scope.startsWith('area:')) {
       const want = scope.slice(5).trim();
-      if (!task.tags.some((t) => t.toLowerCase() === `area:${want}`)) return false;
+      if (!areasOf().includes(want)) return false;
     } else if (scope.startsWith('channel:')) {
       const want = scope.slice(8).trim();
       if ((task.channel ?? '').toLowerCase() !== want) return false;
+    } else if (scope.startsWith('tag:')) {
+      const want = scope.slice(4).trim();
+      if (!collectRealTaskTags(task).includes(want)) return false;
+    } else if (!areasOf().includes(scope)) {
+      return false;
     }
+  }
+
+  if (filter.filter && filter.filter.trim()) {
+    const ft = parseTaskFilterTokens(filter.filter);
+    if (ft.needsYou && attOf() === null) return false;
+    if (ft.reasons.length > 0) {
+      const a = attOf();
+      if (!a || !ft.reasons.includes(a.reason)) return false;
+    }
+    if (ft.owner && !matchesTaskOwner(task, ft.owner, viewerHandle)) return false;
+    if (ft.role && !matchesTaskRole(task, ft.role)) return false;
+    if (ft.batch && taskBatch !== ft.batch.toLowerCase()) return false;
+    if (ft.stage && !matchesTaskStage(task, ft.stage, ft.stage === 'blocked' ? attOf() : null)) return false;
   }
 
   const rawQ = filter.q.trim();
   const tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
   const wantStatus = filter.status.trim().toLowerCase();
-  if (wantStatus) {
+  if (wantStatus && wantStatus !== 'all') {
     if (task.status !== wantStatus) return false;
   } else if (
     task.status === 'archived'
@@ -1566,15 +3740,24 @@ export function matchesTaskFilter(
       if (task.status !== tok.slice(7)) return false;
       continue;
     }
+    if (tok.startsWith('reason:')) {
+      if ((attOf()?.reason ?? '') !== tok.slice(7)) return false;
+      continue;
+    }
     if (tok.startsWith('owner:')) {
-      const want = tok.slice(6);
-      const active = resolveTaskAssignee(task).toLowerCase();
-      if (!(task.owner ?? '').toLowerCase().includes(want) && !active.includes(want)) return false;
+      if (!matchesTaskOwner(task, tok.slice(6), viewerHandle)) return false;
+      continue;
+    }
+    if (tok.startsWith('role:')) {
+      if (!matchesTaskRole(task, tok.slice(5))) return false;
+      continue;
+    }
+    if (tok.startsWith('batch:')) {
+      if (taskBatch !== tok.slice(6)) return false;
       continue;
     }
     if (tok.startsWith('area:')) {
-      const want = tok.slice(5);
-      if (!task.tags.some((t) => t.toLowerCase() === `area:${want}`)) return false;
+      if (!areasOf().includes(tok.slice(5))) return false;
       continue;
     }
     if (tok.startsWith('channel:')) {
@@ -1589,7 +3772,14 @@ export function matchesTaskFilter(
       resolveTaskAssignee(task),
       task.channel ?? '',
       task.active_form ?? '',
-      ...task.tags,
+      task.blocked_reason ?? '',
+      task.parked_reason ?? '',
+      task.blocker?.summary ?? '',
+      task.parent_title ?? '',
+      task.change?.pending_change ?? '',
+      task.change?.submitted_change ?? '',
+      ...areasOf(),
+      ...collectRealTaskTags(task),
     ]
       .join('\n')
       .toLowerCase();
@@ -1598,279 +3788,32 @@ export function matchesTaskFilter(
   return true;
 }
 
-export function hasActiveBoardFilter(filter: Pick<TasksBoardRouteParams, 'scope' | 'status' | 'q'>): boolean {
-  return Boolean(filter.scope.trim() || filter.status.trim() || filter.q.trim());
-}
-
-export function isLiveRootTask(task: TaskRow, viewerHandle?: string): boolean {
-  if (isTerminalStatus(task.status)) return false;
-  if (hasHumanWaiting(task, viewerHandle) || hasDescendantHumanWaiting(task, viewerHandle)) return true;
-  if (hasAnyWaitingOn(task) || (task.descendant_waiting?.length ?? 0) > 0) return true;
-  if (task.rollup) {
-    if (task.rollup.live || task.rollup.own_decision || task.rollup.descendant_decisions > 0) return true;
-  }
-  if (task.decision != null) return true;
-  return LIVE_LEAF_STATUSES.has(task.status);
-}
-
-export function projectGlobalRootLanes(
-  tasks: readonly TaskRow[],
-  opts: {
-    readonly filter?: Pick<TasksBoardRouteParams, 'scope' | 'status' | 'q'>;
-    readonly nowMs?: number;
-    readonly viewerHandle?: string;
-  } = {},
-): GlobalRootLanes {
-  const nowMs = opts.nowMs ?? Date.now();
-  const byId = buildTaskIndex(tasks);
-  const filter = opts.filter ?? { scope: '', status: '', q: '' };
-  const activeFilter = hasActiveBoardFilter(filter);
-
-  const candidates = tasks.filter((t) => {
-    if (!activeFilter && t.parent_id) return false;
-    return matchesTaskFilter(t, filter, opts.viewerHandle);
-  });
-
-  const live: ProjectedGlobalItem[] = [];
-  const upNext: ProjectedGlobalItem[] = [];
-  const doneItems: ProjectedGlobalItem[] = [];
-
-  for (const t of candidates) {
-    const item: ProjectedGlobalItem = Object.freeze({
-      task: t,
-      ancestorTrail: activeFilter ? ancestorTrailOf(t, byId) : [],
-      unresolvedPrereqs: unresolvedPrereqsOf(t, byId),
-      primaryArea: primaryAreaOfTask(t),
-    });
-    if (isTerminalStatus(t.status)) {
-      doneItems.push(item);
-    } else if (isLiveRootTask(t, opts.viewerHandle)) {
-      live.push(item);
-    } else {
-      upNext.push(item);
-    }
-  }
-
-  live.sort(
-    (a, b) =>
-      Number(isWaitingOnYouTask(b.task, opts.viewerHandle)) - Number(isWaitingOnYouTask(a.task, opts.viewerHandle)) ||
-      a.task.priority - b.task.priority ||
-      Number(isContainerTask(b.task)) - Number(isContainerTask(a.task)) ||
-      b.task.updated_at - a.task.updated_at ||
-      a.task.id.localeCompare(b.task.id),
-  );
-
-  upNext.sort(
-    (a, b) =>
-      Number(a.unresolvedPrereqs.length > 0) - Number(b.unresolvedPrereqs.length > 0) ||
-      a.task.priority - b.task.priority ||
-      b.task.updated_at - a.task.updated_at ||
-      a.task.id.localeCompare(b.task.id),
-  );
-
-  const achieved = buildAchievedGroups(doneItems, nowMs);
-  return Object.freeze({
-    live: Object.freeze(live),
-    upNext: Object.freeze(upNext),
-    achieved: achieved.groups,
-    achievedTotal: achieved.total,
-  });
-}
-
-/**
- * Computes 1-level drill-in view for `focus=<container_id>`:
- * - Groups active direct children (`parent_id === focusId`) into topological waves (`Wave 1`, `Wave 2`, ...)
- *   using Kahn's algorithm on the induced `depends_on` subgraph of those siblings.
- * - Cross-branch or deleted/missing prerequisites appear as compact `crossBranchDeps` chips.
- * - Terminal (`done`, and `archived` only if explicitly filtered) children go into collapsed `Achieved`.
- */
-export function projectDrilledContainer(
-  focusId: string,
-  tasks: readonly TaskRow[],
-  opts: {
-    readonly filter?: Pick<TasksBoardRouteParams, 'scope' | 'status' | 'q'>;
-    readonly nowMs?: number;
-    readonly viewerHandle?: string;
-  } = {},
-): DrilledContainerView {
-  const nowMs = opts.nowMs ?? Date.now();
-  const byId = buildTaskIndex(tasks);
-  const focusTask = byId.get(focusId) ?? null;
-  const filter = opts.filter ?? { scope: '', status: '', q: '' };
-  const ancestors = focusTask
-    ? [...ancestorTrailOf(focusTask, byId), Object.freeze({ id: focusTask.id, title: focusTask.title })]
-    : [Object.freeze({ id: focusId, title: focusId })];
-
-  const directChildren = tasks.filter(
-    (t) => t.parent_id === focusId && matchesTaskFilter(t, filter, opts.viewerHandle),
-  );
-
-  const activeChildren: TaskRow[] = [];
-  const doneItems: ProjectedGlobalItem[] = [];
-  for (const t of directChildren) {
-    if (isTerminalStatus(t.status)) {
-      doneItems.push(
-        Object.freeze({
-          task: t,
-          ancestorTrail: [],
-          unresolvedPrereqs: unresolvedPrereqsOf(t, byId),
-          primaryArea: primaryAreaOfTask(t),
-        }),
-      );
-    } else {
-      activeChildren.push(t);
-    }
-  }
-
-  const activeIds = new Set<string>(activeChildren.map((t) => t.id));
-  const inDegree = new Map<string, number>();
-  const outgoing = new Map<string, string[]>();
-  for (const t of activeChildren) {
-    inDegree.set(t.id, 0);
-    outgoing.set(t.id, []);
-  }
-  for (const t of activeChildren) {
-    const seenDeps = new Set<string>();
-    for (const depId of t.depends_on) {
-      if (depId === t.id || !activeIds.has(depId) || seenDeps.has(depId)) continue;
-      seenDeps.add(depId);
-      inDegree.set(t.id, (inDegree.get(t.id) ?? 0) + 1);
-      outgoing.get(depId)!.push(t.id);
-    }
-  }
-
-  const cmpSibling = (a: TaskRow, b: TaskRow): number =>
-    Number(isLiveRootTask(b, opts.viewerHandle)) - Number(isLiveRootTask(a, opts.viewerHandle)) ||
-    a.priority - b.priority ||
-    b.updated_at - a.updated_at ||
-    a.id.localeCompare(b.id);
-
-  const activeById = new Map<string, TaskRow>(activeChildren.map((t) => [t.id, t]));
-  const waves: KahnWave[] = [];
-  let frontier: TaskRow[] = activeChildren.filter((t) => (inDegree.get(t.id) ?? 0) === 0);
-  const placed = new Set<string>();
-
-  const toWaveItem = (t: TaskRow): WaveItem => {
-    const unresolved = unresolvedPrereqsOf(t, byId);
-    const crossBranchDeps = unresolved.filter((p) => !activeIds.has(p.id));
-    return Object.freeze({
-      task: t,
-      crossBranchDeps: Object.freeze(crossBranchDeps),
-      primaryArea: primaryAreaOfTask(t),
-    });
-  };
-
-  while (frontier.length > 0) {
-    frontier.sort(cmpSibling);
-    const waveIdx = waves.length + 1;
-    waves.push(
-      Object.freeze({
-        index: waveIdx,
-        label: `Wave ${waveIdx}`,
-        items: Object.freeze(frontier.map(toWaveItem)),
-      }),
-    );
-    const nextFrontier: TaskRow[] = [];
-    for (const cur of frontier) {
-      placed.add(cur.id);
-      for (const nxtId of outgoing.get(cur.id) ?? []) {
-        const nextDeg = (inDegree.get(nxtId) ?? 0) - 1;
-        inDegree.set(nxtId, nextDeg);
-        if (nextDeg === 0 && !placed.has(nxtId)) {
-          const nxt = activeById.get(nxtId);
-          if (nxt) nextFrontier.push(nxt);
-        }
-      }
-    }
-    frontier = nextFrontier;
-  }
-
-  const remaining = activeChildren.filter((t) => !placed.has(t.id));
-  if (remaining.length > 0) {
-    remaining.sort(cmpSibling);
-    const waveIdx = waves.length + 1;
-    waves.push(
-      Object.freeze({
-        index: waveIdx,
-        label: `Wave ${waveIdx}`,
-        items: Object.freeze(remaining.map(toWaveItem)),
-      }),
-    );
-  }
-
-  const achieved = buildAchievedGroups(doneItems, nowMs);
-  return Object.freeze({
-    focusId,
-    focusTask,
-    ancestors: Object.freeze(ancestors),
-    waves: Object.freeze(waves),
-    achieved: achieved.groups,
-    achievedTotal: achieved.total,
-  });
-}
-
-export function collectScopeFacets(tasks: readonly TaskRow[], maxPills = 4): readonly ScopeFacetPill[] {
-  const counts = new Map<string, { label: string; count: number }>();
-  for (const t of tasks) {
-    if (isTerminalStatus(t.status)) continue;
-    for (const rawTag of t.tags) {
-      if (rawTag.toLowerCase().startsWith('area:')) {
-        const name = rawTag.slice(5).trim();
-        if (!name) continue;
-        const id = `area:${name.toLowerCase()}`;
-        const prev = counts.get(id);
-        counts.set(id, { label: name, count: (prev?.count ?? 0) + 1 });
-      }
-    }
-    if (t.channel) {
-      const ch = t.channel.trim();
-      if (ch) {
-        const id = `channel:${ch.toLowerCase()}`;
-        const prev = counts.get(id);
-        counts.set(id, { label: `#${ch}`, count: (prev?.count ?? 0) + 1 });
-      }
-    }
-  }
-  return Object.freeze(
-    [...counts.entries()]
-      .sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label))
-      .slice(0, maxPills)
-      .map(([id, meta]) => Object.freeze({ id, label: meta.label, count: meta.count })),
+export function hasActiveBoardFilter(filter: TaskFilterInput): boolean {
+  const sc = filter.scope.trim().toLowerCase();
+  const st = filter.status.trim().toLowerCase();
+  return Boolean(
+    (sc && sc !== 'all')
+    || (st && st !== 'all')
+    || filter.q.trim()
+    || (filter.filter ?? '').trim(),
   );
 }
 
-export interface TaskFilterState {
-  readonly tab: TaskTab;
-  readonly scope: string;
-  readonly status: string;
-  readonly q: string;
+/** Returns true when any task-narrowing filter (excluding Explore's `completed` toggle) is active. */
+export function hasNarrowingTaskFilter(filter: TaskFilterInput): boolean {
+  const sc = filter.scope.trim().toLowerCase();
+  const st = filter.status.trim().toLowerCase();
+  if ((sc && sc !== 'all') || (st && st !== 'all') || filter.q.trim()) return true;
+  if (!filter.filter?.trim()) return false;
+  const ft = parseTaskFilterTokens(filter.filter);
+  return Boolean(ft.needsYou || ft.reasons.length > 0 || ft.owner || ft.role || ft.batch || ft.stage);
 }
-
-export interface TaskFilterShortcut {
-  readonly id: string;
-  readonly label: string;
-  readonly icon?: IconName;
-  readonly active: boolean;
-  readonly count?: number;
-}
-
-type StatusShortcutVisibility = 'always' | 'nonempty' | 'active';
-
-const STATUS_SHORTCUT_SPECS: readonly (readonly [TaskStatus, string, IconName | undefined, StatusShortcutVisibility])[] = [
-  ['in_progress', 'In progress', 'bot', 'always'],
-  ['in_review', 'In review', 'eye', 'always'],
-  ['approved', 'Approved', 'check', 'nonempty'],
-  ['blocked', 'Blocked', 'alert-triangle', 'always'],
-  ['todo', 'Todo', 'square', 'nonempty'],
-  ['done', 'Done', 'check-circle', 'always'],
-  ['needs_decision', 'Needs decision', 'alert-circle', 'active'],
-  ['archived', 'Archived', undefined, 'nonempty'],
-];
 
 /** Returns true when filtering requests `done` or `archived` tasks (requiring `include_archived=true` on list fetch). */
-export function needsTerminalTaskFetch(status: string, q = ''): boolean {
+export function needsTerminalTaskFetch(status: string, q = '', filter = ''): boolean {
   const st = status.trim().toLowerCase();
   if (st === 'done' || st === 'archived') return true;
+  if (filter.trim() && parseTaskFilterTokens(filter).stage === 'done') return true;
   const rawQ = q.trim().toLowerCase();
   if (!rawQ) return false;
   return rawQ.split(/\s+/).some((tok) =>
@@ -1880,154 +3823,9 @@ export function needsTerminalTaskFetch(status: string, q = ''): boolean {
   );
 }
 
-/** Returns true when either the Attention view or any `scope`/`status`/`q` filter is active. */
+/** Returns true when any `scope`/`status`/`filter`/`q` filter is active on the current Tasks tab. */
 export function hasActiveTaskViewFilter(state: TaskFilterState): boolean {
-  return state.tab === 'attention' || hasActiveBoardFilter(state);
-}
-
-/** Filters an Attention queue by free-text/structured query `q` while preserving original queue totals. */
-export function filterAttentionQueue(
-  queue: AttentionQueue,
-  q: string,
-  viewerHandle?: string,
-): AttentionQueue {
-  const rawQ = q.trim();
-  if (!rawQ) return queue;
-  const filter = { scope: '', status: '', q: rawQ };
-  const tokens = rawQ.toLowerCase().split(/\s+/).filter(Boolean);
-  const matchesProposal = (p: TaskProposal): boolean => {
-    const hay = [
-      p.id,
-      p.title,
-      p.area ?? '',
-      p.rule,
-      ...p.members.map((m) => m.title ?? m.id),
-    ].join('\n').toLowerCase();
-    return tokens.every((tok) => {
-      if (tok === '#') return true;
-      if (tok.startsWith('#') && isSearchTagBody(tok.slice(1))) {
-        const tag = tok.slice(1);
-        if (tag === 'proposal' || tag === 'attention') return true;
-        return Boolean(p.area) && tag === `area:${p.area!.toLowerCase()}`;
-      }
-      return tok.startsWith('area:')
-        ? (p.area ?? '').toLowerCase() === tok.slice(5)
-        : hay.includes(tok);
-    });
-  };
-  return Object.freeze({
-    ...queue,
-    waitingOnYou: Object.freeze(queue.waitingOnYou.filter((it) => matchesTaskFilter(it.task, filter, viewerHandle))),
-    blockedEscalations: Object.freeze(
-      queue.blockedEscalations.filter((it) => matchesTaskFilter(it.task, filter, viewerHandle)),
-    ),
-    proposals: Object.freeze(queue.proposals.filter(matchesProposal)),
-  });
-}
-
-function makeShortcut(
-  id: string,
-  label: string,
-  active: boolean,
-  count: number,
-  icon?: IconName,
-): TaskFilterShortcut {
-  return Object.freeze({
-    id,
-    label,
-    ...(icon ? { icon } : {}),
-    active,
-    ...(count > 0 ? { count } : {}),
-  });
-}
-
-/** Builds `<imp-filter-box>` shortcut descriptors with live counts for `tasks.board`. */
-export function buildTaskFilterShortcuts(
-  tasks: readonly TaskRow[],
-  queue: AttentionQueue,
-  state: TaskFilterState,
-): readonly TaskFilterShortcut[] {
-  const statusCounts = new Map<TaskStatus, number>();
-  let openCount = 0;
-  for (const t of tasks) {
-    statusCounts.set(t.status, (statusCounts.get(t.status) ?? 0) + 1);
-    if (!isTerminalStatus(t.status)) openCount += 1;
-  }
-  const activeScope = state.scope.trim().toLowerCase();
-  const activeStatus = state.status.trim().toLowerCase();
-  const attentionCount = queue.waitingOnYou.length + queue.blockedEscalations.length + queue.proposals.length;
-
-  const out: TaskFilterShortcut[] = [
-    makeShortcut('attention', 'Attention', state.tab === 'attention', attentionCount, 'inbox'),
-    makeShortcut('scope:waiting:me', 'Waiting on me', activeScope === 'waiting:me', queue.waitingOnYou.length, 'user'),
-  ];
-
-  let sawActiveStatus = !activeStatus;
-  for (const [st, label, icon, vis] of STATUS_SHORTCUT_SPECS) {
-    const count = statusCounts.get(st) ?? 0;
-    const active = activeStatus === st;
-    if (active) sawActiveStatus = true;
-    if (vis === 'always' || active || (vis === 'nonempty' && count > 0)) {
-      out.push(makeShortcut(`status:${st}`, label, active, count, icon));
-    }
-  }
-  if (!sawActiveStatus) {
-    out.push(makeShortcut(`status:${activeStatus}`, activeStatus, true, 0));
-  }
-
-  const facets = collectScopeFacets(tasks);
-  let sawActiveScope = !activeScope || activeScope === 'waiting:me';
-  for (const f of facets) {
-    const active = activeScope === f.id;
-    if (active) sawActiveScope = true;
-    if (active || facets.length > 1 || f.count < openCount) {
-      out.push(makeShortcut(`scope:${f.id}`, f.label, active, f.count));
-    }
-  }
-  if (!sawActiveScope) {
-    const label = activeScope.startsWith('channel:')
-      ? `#${activeScope.slice(8)}`
-      : activeScope.startsWith('area:')
-        ? activeScope.slice(5)
-        : activeScope;
-    out.push(makeShortcut(`scope:${activeScope}`, label, true, 0));
-  }
-
-  return Object.freeze(out);
-}
-
-/** Applies a single `<imp-filter-box>` shortcut toggle onto canonical `tab`/`scope`/`status`/`q` state. */
-export function applyTaskFilterShortcutToggle(
-  state: TaskFilterState,
-  id: string,
-  active: boolean,
-): TaskFilterState {
-  if (id === 'attention') {
-    return Object.freeze(
-      active
-        ? { tab: 'attention', scope: '', status: '', q: state.q }
-        : { tab: 'global', scope: state.scope, status: state.status, q: state.q },
-    );
-  }
-  if (id.startsWith('scope:')) {
-    const val = id.slice(6).trim().toLowerCase();
-    if (!val) return state;
-    return Object.freeze(
-      active
-        ? { tab: 'global', scope: val, status: state.status, q: state.q }
-        : { ...state, scope: state.scope.trim().toLowerCase() === val ? '' : state.scope },
-    );
-  }
-  if (id.startsWith('status:')) {
-    const val = id.slice(7).trim().toLowerCase();
-    if (!val) return state;
-    return Object.freeze(
-      active
-        ? { tab: 'global', scope: state.scope, status: val, q: state.q }
-        : { ...state, status: state.status.trim().toLowerCase() === val ? '' : state.status },
-    );
-  }
-  return state;
+  return hasActiveBoardFilter(state);
 }
 
 function stripAt(raw: string): string {

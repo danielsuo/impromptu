@@ -46,7 +46,7 @@ export interface AgentLifecyclePayload {
 /** Minimal HTTP result shape shared with `AgentsApiClient` (avoids runtime cycles). */
 export type LifecycleApiResult =
   | { readonly ok: true; readonly status: number; readonly data: AgentLifecyclePayload }
-  | { readonly ok: false; readonly status: number; readonly error: string };
+  | { readonly ok: false; readonly status: number; readonly error: string; readonly code?: string };
 
 /** Optional lifecycle endpoints consumed from `AgentsApiClient`. */
 export interface AgentLifecycleApi {
@@ -902,6 +902,7 @@ export interface AgentLifecycleDeps {
   readonly now?: () => number;
   readonly onSettled?: (payload: AgentLifecyclePayload) => void;
   readonly notify?: (tone: ToastTone, message: string) => void;
+  readonly isOffline?: () => boolean;
 }
 
 /** Persistent `preserveDom` controller for worker Stop/Resume actions, dialog, and detail buttons. */
@@ -950,6 +951,10 @@ export function createAgentLifecycleController(
     const id = bareId(rawId);
     const key = id.toLowerCase();
     if (!id || sig.aborted || !canCall(action)) return Promise.resolve(null);
+    if (deps.isOffline?.()) {
+      notify('warn', 'Unavailable offline');
+      return Promise.resolve({ ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' });
+    }
     const cur = inflight.get(key);
     if (cur) return cur.action === action ? cur.promise : Promise.resolve(null);
 
@@ -1065,6 +1070,10 @@ export function createAgentLifecycleController(
 
   const request = (state: AgentLifecycleState, action: AgentLifecycleAction): Promise<LifecycleApiResult | null> => {
     if (state.disabledReason || state.action !== action || !canCall(action)) return Promise.resolve(null);
+    if (deps.isOffline?.()) {
+      notify('warn', 'Unavailable offline');
+      return Promise.resolve({ ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' });
+    }
     const key = normKey(state.id);
     if (activePending(overlay.peek().get(key), now())) {
       const cur = inflight.get(key);
@@ -1086,11 +1095,13 @@ export function createAgentLifecycleController(
         disabled: true,
       }];
     }
-    const locked = Boolean(state.disabledReason);
+    const off = Boolean(deps.isOffline?.());
+    const locked = Boolean(state.disabledReason) || off;
+    const sfx = off ? ' (Unavailable offline)' : '';
     if (state.action === 'stop' && canCall('stop')) {
       return [{
         id: 'stop',
-        label: !locked && state.midTurn ? 'Stop…' : 'Stop',
+        label: `${!locked && state.midTurn ? 'Stop…' : 'Stop'}${sfx}`,
         tone: 'danger',
         ...(locked ? { disabled: true } : { onSelect: () => { void request(state, 'stop'); } }),
       }];
@@ -1098,7 +1109,7 @@ export function createAgentLifecycleController(
     if (state.action === 'resume' && canCall('resume')) {
       return [{
         id: 'resume',
-        label: 'Resume',
+        label: `Resume${sfx}`,
         ...(locked ? { disabled: true } : { onSelect: () => { void request(state, 'resume'); } }),
       }];
     }
@@ -1184,8 +1195,10 @@ export function createAgentLifecycleController(
         const showResume = pending ? pending.action === 'resume' : (state.action === 'resume' && canCall('resume'));
         const stopBusy = pending?.action === 'stop';
         const resumeBusy = pending?.action === 'resume';
-        const locked = Boolean(state.disabledReason);
-        const lockSuffix = state.disabledReason ? ` (${state.disabledReason})` : '';
+        const off = Boolean(deps.isOffline?.());
+        const reason = off ? 'Unavailable offline' : state.disabledReason;
+        const locked = Boolean(reason);
+        const lockSuffix = reason ? ` (${reason})` : '';
         const handle = displayHandle(state.id);
         syncBtn(stopBtn, showStop, stopBusy, locked, stopBusy ? `Stopping ${handle}` : `Stop ${handle}${lockSuffix}`);
         syncBtn(resumeBtn, showResume, resumeBusy, locked, resumeBusy ? `Resuming ${handle}` : `Resume ${handle}${lockSuffix}`);
@@ -1233,6 +1246,7 @@ export function createAgentDeleteDialog<T>(
   sig: AbortSignal,
   deps: {
     readonly isActive: (agent: ClassifiedAgent, rawNode: NodeRecord | null) => boolean;
+    readonly isOffline?: () => boolean;
     readonly deleteAgent: (
       id: string,
       opts: { readonly force: boolean },
@@ -1240,7 +1254,7 @@ export function createAgentDeleteDialog<T>(
     ) => Promise<{ readonly ok: true; readonly status: number; readonly data: T } | { readonly ok: false; readonly status: number; readonly error: string }>;
     readonly onDeleted: (id: string, prevVersion: number, result: T) => void;
   },
-): { readonly element: ImpDialog; open(agent: ClassifiedAgent, rawNode: NodeRecord | null): void } {
+): { readonly element: ImpDialog; sync(): void; open(agent: ClassifiedAgent, rawNode: NodeRecord | null): void } {
   defineButton(); defineCallout(); defineCheckbox(); defineStack();
   const dlg = doc.createElement('imp-dialog') as ImpDialog;
   dlg.dataset['part'] = 'agent-delete-dialog';
@@ -1292,14 +1306,16 @@ export function createAgentDeleteDialog<T>(
   let target: { readonly id: string; readonly label: string; readonly isPool: boolean; readonly version: number; requireForce: boolean } | null = null;
   let busy = false;
   const sync = (): void => {
+    const off = Boolean(deps.isOffline?.());
     confirm.loading = busy;
-    confirm.disabled = busy || Boolean(target?.requireForce && !forceChk.checked);
+    confirm.disabled = busy || off || Boolean(target?.requireForce && !forceChk.checked);
+    confirm.title = off ? 'Unavailable offline' : '';
     cancel.disabled = busy;
   };
   forceChk.addEventListener('imp-change', sync, { signal: sig });
   cancel.addEventListener('click', () => { if (!busy) dlg.open = false; }, { signal: sig });
   confirm.addEventListener('click', () => {
-    if (busy || !target) return;
+    if (busy || !target || deps.isOffline?.()) return;
     const cur = target;
     if (cur.requireForce && !forceChk.checked) return;
     err.hidden = true;
@@ -1330,6 +1346,7 @@ export function createAgentDeleteDialog<T>(
 
   return {
     element: dlg,
+    sync,
     open: (agent, rawNode) => {
       const isPool = agent.isPool === true;
       if (isPool && agent.poolWritable === false) return;

@@ -146,8 +146,29 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         matches!(c, Serve { http: Some(_), unix: Some(_), bearer_token: Some(_) })
     });
     ok("agent store --listen /s.sock", |c| {
-        matches!(c, EngineCommand::Store { listen: Some(ref p) } if p.to_str() == Some("/s.sock"))
+        matches!(
+            c,
+            EngineCommand::Store { listen: Some(ref p), backend: None, database_url: None, scope: None }
+            if p.to_str() == Some("/s.sock")
+        )
     });
+    ok(
+        "agent store --backend postgres --database-url postgres://u@localhost/db --scope acme --listen /pg.sock",
+        |c| {
+            matches!(
+                c,
+                EngineCommand::Store {
+                    listen: Some(ref p),
+                    backend: Some(ref b),
+                    database_url: Some(ref u),
+                    scope: Some(ref s),
+                } if p.to_str() == Some("/pg.sock")
+                    && b == "postgres"
+                    && u == "postgres://u@localhost/db"
+                    && s == "acme"
+            )
+        },
+    );
     let root = AgentCli::command();
     assert!(root.find_subcommand("swarm").is_none() && root.find_subcommand("store").is_some());
     for b in [

@@ -34,6 +34,7 @@ export interface DictationUiState {
   readonly phase: DictationPhase;
   readonly enabled: boolean;
   readonly supported: boolean;
+  readonly offline?: boolean;
   readonly message: string;
   readonly errorId: number;
 }
@@ -115,6 +116,7 @@ export interface DictationEnv {
     | null;
   readonly client?: ImpClient | undefined;
   readonly fetch?: typeof globalThis.fetch | undefined;
+  readonly isOffline?: () => boolean;
   readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
 }
@@ -328,6 +330,7 @@ export interface Speech2TextController {
   readonly isActive: () => boolean;
   readonly getState: () => DictationUiState;
   updateConfig: (cfg: Speech2TextConfig) => void;
+  setOffline: (offline: boolean) => void;
   toggle: () => void;
   start: () => void;
   cancel: () => void;
@@ -399,6 +402,9 @@ export function createSpeech2TextController(opts: {
   let uploadAbort: AbortController | null = null;
   let transcribing = false;
   let destroyed = false;
+  let offlineFlag = false;
+
+  const isOfflineNow = (): boolean => offlineFlag || Boolean(env.isOffline?.());
 
   const setError = (msg: string): void => {
     lastError = msg;
@@ -421,25 +427,27 @@ export function createSpeech2TextController(opts: {
 
   const buildState = (): DictationUiState => {
     const supported = isSupported();
+    const offline = isOfflineNow();
     if (!config.enabled) {
-      return { phase: 'idle', enabled: false, supported, message: '', errorId };
+      return { phase: 'idle', enabled: false, supported, offline, message: '', errorId };
     }
     if (transcribing || stoppingSession) {
-      return { phase: 'transcribing', enabled: true, supported, message: 'Transcribing…', errorId };
+      return { phase: 'transcribing', enabled: true, supported, offline, message: 'Transcribing…', errorId };
     }
     if (active || startingMedia) {
       return {
         phase: 'recording',
         enabled: true,
         supported,
+        offline,
         message: env.isCoarsePointer ? 'Listening…' : 'Listening… · Esc to cancel',
         errorId,
       };
     }
     if (lastError) {
-      return { phase: 'error', enabled: true, supported, message: lastError, errorId };
+      return { phase: 'error', enabled: true, supported, offline, message: lastError, errorId };
     }
-    return { phase: 'idle', enabled: true, supported, message: '', errorId };
+    return { phase: 'idle', enabled: true, supported, offline, message: '', errorId };
   };
 
   const emitState = (): void => {
@@ -554,7 +562,7 @@ export function createSpeech2TextController(opts: {
 
   const fetchTranscribeStatus = async (): Promise<TranscribeStatusResponse> => {
     if (statusCache) return statusCache;
-    if (!doFetch) return { enabled: false, provider: 'none' };
+    if (!doFetch || isOfflineNow()) return { enabled: false, provider: 'none' };
     try {
       const resp = await doFetch('/api/transcribe/status', {
         headers: { accept: 'application/json' },
@@ -603,6 +611,11 @@ export function createSpeech2TextController(opts: {
 
   const startMediaRecorderFallback = async (): Promise<void> => {
     if (destroyed || !config.enabled) return;
+    if (isOfflineNow()) {
+      setError('Unavailable offline');
+      emitState();
+      return;
+    }
     if (env.isSecureContext === false) {
       setError('Dictation requires HTTPS or localhost.');
       emitState();
@@ -725,6 +738,11 @@ export function createSpeech2TextController(opts: {
       }
       const blob = new Blob(chunks, { type: mimeType });
       if (!blob.size || !doFetch) {
+        emitState();
+        return;
+      }
+      if (isOfflineNow()) {
+        setError('Unavailable offline');
         emitState();
         return;
       }
@@ -1002,6 +1020,11 @@ export function createSpeech2TextController(opts: {
   const start = (): void => {
     if (destroyed || !config.enabled) return;
     if (active || stoppingSession || startingMedia || transcribing) return;
+    if (isOfflineNow()) {
+      setError('Unavailable offline');
+      emitState();
+      return;
+    }
     if (env.isSecureContext === false) {
       setError('Dictation requires HTTPS or localhost.');
       emitState();
@@ -1083,6 +1106,20 @@ export function createSpeech2TextController(opts: {
     emitState();
   };
 
+  const setOffline = (next: boolean): void => {
+    const flag = Boolean(next);
+    if (offlineFlag === flag) return;
+    offlineFlag = flag;
+    if (flag && (active?.mediaRecorder || stoppingSession || startingMedia || transcribing)) {
+      releaseActive(true);
+      return;
+    }
+    if (!flag && lastError === 'Unavailable offline') {
+      clearError();
+    }
+    emitState();
+  };
+
   const destroy = (): void => {
     releaseActive(true);
     destroyed = true;
@@ -1092,6 +1129,7 @@ export function createSpeech2TextController(opts: {
     isActive: () => Boolean(active || stoppingSession || startingMedia || transcribing),
     getState: buildState,
     updateConfig,
+    setOffline,
     toggle,
     start,
     cancel,

@@ -83,7 +83,7 @@ if [[ "${SKIP_BUILD}" == "0" ]]; then
 fi
 
 PYTHON_BIN="${PYTHON3_BIN:-python3}"
-"${PYTHON_BIN}" - "${ROOT}" "${DIST_DIR}" "${OUT_DIR}" "${CHECK_ONLY}" <<'PY'
+"${PYTHON_BIN}" - "${ROOT}" "${DIST_DIR}" "${OUT_DIR}" "${CHECK_ONLY}" "${SCRIPT_DIR}" <<'PY'
 from __future__ import annotations
 
 import base64
@@ -100,6 +100,15 @@ root = Path(sys.argv[1]).resolve()
 dist_dir = Path(sys.argv[2]).resolve()
 out_dir = Path(sys.argv[3]).resolve()
 check_only = sys.argv[4] == "1"
+script_dir = Path(sys.argv[5]).resolve()
+
+sys.path.insert(0, str(script_dir))
+import sync_theme  # noqa: E402
+
+theme_root = root if (root / "ui/theme/theme.ts").is_file() else script_dir.parents[1]
+logo_root = root if (root / "ui/src/logo.rs").is_file() else script_dir.parents[1]
+theme_spec = sync_theme.read_theme_spec(theme_root)
+logo_spec = sync_theme.read_logo_spec(logo_root)
 
 ui_dist = root / "ui" / "dist"
 manifest_path = ui_dist / "asset_manifest.json"
@@ -248,7 +257,8 @@ try:
     if has_shell_html:
         write_staged(stage_dir, "shell.html", shell_src.read_bytes(), file_records)
 
-    # 5. Emit Zone A index.html with relative @imp/* importmap and build-time SHA-256 CSP hashes.
+    # 5. Stage canonical Concept B5 favicon and emit Zone A index.html from canonical ui/theme defaults.
+    write_staged(stage_dir, "icon.svg", str(logo_spec["svg"]).encode("utf-8"), file_records)
     importmap_json = json.dumps(
         {
             "imports": {
@@ -262,14 +272,22 @@ try:
         sort_keys=True,
     )
     ordered_css: list[str] = ["ui/theme.css"]
-    for extra in (
-        "ui/theme/themes/warm-paper.css",
-        "ui/theme/themes/terminal.css",
-        "ui/theme/themes/terminal-one-dark.css",
-        "ui/boot.css",
-    ):
-        if extra in assets_meta:
-            ordered_css.append(extra)
+    preset_keys = [
+        f"ui/theme/themes/{tid}.css"
+        for tid in theme_spec["builtin_theme_ids"]
+        if tid != "default" and f"ui/theme/themes/{tid}.css" in assets_meta
+    ]
+    for extra_key in sorted(assets_meta.keys()):
+        if (
+            extra_key.startswith("ui/theme/themes/")
+            and extra_key.endswith(".css")
+            and extra_key != "ui/theme/themes/default.css"
+            and extra_key not in preset_keys
+        ):
+            preset_keys.append(extra_key)
+    ordered_css.extend(preset_keys)
+    if "ui/boot.css" in assets_meta:
+        ordered_css.append("ui/boot.css")
     lazy_css = ("ui/components/canvas_annotator.css", "ui/components/diff_view.css")
     for key in sorted(assets_meta.keys()):
         if key.startswith("ui/components/") and key.endswith(".css") and key not in lazy_css:
@@ -291,14 +309,20 @@ try:
         "object-src 'none'; base-uri 'none'; form-action 'self'"
     )
     safe_ui_version = re.sub(r"[^A-Za-z0-9._:-]", "", ui_version)
+    default_theme_id = str(theme_spec["default_theme_id"])
+    default_scheme = str(theme_spec["default_color_scheme"])
+    scheme_attr = f' data-scheme="{default_scheme}"' if default_scheme in ("light", "dark") else ""
+    color_scheme_meta = str(theme_spec["color_scheme_meta"])
+    default_theme_color = str(theme_spec["default_theme_color"])
     index_html = (
         "<!doctype html>\n"
-        '<html lang="en" data-theme="default">\n'
+        f'<html lang="en" data-theme="{default_theme_id}"{scheme_attr}>\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">\n'
         f'  <meta http-equiv="Content-Security-Policy" content="{csp}">\n'
-        '  <meta name="color-scheme" content="light dark">\n'
+        f'  <meta name="color-scheme" content="{color_scheme_meta}">\n'
+        f'  <meta name="theme-color" content="{default_theme_color}">\n'
         f'  <meta name="imp-asset-manifest" content="{manifest_hash}">\n'
         f'  <meta name="imp-ui-build-id" content="{safe_ui_version}">\n'
         '  <meta name="imp-zone" content="a">\n'
@@ -306,7 +330,7 @@ try:
         '  <meta name="apple-mobile-web-app-capable" content="yes">\n'
         '  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">\n'
         '  <meta name="apple-mobile-web-app-title" content="Impromptu">\n'
-        '  <link rel="icon" href="data:,">\n'
+        '  <link rel="icon" type="image/svg+xml" href="./icon.svg">\n'
         "  <title>Impromptu</title>\n"
         f"{bootstrap_tag}"
         f'  <script type="importmap">{importmap_json}</script>\n'

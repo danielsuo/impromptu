@@ -87,6 +87,11 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         oop_toml: "",
     },
     DefaultPluginEntry {
+        name: "postgres_store",
+        embedded_manifest: include_str!("../../plugins/postgres_store/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
         name: "compaction",
         embedded_manifest: include_str!("../../plugins/compaction/plugin.toml"),
         oop_toml: "",

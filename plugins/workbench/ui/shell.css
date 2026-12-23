@@ -365,4 +365,368 @@
   #pane-thread[data-boot-thread='true'] > .imp-wb-slot > * {
     animation: none;
   }
+
+  /* Non-focus-stealing global one-tap network/tool-access approval card.
+   * Anchored inside .imp-wb-views (grid-row 2, above bottombar/omnibox) at --imp-z-float,
+   * below drawers/sheets (--imp-z-sheet), toasts (--imp-z-toast), and Top-Layer dialogs. */
+  .imp-wb-approval {
+    position: absolute;
+    inset-block-end: calc(var(--imp-space-3) + var(--imp-reserve-bottom, 0px));
+    inset-inline-start: auto;
+    inset-inline-end: calc(var(--imp-space-4) + max(var(--imp-inset-left, 0px), var(--imp-inset-right, 0px)));
+    z-index: var(--imp-z-float);
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-2);
+    box-sizing: border-box;
+    inline-size: min(26rem, calc(100% - 2 * var(--imp-space-4) - var(--imp-inset-left, 0px) - var(--imp-inset-right, 0px)));
+    max-inline-size: calc(100% - 2 * var(--imp-space-3));
+    max-block-size: calc(100% - 2 * var(--imp-space-3) - var(--imp-reserve-bottom, 0px));
+    min-inline-size: 0;
+    padding: var(--imp-space-3);
+    border: var(--imp-border-width) solid var(--imp-border-strong);
+    border-inline-start: 3px solid var(--imp-warn);
+    border-radius: var(--imp-radius-lg);
+    background: var(--imp-surface-overlay);
+    color: var(--imp-fg);
+    box-shadow: var(--imp-shadow-3);
+    overflow-y: auto;
+    overflow-x: clip;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .imp-wb-approval[hidden] {
+    display: none;
+  }
+
+  imp-shell:not(:has(> [data-slot='bottombar']:not([hidden]))) .imp-wb-approval {
+    inset-block-end: calc(var(--imp-space-3) + max(var(--imp-reserve-bottom, 0px), var(--imp-inset-bottom, 0px)));
+  }
+
+  body:has(:is(dialog[open], imp-dialog[open], imp-confirm-gate[open], imp-sheet[open], imp-drawer[open][aria-modal='true'])) .imp-wb-approval {
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .imp-wb-approval-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-approval-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-approval-icon {
+    flex: 0 0 auto;
+    color: var(--imp-warn);
+  }
+
+  .imp-wb-approval-title {
+    margin: 0;
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-heading);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-approval-pager {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    flex: 0 0 auto;
+  }
+
+  .imp-wb-approval-pager[hidden] {
+    display: none;
+  }
+
+  .imp-wb-approval-count {
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    color: var(--imp-fg-muted);
+    font-variant-numeric: tabular-nums lining-nums;
+    white-space: nowrap;
+  }
+
+  .imp-wb-approval-nav {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--imp-control-sm);
+    min-block-size: var(--imp-control-sm);
+    padding: 0;
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-surface-2);
+    color: var(--imp-fg);
+    cursor: pointer;
+  }
+
+  .imp-wb-approval-nav:disabled {
+    color: var(--imp-fg-disabled);
+    cursor: default;
+  }
+
+  .imp-wb-approval-domain {
+    display: block;
+    align-self: flex-start;
+    box-sizing: border-box;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding: var(--imp-space-1) var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-warn-soft);
+    color: var(--imp-on-warn-soft, var(--imp-fg));
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-code);
+    text-align: start;
+    white-space: normal;
+    cursor: pointer;
+  }
+
+  .imp-wb-approval-domain-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    min-inline-size: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .imp-wb-approval-domain:disabled {
+    opacity: 1;
+    cursor: text;
+    user-select: text;
+  }
+
+  .imp-wb-approval-domain[data-expanded='true'] > .imp-wb-approval-domain-text {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+
+  .imp-wb-approval-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-approval-agent {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-weight: var(--imp-fw-medium);
+    color: var(--imp-fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .imp-wb-approval-sep {
+    flex: 0 0 auto;
+  }
+
+  .imp-wb-approval-task,
+  .imp-wb-approval-task-text {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: start;
+    font-size: var(--imp-fs-xs);
+  }
+
+  .imp-wb-approval-task {
+    display: block;
+    min-block-size: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--imp-radius-xs);
+    background: transparent;
+    color: var(--imp-accent-text);
+    font-weight: var(--imp-fw-medium);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .imp-wb-approval-reason {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg);
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .imp-wb-approval-reason[data-expanded='true'] {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+
+  .imp-wb-approval-reason[hidden],
+  .imp-wb-approval-more[hidden],
+  .imp-wb-approval-cmd[hidden],
+  .imp-wb-approval-note[hidden],
+  .imp-wb-approval-sep[hidden],
+  .imp-wb-approval-task[hidden],
+  .imp-wb-approval-task-text[hidden],
+  .imp-wb-approval-amend[hidden] {
+    display: none;
+  }
+
+  .imp-wb-approval-more {
+    align-self: flex-start;
+    min-block-size: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--imp-radius-xs);
+    background: transparent;
+    color: var(--imp-accent-text);
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    cursor: pointer;
+  }
+
+  .imp-wb-approval-cmd {
+    margin: 0;
+    box-sizing: border-box;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    max-block-size: calc(2.5 * var(--imp-fs-xs) * var(--imp-lh-code) + 2 * var(--imp-space-1));
+    padding: var(--imp-space-1) var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-surface-3);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-y: auto;
+    overflow-x: clip;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .imp-wb-approval-note {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-2xs);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-subtle);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-approval-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-approval-actions > imp-button {
+    flex: 1 1 auto;
+    min-inline-size: var(--imp-touch-min);
+    min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+    padding-inline: var(--imp-space-2);
+    font-size: var(--imp-fs-sm);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  .imp-wb-approval-amend {
+    min-inline-size: 0;
+  }
+
+  .imp-wb-approval-amend-summary {
+    display: list-item;
+    inline-size: fit-content;
+    min-block-size: 0;
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    color: var(--imp-fg-muted);
+    cursor: pointer;
+    border-radius: var(--imp-radius-xs);
+  }
+
+  .imp-wb-approval-amend-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: var(--imp-space-2);
+    margin-block-start: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-approval-amend-input {
+    flex: 1 1 10rem;
+    box-sizing: border-box;
+    min-inline-size: 0;
+    min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-strong);
+    border-radius: var(--imp-radius-md);
+    background: var(--imp-surface-2);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-sm);
+  }
+
+  .imp-wb-approval-amend-form > imp-button {
+    flex: 0 0 auto;
+    min-inline-size: var(--imp-touch-min);
+    min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+    font-size: var(--imp-fs-sm);
+  }
+
+  .imp-wb-approval :is(button, summary, input):focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 767px) {
+    .imp-wb-approval {
+      inset-inline-start: calc(var(--imp-space-3) + var(--imp-inset-left, 0px));
+      inset-inline-end: calc(var(--imp-space-3) + var(--imp-inset-right, 0px));
+      inline-size: auto;
+      max-inline-size: calc(100% - 2 * var(--imp-space-3));
+      max-block-size: min(65%, calc(100% - 2 * var(--imp-space-3) - var(--imp-reserve-bottom, 0px)));
+    }
+  }
+
+  @media (any-pointer: coarse) {
+    .imp-wb-approval-nav {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+
+    .imp-wb-approval-amend-input {
+      font-size: max(1rem, var(--imp-fs-sm));
+    }
+  }
 }

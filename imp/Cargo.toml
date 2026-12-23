@@ -94,6 +94,7 @@ impromptu_knowledge.workspace = true
 impromptu_mcp.workspace = true
 impromptu_models.workspace = true
 impromptu_net.workspace = true
+impromptu_postgres_store.workspace = true
 impromptu_services.workspace = true
 impromptu_shell.workspace = true
 impromptu_speech2text.workspace = true

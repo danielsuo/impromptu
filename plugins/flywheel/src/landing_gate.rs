@@ -5,8 +5,8 @@
 //! - `require_dev_gate && promotion.dev_url.is_some()` and a repo-code task lacks a `dev_verified`
 //!   receipt/tag.
 //!
-//! Cleanly allows explicit `hold_pending`, exempt resolutions (`already_shipped`, `no_code`,
-//! `duplicate`, `wontfix`), and non-code tasks.
+//! Cleanly allows explicit `hold_pending`, exempt resolutions (`already_shipped`, `superseded`,
+//! `no_code`, `duplicate`, `wontfix`), and non-code tasks.
 
 use crate::config::{FlywheelConfig, sanitize_slug};
 use crate::triage::{FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG, is_human_principal};
@@ -20,7 +20,13 @@ use std::process::Command;
 pub const LANDING_GATE_NAME: &str = "landing_gate";
 pub const EVENT_TRACE_LANDING_BLOCKED: &str = "trace.flywheel_landing_blocked";
 
-const EXEMPT_RESOLUTIONS: &[&str] = &["already_shipped", "no_code", "duplicate", "wontfix"];
+pub(crate) const EXEMPT_RESOLUTIONS: &[&str] = &[
+    "already_shipped",
+    "superseded",
+    "no_code",
+    "duplicate",
+    "wontfix",
+];
 const VERIFY_SUBMITTED_TIMEOUT_SECS: u64 = 10;
 
 /// Store-scoped fail-closed landing gate (`name() == "landing_gate"`).
@@ -74,8 +80,8 @@ impl LandingGate {
                 continue;
             }
             let prev_done = proj.existed && is_done_status(&proj.prev_tags, &proj.prev_body);
-            let prev_pending = extract_pending_token(&proj.prev_body);
-            let next_pending = extract_pending_token(&proj.body);
+            let prev_pending = extract_pending_guard_token(&proj.prev_body);
+            let next_pending = extract_pending_guard_token(&proj.body);
             let next_submitted = extract_submitted_token(&proj.body);
             let prev_submitted = extract_submitted_token(&proj.prev_body);
 
@@ -92,9 +98,11 @@ impl LandingGate {
             }
 
             // Allow benign edits to already-done tasks unless they strip `submitted_cl`,
-            // introduce a new unsubmitted `pending_cl`, or strip `dev_verified` on a code task.
-            let stripped_submitted =
-                prev_done && prev_submitted.is_some() && next_submitted.is_none();
+            // introduce a new unsubmitted `pending_cl`, strip `dev_verified` on a code task,
+            // or strip an existing landing-gate exemption.
+            let stripped_submitted_on_close =
+                proj.existed && prev_submitted.is_some() && next_submitted.is_none();
+            let stripped_submitted = prev_done && stripped_submitted_on_close;
             let introduced_unsubmitted_pending = prev_done
                 && next_pending.is_some()
                 && next_submitted.is_none()
@@ -107,15 +115,21 @@ impl LandingGate {
                     prev_submitted.as_deref(),
                 )
                 && !has_valid_dev_verified(&proj.tags, &proj.body, next_submitted.as_deref());
+            let next_exempt = is_exempt_from_landing_gate(&proj.tags, &proj.body);
+            let stripped_exemption = prev_done
+                && is_exempt_from_landing_gate(&proj.prev_tags, &proj.prev_body)
+                && !next_exempt;
             if prev_done
                 && !stripped_submitted
                 && !introduced_unsubmitted_pending
                 && !stripped_dev_verified
+                && !stripped_exemption
             {
                 continue;
             }
 
-            if is_exempt_from_landing_gate(&proj.tags, &proj.body) {
+            if next_exempt && !(self.config.require_submitted_on_done && stripped_submitted_on_close)
+            {
                 continue;
             }
             // Tasks whose CL is already submitted in VCS and verified/promoted through the
@@ -137,13 +151,19 @@ impl LandingGate {
                 let Some(ref sub) = next_submitted else {
                     let pending_label = effective_pending.unwrap_or("unknown");
                     return Err(format!(
-                        "cannot close '{task_id}' as status:done: pending_cl '{pending_label}' has no verified submitted_cl (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'no_code'|'duplicate'|'wontfix')"
+                        "cannot close '{task_id}' as status:done: pending_cl '{pending_label}' has no verified submitted_cl (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'superseded'|'no_code'|'duplicate'|'wontfix')"
                     ));
                 };
                 if let Some(ref verify_cmd) = self.config.landing.verify_submitted_cmd {
                     verify_submitted_cl(verify_cmd, task_id, sub).await?;
                 }
             } else if self.config.require_submitted_on_done {
+                if stripped_submitted_on_close {
+                    let prev_label = prev_submitted.as_deref().unwrap_or("unknown");
+                    return Err(format!(
+                        "cannot close '{task_id}' as status:done: cannot strip submitted_cl '{prev_label}' from a landed task (no verified submitted_cl)"
+                    ));
+                }
                 if let (Some(sub), Some(verify_cmd)) = (
                     next_submitted.as_ref(),
                     self.config.landing.verify_submitted_cmd.as_ref(),
@@ -164,7 +184,7 @@ impl LandingGate {
                 let dev_url = self.config.promotion.dev_url.as_deref().unwrap_or("");
                 if !has_valid_dev_verified(&proj.tags, &proj.body, next_submitted.as_deref()) {
                     return Err(format!(
-                        "cannot close '{task_id}' as status:done: missing dev_verified receipt for dev_url '{dev_url}' (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'no_code'|'duplicate'|'wontfix')"
+                        "cannot close '{task_id}' as status:done: missing dev_verified receipt for dev_url '{dev_url}' (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'superseded'|'no_code'|'duplicate'|'wontfix')"
                     ));
                 }
             }
@@ -447,12 +467,98 @@ pub(crate) fn is_task_or_legacy_goal(tags: &[String]) -> bool {
     has_tag(tags, "task") || has_tag(tags, "goal")
 }
 
+const CHANGE_OBJECT_KEYS: &[&str] = &[
+    "id",
+    "cl",
+    "change_id",
+    "number",
+    "change_ref",
+    "revision",
+    "rev_id",
+    "rev",
+    "commit",
+    "ref",
+];
+
+fn is_absent_change_value(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Selects the authoritative change field from `body`, preferring `canonical` over `legacy`
+/// without falling back when `canonical` is present with a malformed value.
+pub fn select_change_field<'a>(
+    body: &'a Value,
+    canonical: &'static str,
+    legacy: &'static str,
+) -> Option<(&'static str, &'a Value)> {
+    if let Some(v) = body.get(canonical).filter(|v| !is_absent_change_value(v)) {
+        return Some((canonical, v));
+    }
+    body.get(legacy)
+        .filter(|v| !is_absent_change_value(v))
+        .map(|v| (legacy, v))
+}
+
+fn extract_scalar_change_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.bytes().all(|b| b == b'0') || t.contains('\0') {
+                return None;
+            }
+            let low = t.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("cl/").or_else(|| low.strip_prefix('#')) {
+                let r = rest.trim();
+                if r.is_empty() || r.bytes().all(|b| b == b'0') {
+                    return None;
+                }
+            }
+            Some(t.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a raw, NUL-free change token from a positive integer, non-empty string, or 1-level
+/// structured change object (checking the first non-empty key in `CHANGE_OBJECT_KEYS`).
+pub fn extract_change_value_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(obj) => CHANGE_OBJECT_KEYS
+            .iter()
+            .find_map(|k| obj.get(*k).filter(|v| !is_absent_change_value(v)))
+            .and_then(extract_scalar_change_token),
+        other => extract_scalar_change_token(other),
+    }
+}
+
 pub(crate) fn extract_pending_token(body: &Value) -> Option<String> {
-    extract_cl_token(body, "pending_change").or_else(|| extract_cl_token(body, "pending_cl"))
+    select_change_field(body, "pending_change", "pending_cl")
+        .and_then(|(_, v)| extract_change_value_token(v))
 }
 
 pub(crate) fn extract_submitted_token(body: &Value) -> Option<String> {
-    extract_cl_token(body, "submitted_change").or_else(|| extract_cl_token(body, "submitted_cl"))
+    select_change_field(body, "submitted_change", "submitted_cl")
+        .and_then(|(_, v)| extract_change_value_token(v))
+}
+
+/// Like [`extract_pending_token`], except a malformed `pending_change` never masks a legacy
+/// `pending_cl` or bypasses `LandingGate`'s unsubmitted-change guard.
+fn extract_pending_guard_token(body: &Value) -> Option<String> {
+    let (field, val) = select_change_field(body, "pending_change", "pending_cl")?;
+    extract_change_value_token(val).or_else(|| {
+        if field == "pending_change" {
+            body.get("pending_cl")
+                .and_then(extract_change_value_token)
+                .or_else(|| Some("<invalid pending_change>".to_string()))
+        } else {
+            Some(format!("<invalid {field}>"))
+        }
+    })
 }
 
 pub(crate) fn is_done_status(tags: &[String], body: &Value) -> bool {
@@ -477,38 +583,37 @@ pub(crate) fn is_done_status(tags: &[String], body: &Value) -> bool {
         .is_some_and(|s| matches!(s.as_str(), "done" | "resolved"))
 }
 
-pub(crate) fn is_exempt_from_landing_gate(tags: &[String], body: &Value) -> bool {
-    if has_tag(tags, "hold_pending")
-        || body.get("hold_pending").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
+pub(crate) fn extract_exempt_resolution(tags: &[String], body: &Value) -> Option<&'static str> {
     if let Some(res) = body.get("resolution").and_then(Value::as_str) {
-        let low = res.trim().to_ascii_lowercase();
-        if EXEMPT_RESOLUTIONS.contains(&low.as_str()) {
-            return true;
+        let trimmed = res.trim();
+        if let Some(&canon) = EXEMPT_RESOLUTIONS
+            .iter()
+            .find(|cand| cand.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(canon);
         }
     }
-    tags.iter().any(|t| {
-        t.strip_prefix("resolution:")
-            .map(|r| r.trim().to_ascii_lowercase())
-            .is_some_and(|r| EXEMPT_RESOLUTIONS.contains(&r.as_str()))
+    tags.iter().find_map(|t| {
+        let rest = t.strip_prefix("resolution:")?.trim();
+        EXEMPT_RESOLUTIONS
+            .iter()
+            .copied()
+            .find(|cand| cand.eq_ignore_ascii_case(rest))
     })
 }
 
+pub(crate) fn has_exempt_resolution(tags: &[String], body: &Value) -> bool {
+    extract_exempt_resolution(tags, body).is_some()
+}
+
+pub(crate) fn is_exempt_from_landing_gate(tags: &[String], body: &Value) -> bool {
+    has_tag(tags, "hold_pending")
+        || body.get("hold_pending").and_then(Value::as_bool) == Some(true)
+        || has_exempt_resolution(tags, body)
+}
+
 pub(crate) fn extract_cl_token(body: &Value, key: &str) -> Option<String> {
-    match body.get(key)? {
-        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() || t == "0" {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        }
-        _ => None,
-    }
+    body.get(key).and_then(extract_change_value_token)
 }
 
 pub(crate) fn task_touches_repo_code(
@@ -632,18 +737,25 @@ fn has_valid_dev_verified(tags: &[String], body: &Value, submitted_cl: Option<&s
     }
 }
 
+pub(crate) fn sanitize_submitted_slug(raw: &str) -> Result<String, String> {
+    if let Some(n) = parse_cl_number(raw) {
+        return Ok(n.to_string());
+    }
+    sanitize_slug("submitted_cl", raw).map(str::to_string)
+}
+
 async fn verify_submitted_cl(
     argv: &[String],
     task_id: &str,
     submitted_cl: &str,
 ) -> Result<(), String> {
     let clean_task = sanitize_slug("task_id", task_id)?;
-    let clean_cl = sanitize_slug("submitted_cl", submitted_cl)?;
+    let clean_cl = sanitize_submitted_slug(submitted_cl)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     scrub_std_child_env(&mut cmd, &[]);
     cmd.env("FLYWHEEL_TASK_ID", clean_task)
-        .env("FLYWHEEL_SUBMITTED_CL", clean_cl);
+        .env("FLYWHEEL_SUBMITTED_CL", &clean_cl);
     let outcome = run_command_pgid(
         cmd,
         None,

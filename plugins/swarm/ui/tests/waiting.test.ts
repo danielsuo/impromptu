@@ -287,7 +287,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     ]);
 
     // Filter composition: shortcuts OR, waiting:* + free-text AND, exact @handle matching.
-    const run = (q: string, sc = { unread: false, working: false, waiting: false }) =>
+    const run = (q: string, sc = { unread: false, mentions: false, working: false, waiting: false }) =>
       agentSync.filterChatMessages(graph.omniMessages, q, sc, {
         repliesByRoot: graph.repliesByRoot,
         unreadIds: new Set(['m-bob']),
@@ -296,7 +296,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
         selfId: 'alice',
       }).map((m) => m.id).sort();
 
-    assert.deepEqual(run('', { unread: false, working: false, waiting: true }), ['m-1', 'm-2']);
+    assert.deepEqual(run('', { unread: false, mentions: false, working: false, waiting: true }), ['m-1', 'm-2']);
     assert.deepEqual(run('waiting:me'), ['m-1', 'm-2']);
     assert.deepEqual(run('waiting:me release'), ['m-1']);
     assert.deepEqual(run('waiting:human:alice'), ['m-1', 'm-2'], 'raw-tag-only m-raw must not match');
@@ -307,40 +307,41 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.deepEqual(run('waiting:external:ci'), ['m-1']);
     assert.deepEqual(run('waiting:me waiting:external:ci'), ['m-1']);
     assert.deepEqual(run('waiting:external:missing'), []);
-    assert.deepEqual(run('', { unread: true, working: false, waiting: true }), ['m-1', 'm-2', 'm-bob']);
-    assert.deepEqual(run('', { unread: false, working: true, waiting: true }), ['m-1', 'm-2', 'm-agent']);
-    assert.deepEqual(run('waiting:me', { unread: true, working: false, waiting: false }), []);
-    assert.deepEqual(run('fork', { unread: false, working: true, waiting: true }), ['m-agent']);
+    assert.deepEqual(run('', { unread: true, mentions: false, working: false, waiting: true }), ['m-1', 'm-2', 'm-bob']);
+    assert.deepEqual(run('', { unread: false, mentions: false, working: true, waiting: true }), ['m-1', 'm-2', 'm-agent']);
+    assert.deepEqual(run('waiting:me', { unread: true, mentions: false, working: false, waiting: false }), []);
+    assert.deepEqual(run('fork', { unread: false, mentions: false, working: true, waiting: true }), ['m-agent']);
 
     // Calm empty-state copy & shortcut descriptor.
     assert.equal(
-      agentSync.describeEmptyChatFilter('', { unread: false, working: false, waiting: true }),
+      agentSync.describeEmptyChatFilter('', { unread: false, mentions: false, working: false, waiting: true }),
       'Nothing is waiting on you in this channel.',
     );
     assert.equal(
-      agentSync.describeEmptyChatFilter('waiting:me', { unread: false, working: false, waiting: false }),
+      agentSync.describeEmptyChatFilter('waiting:me', { unread: false, mentions: false, working: false, waiting: false }),
       'Nothing is waiting on you in this channel.',
     );
     assert.equal(
-      agentSync.describeEmptyChatFilter('deploy', { unread: false, working: false, waiting: true }),
+      agentSync.describeEmptyChatFilter('deploy', { unread: false, mentions: false, working: false, waiting: true }),
       'No messages waiting on you matched "deploy".',
     );
     assert.equal(
-      agentSync.describeEmptyChatFilter('', { unread: true, working: true, waiting: true }),
+      agentSync.describeEmptyChatFilter('', { unread: true, mentions: false, working: true, waiting: true }),
       'No unread, working, or waiting-on-you messages in this channel.',
     );
     assert.deepEqual(
       agentSync.buildChatFilterShortcuts(
-        { unread: false, working: false, waiting: true },
-        { unread: 1, working: 0, waiting: 2 },
+        { unread: false, mentions: false, working: false, waiting: true },
+        { unread: 1, mentions: 0, working: 0, waiting: 2 },
       ),
       [
         { id: 'unread', label: 'Unread', icon: 'inbox', active: false, count: 1 },
+        { id: 'mentions', label: 'Mentions', icon: 'message-circle', active: false },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
         { id: 'waiting', label: 'Waiting on me', icon: 'user', active: true, count: 2 },
       ],
     );
-    assert.ok(agentSync.serializeChatFilter({ unread: true, working: true, waiting: true }).length <= 64);
+    assert.ok(agentSync.serializeChatFilter({ unread: true, mentions: true, working: true, waiting: true }).length <= 64);
   });
 
   it('seeds typed waiting_on from /api/feed posts, replies, and derived_goals without mutating NodeRecord keys', async () => {
@@ -415,6 +416,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     const boxListeners = new Map<string, Array<(ev: unknown) => void>>();
     const boxInput = { focus: () => {}, blur: () => {} };
     const closeReasons: string[] = [];
+    const observedSig = signal(false);
     const box = {
       id: '',
       className: '',
@@ -424,6 +426,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
       open: false,
       hidden: true,
       active: false,
+      get observed() { return observedSig.value; },
       shortcuts: [] as Array<{ id: string; label: string; active: boolean; count?: number }>,
       activeShortcuts: [] as string[],
       inputElement: boxInput,
@@ -534,22 +537,25 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     await sleep(25);
     assert.ok(listCalls >= 1);
 
-    // Open filter via topbar trigger -> live count shows 1 on Waiting on me.
-    const latestAction = () => (viewActions[viewActions.length - 1]!['actions'] as Array<Record<string, unknown>>)[0]!;
-    (latestAction()['onActivate'] as () => void)();
-    assert.equal(box.open, true);
+    // In shell, Chat emits zero topbar search buttons; observing via omnibox `?` populates live Waiting count.
+    const latestActions = () => viewActions[viewActions.length - 1]!['actions'] as Array<Record<string, unknown>>;
+    assert.deepEqual(latestActions(), []);
+    observedSig.value = true;
+    assert.equal(box.open, false);
     const chip = (id: string) => box.shortcuts.find((s) => s.id === id)!;
     assert.equal(chip('waiting').count, 1);
 
-    // Tap Waiting on me -> immediate shortcut-tap dismiss + URL ?filter=waiting + active topbar indicator.
+    // Tap Waiting on me -> keeps docked box collapsed + URL ?filter=waiting + hasFilterSig active.
     box.active = true;
     box.activeShortcuts = ['waiting'];
     box.emit('imp-toggle', { id: 'waiting', active: true, activeShortcuts: ['waiting'], hasActive: true });
+    observedSig.value = false;
     await sleep(0);
-    assert.deepEqual(closeReasons, ['shortcut']);
+    assert.deepEqual(closeReasons, []);
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
-    assert.equal(latestAction()['indicator'], true);
+    assert.equal(fc.hasFilterSig.value, true);
+    assert.deepEqual(latestActions(), []);
     assert.equal(paramsSig.peek()['filter'], 'waiting');
     assert.equal(navCalls[navCalls.length - 1]!['filter'], 'waiting');
     assert.deepEqual(model.value.filtered.map((m) => m.id), ['m1']);
@@ -594,12 +600,12 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     setParams({ view: 'tasks', q: '', filter: '' });
     assert.equal(fc.hasFilterSig.value, false);
     setParams({ view: 'chat', q: 'waiting:@lead-f-1', filter: 'waiting' });
-    assert.deepEqual(fc.shortcutsSig.value, { unread: false, working: false, waiting: true });
+    assert.deepEqual(fc.shortcutsSig.value, { unread: false, mentions: false, working: false, waiting: true });
     assert.equal(box.value, 'waiting:@lead-f-1');
     assert.equal(box.open, false);
     assert.equal(bar.hidden, true);
-    assert.equal(latestAction()['indicator'], true);
-    assert.equal(latestAction()['expanded'], false);
+    assert.equal(fc.hasFilterSig.value, true);
+    assert.deepEqual(latestActions(), []);
 
     // One-tap clear resets both q and filter.
     fc.clearAll(true);
@@ -792,5 +798,62 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(attempt, 2);
     assert.equal(retried.version, 3);
     assert.equal((await httpApi.clearNode({ nodeId: 'missing', remove: ['human:alice'] })).notFound, true);
+  });
+
+  it('surfaces pm-shepherded goal + child reply waits on origin_thread_id and clears immediately on wait.resolved SSE', () => {
+    const root = mkNode('msg-root', ['message'], {
+      author: 'human:alice', body: 'Ship server and app', seq: 1, created_at: 1_000,
+    }, 1);
+    const pmAsk = mkNode('msg-ask', ['message'], {
+      author: 'agent:pm-goal-3', body: 'Switch defaults now?', thread_id: 'msg-root', seq: 2, created_at: 2_000,
+    }, 2);
+    const goal = mkNode('goal-3', ['goal', 'status:waiting_on_human'], {
+      title: 'Ship server and app', status: 'waiting_on_human', owner: 'agent:pm-goal-3', origin_thread_id: 'msg-root',
+    }, 2);
+    const graph = graphMod.projectStoreGraph([root, pmAsk], [], { selfId: 'alice' });
+
+    const store = waiting.createWaitingStore();
+    store.applySnapshot({
+      asOfSeq: 10,
+      items: [
+        { nodeId: 'msg-ask', version: 1, kind: 'message', threadId: 'msg-root', linkedMessageIds: [], waitingOn: [wt('human', 'owner', 2_000)] },
+        { nodeId: 'goal-3', version: 2, kind: 'goal', linkedMessageIds: ['msg-root'], waitingOn: [wt('human', 'owner', 2_000), wt('external', 'ci', 1_500)] },
+      ],
+    });
+
+    const before = waiting.projectWaiting({
+      messagesById: graph.messagesById,
+      workNodes: [goal],
+      storeState: store.state.peek(),
+      selfId: 'alice',
+    });
+    assert.equal(waiting.hasViewerWait(before.byThread.get('msg-root')), true);
+    assert.equal(waiting.hasViewerWait(before.byMessage.get('msg-ask')), true);
+    assert.equal(waiting.matchesWaitingToken(before.byThread.get('msg-root'), 'waiting:me', 'alice'), true);
+    assert.equal(waiting.formatWaitingLabel(before.byThread.get('msg-root')![0]!), 'Waiting on you');
+    assert.deepEqual(
+      before.byThread.get('msg-root')![0]!.sources.map((s) => s.nodeId),
+      ['goal-3', 'msg-ask'],
+    );
+
+    // Paired `wait.resolved` SSE events clear the viewer wait immediately while keeping external:ci.
+    assert.equal(store.ingestEvent({
+      kind: 'wait.resolved', seq: 11, target: 'msg-ask',
+      payload: { node_id: 'msg-ask', wait_target: 'human:owner', target_kind: 'human', reason: 'replied' },
+    }), true);
+    assert.equal(store.ingestEvent({
+      kind: 'wait.resolved', seq: 12, target: 'goal-3',
+      payload: { node_id: 'goal-3', wait_target: 'human:owner', target_kind: 'human', reason: 'replied' },
+    }), true);
+
+    const after = waiting.projectWaiting({
+      messagesById: graph.messagesById,
+      workNodes: [goal],
+      storeState: store.state.peek(),
+      selfId: 'alice',
+    });
+    assert.equal(waiting.hasViewerWait(after.byThread.get('msg-root')), false);
+    assert.equal(after.byMessage.has('msg-ask'), false);
+    assert.deepEqual(after.byThread.get('msg-root')!.map((w) => w.key), ['external:ci']);
   });
 });

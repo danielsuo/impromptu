@@ -112,7 +112,6 @@ fn immediate_store() -> Store {
     st.install_hook_plugin(&AttentionCap {
         enabled: true,
         window_ms: 0,
-        max_open_ideas_per_scope: 20,
         deliver_leading_edge: true,
     })
     .unwrap();
@@ -437,7 +436,9 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
     );
     let all_leads = vec!["agent:lead-a".to_string(), "agent:lead-b".to_string()];
 
-    let wake_cases = [
+    // English prose markers/keywords never trigger `@role:lead` wakes (structured-only WakeRouter);
+    // prose-only `@role:lead` stays preview-only without `needs_decision` / `notify` / `agents_to_notify`.
+    let prose_only_cases = [
         ("m-blocker", json!({"text": "@role:lead [blocker] stuck", "thread_id": "t-1"})),
         ("m-upper", json!({"text": "@role:lead [BLOCKER] stuck", "thread_id": "t-1"})),
         ("m-esc", json!({"text": "@role:lead [escalation] help", "thread_id": "t-1"})),
@@ -453,6 +454,16 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
         ("p-signoff", json!({"text": "@role:lead ready for sign-off.", "thread_id": "t-1"})),
         ("p-scope", json!({"text": "@role:lead requesting scope change", "thread_id": "t-1"})),
         ("p-scope-nl", json!({"text": "@role:lead requesting scope\nchange", "thread_id": "t-1"})),
+    ];
+    for (id, body) in prose_only_cases {
+        let before = st.head_seq().unwrap();
+        put_node(&st, &w1, id, &["message", "channel:core"], body);
+        let evs = st.events_since(before, None).unwrap();
+        assert!(delivered_targets(&evs).is_empty(), "prose-only case {id} must not wake leads");
+        assert_eq!(preview_targets(&evs), all_leads, "prose-only case {id} stores preview only");
+    }
+
+    let wake_cases = [
         (
             "nd-bool",
             json!({"text": "@role:lead pick one", "thread_id": "t-1", "needs_decision": true}),
@@ -995,7 +1006,7 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     assert!(!preview_targets(&evs).contains(&"agent:lead-opt".to_string()));
 
     for (id, body) in [
-        ("lo-ruling", json!({"text": "@role:lead need a ruling", "thread_id": "t-ui"})),
+        ("lo-decision", json!({"text": "@role:lead need a ruling", "thread_id": "t-ui", "needs_decision": true})),
         ("lo-notify", json!({"text": "fyi", "thread_id": "t-ui", "notify": ["role:lead"]})),
     ] {
         let before = st.head_seq().unwrap();
@@ -1292,14 +1303,14 @@ async fn oop_impromptu_swarm_emits_wake_preview_and_routes_human_posts_without_m
     assert_eq!(delivered_targets(&evs), vec!["agent:w2"]);
     assert_eq!(preview_targets(&evs), vec!["agent:lead", "agent:lead-ui"]);
 
-    // 2. Escalated `@role:lead [blocker]` wakes both leads immediately over OOP.
+    // 2. Structured `agents_to_notify: ["role:lead"]` wakes both leads immediately over OOP.
     let before = st.head_seq().unwrap();
     put_node(
         &st,
         &agent("w1"),
         "oop-r2",
         &["message"],
-        json!({"text": "@role:lead [blocker] build broken", "thread_id": "t-oop"}),
+        json!({"text": "@role:lead build broken", "thread_id": "t-oop", "agents_to_notify": ["role:lead"]}),
     );
     let evs = st.events_since(before, None).unwrap();
     assert_eq!(delivered_targets(&evs), vec!["agent:lead", "agent:lead-ui"]);
@@ -2351,7 +2362,6 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
         attention_cap: AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         },
         ..Default::default()
@@ -2638,7 +2648,7 @@ async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_sta
         &agent("worker1"),
         "m-role",
         &["message", "channel:main"],
-        json!({ "body": "[blocker] need @role:reviewer right now" }),
+        json!({ "body": "need @role:reviewer right now", "needs_decision": true }),
     );
     let evs = st.events_since(before, None).unwrap();
     assert_eq!(delivered_targets(&evs), vec!["agent:reviewer"]);

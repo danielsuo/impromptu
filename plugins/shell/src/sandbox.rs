@@ -160,6 +160,12 @@ pub fn cached_sandbox_capabilities() -> &'static SandboxCapabilities {
 
 pub(crate) const RING3B_NETNS_DIAG_PREFIX: &str = "Ring 3b network_namespace unavailable";
 
+/// Returns `true` iff `wrap_command_in_sandbox` will actually apply `unshare --net` for
+/// `(sandbox, caps)`.
+pub fn network_namespace_active(sandbox: &SandboxConfig, caps: &SandboxCapabilities) -> bool {
+    sandbox.network_namespace && caps.network_namespace_ok && caps.unshare_bin.is_some()
+}
+
 /// Emits a single structured warning per process when Ring 3b `network_namespace` isolation falls
 /// back gracefully in restricted containers or Forge sandboxes.
 pub fn warn_ring3b_fallback_once(detail: &str) {

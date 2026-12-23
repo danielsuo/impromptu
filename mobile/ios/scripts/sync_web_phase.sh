@@ -58,6 +58,7 @@ WWW_INDEX="${WWW_DIR}/index.html"
 BUILD_FE="${REPO_ROOT}/ui/scripts/build_frontend.sh"
 BUILD_MOBILE="${REPO_ROOT}/mobile/scripts/build.sh"
 SYNC_WEB="${REPO_ROOT}/mobile/scripts/sync_web.sh"
+SYNC_THEME="${REPO_ROOT}/mobile/scripts/sync_theme.py"
 
 require_script() {
   local path="$1"
@@ -77,11 +78,14 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
     echo "[ios-sync] Building frontend and Zone A assets..."
     (cd "${REPO_ROOT}" && bash "${BUILD_FE}")
     (cd "${REPO_ROOT}" && bash "${BUILD_MOBILE}")
-    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}")
+    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}" --skip-build)
   else
     require_script "${SYNC_WEB}"
     echo "[ios-sync] Syncing Zone A assets via mobile/scripts/sync_web.sh..."
     (cd "${REPO_ROOT}" && bash "${SYNC_WEB}")
+  fi
+  if [[ -f "${SYNC_THEME}" ]]; then
+    python3 "${SYNC_THEME}" --root "${REPO_ROOT}" --check --check-bundle
   fi
 fi
 

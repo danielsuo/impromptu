@@ -2,9 +2,11 @@
 
 #[path = "../policy_resources.rs"]
 mod policy_resources;
+pub(crate) use policy_resources::extract_shell_command_hosts;
 pub use policy_resources::{
     any_rule_denies_access, extract_tool_resource_access,
-    has_unquoted_redirection_or_unclosed_quote, rules_allow_access, ResourceAction,
+    has_unquoted_redirection_or_unclosed_quote, net_deny_matches_target, net_grant_covers_target,
+    normalize_net_grant_target, rules_allow_access, scrub_url_userinfo, ResourceAction,
     ResourceScopeRule, ResourceTarget, ToolResourceAccess,
 };
 
@@ -24,10 +26,10 @@ pub use auto_mode::{
     AUTO_MODE_AUDIT_TABLE,
 };
 pub use config::{
-    allows_tool_patterns, anti_circumvention_denial, env_string_list, glob_match,
-    parse_door_class_strict, DoorConfirmFn, RoleToolPolicyConfig, RuntimeAllowFn,
-    RuntimeGrantQuery, ToolPolicyConfig, DEFAULT_DEFERRED_TOOL_PATTERNS, STATE_ELEV_NODES_GLOB,
-    STATE_POLICY_TAINT, TOOL_POLICY_EVENTS, TOOL_POLICY_NAME,
+    allows_tool_patterns, anti_circumvention_denial, anti_circumvention_hard_denial,
+    env_string_list, glob_match, parse_door_class_strict, DoorConfirmFn, RoleToolPolicyConfig,
+    RuntimeAllowFn, RuntimeGrantQuery, ToolPolicyConfig, DEFAULT_DEFERRED_TOOL_PATTERNS,
+    STATE_ELEV_NODES_GLOB, STATE_POLICY_TAINT, TOOL_POLICY_EVENTS, TOOL_POLICY_NAME,
 };
 
 use config::CheckFn;

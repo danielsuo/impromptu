@@ -3,17 +3,18 @@
 // workbench.omnibox — Deterministic Omni/Thread targeting, per-target drafts, @ & / providers, and durable FIFO outbox.
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import { attachFloating, resolveSafeWorkRect } from '@imp/core/floating.js';
-import { announce, isEditableElement } from '@imp/core/focus.js';
-import { tierDurationMs } from '@imp/core/motion.js';
+import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus.js';
+import { presence, tierDurationMs } from '@imp/core/motion.js';
 import { batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineIcon, hasIcon } from '@imp/components/icon.js';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
+import { defineSpinner } from '@imp/components/spinner.js';
 import { bindOmniboxHost, defineOmnibox, findPageSearch, hidePopoverSafe, isImeComposing, prefersEnterNewline, resolveEnterKeyAction, shouldSuppressAutoFocus, showPopoverSafe, } from '@imp/components/omnibox.js';
-import { buildPageSearchTagItems, normalizeApplicableSearchQuery, parsePageSearchQuery, scoreOmniboxCandidate, scorePageSearchCandidate, } from '@imp/components/omnibox_helpers.js';
+import { buildPageSearchTagItems, isLeadingTagQuery, isSearchTagBody, normalizeApplicableSearchQuery, parsePageSearchQuery, scoreOmniboxCandidate, scorePageSearchCandidate, splitSearchTagTokens, toggleSearchTagQuery, } from '@imp/components/omnibox_helpers.js';
 import { toast } from '@imp/components/toast.js';
 import { SECRET_REGION_SELECTOR } from './feedback.js';
-import { ACTION_BLOB_UPLOAD, ACTION_REPLY_SEND, BLOB_ID_RE, FEEDBACK_DRAFT_KEY, draftsChannelName, } from './offline_cache.js';
+import { ACTION_BLOB_UPLOAD, ACTION_REPLY_SEND, BLOB_ID_RE, FEEDBACK_DRAFT_KEY, SAFE_INLINE_IMAGE_MIMES, draftsChannelName, snapPageKey, } from './offline_cache.js';
 /** Typed error surfaced when listing, attaching, or uploading from an attachment source fails. */
 export class AttachmentSourceError extends Error {
     status;
@@ -31,12 +32,33 @@ export class AttachmentSourceError extends Error {
 }
 export const DEFAULT_DRAFT_LIMIT = 64;
 export const MAX_DRAFT_BYTES = 64 * 1024;
-/** Matches `POST /api/blobs` server-side `DEFAULT_MAX_BLOB_BYTES` (`2 MiB`). */
-export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+/** Matches `POST /api/blobs` server-side `MAX_BLOB_BYTES` and offline blob-cache entry cap (`8 MiB`). */
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+/** Matches base64 plugin-RPC attachment upload cap (`2 MiB`). */
+export const MAX_SOURCE_ATTACHMENT_BYTES = 2 * 1024 * 1024;
+/** Maximum staged (ready + in-flight/failed) attachments allowed per omnibox draft. */
+export const MAX_DRAFT_ATTACHMENTS = 16;
+/** Bounded parallel upload concurrency for multi-file picks, pastes, and drops. */
+export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
+/** Maximum recent-file square tiles kept and displayed in the attachment tray. */
+export const MAX_RECENT_ATTACHMENTS = 16;
+/** Upper input size eligible for client-side photo downscaling into `MAX_ATTACHMENT_BYTES` (`24 MiB`). */
+export const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
+/** Per-(instance, principal, store) `OfflineCache` snapshot key for recent attachment metadata. */
+export const RECENT_ATTACHMENTS_SNAP_KEY = snapPageKey('recent_attachments');
+/** Container MIME types allowed for client-side `blob:` `<video>` first-frame thumbnails. */
+export const SAFE_PREVIEW_VIDEO_MIMES = new Set([
+    'video/mp4',
+    'video/webm',
+    'video/quicktime',
+    'video/ogg',
+]);
+const UNAVAILABLE_OFFLINE_LABEL = 'Unavailable offline';
+const OFFLINE_ONE_WAY_CODE = 'E_OFFLINE_ONE_WAY';
 /** Default root chat omnibox placeholder advertising live trigger sigils. */
-export const OMNI_PLACEHOLDER = 'Message \u00b7 ? \u00b7 / \u00b7 @';
+export const OMNI_PLACEHOLDER = 'Message \u00b7 ? > # / @';
 /** Thread-reply omnibox placeholder advertising live trigger sigils. */
-export const THREAD_PLACEHOLDER = 'Reply \u00b7 ? \u00b7 / \u00b7 @';
+export const THREAD_PLACEHOLDER = 'Reply \u00b7 ? > # / @';
 const OMNI_TARGET = Object.freeze({ kind: 'omni' });
 const EMPTY_DRAFT = Object.freeze({
     text: '',
@@ -816,7 +838,7 @@ export function isRetryableUploadError(err) {
     if (!err || typeof err !== 'object')
         return false;
     const rec = err;
-    if (rec.name === 'AbortError')
+    if (rec.name === 'AbortError' || rec.code === OFFLINE_ONE_WAY_CODE)
         return false;
     if (typeof rec.status === 'number') {
         return rec.status === 0 || rec.status === 408 || rec.status === 429 || rec.status >= 500;
@@ -877,7 +899,7 @@ export async function enqueueReplySend(state, input) {
     const { opIds, blobRefs } = findPendingBlobUploads(outbox, input.attachments.map((a) => a.blobId));
     const deps = new Set(opIds);
     const replyTo = input.target.kind === 'thread' ? input.target.threadId.trim() : '';
-    const normCh = (input.channel ?? '').trim().toLowerCase().replace(/^channel:/, '').replace(/^#/, '');
+    const normCh = (input.channel ?? '').trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim();
     for (const e of outbox) {
         if (e.clientOpId === clientOpId || e.status === 'acked')
             continue;
@@ -974,6 +996,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     defineOmnibox();
     defineBadge();
     defineIcon();
+    defineSpinner();
     const doc = hostEl.ownerDocument;
     const unbindHost = bindOmniboxHost({
         dispatcher: opts.dispatcher,
@@ -1008,12 +1031,28 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     queueBadge.size = 'sm';
     queueBadge.tone = 'warn';
     queueBadge.hidden = true;
-    meta.append(filesEl, hintEl, queueBadge);
+    const sendWaitEl = doc.createElement('span');
+    sendWaitEl.className = 'imp-wb-send-pending';
+    sendWaitEl.dataset['part'] = 'send-pending';
+    sendWaitEl.setAttribute('role', 'status');
+    sendWaitEl.setAttribute('aria-live', 'polite');
+    sendWaitEl.hidden = true;
+    const sendWaitLabel = doc.createElement('span');
+    sendWaitLabel.className = 'imp-wb-send-pending-label';
+    const sendWaitCancel = doc.createElement('button');
+    sendWaitCancel.type = 'button';
+    sendWaitCancel.className = 'imp-wb-send-pending-cancel';
+    sendWaitCancel.dataset['part'] = 'send-pending-cancel';
+    sendWaitCancel.setAttribute('aria-label', 'Cancel pending send');
+    sendWaitCancel.textContent = 'Cancel';
+    sendWaitEl.append(sendWaitLabel, sendWaitCancel);
+    meta.append(filesEl, sendWaitEl, hintEl, queueBadge);
     wrap.append(box, meta);
     hostEl.replaceChildren(wrap);
     let activeKey = targetKey(target.peek());
     let attachments = [];
     let savedSel = [0, 0];
+    let pendingDraftSel = null;
     let preSlashText = null;
     let activePrefill = '';
     let lastContextPrefill = '';
@@ -1036,71 +1075,706 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         hintEl.hidden = msg.length === 0;
         syncMetaVisibility();
     };
+    let attOrderSeq = 0;
+    let pendingSeq = 0;
+    const uploadLimiter = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+    const pendingByKey = new Map();
+    const readyOrderByKey = new Map();
+    const pendingSendByKey = new Map();
+    const chipNodes = new Map();
+    let attachPickerRef = null;
+    let flushPendingSendRef = null;
+    const getPendingForKey = (key) => pendingByKey.get(key) ?? [];
+    const activePending = () => getPendingForKey(activeKey);
+    const countUploadingForKey = (key) => getPendingForKey(key).filter((p) => p.status === 'uploading').length;
+    const countFailedForKey = (key) => getPendingForKey(key).filter((p) => p.status === 'failed').length;
+    const hasSendableAttachments = () => attachments.length > 0 || countUploadingForKey(activeKey) > 0;
+    const hasAnyActiveAttachment = () => attachments.length > 0 || activePending().length > 0;
+    const getReadyCountForKey = (key) => key === activeKey ? attachments.length : opts.drafts.get(key).attachments.length;
+    const isReadyInDraft = (key, blobId) => (key === activeKey ? attachments : opts.drafts.get(key).attachments).some((a) => a.blobId === blobId);
+    const getTotalAttachmentCountForKey = (key) => getReadyCountForKey(key) + getPendingForKey(key).length;
+    const ensureReadyOrder = (key, blobId, preferred) => {
+        let map = readyOrderByKey.get(key);
+        if (!map) {
+            map = new Map();
+            readyOrderByKey.set(key, map);
+        }
+        if (preferred !== undefined) {
+            map.set(blobId, preferred);
+            return preferred;
+        }
+        const existing = map.get(blobId);
+        if (existing !== undefined)
+            return existing;
+        const next = ++attOrderSeq;
+        map.set(blobId, next);
+        return next;
+    };
+    const getSelectedBlobIds = () => {
+        const ids = new Set();
+        for (const att of attachments)
+            ids.add(att.blobId);
+        for (const p of activePending()) {
+            if (p.recent && p.status === 'uploading')
+                ids.add(p.recent.blobId);
+        }
+        return ids;
+    };
+    const syncSendWaitUi = () => {
+        const queued = pendingSendByKey.get(activeKey);
+        const uploading = countUploadingForKey(activeKey);
+        if (queued && uploading > 0) {
+            const msg = uploading === 1
+                ? 'Uploading 1 attachment\u2026 will send when ready'
+                : `Uploading ${uploading} attachments\u2026 will send when ready`;
+            if (sendWaitLabel.textContent !== msg)
+                sendWaitLabel.textContent = msg;
+            sendWaitEl.hidden = false;
+        }
+        else {
+            sendWaitEl.hidden = true;
+            sendWaitLabel.textContent = '';
+        }
+        syncMetaVisibility();
+    };
+    const cancelPendingSend = (key, reasonHint) => {
+        if (!pendingSendByKey.delete(key))
+            return false;
+        if (key === activeKey) {
+            syncSendWaitUi();
+            if (reasonHint)
+                setHint(reasonHint);
+        }
+        return true;
+    };
+    sendWaitCancel.addEventListener('click', () => {
+        cancelPendingSend(activeKey, 'Pending send canceled.');
+        if (!shouldSuppressAutoFocus(doc.defaultView)) {
+            box.inputElement?.focus({ preventScroll: true });
+        }
+    }, { signal: opts.signal });
     const sendBtn = box.querySelector('[data-part="send"]');
     const syncSendForAttachments = () => {
         if (!sendBtn)
             return;
         if (box.value.trim().length > 0)
             return;
-        const ready = !box.loading && attachments.length > 0 && !box.popupOpen;
+        const ready = !box.loading && hasSendableAttachments() && !box.popupOpen;
         if (sendBtn.disabled === ready)
             sendBtn.disabled = !ready;
         if (sendBtn.hasAttribute('data-ready') !== ready)
             sendBtn.toggleAttribute('data-ready', ready);
     };
-    const renderAttachments = () => {
-        filesEl.replaceChildren();
-        for (const att of attachments) {
-            const chip = doc.createElement('imp-badge');
-            chip.className = 'imp-wb-attach-chip';
-            chip.dataset['part'] = 'attachment-chip';
-            chip.dataset['blobId'] = att.blobId;
-            chip.size = 'sm';
-            chip.tone = 'neutral';
-            chip.title = att.size > 0 ? `${att.name} (${formatAttachmentSize(att.size)})` : att.name;
-            const label = doc.createElement('span');
-            label.className = 'imp-wb-attach-chip-label';
-            label.textContent = att.name;
-            chip.append(label);
-            const rm = doc.createElement('button');
-            rm.type = 'button';
-            rm.className = 'imp-wb-chip-remove';
-            rm.dataset['part'] = 'attachment-remove';
-            rm.setAttribute('aria-label', `Remove ${att.name}`);
-            rm.textContent = '\u00d7';
-            rm.addEventListener('click', () => {
-                const key = activeKey;
-                attachments = attachments.filter((x) => x.blobId !== att.blobId);
-                renderAttachments();
-                saveCurrentDraft();
-                opts.onRemoveAttachment?.(att, key);
-            });
-            chip.append(rm);
-            filesEl.append(chip);
+    const clearChipPreview = (node) => {
+        node.previewAc?.abort();
+        node.previewAc = null;
+        if (node.mediaEl) {
+            detachPreviewMedia(node.mediaEl);
+            node.mediaEl.remove();
+            node.mediaEl = null;
         }
-        filesEl.hidden = attachments.length === 0;
+        if (node.releasePreview) {
+            const rel = node.releasePreview;
+            node.releasePreview = null;
+            rel();
+        }
+        node.previewSourceKey = '';
+        delete node.thumb.dataset['hasMedia'];
+    };
+    const mountChipMedia = (node, kind, url, release) => {
+        if (!isSafeBlobPreviewUrl(url, doc)) {
+            release();
+            return;
+        }
+        node.releasePreview = release;
+        const media = createPreviewMediaEl(doc, kind, url, 20, 'imp-wb-attach-chip-media', () => {
+            if (node.mediaEl === media)
+                node.thumb.dataset['hasMedia'] = 'true';
+        }, () => {
+            if (node.mediaEl === media) {
+                detachPreviewMedia(media);
+                media.remove();
+                node.mediaEl = null;
+                if (node.releasePreview) {
+                    const rel = node.releasePreview;
+                    node.releasePreview = null;
+                    rel();
+                }
+                delete node.thumb.dataset['hasMedia'];
+            }
+        });
+        node.mediaEl = media;
+        node.thumb.insertBefore(media, node.spinner);
+    };
+    const createChipNode = () => {
+        const el = doc.createElement('imp-badge');
+        el.className = 'imp-wb-attach-chip';
+        el.dataset['part'] = 'attachment-chip';
+        el.size = 'sm';
+        el.tone = 'neutral';
+        const thumb = doc.createElement('span');
+        thumb.className = 'imp-wb-attach-chip-thumb';
+        thumb.dataset['part'] = 'attachment-thumb';
+        thumb.setAttribute('aria-hidden', 'true');
+        const thumbIcon = createIconEl(doc, 'file', 'sm');
+        thumbIcon.className = 'imp-wb-attach-chip-icon';
+        const spinner = doc.createElement('imp-spinner');
+        spinner.className = 'imp-wb-attach-chip-spinner';
+        spinner.dataset['part'] = 'attachment-spinner';
+        spinner.size = 'sm';
+        spinner.delay = 120;
+        spinner.label = 'Uploading';
+        spinner.hidden = true;
+        thumb.append(thumbIcon, spinner);
+        const label = doc.createElement('span');
+        label.className = 'imp-wb-attach-chip-label';
+        const retryBtn = doc.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'imp-wb-chip-retry';
+        retryBtn.dataset['part'] = 'attachment-retry';
+        retryBtn.hidden = true;
+        retryBtn.appendChild(createIconEl(doc, 'refresh-cw', 'sm'));
+        const rm = doc.createElement('button');
+        rm.type = 'button';
+        rm.className = 'imp-wb-chip-remove';
+        rm.dataset['part'] = 'attachment-remove';
+        rm.textContent = '\u00d7';
+        el.append(thumb, label, retryBtn, rm);
+        const node = {
+            el,
+            thumb,
+            thumbIcon,
+            spinner,
+            label,
+            retryBtn,
+            rm,
+            mediaEl: null,
+            previewSourceKey: '',
+            previewAc: null,
+            releasePreview: null,
+            onRemove: () => { },
+            onRetry: null,
+            dispose() {
+                clearChipPreview(node);
+                el.remove();
+            },
+        };
+        retryBtn.addEventListener('click', () => node.onRetry?.());
+        rm.addEventListener('click', () => node.onRemove());
+        return node;
+    };
+    const ensureChipPreview = (node, view) => {
+        const kind = classifyAttachmentPreviewKind(view.mime);
+        if (!kind) {
+            if (node.previewSourceKey)
+                clearChipPreview(node);
+            return;
+        }
+        // Preserve an already-mounted local object-URL preview across uploading -> ready with zero re-decode.
+        if (node.mediaEl && node.previewSourceKey.startsWith('local:'))
+            return;
+        if (view.file && view.localId) {
+            const srcKey = `local:${view.localId}`;
+            if (node.previewSourceKey === srcKey)
+                return;
+            clearChipPreview(node);
+            const lease = createLocalFilePreviewLease(view.file, kind, view.mime);
+            node.previewSourceKey = srcKey;
+            if (lease)
+                mountChipMedia(node, lease.kind, lease.url, lease.release);
+            return;
+        }
+        const acquire = opts.attachmentClient?.acquirePreview;
+        if (view.blobId && BLOB_ID_RE.test(view.blobId) && acquire) {
+            const srcKey = `blob:${view.blobId}`;
+            if (node.previewSourceKey === srcKey)
+                return;
+            clearChipPreview(node);
+            node.previewSourceKey = srcKey;
+            const ac = new AbortController();
+            node.previewAc = ac;
+            void Promise.resolve()
+                .then(() => acquire({ blobId: view.blobId, name: view.name, mime: view.mime }, ac.signal))
+                .then((lease) => {
+                if (!lease)
+                    return;
+                if (ac.signal.aborted || opts.signal.aborted || node.previewAc !== ac) {
+                    lease.release();
+                    return;
+                }
+                node.previewAc = null;
+                mountChipMedia(node, lease.kind, lease.url, () => lease.release());
+            })
+                .catch(() => {
+                if (node.previewAc === ac)
+                    node.previewAc = null;
+            });
+        }
+    };
+    const removePendingEntry = (entry) => {
+        const list = pendingByKey.get(entry.originKey);
+        if (!list)
+            return false;
+        const idx = list.indexOf(entry);
+        if (idx < 0)
+            return false;
+        list.splice(idx, 1);
+        if (list.length === 0)
+            pendingByKey.delete(entry.originKey);
+        return true;
+    };
+    const removeReadyAttachment = (blobId, key = activeKey) => {
+        if (key === activeKey) {
+            const found = attachments.find((x) => x.blobId === blobId);
+            if (!found)
+                return null;
+            attachments = attachments.filter((x) => x.blobId !== blobId);
+            readyOrderByKey.get(key)?.delete(blobId);
+            renderAttachments();
+            saveCurrentDraft();
+            opts.onRemoveAttachment?.(found, key);
+            return found;
+        }
+        const existing = opts.drafts.get(key);
+        const found = existing.attachments.find((x) => x.blobId === blobId);
+        if (!found)
+            return null;
+        readyOrderByKey.get(key)?.delete(blobId);
+        opts.drafts.set(key, {
+            ...existing,
+            attachments: Object.freeze(existing.attachments.filter((x) => x.blobId !== blobId)),
+            updatedMs: Date.now(),
+        });
+        opts.onRemoveAttachment?.(found, key);
+        return found;
+    };
+    const cancelOrRemovePending = (entry) => {
+        const wasUploading = entry.status === 'uploading';
+        entry.cancelled = true;
+        entry.ac?.abort();
+        entry.ac = null;
+        removePendingEntry(entry);
+        if (wasUploading) {
+            cancelPendingSend(entry.originKey, 'Send canceled \u2014 attachment removed.');
+        }
+        if (entry.originKey === activeKey) {
+            renderAttachments();
+        }
+    };
+    const removeAttachmentByBlobId = (blobId, key = activeKey) => {
+        const pendingMatch = getPendingForKey(key).find((p) => p.recent?.blobId === blobId);
+        if (pendingMatch) {
+            cancelOrRemovePending(pendingMatch);
+            return true;
+        }
+        return removeReadyAttachment(blobId, key) !== null;
+    };
+    const renderAttachments = () => {
+        const key = activeKey;
+        const desired = [];
+        for (const att of attachments) {
+            desired.push({
+                key: `blob:${att.blobId}`,
+                state: 'ready',
+                order: ensureReadyOrder(key, att.blobId),
+                name: att.name,
+                mime: att.mime,
+                size: att.size,
+                blobId: att.blobId,
+                retryable: false,
+                onRemove: () => { removeReadyAttachment(att.blobId, key); },
+            });
+        }
+        for (const p of getPendingForKey(key)) {
+            desired.push({
+                key: `pending:${p.localId}`,
+                state: p.status,
+                order: p.order,
+                name: p.name,
+                mime: p.mime,
+                size: p.size,
+                localId: p.localId,
+                ...(p.recent ? { blobId: p.recent.blobId } : {}),
+                ...(p.file ? { file: p.file } : {}),
+                ...(p.error ? { error: p.error } : {}),
+                ...(p.errorCode ? { errorCode: p.errorCode } : {}),
+                ...(p.errorReason ? { errorReason: p.errorReason } : {}),
+                retryable: p.status === 'failed' && p.retryable,
+                onRemove: () => cancelOrRemovePending(p),
+                ...(p.status === 'failed' && p.retryable ? { onRetry: () => retryPendingAttachment(p) } : {}),
+            });
+        }
+        desired.sort((a, b) => a.order - b.order);
+        const desiredKeys = new Set(desired.map((d) => d.key));
+        for (const [k, node] of Array.from(chipNodes.entries())) {
+            if (!desiredKeys.has(k)) {
+                chipNodes.delete(k);
+                node.dispose();
+            }
+        }
+        for (let i = 0; i < desired.length; i++) {
+            const view = desired[i];
+            let node = chipNodes.get(view.key);
+            if (!node) {
+                node = createChipNode();
+                chipNodes.set(view.key, node);
+            }
+            node.onRemove = view.onRemove;
+            node.onRetry = view.onRetry ?? null;
+            if (node.el.dataset['state'] !== view.state)
+                node.el.dataset['state'] = view.state;
+            if (view.blobId) {
+                if (node.el.dataset['blobId'] !== view.blobId)
+                    node.el.dataset['blobId'] = view.blobId;
+            }
+            else {
+                delete node.el.dataset['blobId'];
+            }
+            if (view.localId) {
+                if (node.el.dataset['localId'] !== view.localId)
+                    node.el.dataset['localId'] = view.localId;
+            }
+            else {
+                delete node.el.dataset['localId'];
+            }
+            if (view.errorCode)
+                node.el.dataset['errorCode'] = view.errorCode;
+            else
+                delete node.el.dataset['errorCode'];
+            if (view.errorReason)
+                node.el.dataset['errorReason'] = view.errorReason;
+            else
+                delete node.el.dataset['errorReason'];
+            const nextTone = view.state === 'failed' ? 'danger' : 'neutral';
+            if (node.el.tone !== nextTone)
+                node.el.tone = nextTone;
+            const baseTitle = view.size > 0 ? `${view.name} (${formatAttachmentSize(view.size)})` : view.name;
+            const nextTitle = view.state === 'failed' && view.error
+                ? `${view.name} \u2014 ${view.error}`
+                : (view.state === 'uploading' ? `${baseTitle} \u2014 Uploading\u2026` : baseTitle);
+            if (node.el.title !== nextTitle)
+                node.el.title = nextTitle;
+            const iconName = view.state === 'failed'
+                ? 'alert-circle'
+                : resolveAttachmentIcon(view.mime, view.name);
+            if (node.thumbIcon.name !== iconName)
+                node.thumbIcon.name = iconName;
+            node.spinner.hidden = view.state !== 'uploading';
+            if (view.state === 'uploading') {
+                node.el.setAttribute('aria-busy', 'true');
+            }
+            else {
+                node.el.removeAttribute('aria-busy');
+            }
+            if (node.label.textContent !== view.name)
+                node.label.textContent = view.name;
+            node.retryBtn.hidden = !view.retryable;
+            if (view.retryable) {
+                const retryLabel = `Retry ${view.name}`;
+                if (node.retryBtn.getAttribute('aria-label') !== retryLabel) {
+                    node.retryBtn.setAttribute('aria-label', retryLabel);
+                }
+                node.retryBtn.title = view.error ? `Retry (${view.error})` : 'Retry upload';
+            }
+            const rmLabel = view.state === 'uploading' ? `Cancel ${view.name}` : `Remove ${view.name}`;
+            if (node.rm.getAttribute('aria-label') !== rmLabel)
+                node.rm.setAttribute('aria-label', rmLabel);
+            node.rm.title = rmLabel;
+            ensureChipPreview(node, view);
+            const cur = filesEl.children[i] ?? null;
+            if (cur !== node.el)
+                filesEl.insertBefore(node.el, cur);
+        }
+        filesEl.hidden = desired.length === 0;
+        syncSendWaitUi();
         syncMetaVisibility();
         syncSendForAttachments();
+        attachPickerRef?.syncSelected();
     };
-    const appendAttachment = (uploaded, originKey = activeKey) => {
+    const appendAttachment = (uploaded, originKey = activeKey, preferredOrder, promoteFromLocalId, cached) => {
+        let added = false;
         if (activeKey === originKey) {
             if (!attachments.some((x) => x.blobId === uploaded.blobId)) {
-                attachments = [...attachments, uploaded];
+                ensureReadyOrder(originKey, uploaded.blobId, preferredOrder);
+                if (promoteFromLocalId) {
+                    const pendingKey = `pending:${promoteFromLocalId}`;
+                    const readyKey = `blob:${uploaded.blobId}`;
+                    const existingNode = chipNodes.get(pendingKey);
+                    if (existingNode && !chipNodes.has(readyKey)) {
+                        chipNodes.delete(pendingKey);
+                        chipNodes.set(readyKey, existingNode);
+                    }
+                }
+                attachments = [...attachments, uploaded].sort((a, b) => ensureReadyOrder(originKey, a.blobId) - ensureReadyOrder(originKey, b.blobId));
+                added = true;
                 renderAttachments();
                 saveCurrentDraft();
             }
+            else if (promoteFromLocalId) {
+                renderAttachments();
+            }
+        }
+        else {
+            const existing = opts.drafts.get(originKey);
+            if (!existing.attachments.some((x) => x.blobId === uploaded.blobId)) {
+                ensureReadyOrder(originKey, uploaded.blobId, preferredOrder);
+                const nextAtts = [...existing.attachments, uploaded].sort((a, b) => ensureReadyOrder(originKey, a.blobId) - ensureReadyOrder(originKey, b.blobId));
+                opts.drafts.set(originKey, {
+                    ...existing,
+                    attachments: Object.freeze(nextAtts),
+                    updatedMs: Date.now(),
+                });
+                added = true;
+            }
+        }
+        attachPickerRef?.noteRecent(uploaded, cached);
+        return added;
+    };
+    const maybeFlushPendingSend = (key) => {
+        if (!pendingSendByKey.has(key))
+            return;
+        if (countUploadingForKey(key) > 0) {
+            if (key === activeKey)
+                syncSendWaitUi();
             return;
         }
-        const existing = opts.drafts.get(originKey);
-        if (existing.attachments.some((x) => x.blobId === uploaded.blobId))
+        if (countFailedForKey(key) > 0) {
+            cancelPendingSend(key, 'Upload failed \u2014 retry or remove to send.');
             return;
-        opts.drafts.set(originKey, {
-            ...existing,
-            attachments: Object.freeze([...existing.attachments, uploaded]),
-            updatedMs: Date.now(),
+        }
+        flushPendingSendRef?.(key);
+    };
+    const runPendingFileUpload = (entry) => {
+        const file = entry.file;
+        if (!file || entry.cancelled || opts.signal.aborted)
+            return;
+        entry.status = 'uploading';
+        delete entry.error;
+        delete entry.errorCode;
+        delete entry.errorReason;
+        const ac = new AbortController();
+        entry.ac = ac;
+        const onRootAbort = () => ac.abort();
+        opts.signal.addEventListener('abort', onRootAbort, { once: true });
+        void uploadLimiter
+            .run(async () => {
+            if (entry.cancelled || ac.signal.aborted)
+                throw makeAbortError();
+            let payload = file;
+            if (payload.size > MAX_ATTACHMENT_BYTES) {
+                payload = await maybeDownscaleOversizedImage(payload, {
+                    maxBytes: MAX_ATTACHMENT_BYTES,
+                    maxInputBytes: MAX_DOWNSCALE_IMAGE_BYTES,
+                    signal: ac.signal,
+                    document: doc,
+                });
+                if (payload.size > MAX_ATTACHMENT_BYTES) {
+                    throw new AttachmentSourceError(`Cannot attach '${file.name || 'file'}': file exceeds ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit.`, { status: 413, code: 'too_large', reason: 'too_large' });
+                }
+            }
+            if (entry.cancelled || ac.signal.aborted)
+                throw makeAbortError();
+            return await opts.uploadAttachment(payload, entry.originKey, ac.signal);
+        }, ac.signal)
+            .then((uploaded) => {
+            opts.signal.removeEventListener('abort', onRootAbort);
+            if (entry.ac === ac)
+                entry.ac = null;
+            if (entry.cancelled || ac.signal.aborted || opts.signal.aborted) {
+                if (!opts.signal.aborted && !isReadyInDraft(entry.originKey, uploaded.blobId)) {
+                    opts.onRemoveAttachment?.(uploaded, entry.originKey);
+                }
+                return;
+            }
+            removePendingEntry(entry);
+            appendAttachment(uploaded, entry.originKey, entry.order, entry.localId, true);
+            maybeFlushPendingSend(entry.originKey);
+        })
+            .catch((err) => {
+            opts.signal.removeEventListener('abort', onRootAbort);
+            if (entry.ac === ac)
+                entry.ac = null;
+            if (entry.cancelled || ac.signal.aborted || opts.signal.aborted || isAbortError(err))
+                return;
+            const msg = err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : String(err || 'Upload failed.');
+            entry.status = 'failed';
+            entry.error = msg;
+            if (err instanceof AttachmentSourceError) {
+                if (err.code)
+                    entry.errorCode = err.code;
+                if (err.reason)
+                    entry.errorReason = err.reason;
+            }
+            entry.retryable = entry.errorCode !== 'too_large';
+            const hadPendingSend = cancelPendingSend(entry.originKey, 'Upload failed \u2014 retry or remove to send.');
+            if (entry.originKey === activeKey) {
+                renderAttachments();
+                if (!hadPendingSend)
+                    setHint(`Couldn't attach ${entry.name}: ${msg}`);
+            }
+            else {
+                toast({ title: `Couldn't attach ${entry.name}`, message: msg, tone: 'danger', durationMs: 4000, document: doc });
+            }
         });
     };
-    const isTransientCommand = (val) => parseSlashCommand(val) !== null || (val.startsWith('?') && !val.includes('\n'));
+    const retryPendingAttachment = (entry) => {
+        if (entry.cancelled || entry.status !== 'failed' || !entry.retryable || opts.signal.aborted)
+            return;
+        if (entry.kind === 'file' && entry.file) {
+            if (entry.originKey === activeKey)
+                setHint('');
+            runPendingFileUpload(entry);
+            if (entry.originKey === activeKey)
+                renderAttachments();
+        }
+    };
+    const stageFilesOptimistically = (files, originKey = activeKey) => {
+        if (files.length === 0 || opts.signal.aborted)
+            return 0;
+        const queued = [];
+        const warnings = [];
+        let count = getTotalAttachmentCountForKey(originKey);
+        for (const file of files) {
+            const name = file.name || 'attachment';
+            const mime = normalizeAttachmentMime(file.type);
+            if (file.size === 0) {
+                warnings.push(`Cannot attach '${name}': file is empty.`);
+                continue;
+            }
+            const canDownscale = canDownscaleImageMime(mime) && file.size <= MAX_DOWNSCALE_IMAGE_BYTES;
+            if (file.size > MAX_ATTACHMENT_BYTES && !canDownscale) {
+                warnings.push(`'${name}' exceeds ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit.`);
+                continue;
+            }
+            if (count >= MAX_DRAFT_ATTACHMENTS) {
+                warnings.push(`Maximum of ${MAX_DRAFT_ATTACHMENTS} attachments per message.`);
+                break;
+            }
+            count += 1;
+            queued.push({
+                localId: `att-${++pendingSeq}`,
+                originKey,
+                kind: 'file',
+                name,
+                mime,
+                size: file.size,
+                order: ++attOrderSeq,
+                file,
+                status: 'uploading',
+                retryable: true,
+                ac: null,
+                cancelled: false,
+            });
+        }
+        if (queued.length > 0) {
+            const list = pendingByKey.get(originKey) ?? [];
+            list.push(...queued);
+            pendingByKey.set(originKey, list);
+            if (originKey === activeKey) {
+                setHint('');
+                renderAttachments();
+            }
+            for (const entry of queued)
+                runPendingFileUpload(entry);
+        }
+        if (warnings.length > 0) {
+            toast({
+                title: warnings.length === 1 ? warnings[0] : `${warnings.length} files skipped`,
+                ...(warnings.length > 1 ? { message: warnings.join(' ') } : {}),
+                tone: 'warn',
+                durationMs: 4000,
+                document: doc,
+            });
+        }
+        return queued.length;
+    };
+    const stageRecentOptimistically = (item, originKey = activeKey) => {
+        if (opts.signal.aborted)
+            return;
+        if (originKey === activeKey && getSelectedBlobIds().has(item.blobId))
+            return;
+        const verify = opts.attachmentClient?.verifyRecent;
+        if (!verify) {
+            appendAttachment(Object.freeze({ blobId: item.blobId, name: item.name, mime: item.mime, size: item.size }), originKey, undefined, undefined, item.cached);
+            return;
+        }
+        const entry = {
+            localId: `att-${++pendingSeq}`,
+            originKey,
+            kind: 'recent',
+            name: item.name,
+            mime: item.mime,
+            size: item.size,
+            order: ++attOrderSeq,
+            recent: item,
+            status: 'uploading',
+            retryable: false,
+            ac: new AbortController(),
+            cancelled: false,
+        };
+        const ac = entry.ac;
+        const onRootAbort = () => ac.abort();
+        opts.signal.addEventListener('abort', onRootAbort, { once: true });
+        const list = pendingByKey.get(originKey) ?? [];
+        list.push(entry);
+        pendingByKey.set(originKey, list);
+        if (originKey === activeKey) {
+            setHint('');
+            renderAttachments();
+        }
+        void Promise.resolve()
+            .then(() => verify(item, originKey, ac.signal))
+            .then((verified) => {
+            opts.signal.removeEventListener('abort', onRootAbort);
+            if (entry.ac === ac)
+                entry.ac = null;
+            if (entry.cancelled || ac.signal.aborted || opts.signal.aborted) {
+                if (!opts.signal.aborted && !isReadyInDraft(originKey, verified.blobId)) {
+                    opts.onRemoveAttachment?.(verified, originKey);
+                }
+                return;
+            }
+            removePendingEntry(entry);
+            appendAttachment(verified, originKey, entry.order, entry.localId, item.cached);
+            maybeFlushPendingSend(originKey);
+        })
+            .catch((err) => {
+            opts.signal.removeEventListener('abort', onRootAbort);
+            if (entry.ac === ac)
+                entry.ac = null;
+            if (entry.cancelled || ac.signal.aborted || opts.signal.aborted || isAbortError(err))
+                return;
+            removePendingEntry(entry);
+            const status = err instanceof AttachmentSourceError
+                ? err.status
+                : (typeof err?.status === 'number'
+                    ? err.status
+                    : 0);
+            const isMissing = status === 404 || status === 410
+                || (err instanceof AttachmentSourceError && (err.code === 'not_found' || err.reason === 'blob_missing'));
+            if (isMissing)
+                attachPickerRef?.pruneRecent(item.blobId);
+            const msg = isMissing
+                ? `'${item.name}' is no longer available.`
+                : (err instanceof Error && err.message.trim() ? err.message.trim() : `Couldn't attach '${item.name}'.`);
+            cancelPendingSend(originKey);
+            if (originKey === activeKey) {
+                renderAttachments();
+                setHint(msg);
+            }
+            toast({
+                title: msg,
+                tone: isMissing ? 'warn' : 'danger',
+                durationMs: 4000,
+                document: doc,
+            });
+        });
+    };
+    const isTransientCommand = (val) => parseSlashCommand(val) !== null
+        || ((val.startsWith('?') || val.startsWith('>')) && !val.includes('\n'))
+        || isLeadingTagQuery(val);
     const currentProseText = () => {
         const val = box.value;
         if (isTransientCommand(val))
@@ -1108,13 +1782,15 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         return val;
     };
     const desiredPrefill = () => opts.contextPrefill?.peek() ?? '';
-    const isUntouchedPrefill = (text = box.value) => activePrefill.length > 0 && text === activePrefill && attachments.length === 0;
+    const isUntouchedPrefill = (text = box.value) => activePrefill.length > 0 && text === activePrefill && !hasAnyActiveAttachment();
     const setPrefillValue = (prefill) => {
         activePrefill = prefill;
         preSlashText = null;
         savedSel = [prefill.length, prefill.length];
         if (box.value !== prefill)
             box.value = prefill;
+        box.inputElement?.setSelectionRange(prefill.length, prefill.length);
+        pendingDraftSel = doc.activeElement === box.inputElement ? null : [prefill.length, prefill.length];
         wrap.dataset['commandMode'] = 'false';
         setHint('');
     };
@@ -1122,7 +1798,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         if (!force && nextPrefill === lastContextPrefill)
             return;
         lastContextPrefill = nextPrefill;
-        if (attachments.length === 0 && (box.value.length === 0 || isUntouchedPrefill())) {
+        if (!hasAnyActiveAttachment() && (box.value.length === 0 || isUntouchedPrefill())) {
             setPrefillValue(nextPrefill);
         }
         else {
@@ -1160,8 +1836,9 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             savedSel = [d.selectionStart, d.selectionEnd];
             box.value = d.text;
             const inp = box.inputElement;
-            if (inp && doc.activeElement === inp) {
+            if (inp) {
                 inp.setSelectionRange(d.selectionStart, d.selectionEnd);
+                pendingDraftSel = doc.activeElement === inp ? null : [d.selectionStart, d.selectionEnd];
             }
             wrap.dataset['commandMode'] = 'false';
             setHint('');
@@ -1415,6 +2092,9 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const key = targetKey(t);
         const changed = key !== activeKey;
         if (changed) {
+            const queued = pendingSendByKey.get(activeKey);
+            if (queued)
+                queued.rawValue = currentProseText();
             saveCurrentDraft();
             activeKey = key;
         }
@@ -1461,15 +2141,28 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         stopTarget();
         stopProviders();
         stopQueue();
+        pendingSendByKey.clear();
+        for (const list of pendingByKey.values()) {
+            for (const entry of list) {
+                entry.cancelled = true;
+                entry.ac?.abort();
+                entry.ac = null;
+            }
+        }
+        pendingByKey.clear();
+        for (const node of chipNodes.values())
+            node.dispose();
+        chipNodes.clear();
     }, { once: true });
     box.addEventListener('imp-input', () => {
         if (syncingTarget)
             return;
+        pendingDraftSel = null;
         const val = box.value;
         if (isTransientCommand(val)) {
             if (preSlashText === null)
                 preSlashText = opts.drafts.get(activeKey).text || activePrefill;
-            wrap.dataset['commandMode'] = 'true';
+            wrap.dataset['commandMode'] = (val.startsWith('>') || val.startsWith('#')) && !box.popupOpen ? 'false' : 'true';
             setHint('');
             return;
         }
@@ -1477,12 +2170,15 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             activePrefill = '';
         preSlashText = null;
         wrap.dataset['commandMode'] = 'false';
+        const queued = pendingSendByKey.get(activeKey);
+        if (queued)
+            queued.rawValue = val;
         setHint('');
         saveCurrentDraft();
     }, { signal: opts.signal });
     box.addEventListener('imp-select', (ev) => {
         const trig = ev.detail?.trigger;
-        if (trig === '?' || trig === '/') {
+        if (trig === '?' || trig === '>' || trig === '/' || (trig === '#' && !box.hasAttribute('data-page-search'))) {
             preSlashText = null;
             wrap.dataset['commandMode'] = 'false';
             setHint('');
@@ -1532,13 +2228,33 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         let focusFromPointer = false;
         inp.addEventListener('pointerdown', () => { focusFromPointer = true; }, { passive: true, signal: opts.signal });
         inp.addEventListener('pointercancel', () => { focusFromPointer = false; }, { signal: opts.signal });
-        inp.addEventListener('blur', () => { focusFromPointer = false; }, { signal: opts.signal });
+        inp.addEventListener('blur', () => {
+            focusFromPointer = false;
+            if (!isTransientCommand(box.value)) {
+                savedSel = [inp.selectionStart ?? 0, inp.selectionEnd ?? 0];
+            }
+        }, { signal: opts.signal });
         inp.addEventListener('focus', () => {
             const byPointer = focusFromPointer;
             focusFromPointer = false;
+            pendingDraftSel = null;
             if (!byPointer && isUntouchedPrefill())
                 inp.setSelectionRange(box.value.length, box.value.length);
         }, { signal: opts.signal });
+        // Keep data-command-mode synced when Escape (incl. doc-level focus-scope preemptor)
+        // or outside click dismisses a leading `>` / `#` popup without emitting `imp-input`.
+        if (typeof MutationObserver === 'function') {
+            const popObs = new MutationObserver(() => {
+                if (opts.signal.aborted)
+                    return;
+                const v = inp.value;
+                if ((v.startsWith('>') && !v.includes('\n')) || isLeadingTagQuery(v)) {
+                    wrap.dataset['commandMode'] = box.popupOpen ? 'true' : 'false';
+                }
+            });
+            popObs.observe(inp, { attributes: true, attributeFilter: ['aria-expanded'] });
+            opts.signal.addEventListener('abort', () => popObs.disconnect(), { once: true });
+        }
         let inpComposing = false;
         inp.addEventListener('compositionstart', () => { inpComposing = true; }, { signal: opts.signal });
         inp.addEventListener('compositionend', () => { inpComposing = false; }, { signal: opts.signal });
@@ -1546,6 +2262,12 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             if (isImeComposing(ev, inpComposing))
                 return;
             const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
+            if (plain && ev.key === 'Escape' && box.popupOpen && (inp.value.startsWith('>') || isLeadingTagQuery(inp.value))) {
+                queueMicrotask(() => {
+                    if (!opts.signal.aborted && !box.popupOpen)
+                        wrap.dataset['commandMode'] = 'false';
+                });
+            }
             const action = resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(doc.defaultView), composing: inpComposing });
             if (ev.key === 'Enter' && (plain || action === 'submit')) {
                 const slash = parseSlashCommand(inp.value);
@@ -1560,38 +2282,18 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                     }
                     return;
                 }
-                if (action === 'submit' && !box.loading && inp.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
+                if (action === 'submit' && !box.loading && inp.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen) {
                     ev.preventDefault();
                     ev.stopImmediatePropagation();
                     submitMessage('');
                 }
             }
         }, { capture: true, signal: opts.signal });
-        const handleFiles = async (files) => {
+        const handleFiles = (files) => {
             if (!files || files.length === 0)
                 return;
-            const originKey = activeKey;
-            for (const file of Array.from(files)) {
-                if (file.size > MAX_ATTACHMENT_BYTES) {
-                    toast({ title: 'Attachment exceeds 2 MiB limit', tone: 'warn', durationMs: 3500, document: doc });
-                    continue;
-                }
-                try {
-                    const uploaded = await opts.uploadAttachment(file, originKey);
-                    if (opts.signal.aborted)
-                        return;
-                    appendAttachment(uploaded, originKey);
-                }
-                catch (err) {
-                    toast({
-                        title: 'Attachment upload failed',
-                        message: err instanceof Error ? err.message : String(err),
-                        tone: 'danger',
-                        durationMs: 4000,
-                        document: doc,
-                    });
-                }
-            }
+            attachPickerRef?.close(false);
+            stageFilesOptimistically(Array.from(files), activeKey);
         };
         inp.addEventListener('paste', (ev) => {
             const files = ev.clipboardData?.files;
@@ -1626,21 +2328,31 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         wrap,
         box,
         sendBtn,
+        view: opts.view,
         sources: opts.attachmentSources,
         client: opts.attachmentClient,
-        uploadFallback: (file) => opts.uploadAttachment(file, activeKey),
+        offline: opts.offline,
+        uploadFallback: (file, originKey, sig) => opts.uploadAttachment(file, originKey, sig),
         getOriginKey: () => activeKey,
-        onAttach: (att, originKey) => appendAttachment(att, originKey),
+        getSelectedBlobIds,
+        getAttachmentCount: getTotalAttachmentCountForKey,
+        onStageFiles: (files, originKey) => stageFilesOptimistically(files, originKey),
+        onStageRecent: (item, originKey) => stageRecentOptimistically(item, originKey),
+        onRemoveByBlobId: (blobId, originKey) => removeAttachmentByBlobId(blobId, originKey),
+        onAttach: (att, originKey) => { appendAttachment(att, originKey); },
         onAfterAttach: () => {
-            box.inputElement?.focus({ preventScroll: true });
+            if (!shouldSuppressAutoFocus(doc.defaultView)) {
+                box.inputElement?.focus({ preventScroll: true });
+            }
         },
         signal: opts.signal,
     });
+    attachPickerRef = attachPicker;
     if (sendBtn) {
         box.addEventListener('imp-input', syncSendForAttachments, { signal: opts.signal });
         if (typeof MutationObserver === 'function') {
             const sendObs = new MutationObserver(() => {
-                if (attachments.length > 0)
+                if (hasSendableAttachments())
                     syncSendForAttachments();
             });
             sendObs.observe(sendBtn, { attributes: true, attributeFilter: ['disabled', 'data-ready'] });
@@ -1649,40 +2361,17 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         // Capture phase runs ahead of <imp-omnibox>'s attachPress bubble listener, which otherwise
         // swallows clicks while text is empty even when draft attachments are ready to send.
         sendBtn.addEventListener('click', (ev) => {
-            if (!box.loading && box.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
+            if (!box.loading && box.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen) {
                 ev.preventDefault();
                 ev.stopImmediatePropagation();
                 submitMessage('');
             }
         }, { capture: true, signal: opts.signal });
     }
-    const submitMessage = (rawValue) => {
-        const slash = parseSlashCommand(rawValue);
-        if (slash !== null) {
-            void runDirectSlash(slash);
-            return false;
-        }
+    const dispatchTargetMessage = (curTarget, curKey, rawValue, sentAttachments) => {
         const trimmed = rawValue.trim();
-        if (trimmed.length === 0 && attachments.length === 0)
-            return false;
-        box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
         const body = rawValue.startsWith(' /') ? rawValue.slice(1) : trimmed;
-        const curTarget = target.peek();
-        const curKey = targetKey(curTarget);
         const mentions = extractMentions(body);
-        const sentAttachments = [...attachments];
-        attachPicker.close(false);
-        // Same-frame local clear + optimistic durable outbox commit.
-        batch(() => {
-            attachments = [];
-            savedSel = [0, 0];
-            preSlashText = null;
-            activePrefill = '';
-            opts.drafts.clear(curKey);
-        });
-        renderAttachments();
-        setHint('');
-        wrap.dataset['commandMode'] = 'false';
         const onDispatchFailure = (reason) => {
             if (opts.signal.aborted)
                 return;
@@ -1697,7 +2386,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const sendDispatch = () => opts.dispatcher.dispatch('swarm.message.send', {
             body,
             mentions: [...mentions],
-            attachments: sentAttachments,
+            attachments: [...sentAttachments],
             ...(curTarget.kind === 'thread' ? { replyTo: curTarget.threadId } : {}),
         }, { source: 'omnibox', target: box });
         const dispatched = sentAttachments.length > 0 && opts.onPrepareSendAttachments
@@ -1736,6 +2425,46 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 document: doc,
             });
         }
+    };
+    const submitMessage = (rawValue) => {
+        const slash = parseSlashCommand(rawValue);
+        if (slash !== null) {
+            void runDirectSlash(slash);
+            return false;
+        }
+        const curTarget = target.peek();
+        const curKey = targetKey(curTarget);
+        if (countFailedForKey(curKey) > 0) {
+            setHint('Retry or remove failed attachments before sending.');
+            return false;
+        }
+        if (countUploadingForKey(curKey) > 0) {
+            attachPicker.close(false);
+            pendingSendByKey.set(curKey, { target: curTarget, rawValue });
+            setHint('');
+            syncSendWaitUi();
+            return false;
+        }
+        const trimmed = rawValue.trim();
+        if (trimmed.length === 0 && attachments.length === 0)
+            return false;
+        pendingSendByKey.delete(curKey);
+        box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
+        const sentAttachments = [...attachments];
+        attachPicker.close(false);
+        // Same-frame local clear + optimistic durable outbox commit.
+        batch(() => {
+            attachments = [];
+            readyOrderByKey.delete(curKey);
+            savedSel = [0, 0];
+            preSlashText = null;
+            activePrefill = '';
+            opts.drafts.clear(curKey);
+        });
+        renderAttachments();
+        setHint('');
+        wrap.dataset['commandMode'] = 'false';
+        dispatchTargetMessage(curTarget, curKey, rawValue, sentAttachments);
         // Dismiss soft keyboard cleanly after send (no deferred refocus).
         box.inputElement?.blur();
         if (desiredPrefill()) {
@@ -1747,6 +2476,36 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             });
         }
         return true;
+    };
+    flushPendingSendRef = (key) => {
+        const queued = pendingSendByKey.get(key);
+        if (!queued || opts.signal.aborted)
+            return;
+        pendingSendByKey.delete(key);
+        if (key === activeKey) {
+            syncSendWaitUi();
+            const val = isTransientCommand(box.value) ? queued.rawValue : box.value;
+            if (submitMessage(val)) {
+                syncingTarget = true;
+                try {
+                    if (box.value !== '')
+                        box.value = '';
+                }
+                finally {
+                    syncingTarget = false;
+                }
+                syncSendForAttachments();
+            }
+            return;
+        }
+        const draft = opts.drafts.get(key);
+        const val = draft.text || queued.rawValue;
+        const sentAttachments = [...draft.attachments];
+        if (val.trim().length === 0 && sentAttachments.length === 0)
+            return;
+        readyOrderByKey.delete(key);
+        opts.drafts.clear(key);
+        dispatchTargetMessage(queued.target, key, val, sentAttachments);
     };
     box.addEventListener('imp-action', (ev) => {
         const detail = ev.detail;
@@ -1765,7 +2524,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     })
         .then(() => {
         if (!opts.signal.aborted && (box.value.length === 0 || isUntouchedPrefill())
-            && attachments.length === 0 && !isDraftEmpty(opts.drafts.get(activeKey))) {
+            && !hasAnyActiveAttachment() && !isDraftEmpty(opts.drafts.get(activeKey))) {
             loadDraftForKey(activeKey);
         }
     });
@@ -1777,15 +2536,34 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             if (!el)
                 return;
             const already = doc.activeElement === el;
+            const pending = pendingDraftSel;
+            pendingDraftSel = null;
+            // Read the editor's tracked caret before openAndFocus() so mid-draft carets survive
+            // both contenteditable focus resets and unfocused windows where blur/focus do not fire.
+            const [rawStart, rawEnd] = pending ?? [el.selectionStart ?? savedSel[0], el.selectionEnd ?? savedSel[1]];
             box.openAndFocus();
             if (already && selectIfFocused && el.value.length > 0) {
                 el.select();
             }
-            else {
-                const s = Math.min(savedSel[0], el.value.length);
-                const e = Math.min(Math.max(s, savedSel[1]), el.value.length);
+            else if (!already) {
+                const s = Math.min(rawStart, el.value.length);
+                const e = Math.min(Math.max(s, rawEnd), el.value.length);
+                if (!isTransientCommand(el.value))
+                    savedSel = [s, e];
                 el.setSelectionRange(s, e);
             }
+        },
+        restoreTransientDraft() {
+            if (!isTransientCommand(box.value))
+                return;
+            const restore = preSlashText ?? opts.drafts.get(activeKey).text;
+            preSlashText = null;
+            box.value = restore;
+            const end = restore.length;
+            savedSel = [end, end];
+            pendingDraftSel = doc.activeElement === box.inputElement ? null : [end, end];
+            wrap.dataset['commandMode'] = 'false';
+            setHint('');
         },
         insertMention(handle) {
             const clean = handle.trim().replace(/^@+/, '');
@@ -1805,6 +2583,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             preSlashText = null;
             box.value = next;
             savedSel = [next.length, next.length];
+            pendingDraftSel = null;
             saveCurrentDraft();
             box.openAndFocus();
             box.inputElement?.setSelectionRange(next.length, next.length);
@@ -1831,8 +2610,553 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
 const ATTACHMENT_LIST_LIMIT = 50;
 const ATTACHMENT_SEARCH_DEBOUNCE_MS = 120;
 const DEFAULT_ATTACHMENT_SOURCE_ORDER = 100;
+const RECENT_PREFETCH_THROTTLE_MS = 10_000;
+const DOWNSCALE_MAX_EDGE_PX = 2560;
+const TRAY_CHROME_INLINE_PX = 18;
+const SENSITIVE_RECENT_FILES = new Set([
+    '.env', '.envrc', '.netrc', '_netrc', '.git-credentials', '.git_credentials',
+    '.npmrc', '.pypirc', '.dockercfg', '.htpasswd', '.pgpass', 'auth.json',
+    'token', '.token', 'tokens', '.tokens', 'secret', '.secret', 'secrets',
+    'credentials', 'service_account.json', 'service-account.json',
+    'application_default_credentials.json',
+]);
+const SENSITIVE_RECENT_STEMS = new Set([
+    'token', 'tokens', 'api_token', 'secret', 'secrets', 'credential', 'credentials',
+    'service_account', 'service-account', 'api_key', 'apikey', 'access_token', 'accesstoken',
+    'refresh_token', 'refreshtoken', 'client_secret', 'clientsecret', 'private_key', 'privatekey',
+    'secret_key', 'secretkey', 'auth_token', 'authtoken', 'bearer_token', 'bearertoken',
+    'session_token', 'sessiontoken', 'id_token', 'idtoken', 'password', 'passwd', 'authorization',
+]);
+const SENSITIVE_RECENT_STEM_SUFFIXES = [
+    '_token', '-token', '_tokens', '-tokens', '_secret', '-secret', '_secrets', '-secrets',
+    '_credentials', '-credentials', '_private_key', '-private-key', '_api_key', '-api-key',
+    '_apikey', '_access_token', '_refresh_token', '_auth_token', '_bearer_token',
+    '_password', '-password', '_passwd',
+];
+const SENSITIVE_RECENT_EXTS = new Set([
+    'pem', 'key', 'p12', 'pfx', 'jks', 'keystore', 'kdbx', 'ppk',
+    'token', 'tokens', 'secret', 'secrets',
+]);
+const SSH_KEY_PREFIXES = ['id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'id_xmss'];
+const TERMINAL_EXTS = new Set(['sh', 'bash', 'zsh', 'fish', 'log']);
+const CODE_EXTS = new Set([
+    'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'rs', 'py', 'go', 'c', 'cc', 'cpp', 'h', 'hpp',
+    'java', 'kt', 'swift', 'rb', 'php', 'cs', 'css', 'scss', 'html', 'htm', 'xml', 'json',
+    'toml', 'yaml', 'yml', 'sql', 'proto', 'bzl', 'sky', 'diff', 'patch',
+]);
+const DOWNSCALE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 function isPlainRecord(v) {
     return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+function makeAbortError() {
+    if (typeof DOMException === 'function')
+        return new DOMException('Aborted', 'AbortError');
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+}
+function isAbortError(err) {
+    return Boolean(err && typeof err === 'object' && err.name === 'AbortError');
+}
+function makeOfflineAttachmentError() {
+    return new AttachmentSourceError(UNAVAILABLE_OFFLINE_LABEL, {
+        code: OFFLINE_ONE_WAY_CODE,
+        reason: 'offline',
+    });
+}
+function normalizeAttachmentMime(raw) {
+    const clean = (raw ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    return clean || 'application/octet-stream';
+}
+function canDownscaleImageMime(mime) {
+    return DOWNSCALE_IMAGE_MIMES.has(normalizeAttachmentMime(mime));
+}
+function isSafeBlobPreviewUrl(url, doc) {
+    if (typeof url !== 'string' || !url.startsWith('blob:'))
+        return false;
+    const origin = doc.defaultView?.location?.origin;
+    if (!origin || origin === 'null')
+        return true;
+    try {
+        return new URL(url).origin === origin;
+    }
+    catch {
+        return false;
+    }
+}
+function isSensitiveRecentStem(stem) {
+    if (!stem)
+        return false;
+    if (SENSITIVE_RECENT_STEMS.has(stem))
+        return true;
+    const norm = stem.replace(/-/g, '_');
+    if (SENSITIVE_RECENT_STEMS.has(norm))
+        return true;
+    return SENSITIVE_RECENT_STEM_SUFFIXES.some((sfx) => stem.length > sfx.length && stem.endsWith(sfx));
+}
+/** Returns `true` when a filename looks like an auth, key, or secret file excluded from recents. */
+export function isSensitiveRecentFilename(raw) {
+    const parts = raw.trim().split(/[\\/]/);
+    const base = (parts[parts.length - 1] ?? '').toLowerCase();
+    if (!base)
+        return false;
+    if (base.startsWith('.env.')
+        || base.startsWith('.env_')
+        || base.startsWith('.env-')
+        || SENSITIVE_RECENT_FILES.has(base)
+        || (base.startsWith('client_secret_') && base.endsWith('.json'))) {
+        return true;
+    }
+    for (const prefix of SSH_KEY_PREFIXES) {
+        if (base === prefix)
+            return true;
+        if (base.startsWith(prefix)) {
+            const ch = base[prefix.length];
+            if (ch === '.' || ch === '_' || ch === '-')
+                return true;
+        }
+    }
+    const dot = base.lastIndexOf('.');
+    if (dot >= 0) {
+        const stem = base.slice(0, dot);
+        const ext = base.slice(dot + 1);
+        if (stem.length > 0 && SENSITIVE_RECENT_EXTS.has(ext))
+            return true;
+        if (isSensitiveRecentStem(stem.replace(/^\.+/, '')))
+            return true;
+    }
+    return isSensitiveRecentStem(base.replace(/^\.+/, ''));
+}
+/** Returns `'image'` or `'video'` only for strictly allowlisted CSP-safe preview MIME types. */
+export function classifyAttachmentPreviewKind(mime) {
+    const norm = normalizeAttachmentMime(mime);
+    if (SAFE_INLINE_IMAGE_MIMES.has(norm))
+        return 'image';
+    if (SAFE_PREVIEW_VIDEO_MIMES.has(norm))
+        return 'video';
+    return null;
+}
+function extractShortExtension(filename) {
+    const parts = filename.trim().split(/[\\/]/);
+    const base = parts[parts.length - 1] ?? '';
+    const dot = base.lastIndexOf('.');
+    if (dot <= 0 || dot >= base.length - 1)
+        return '';
+    const ext = base.slice(dot + 1).toLowerCase();
+    return /^[a-z0-9]{1,5}$/.test(ext) ? ext : '';
+}
+/** Picks a registered `<imp-icon>` glyph name for an attachment's MIME type and filename. */
+export function resolveAttachmentIcon(mime, filename) {
+    const norm = normalizeAttachmentMime(mime);
+    if (norm.startsWith('image/'))
+        return 'image';
+    if (norm.startsWith('video/'))
+        return 'video';
+    if (norm.startsWith('audio/'))
+        return 'mic';
+    const ext = extractShortExtension(filename);
+    if (TERMINAL_EXTS.has(ext))
+        return 'terminal';
+    if (CODE_EXTS.has(ext)
+        || norm === 'application/json'
+        || norm === 'application/xml'
+        || norm === 'application/javascript'
+        || norm === 'text/javascript'
+        || norm === 'text/css'
+        || norm === 'text/html'
+        || norm.startsWith('text/x-')) {
+        return 'code';
+    }
+    return 'file';
+}
+function sanitizeRecentDisplayName(raw) {
+    const parts = raw.trim().split(/[\\/]/);
+    const base = parts[parts.length - 1] ?? '';
+    const clean = base.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120).trim();
+    return clean || 'attachment';
+}
+/** Parses and validates a server or cached recent-attachment record, rejecting unsafe IDs/secrets. */
+export function parseRecentAttachment(raw) {
+    if (!isPlainRecord(raw))
+        return null;
+    const rawId = typeof raw['blobId'] === 'string'
+        ? raw['blobId'].trim()
+        : (typeof raw['id'] === 'string' ? raw['id'].trim() : '');
+    if (!BLOB_ID_RE.test(rawId))
+        return null;
+    const rawName = typeof raw['name'] === 'string'
+        ? raw['name']
+        : (typeof raw['filename'] === 'string' ? raw['filename'] : '');
+    if (isSensitiveRecentFilename(rawName))
+        return null;
+    const name = sanitizeRecentDisplayName(rawName);
+    if (isSensitiveRecentFilename(name))
+        return null;
+    const rawMime = typeof raw['mime'] === 'string'
+        ? raw['mime']
+        : (typeof raw['mime_type'] === 'string' ? raw['mime_type'] : '');
+    const mime = normalizeAttachmentMime(rawMime);
+    const rawSize = typeof raw['size'] === 'number'
+        ? raw['size']
+        : (typeof raw['size_bytes'] === 'number' ? raw['size_bytes'] : NaN);
+    if (!Number.isFinite(rawSize) || rawSize <= 0 || rawSize > MAX_ATTACHMENT_BYTES)
+        return null;
+    const rawCreated = typeof raw['createdMs'] === 'number'
+        ? raw['createdMs']
+        : (typeof raw['created_ms'] === 'number' ? raw['created_ms'] : 0);
+    const createdMs = Number.isFinite(rawCreated) && rawCreated >= 0 ? Math.floor(rawCreated) : 0;
+    const cached = typeof raw['cached'] === 'boolean' ? raw['cached'] : undefined;
+    return Object.freeze({
+        blobId: rawId,
+        name,
+        mime,
+        size: Math.floor(rawSize),
+        createdMs,
+        ...(cached !== undefined ? { cached } : {}),
+    });
+}
+/** Deduplicates, filters, sorts (newest first), and caps two recent-attachment lists. */
+export function mergeRecentAttachments(primary, secondary, limit = MAX_RECENT_ATTACHMENTS) {
+    const cap = Math.max(0, Math.floor(limit));
+    if (cap === 0)
+        return Object.freeze([]);
+    const byId = new Map();
+    const consider = (raw) => {
+        const item = parseRecentAttachment(raw);
+        if (!item)
+            return;
+        const prev = byId.get(item.blobId);
+        if (!prev) {
+            byId.set(item.blobId, item);
+            return;
+        }
+        const createdMs = Math.max(prev.createdMs, item.createdMs);
+        const cached = prev.cached === true || item.cached === true
+            ? true
+            : (prev.cached === false || item.cached === false ? false : undefined);
+        byId.set(item.blobId, Object.freeze({
+            ...prev,
+            createdMs,
+            ...(cached !== undefined ? { cached } : {}),
+        }));
+    };
+    for (const it of primary)
+        consider(it);
+    for (const it of secondary)
+        consider(it);
+    const out = [...byId.values()];
+    out.sort((a, b) => (b.createdMs - a.createdMs) || (a.blobId < b.blobId ? -1 : (a.blobId > b.blobId ? 1 : 0)));
+    return Object.freeze(out.slice(0, cap));
+}
+/** Returns `true` on mobile/tablet touch devices where `capture="environment"` should be set. */
+export function shouldUseMobileCapture(view) {
+    if (!view)
+        return false;
+    if (view.matchMedia?.('(pointer: coarse)').matches)
+        return true;
+    const ua = view.navigator?.userAgent ?? '';
+    if (/Android|iPhone|iPad|iPod/i.test(ua))
+        return true;
+    return (view.navigator?.maxTouchPoints ?? 0) > 1 && /Macintosh/i.test(ua);
+}
+const BLOCKED_FILE_PICKER_ERRORS = new Set([
+    'SecurityError',
+    'NotAllowedError',
+    'NotSupportedError',
+]);
+function isUserActivationActive(view) {
+    return view.navigator?.userActivation?.isActive !== false;
+}
+function isSameOriginTopFrame(view) {
+    try {
+        if (view.top == null)
+            return true;
+        if (view.self !== undefined && view.top === view.self)
+            return true;
+        if (view.top === view)
+            return true;
+        void view.top.location?.href;
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Opens the native Files selector directly via `window.showOpenFilePicker` when supported
+ * (on Android Chromium this launches `ACTION_OPEN_DOCUMENT` directly instead of the
+ * `ACTION_CHOOSER` palette of Camera, Camcorder, and Files), falling back synchronously to
+ * `fallbackInput.click()` when unavailable, filtered by `accept`, or blocked by policy.
+ * User cancellation (`AbortError`) and empty selections never trigger the fallback input.
+ */
+export async function openDeviceFilePicker(opts) {
+    const { view, fallbackInput, signal: sig } = opts;
+    if (sig?.aborted)
+        return { kind: 'cancelled' };
+    const accept = opts.accept?.trim() ?? '';
+    const hasFilter = accept.length > 0 && accept !== '*/*';
+    const multiple = opts.multiple !== false;
+    const triggerFallback = () => {
+        fallbackInput.accept = accept;
+        fallbackInput.value = '';
+        fallbackInput.click();
+    };
+    const picker = view?.showOpenFilePicker;
+    if (opts.preferFallback === true
+        || hasFilter
+        || !view
+        || view.isSecureContext !== true
+        || typeof picker !== 'function'
+        || !isUserActivationActive(view)
+        || !isSameOriginTopFrame(view)) {
+        triggerFallback();
+        return { kind: 'fallback', reason: 'unavailable', activationExpired: false };
+    }
+    let handles;
+    try {
+        handles = await picker.call(view, { multiple });
+    }
+    catch (err) {
+        if (sig?.aborted || isAbortError(err))
+            return { kind: 'cancelled' };
+        const name = err && typeof err === 'object' && typeof err.name === 'string'
+            ? err.name
+            : '';
+        if (BLOCKED_FILE_PICKER_ERRORS.has(name)) {
+            if (!isUserActivationActive(view)) {
+                return { kind: 'fallback', reason: 'blocked', activationExpired: true };
+            }
+            triggerFallback();
+            return { kind: 'fallback', reason: 'blocked', activationExpired: false };
+        }
+        throw err;
+    }
+    if (sig?.aborted || !Array.isArray(handles) || handles.length === 0) {
+        return { kind: 'cancelled' };
+    }
+    const settled = await Promise.allSettled(handles.map((handle) => Promise.resolve().then(() => handle.getFile())));
+    if (sig?.aborted)
+        return { kind: 'cancelled' };
+    const files = [];
+    const errors = [];
+    for (let i = 0; i < settled.length; i += 1) {
+        const res = settled[i];
+        if (res.status === 'fulfilled') {
+            files.push(res.value);
+        }
+        else {
+            const name = handles[i]?.name?.trim() || 'file';
+            const detail = res.reason instanceof Error && res.reason.message.trim()
+                ? res.reason.message.trim()
+                : String(res.reason || 'unreadable file');
+            errors.push(`Cannot read '${name}': ${detail}`);
+        }
+    }
+    return { kind: 'picked', files, errors };
+}
+/** Abort-aware FIFO concurrency limiter for bounded parallel attachment uploads. */
+export function createConcurrencyLimiter(maxConcurrent) {
+    const cap = Math.max(1, Math.floor(maxConcurrent));
+    let active = 0;
+    const queue = [];
+    const pump = () => {
+        while (active < cap && queue.length > 0) {
+            const next = queue.shift();
+            next();
+        }
+    };
+    return {
+        run(task, signal) {
+            if (signal?.aborted)
+                return Promise.reject(makeAbortError());
+            return new Promise((resolve, reject) => {
+                const start = () => {
+                    if (signal)
+                        signal.removeEventListener('abort', onAbort);
+                    if (signal?.aborted) {
+                        reject(makeAbortError());
+                        pump();
+                        return;
+                    }
+                    active += 1;
+                    Promise.resolve()
+                        .then(task)
+                        .then(resolve, reject)
+                        .finally(() => {
+                        active -= 1;
+                        pump();
+                    });
+                };
+                const onAbort = () => {
+                    const idx = queue.indexOf(start);
+                    if (idx >= 0) {
+                        queue.splice(idx, 1);
+                        reject(makeAbortError());
+                    }
+                };
+                if (active < cap) {
+                    start();
+                }
+                else {
+                    queue.push(start);
+                    signal?.addEventListener('abort', onAbort, { once: true });
+                }
+            });
+        },
+    };
+}
+/** Best-effort client-side downscale for oversized raster photos (`8..=24 MiB`) into `maxBytes`. */
+export async function maybeDownscaleOversizedImage(file, opts) {
+    const maxBytes = opts?.maxBytes ?? MAX_ATTACHMENT_BYTES;
+    const maxInputBytes = opts?.maxInputBytes ?? MAX_DOWNSCALE_IMAGE_BYTES;
+    const maxEdge = opts?.maxEdgePx ?? DOWNSCALE_MAX_EDGE_PX;
+    const sig = opts?.signal;
+    if (sig?.aborted)
+        throw makeAbortError();
+    const mime = normalizeAttachmentMime(file.type);
+    if (file.size <= maxBytes || file.size > maxInputBytes || !canDownscaleImageMime(mime)) {
+        return file;
+    }
+    const doc = opts?.document ?? (typeof document !== 'undefined' ? document : undefined);
+    if (!doc || typeof URL?.createObjectURL !== 'function')
+        return file;
+    const objUrl = URL.createObjectURL(file);
+    try {
+        const img = doc.createElement('img');
+        img.decoding = 'async';
+        await new Promise((resolve, reject) => {
+            const onAbort = () => {
+                img.removeAttribute('src');
+                reject(makeAbortError());
+            };
+            img.addEventListener('load', () => {
+                sig?.removeEventListener('abort', onAbort);
+                resolve();
+            }, { once: true });
+            img.addEventListener('error', () => {
+                sig?.removeEventListener('abort', onAbort);
+                reject(new Error('decode failed'));
+            }, { once: true });
+            sig?.addEventListener('abort', onAbort, { once: true });
+            img.src = objUrl;
+        });
+        if (sig?.aborted)
+            throw makeAbortError();
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        if (nw <= 0 || nh <= 0)
+            return file;
+        const scale = Math.min(1, maxEdge / Math.max(nw, nh));
+        const tw = Math.max(1, Math.round(nw * scale));
+        const th = Math.max(1, Math.round(nh * scale));
+        const canvas = doc.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx || typeof canvas.toBlob !== 'function')
+            return file;
+        ctx.drawImage(img, 0, 0, tw, th);
+        const outMime = mime === 'image/png' ? 'image/webp' : (mime === 'image/webp' ? 'image/webp' : 'image/jpeg');
+        const outExt = outMime === 'image/webp' ? '.webp' : '.jpg';
+        const encode = (type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+        for (const [type, ext, q] of [
+            [outMime, outExt, 0.85],
+            [outMime, outExt, 0.72],
+            ...(outMime !== 'image/jpeg' ? [['image/jpeg', '.jpg', 0.8]] : []),
+        ]) {
+            if (sig?.aborted)
+                throw makeAbortError();
+            const blob = await encode(type, q);
+            if (sig?.aborted)
+                throw makeAbortError();
+            if (blob && blob.size > 0 && blob.size <= maxBytes) {
+                const stem = (file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo';
+                const actualExt = blob.type === 'image/png'
+                    ? '.png'
+                    : (blob.type === 'image/webp' ? '.webp' : (blob.type === 'image/jpeg' ? '.jpg' : ext));
+                const nextName = blob.type === mime ? (file.name || `photo${actualExt}`) : `${stem}${actualExt}`;
+                return new File([blob], nextName, { type: blob.type || type, lastModified: file.lastModified });
+            }
+        }
+        return file;
+    }
+    catch (err) {
+        if (sig?.aborted || isAbortError(err))
+            throw makeAbortError();
+        return file;
+    }
+    finally {
+        try {
+            URL.revokeObjectURL(objUrl);
+        }
+        catch { /* ignore */ }
+    }
+}
+function createLocalFilePreviewLease(file, kind, mime) {
+    if (typeof URL?.createObjectURL !== 'function')
+        return null;
+    const safeMime = normalizeAttachmentMime(mime);
+    if (classifyAttachmentPreviewKind(safeMime) !== kind)
+        return null;
+    const blob = file.type === safeMime ? file : new Blob([file], { type: safeMime });
+    const url = URL.createObjectURL(blob);
+    let released = false;
+    return {
+        url,
+        kind,
+        release() {
+            if (released)
+                return;
+            released = true;
+            try {
+                URL.revokeObjectURL(url);
+            }
+            catch { /* ignore */ }
+        },
+    };
+}
+function createPreviewMediaEl(doc, kind, url, sizePx, className, onReady, onError) {
+    if (kind === 'image') {
+        const img = doc.createElement('img');
+        img.className = className;
+        img.width = sizePx;
+        img.height = sizePx;
+        img.alt = '';
+        img.decoding = 'async';
+        img.addEventListener('load', () => {
+            img.dataset['loaded'] = 'true';
+            onReady();
+        }, { once: true });
+        img.addEventListener('error', onError, { once: true });
+        img.src = url;
+        return img;
+    }
+    const video = doc.createElement('video');
+    video.className = className;
+    video.width = sizePx;
+    video.height = sizePx;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.preload = 'metadata';
+    video.tabIndex = -1;
+    video.setAttribute('aria-hidden', 'true');
+    video.addEventListener('loadeddata', () => {
+        video.dataset['loaded'] = 'true';
+        onReady();
+    }, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    video.src = `${url}#t=0.001`;
+    return video;
+}
+function detachPreviewMedia(el) {
+    el.removeAttribute('src');
+    if (el.tagName === 'VIDEO') {
+        try {
+            el.load();
+        }
+        catch { /* ignore */ }
+    }
 }
 /** Formats a byte count into a compact human-readable binary unit label. */
 export function formatAttachmentSize(bytes) {
@@ -1874,8 +3198,8 @@ export function parseAttachmentSourceDescriptor(raw) {
         ? raw['accept'].trim()
         : undefined;
     const maxBytes = typeof raw['maxBytes'] === 'number' && Number.isFinite(raw['maxBytes']) && raw['maxBytes'] > 0
-        ? Math.min(Math.floor(raw['maxBytes']), MAX_ATTACHMENT_BYTES)
-        : MAX_ATTACHMENT_BYTES;
+        ? Math.min(Math.floor(raw['maxBytes']), MAX_SOURCE_ATTACHMENT_BYTES)
+        : MAX_SOURCE_ATTACHMENT_BYTES;
     const order = typeof raw['order'] === 'number' && Number.isFinite(raw['order'])
         ? raw['order']
         : DEFAULT_ATTACHMENT_SOURCE_ORDER;
@@ -1949,13 +3273,34 @@ function sourceSupportsBrowse(src) {
 function sourceSupportsUpload(src) {
     return src.upload === true || typeof src.uploadFile === 'function';
 }
+const RESERVED_TRAY_ACTION_ICONS = new Set(['folder', 'file', 'camera', 'video']);
+/**
+ * Returns `true` when the attachment tray should expose the extra plugin-sources button.
+ * A single upload-capable source without a custom `pick` handler is covered directly by the
+ * tray's `folder` Files button so the default tray stays `[folder, camera, video]`.
+ */
+export function shouldShowAttachmentSourcesAction(sources) {
+    if (sources.length === 0)
+        return false;
+    if (sources.length > 1)
+        return true;
+    const single = sources[0];
+    return !sourceSupportsUpload(single) || typeof single.pick === 'function';
+}
 function mountAttachmentPicker(opts) {
     const { doc, wrap, box, sendBtn, signal: rootSignal } = opts;
     const bar = box.querySelector('[data-part="bar"]');
     if (!sendBtn || !bar || !opts.sources) {
-        return { close: () => { } };
+        return {
+            close: () => { },
+            syncSelected: () => { },
+            noteRecent: () => { },
+            pruneRecent: () => { },
+        };
     }
     const sourcesSig = opts.sources;
+    const isOfflineNow = () => opts.offline?.peek() === true;
+    const isSourceOfflineDisabled = (src, off) => off && !sourceSupportsUpload(src);
     const actions = sendBtn.parentElement ?? bar;
     const pickerId = 'workbench-omnibox-attach-picker';
     const attachBtn = doc.createElement('button');
@@ -1990,13 +3335,62 @@ function mountAttachmentPicker(opts) {
     pickerEl.setAttribute('aria-label', 'Attach');
     pickerEl.setAttribute('popover', 'manual');
     pickerEl.hidden = true;
+    // Single-row horizontal attachment tray: scrollable square recents + trailing icon actions.
+    const trayEl = doc.createElement('div');
+    trayEl.className = 'imp-wb-attach-tray';
+    trayEl.dataset['part'] = 'attach-tray';
+    trayEl.setAttribute('role', 'toolbar');
+    trayEl.setAttribute('aria-label', 'Attachments');
+    trayEl.setAttribute('aria-orientation', 'horizontal');
+    trayEl.hidden = true;
+    const recentsEl = doc.createElement('div');
+    recentsEl.className = 'imp-wb-attach-recents';
+    recentsEl.dataset['part'] = 'attach-recents';
+    recentsEl.setAttribute('role', 'group');
+    recentsEl.setAttribute('aria-label', 'Recent files');
+    recentsEl.hidden = true;
+    const dividerEl = doc.createElement('span');
+    dividerEl.className = 'imp-wb-attach-divider';
+    dividerEl.setAttribute('aria-hidden', 'true');
+    dividerEl.hidden = true;
+    const trayActionsEl = doc.createElement('div');
+    trayActionsEl.className = 'imp-wb-attach-actions';
+    trayActionsEl.dataset['part'] = 'attach-actions';
+    trayActionsEl.setAttribute('role', 'group');
+    trayActionsEl.setAttribute('aria-label', 'Attachment actions');
+    const makeTrayActionBtn = (part, iconName, label) => {
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'imp-wb-attach-action';
+        btn.dataset['part'] = part;
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+        const icon = createIconEl(doc, iconName, 'lg');
+        btn.appendChild(icon);
+        return { btn, icon };
+    };
+    const sourcesAction = makeTrayActionBtn('attach-action-sources', 'more-horizontal', 'Browse sources');
+    const fileAction = makeTrayActionBtn('attach-action-file', 'folder', 'Attach file');
+    const cameraAction = makeTrayActionBtn('attach-action-camera', 'camera', 'Take photo');
+    const videoAction = makeTrayActionBtn('attach-action-video', 'video', 'Record video');
+    trayActionsEl.append(sourcesAction.btn, fileAction.btn, cameraAction.btn, videoAction.btn);
+    trayEl.append(recentsEl, dividerEl, trayActionsEl);
+    attachRovingFocus(trayEl, {
+        selector: 'button.imp-wb-attach-tile, button.imp-wb-attach-action',
+        orientation: 'horizontal',
+        loop: true,
+        typeahead: false,
+        rtlAware: true,
+        signal: rootSignal,
+    });
+    // Source menu & browser view chrome (hidden while `data-view="tray"`).
     const headerEl = doc.createElement('div');
     headerEl.className = 'imp-wb-attach-header';
     const backBtn = doc.createElement('button');
     backBtn.type = 'button';
     backBtn.className = 'imp-wb-attach-icon-btn';
     backBtn.dataset['part'] = 'attach-back';
-    backBtn.setAttribute('aria-label', 'Back to attachment sources');
+    backBtn.setAttribute('aria-label', 'Back');
     backBtn.hidden = true;
     backBtn.appendChild(createIconEl(doc, 'arrow-left', 'sm'));
     const titleEl = doc.createElement('span');
@@ -2058,15 +3452,41 @@ function mountAttachmentPicker(opts) {
     uploadBtn.dataset['part'] = 'attach-upload';
     uploadBtn.append(createIconEl(doc, 'upload', 'sm'), doc.createTextNode('Upload from device'));
     footerEl.appendChild(uploadBtn);
-    const fileInput = doc.createElement('input');
-    fileInput.type = 'file';
+    // Keep native file/capture inputs visually hidden (not display:none/inert) outside the popover so
+    // iOS WKWebView reliably presents file, camera, and video pickers and delivers change/cancel.
+    const makeHiddenFileInput = (part) => {
+        const input = doc.createElement('input');
+        input.type = 'file';
+        input.className = 'imp-wb-attach-file-input';
+        input.tabIndex = -1;
+        input.setAttribute('aria-hidden', 'true');
+        input.dataset['part'] = part;
+        return input;
+    };
+    const fileInput = makeHiddenFileInput('attach-file-input');
     fileInput.multiple = true;
-    fileInput.hidden = true;
-    fileInput.tabIndex = -1;
-    fileInput.dataset['part'] = 'attach-file-input';
-    pickerEl.append(headerEl, searchWrap, pathBar, errorEl, listEl, footerEl, fileInput);
-    wrap.appendChild(pickerEl);
+    const cameraInput = makeHiddenFileInput('attach-camera-input');
+    cameraInput.accept = 'image/*';
+    const videoInput = makeHiddenFileInput('attach-video-input');
+    videoInput.accept = 'video/*';
+    const syncCaptureAttributes = () => {
+        const mobile = shouldUseMobileCapture(doc.defaultView);
+        for (const input of [cameraInput, videoInput]) {
+            if (mobile) {
+                input.setAttribute('capture', 'environment');
+                input.multiple = false;
+            }
+            else {
+                input.removeAttribute('capture');
+                input.multiple = true;
+            }
+        }
+    };
+    syncCaptureAttributes();
+    pickerEl.append(headerEl, searchWrap, pathBar, errorEl, trayEl, listEl, footerEl);
+    wrap.append(pickerEl, fileInput, cameraInput, videoInput);
     let isOpen = false;
+    let activeView = null;
     let activeSourceKey = null;
     let currentPath = '';
     let parentPath = null;
@@ -2079,7 +3499,149 @@ function mountAttachmentPicker(opts) {
     let floatAc = null;
     let floatUpdate = null;
     let currentSources = [];
+    let recentItems = Object.freeze([]);
+    let recentRefreshSeq = 0;
+    let recentRefreshAc = null;
+    let recentInflight = null;
+    let lastRecentFetchMs = 0;
+    let lastRecentFetchOffline = false;
+    const tileNodes = new Map();
+    const sourceUploadLimiter = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+    const pickerOpenSig = signal(false);
+    const releaseTilePreview = (node) => {
+        node.previewAc?.abort();
+        node.previewAc = null;
+        if (node.mediaEl) {
+            detachPreviewMedia(node.mediaEl);
+            node.mediaEl.remove();
+            node.mediaEl = null;
+        }
+        if (node.releasePreview) {
+            const rel = node.releasePreview;
+            node.releasePreview = null;
+            rel();
+        }
+        node.previewState = 'idle';
+        node.playBadge.hidden = true;
+        delete node.el.dataset['hasMedia'];
+    };
+    const releaseAllTilePreviews = () => {
+        for (const node of tileNodes.values()) {
+            if (node.observed) {
+                tileObserver?.unobserve(node.el);
+                node.observed = false;
+            }
+            releaseTilePreview(node);
+        }
+    };
+    const loadTilePreview = (node) => {
+        if (!isOpen || activeView !== 'tray' || rootSignal.aborted)
+            return;
+        if (node.previewState !== 'idle')
+            return;
+        const kind = classifyAttachmentPreviewKind(node.item.mime);
+        const acquire = opts.client?.acquirePreview;
+        if (!kind || !acquire)
+            return;
+        if (isOfflineNow() && node.item.cached !== true)
+            return;
+        node.previewState = 'loading';
+        const ac = new AbortController();
+        node.previewAc = ac;
+        void Promise.resolve()
+            .then(() => acquire({ blobId: node.item.blobId, name: node.item.name, mime: node.item.mime }, ac.signal))
+            .then((lease) => {
+            if (ac.signal.aborted || rootSignal.aborted || node.previewAc !== ac || !isOpen || activeView !== 'tray') {
+                lease?.release();
+                if (node.previewAc === ac) {
+                    node.previewAc = null;
+                    node.previewState = 'idle';
+                }
+                return;
+            }
+            node.previewAc = null;
+            if (!lease || !isSafeBlobPreviewUrl(lease.url, doc)) {
+                lease?.release();
+                node.previewState = 'failed';
+                return;
+            }
+            node.releasePreview = () => lease.release();
+            node.previewState = 'ready';
+            const media = createPreviewMediaEl(doc, lease.kind, lease.url, 56, 'imp-wb-attach-tile-media', () => {
+                if (node.mediaEl !== media)
+                    return;
+                node.el.dataset['hasMedia'] = 'true';
+                node.playBadge.hidden = lease.kind !== 'video';
+            }, () => {
+                if (node.mediaEl !== media)
+                    return;
+                releaseTilePreview(node);
+                node.previewState = 'failed';
+            });
+            node.mediaEl = media;
+            node.el.insertBefore(media, node.playBadge);
+        })
+            .catch((err) => {
+            if (ac.signal.aborted || rootSignal.aborted || node.previewAc !== ac)
+                return;
+            node.previewAc = null;
+            node.previewState = 'failed';
+            const status = typeof err?.status === 'number'
+                ? err.status
+                : 0;
+            if (status === 404 || status === 410) {
+                pruneRecent(node.blobId);
+            }
+        });
+    };
+    const tileObserver = typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting)
+                    continue;
+                const id = entry.target.dataset['blobId'];
+                const node = id ? tileNodes.get(id) : undefined;
+                if (!node)
+                    continue;
+                tileObserver?.unobserve(node.el);
+                node.observed = false;
+                loadTilePreview(node);
+            }
+        }, { root: recentsEl, rootMargin: '0px 120px 0px 120px' })
+        : null;
+    const syncTrayMaxWidth = () => {
+        const barW = bar.offsetWidth;
+        if (barW <= 0)
+            return;
+        const sr = resolveSafeWorkRect(bar);
+        const safeW = sr.width > 16 ? sr.width - 16 : barW;
+        const cs = doc.defaultView?.getComputedStyle(pickerEl);
+        const chrome = cs
+            ? (parseFloat(cs.paddingInlineStart) || 0)
+                + (parseFloat(cs.paddingInlineEnd) || 0)
+                + (parseFloat(cs.borderInlineStartWidth) || 0)
+                + (parseFloat(cs.borderInlineEndWidth) || 0)
+            : TRAY_CHROME_INLINE_PX;
+        const inner = Math.max(180, Math.floor(Math.min(barW, safeW) - Math.max(TRAY_CHROME_INLINE_PX, chrome)));
+        pickerEl.style.setProperty('--imp-attach-tray-max', `${inner}px`);
+    };
+    const syncFloat = () => {
+        syncTrayMaxWidth();
+        floatUpdate?.();
+        if (!isOpen)
+            return;
+        const pw = pickerEl.offsetWidth;
+        const ph = pickerEl.offsetHeight;
+        const px = parseFloat(pickerEl.style.left);
+        if (pw > 0 && ph > 0 && Number.isFinite(px)) {
+            const br = attachBtn.getBoundingClientRect();
+            const ox = Math.max(0, Math.min(pw, br.left + br.width * 0.5 - px));
+            const oy = pickerEl.dataset['side'] === 'bottom' ? 0 : ph;
+            pickerEl.style.setProperty('--imp-attach-origin', `${Math.round(ox)}px ${Math.round(oy)}px`);
+        }
+    };
     const getRows = () => Array.from(listEl.querySelectorAll('button.imp-wb-attach-row:not(:disabled)'));
+    const getTrayButtons = () => Array.from(trayEl.querySelectorAll('button.imp-wb-attach-tile:not(:disabled), button.imp-wb-attach-action:not(:disabled)')).filter((b) => !b.hidden && !b.parentElement?.hidden);
     const clearError = () => {
         const wasVisible = !errorEl.hidden;
         errorEl.textContent = '';
@@ -2087,7 +3649,7 @@ function mountAttachmentPicker(opts) {
         delete errorEl.dataset['errorCode'];
         delete errorEl.dataset['errorReason'];
         if (wasVisible && isOpen)
-            floatUpdate?.();
+            syncFloat();
     };
     const showError = (err) => {
         const msg = err instanceof Error && err.message.trim()
@@ -2109,7 +3671,7 @@ function mountAttachmentPicker(opts) {
             delete errorEl.dataset['errorReason'];
         }
         errorEl.hidden = false;
-        floatUpdate?.();
+        syncFloat();
     };
     const cancelPending = () => {
         if (debounceTimer !== undefined) {
@@ -2123,13 +3685,14 @@ function mountAttachmentPicker(opts) {
         actionAc = null;
         busy = false;
         uploadBtn.disabled = false;
+        pickerEl.setAttribute('aria-busy', 'false');
     };
     const setBusy = (next) => {
         busy = next;
         uploadBtn.disabled = next;
         pickerEl.setAttribute('aria-busy', String(next));
         for (const row of Array.from(listEl.querySelectorAll('button.imp-wb-attach-row'))) {
-            row.disabled = next;
+            row.disabled = next || row.dataset['offlineDisabled'] === 'true';
         }
     };
     const renderEmpty = (message) => {
@@ -2138,19 +3701,12 @@ function mountAttachmentPicker(opts) {
         empty.dataset['part'] = 'attach-empty';
         empty.textContent = message;
         listEl.replaceChildren(empty);
-        floatUpdate?.();
+        syncFloat();
     };
-    const close = (restoreFocus = false) => {
-        if (!isOpen)
+    const finalizeClose = () => {
+        if (isOpen)
             return;
-        isOpen = false;
-        cancelPending();
-        activeSourceKey = null;
-        currentPath = '';
-        parentPath = null;
-        currentQuery = '';
-        searchInput.value = '';
-        fileInput.value = '';
+        releaseAllTilePreviews();
         clearError();
         listEl.replaceChildren();
         floatAc?.abort();
@@ -2160,12 +3716,34 @@ function mountAttachmentPicker(opts) {
         pickerEl.hidden = true;
         delete pickerEl.dataset['view'];
         delete pickerEl.dataset['source'];
+        delete pickerEl.dataset['hasRecents'];
+    };
+    presence(pickerEl, pickerOpenSig, {
+        keepAlive: true,
+        maxExitMs: 250,
+        effect,
+        signal: rootSignal,
+        onExited: finalizeClose,
+    });
+    const close = (restoreFocus = false) => {
+        if (!isOpen)
+            return;
+        isOpen = false;
+        activeView = null;
+        cancelPending();
+        activeSourceKey = null;
+        currentPath = '';
+        parentPath = null;
+        currentQuery = '';
+        searchInput.value = '';
         attachBtn.setAttribute('aria-expanded', 'false');
+        pickerOpenSig.value = false;
         if (restoreFocus && !attachBtn.hidden && !rootSignal.aborted) {
             attachBtn.focus({ preventScroll: true });
         }
     };
     const ensureOpenShell = () => {
+        syncTrayMaxWidth();
         if (!isOpen) {
             isOpen = true;
             pickerEl.hidden = false;
@@ -2173,17 +3751,364 @@ function mountAttachmentPicker(opts) {
             attachBtn.setAttribute('aria-expanded', 'true');
             floatAc?.abort();
             floatAc = new AbortController();
-            floatUpdate = attachFloating(attachBtn, pickerEl, {
+            floatUpdate = attachFloating(bar, pickerEl, {
                 placement: 'top-end',
-                offset: 12,
+                offset: 8,
                 flip: true,
                 shift: true,
                 signal: floatAc.signal,
             }).update;
+            syncFloat();
+            pickerOpenSig.value = true;
+            return;
         }
-        floatUpdate?.();
+        syncFloat();
     };
     const findSource = (key) => key ? currentSources.find((s) => s.key === key) : undefined;
+    const syncSourcesActionBtn = () => {
+        const show = shouldShowAttachmentSourcesAction(currentSources);
+        const wasFocused = doc.activeElement === sourcesAction.btn;
+        sourcesAction.btn.hidden = !show;
+        if (!show) {
+            sourcesAction.btn.tabIndex = -1;
+            if (wasFocused && isOpen && activeView === 'tray') {
+                fileAction.btn.focus({ preventScroll: true });
+            }
+            return;
+        }
+        const off = isOfflineNow();
+        const allOff = currentSources.every((s) => isSourceOfflineDisabled(s, off));
+        const single = currentSources.length === 1 ? currentSources[0] : null;
+        const baseLabel = single ? `Browse ${single.label}` : 'Browse sources';
+        // Keep the sources button distinct from Files/Camera/Video and avoid the blank-page `file` glyph.
+        const candidateIcon = single?.icon && hasIcon(single.icon) ? single.icon : 'more-horizontal';
+        sourcesAction.icon.name = RESERVED_TRAY_ACTION_ICONS.has(candidateIcon)
+            ? 'more-horizontal'
+            : candidateIcon;
+        sourcesAction.btn.disabled = allOff;
+        if (allOff) {
+            sourcesAction.btn.dataset['offlineDisabled'] = 'true';
+            sourcesAction.btn.title = UNAVAILABLE_OFFLINE_LABEL;
+            sourcesAction.btn.setAttribute('aria-label', `${baseLabel} (${UNAVAILABLE_OFFLINE_LABEL})`);
+        }
+        else {
+            delete sourcesAction.btn.dataset['offlineDisabled'];
+            sourcesAction.btn.title = baseLabel;
+            sourcesAction.btn.setAttribute('aria-label', baseLabel);
+        }
+    };
+    const syncTileState = (node, selected, off) => {
+        const item = node.item;
+        const isSelected = selected.has(item.blobId);
+        const offDisabled = off && item.cached !== true && !isSelected;
+        node.el.dataset['selected'] = isSelected ? 'true' : 'false';
+        node.el.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        node.checkBadge.hidden = !isSelected;
+        node.el.disabled = offDisabled;
+        if (offDisabled) {
+            node.el.dataset['offlineDisabled'] = 'true';
+            node.el.title = UNAVAILABLE_OFFLINE_LABEL;
+            node.el.setAttribute('aria-label', `${item.name} (${UNAVAILABLE_OFFLINE_LABEL})`);
+        }
+        else {
+            delete node.el.dataset['offlineDisabled'];
+            const sizeText = item.size > 0 ? ` (${formatAttachmentSize(item.size)})` : '';
+            node.el.title = `${item.name}${sizeText}`;
+            node.el.setAttribute('aria-label', isSelected ? `${item.name}, attached` : `Attach ${item.name}`);
+        }
+    };
+    const createTileNode = (item) => {
+        const el = doc.createElement('button');
+        el.type = 'button';
+        el.className = 'imp-wb-attach-tile';
+        el.dataset['part'] = 'attach-recent';
+        el.dataset['blobId'] = item.blobId;
+        el.tabIndex = -1;
+        const fallback = doc.createElement('span');
+        fallback.className = 'imp-wb-attach-tile-fallback';
+        const icon = createIconEl(doc, resolveAttachmentIcon(item.mime, item.name), 'md');
+        icon.className = 'imp-wb-attach-tile-icon';
+        const extEl = doc.createElement('span');
+        extEl.className = 'imp-wb-attach-tile-ext';
+        const nameEl = doc.createElement('span');
+        nameEl.className = 'imp-wb-attach-tile-name';
+        fallback.append(icon, extEl, nameEl);
+        const playBadge = doc.createElement('span');
+        playBadge.className = 'imp-wb-attach-tile-play';
+        playBadge.setAttribute('aria-hidden', 'true');
+        playBadge.hidden = true;
+        playBadge.appendChild(createIconEl(doc, 'play', 'sm'));
+        const checkBadge = doc.createElement('span');
+        checkBadge.className = 'imp-wb-attach-tile-check';
+        checkBadge.setAttribute('aria-hidden', 'true');
+        checkBadge.hidden = true;
+        checkBadge.appendChild(createIconEl(doc, 'check', 'sm'));
+        el.append(fallback, playBadge, checkBadge);
+        const node = {
+            blobId: item.blobId,
+            el,
+            icon,
+            extEl,
+            nameEl,
+            playBadge,
+            checkBadge,
+            item,
+            mediaEl: null,
+            previewAc: null,
+            releasePreview: null,
+            previewState: 'idle',
+            observed: false,
+        };
+        el.addEventListener('click', () => {
+            const live = node.item;
+            const originKey = opts.getOriginKey();
+            if (opts.getSelectedBlobIds().has(live.blobId)) {
+                clearError();
+                if (opts.onRemoveByBlobId(live.blobId, originKey)) {
+                    announce(`Removed ${live.name}`, 'polite', doc);
+                }
+                return;
+            }
+            if (isOfflineNow() && live.cached !== true) {
+                showError(makeOfflineAttachmentError());
+                return;
+            }
+            if (live.size > MAX_ATTACHMENT_BYTES) {
+                showError(new AttachmentSourceError(`Cannot attach '${live.name}': file exceeds ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit.`, { status: 413, code: 'too_large', reason: 'too_large' }));
+                return;
+            }
+            if (opts.getAttachmentCount(originKey) >= MAX_DRAFT_ATTACHMENTS) {
+                showError(new AttachmentSourceError(`Maximum of ${MAX_DRAFT_ATTACHMENTS} attachments per message.`, { status: 400, code: 'invalid_request', reason: 'max_attachments' }));
+                return;
+            }
+            // 0ms close + optimistic keyed chip staging.
+            close(false);
+            opts.onStageRecent(live, originKey);
+            opts.onAfterAttach();
+        });
+        return node;
+    };
+    const syncTrayTabStops = () => {
+        const btns = getTrayButtons();
+        if (btns.length === 0)
+            return;
+        const focused = btns.find((b) => b === doc.activeElement)
+            ?? btns.find((b) => b.tabIndex === 0)
+            ?? btns[0];
+        for (const b of btns)
+            b.tabIndex = b === focused ? 0 : -1;
+    };
+    const renderRecentTiles = (schedulePreviews) => {
+        const selected = opts.getSelectedBlobIds();
+        const off = isOfflineNow();
+        const keep = new Set(recentItems.map((it) => it.blobId));
+        for (const [id, node] of Array.from(tileNodes.entries())) {
+            if (!keep.has(id)) {
+                if (node.observed) {
+                    tileObserver?.unobserve(node.el);
+                    node.observed = false;
+                }
+                releaseTilePreview(node);
+                node.el.remove();
+                tileNodes.delete(id);
+            }
+        }
+        for (let i = 0; i < recentItems.length; i++) {
+            const item = recentItems[i];
+            let node = tileNodes.get(item.blobId);
+            if (!node) {
+                node = createTileNode(item);
+                tileNodes.set(item.blobId, node);
+            }
+            const prevMime = node.item.mime;
+            node.item = item;
+            const stagger = Math.min(i, 4);
+            node.el.style.setProperty('--imp-tile-idx', String(stagger));
+            const iconName = resolveAttachmentIcon(item.mime, item.name);
+            if (node.icon.name !== iconName)
+                node.icon.name = iconName;
+            const ext = extractShortExtension(item.name).toUpperCase();
+            if (node.extEl.textContent !== ext)
+                node.extEl.textContent = ext;
+            node.extEl.hidden = ext.length === 0;
+            if (node.nameEl.textContent !== item.name)
+                node.nameEl.textContent = item.name;
+            const kind = classifyAttachmentPreviewKind(item.mime);
+            node.el.dataset['mediaKind'] = kind ?? 'file';
+            if (prevMime !== item.mime && node.previewState !== 'idle')
+                releaseTilePreview(node);
+            syncTileState(node, selected, off);
+            const cur = recentsEl.children[i] ?? null;
+            if (cur !== node.el)
+                recentsEl.insertBefore(node.el, cur);
+            if (schedulePreviews && kind && node.previewState === 'idle' && (!off || item.cached === true)) {
+                if (tileObserver) {
+                    if (!node.observed) {
+                        node.observed = true;
+                        tileObserver.observe(node.el);
+                    }
+                }
+                else {
+                    loadTilePreview(node);
+                }
+            }
+        }
+        const hasRecents = recentItems.length > 0;
+        recentsEl.hidden = !hasRecents;
+        dividerEl.hidden = !hasRecents;
+        if (activeView === 'tray') {
+            pickerEl.dataset['hasRecents'] = hasRecents ? 'true' : 'false';
+            syncTrayTabStops();
+            if (isOpen)
+                syncFloat();
+        }
+    };
+    const syncSelected = () => {
+        if (!isOpen || activeView !== 'tray')
+            return;
+        const selected = opts.getSelectedBlobIds();
+        const off = isOfflineNow();
+        for (const node of tileNodes.values())
+            syncTileState(node, selected, off);
+        syncTrayTabStops();
+    };
+    const noteRecent = (att, cached) => {
+        const nowMs = Date.now();
+        const parsed = parseRecentAttachment({
+            blobId: att.blobId,
+            name: att.name,
+            mime: att.mime,
+            size: att.size,
+            createdMs: nowMs,
+            ...(cached !== undefined ? { cached } : {}),
+        });
+        if (!parsed)
+            return;
+        recentRefreshSeq += 1;
+        recentRefreshAc?.abort();
+        recentRefreshAc = null;
+        recentInflight = null;
+        recentItems = mergeRecentAttachments([parsed], recentItems, MAX_RECENT_ATTACHMENTS);
+        if (isOpen && activeView === 'tray')
+            renderRecentTiles(true);
+        void Promise.resolve().then(() => opts.client?.recordRecent?.(att, nowMs)).catch(() => undefined);
+    };
+    const pruneRecent = (blobId) => {
+        if (!blobId)
+            return;
+        recentRefreshSeq += 1;
+        recentRefreshAc?.abort();
+        recentRefreshAc = null;
+        recentInflight = null;
+        const next = recentItems.filter((it) => it.blobId !== blobId);
+        if (next.length !== recentItems.length) {
+            recentItems = Object.freeze(next);
+            if (isOpen && activeView === 'tray')
+                renderRecentTiles(true);
+        }
+        void Promise.resolve().then(() => opts.client?.pruneRecent?.(blobId)).catch(() => undefined);
+    };
+    const refreshRecents = (minIntervalMs) => {
+        if (rootSignal.aborted)
+            return;
+        const off = isOfflineNow();
+        const listFn = opts.client?.listRecents;
+        const cachedFn = opts.client?.loadCachedRecents;
+        if (off && !cachedFn && !listFn)
+            return;
+        if (!off && !listFn && !cachedFn)
+            return;
+        const nowMs = Date.now();
+        if (recentInflight && lastRecentFetchOffline === off)
+            return;
+        if (minIntervalMs > 0
+            && lastRecentFetchMs > 0
+            && lastRecentFetchOffline === off
+            && nowMs - lastRecentFetchMs < minIntervalMs) {
+            return;
+        }
+        recentRefreshAc?.abort();
+        const ac = new AbortController();
+        recentRefreshAc = ac;
+        const seq = ++recentRefreshSeq;
+        lastRecentFetchOffline = off;
+        const task = Promise.resolve()
+            .then(() => {
+            if (off && cachedFn)
+                return cachedFn();
+            if (listFn)
+                return listFn({ limit: MAX_RECENT_ATTACHMENTS, signal: ac.signal });
+            return cachedFn();
+        })
+            .then((items) => {
+            if (rootSignal.aborted || ac.signal.aborted || seq !== recentRefreshSeq)
+                return;
+            lastRecentFetchMs = Date.now();
+            recentItems = mergeRecentAttachments(items, [], MAX_RECENT_ATTACHMENTS);
+            if (isOpen && activeView === 'tray')
+                renderRecentTiles(true);
+        })
+            .catch(() => {
+            // Keep last-known cached recents on transient refresh errors.
+        })
+            .finally(() => {
+            if (recentInflight === task)
+                recentInflight = null;
+            if (recentRefreshAc === ac)
+                recentRefreshAc = null;
+        });
+        recentInflight = task;
+    };
+    // Zero-network mount hydration from per-(instance, principal, store) OfflineCache.
+    if (opts.client?.loadCachedRecents) {
+        const hydrateSeq = recentRefreshSeq;
+        void Promise.resolve()
+            .then(() => opts.client.loadCachedRecents())
+            .then((items) => {
+            if (rootSignal.aborted || recentRefreshSeq !== hydrateSeq)
+                return;
+            if (items.length === 0 && recentItems.length === 0)
+                return;
+            recentItems = mergeRecentAttachments(recentItems, items, MAX_RECENT_ATTACHMENTS);
+            if (isOpen && activeView === 'tray')
+                renderRecentTiles(true);
+        })
+            .catch(() => undefined);
+    }
+    const openTray = (focusPrimary) => {
+        cancelPending();
+        clearError();
+        activeView = 'tray';
+        activeSourceKey = null;
+        currentPath = '';
+        parentPath = null;
+        currentQuery = '';
+        searchInput.value = '';
+        fileInput.accept = '';
+        syncCaptureAttributes();
+        pickerEl.dataset['view'] = 'tray';
+        delete pickerEl.dataset['source'];
+        pickerEl.setAttribute('aria-label', 'Attach');
+        headerEl.hidden = true;
+        searchWrap.hidden = true;
+        pathBar.hidden = true;
+        listEl.hidden = true;
+        footerEl.hidden = true;
+        trayEl.hidden = false;
+        syncSourcesActionBtn();
+        renderRecentTiles(false);
+        ensureOpenShell();
+        renderRecentTiles(true);
+        refreshRecents(0);
+        if (focusPrimary) {
+            queueMicrotask(() => {
+                if (!isOpen || activeView !== 'tray')
+                    return;
+                const first = getTrayButtons()[0];
+                first?.focus({ preventScroll: true });
+            });
+        }
+    };
     const runCustomPick = async (src) => {
         if (!src.pick || busy)
             return;
@@ -2199,7 +4124,7 @@ function mountAttachmentPicker(opts) {
                     if (!rootSignal.aborted && !ac.signal.aborted)
                         opts.onAttach(att, originKey);
                 },
-                uploadFile: (file) => uploadViaSource(src, file, ac.signal),
+                uploadFile: (file) => uploadViaSource(src, file, originKey, ac.signal),
             });
             if (rootSignal.aborted || ac.signal.aborted)
                 return;
@@ -2223,8 +4148,8 @@ function mountAttachmentPicker(opts) {
             }
         }
     };
-    const uploadViaSource = async (src, file, sig) => {
-        const cap = Math.min(src.maxBytes ?? MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES);
+    const uploadViaSource = async (src, file, originKey, sig) => {
+        const cap = Math.min(src.maxBytes ?? MAX_SOURCE_ATTACHMENT_BYTES, MAX_SOURCE_ATTACHMENT_BYTES);
         if (file.size === 0) {
             throw new AttachmentSourceError(`Cannot attach '${file.name || 'file'}': file is empty.`, {
                 status: 400,
@@ -2235,19 +4160,31 @@ function mountAttachmentPicker(opts) {
         if (file.size > cap) {
             throw new AttachmentSourceError(`Cannot attach '${file.name || 'file'}': file exceeds ${formatAttachmentSize(cap)} limit.`, { status: 413, code: 'too_large', reason: 'too_large' });
         }
+        // Offline: never hit remote /api/attachments/sources/.../upload; stage local device files directly.
+        if (isOfflineNow()) {
+            return await opts.uploadFallback(file, originKey, sig);
+        }
         if (typeof src.uploadFile === 'function') {
             return await src.uploadFile(file, sig);
         }
         if (opts.client) {
             return await opts.client.uploadFile({ plugin: src.plugin, id: src.id }, file, sig);
         }
-        return await opts.uploadFallback(file);
+        return await opts.uploadFallback(file, originKey, sig);
     };
     const attachItemFromSource = async (src, item) => {
         if (busy)
             return;
-        clearError();
+        if (isOfflineNow()) {
+            showError(makeOfflineAttachmentError());
+            return;
+        }
         const originKey = opts.getOriginKey();
+        if (opts.getAttachmentCount(originKey) >= MAX_DRAFT_ATTACHMENTS) {
+            showError(new AttachmentSourceError(`Maximum of ${MAX_DRAFT_ATTACHMENTS} attachments per message.`, { status: 400, code: 'invalid_request', reason: 'max_attachments' }));
+            return;
+        }
+        clearError();
         const ac = new AbortController();
         actionAc = ac;
         setBusy(true);
@@ -2293,6 +4230,20 @@ function mountAttachmentPicker(opts) {
         listAc = ac;
         const seq = ++listSeq;
         clearError();
+        if (isOfflineNow()) {
+            listEl.setAttribute('aria-busy', 'false');
+            pathBar.hidden = true;
+            searchInput.disabled = true;
+            searchInput.title = UNAVAILABLE_OFFLINE_LABEL;
+            upBtn.disabled = true;
+            upBtn.title = UNAVAILABLE_OFFLINE_LABEL;
+            renderEmpty(UNAVAILABLE_OFFLINE_LABEL);
+            return;
+        }
+        searchInput.disabled = false;
+        searchInput.title = '';
+        upBtn.disabled = false;
+        upBtn.title = '';
         listEl.setAttribute('aria-busy', 'true');
         renderEmpty('Loading…');
         try {
@@ -2376,7 +4327,7 @@ function mountAttachmentPicker(opts) {
                 frag.appendChild(note);
             }
             listEl.replaceChildren(frag);
-            floatUpdate?.();
+            syncFloat();
         }
         catch (err) {
             if (rootSignal.aborted || ac.signal.aborted || seq !== listSeq || activeSourceKey !== src.key)
@@ -2393,6 +4344,8 @@ function mountAttachmentPicker(opts) {
     const renderSourceMenu = (focusFirst) => {
         cancelPending();
         clearError();
+        releaseAllTilePreviews();
+        activeView = 'sources';
         activeSourceKey = null;
         currentPath = '';
         parentPath = null;
@@ -2400,8 +4353,12 @@ function mountAttachmentPicker(opts) {
         searchInput.value = '';
         pickerEl.dataset['view'] = 'sources';
         delete pickerEl.dataset['source'];
+        delete pickerEl.dataset['hasRecents'];
         pickerEl.setAttribute('aria-label', 'Choose attachment source');
-        backBtn.hidden = true;
+        trayEl.hidden = true;
+        headerEl.hidden = false;
+        backBtn.hidden = false;
+        backBtn.setAttribute('aria-label', 'Back to attachment tray');
         titleIcon.name = 'paperclip';
         titleText.textContent = 'Attach from';
         searchWrap.hidden = true;
@@ -2410,7 +4367,9 @@ function mountAttachmentPicker(opts) {
         listEl.hidden = false;
         listEl.setAttribute('aria-label', 'Attachment sources');
         const frag = doc.createDocumentFragment();
+        const off = isOfflineNow();
         for (const src of currentSources) {
+            const srcOff = isSourceOfflineDisabled(src, off);
             const row = doc.createElement('button');
             row.type = 'button';
             row.className = 'imp-wb-attach-row';
@@ -2419,6 +4378,12 @@ function mountAttachmentPicker(opts) {
             row.dataset['plugin'] = src.plugin;
             row.setAttribute('role', 'option');
             row.setAttribute('aria-selected', 'false');
+            row.disabled = srcOff;
+            if (srcOff) {
+                row.dataset['offlineDisabled'] = 'true';
+                row.title = UNAVAILABLE_OFFLINE_LABEL;
+                row.setAttribute('aria-label', `${src.label} (${UNAVAILABLE_OFFLINE_LABEL})`);
+            }
             row.appendChild(createIconEl(doc, src.icon, 'md'));
             const body = doc.createElement('span');
             body.className = 'imp-wb-attach-row-body';
@@ -2426,15 +4391,20 @@ function mountAttachmentPicker(opts) {
             lbl.className = 'imp-wb-attach-row-label';
             lbl.textContent = src.label;
             body.appendChild(lbl);
-            if (src.description) {
+            const subText = srcOff ? UNAVAILABLE_OFFLINE_LABEL : src.description;
+            if (subText) {
                 const sub = doc.createElement('span');
                 sub.className = 'imp-wb-attach-row-sub';
-                sub.textContent = src.description;
+                sub.textContent = subText;
                 body.appendChild(sub);
             }
             row.appendChild(body);
             row.appendChild(createIconEl(doc, 'chevron-right', 'sm'));
             row.addEventListener('click', () => {
+                if (isSourceOfflineDisabled(src, isOfflineNow())) {
+                    showError(makeOfflineAttachmentError());
+                    return;
+                }
                 const live = findSource(src.key);
                 if (live)
                     openSource(live, true, true);
@@ -2445,7 +4415,7 @@ function mountAttachmentPicker(opts) {
         ensureOpenShell();
         if (focusFirst) {
             queueMicrotask(() => {
-                if (isOpen && activeSourceKey === null)
+                if (isOpen && activeView === 'sources')
                     getRows()[0]?.focus({ preventScroll: true });
             });
         }
@@ -2464,6 +4434,8 @@ function mountAttachmentPicker(opts) {
         }
         cancelPending();
         clearError();
+        releaseAllTilePreviews();
+        activeView = 'source';
         activeSourceKey = src.key;
         currentPath = '';
         parentPath = null;
@@ -2471,8 +4443,12 @@ function mountAttachmentPicker(opts) {
         searchInput.value = '';
         pickerEl.dataset['view'] = 'source';
         pickerEl.dataset['source'] = src.key;
+        delete pickerEl.dataset['hasRecents'];
         pickerEl.setAttribute('aria-label', `Attach ${src.label}`);
-        backBtn.hidden = currentSources.length <= 1;
+        trayEl.hidden = true;
+        headerEl.hidden = false;
+        backBtn.hidden = false;
+        backBtn.setAttribute('aria-label', currentSources.length > 1 ? 'Back to attachment sources' : 'Back to attachment tray');
         titleIcon.name = src.icon && hasIcon(src.icon) ? src.icon : 'file';
         titleText.textContent = src.label;
         searchWrap.hidden = !canBrowse;
@@ -2485,10 +4461,16 @@ function mountAttachmentPicker(opts) {
         ensureOpenShell();
         if (canBrowse) {
             void loadSourceItems(src, '', '');
-            if (focusPrimary) {
+            if (focusPrimary && !isOfflineNow()) {
                 queueMicrotask(() => {
                     if (isOpen && activeSourceKey === src.key)
                         searchInput.focus({ preventScroll: true });
+                });
+            }
+            else if (focusPrimary && canUpload) {
+                queueMicrotask(() => {
+                    if (isOpen && activeSourceKey === src.key)
+                        uploadBtn.focus({ preventScroll: true });
                 });
             }
         }
@@ -2502,10 +4484,14 @@ function mountAttachmentPicker(opts) {
             }
         }
     };
-    const open = () => {
-        if (currentSources.length === 0)
+    const openSourcesEntry = () => {
+        if (!shouldShowAttachmentSourcesAction(currentSources))
             return;
-        box.closeModal();
+        const off = isOfflineNow();
+        if (currentSources.every((s) => isSourceOfflineDisabled(s, off))) {
+            showError(makeOfflineAttachmentError());
+            return;
+        }
         if (currentSources.length === 1) {
             openSource(currentSources[0], true, true);
         }
@@ -2513,6 +4499,94 @@ function mountAttachmentPicker(opts) {
             renderSourceMenu(true);
         }
     };
+    const open = () => {
+        if (currentSources.length === 0)
+            return;
+        box.closeModal();
+        openTray(true);
+    };
+    let filePickerInflight = false;
+    let preferFileInputFallback = false;
+    const stageDirectFiles = (files, originKey) => {
+        if (files.length === 0 || rootSignal.aborted)
+            return;
+        close(false);
+        const staged = opts.onStageFiles(files, originKey);
+        if (staged > 0)
+            opts.onAfterAttach();
+    };
+    const handleDirectDeviceFiles = (input) => {
+        const files = input.files ? Array.from(input.files) : [];
+        input.value = '';
+        stageDirectFiles(files, opts.getOriginKey());
+    };
+    const surfacePickerError = (err) => {
+        if (isOpen) {
+            showError(err);
+            return;
+        }
+        const msg = err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : String(err || 'Could not open file picker.');
+        toast({ title: msg, tone: 'warn', durationMs: 4000, document: doc });
+    };
+    const launchDeviceFilePicker = (accept, onPicked) => {
+        if (filePickerInflight || rootSignal.aborted)
+            return;
+        clearError();
+        const originKey = opts.getOriginKey();
+        filePickerInflight = true;
+        void openDeviceFilePicker({
+            view: doc.defaultView,
+            fallbackInput: fileInput,
+            accept,
+            multiple: true,
+            preferFallback: preferFileInputFallback,
+            signal: rootSignal,
+        })
+            .then((res) => {
+            if (rootSignal.aborted)
+                return;
+            if (res.kind === 'fallback') {
+                if (res.reason === 'blocked') {
+                    preferFileInputFallback = true;
+                    if (res.activationExpired) {
+                        surfacePickerError(new AttachmentSourceError('Direct file picker is blocked by browser policy. Tap again to open the standard file chooser.', { code: 'unavailable', reason: 'activation_expired' }));
+                    }
+                }
+                return;
+            }
+            if (res.kind === 'picked') {
+                if (res.files.length > 0)
+                    onPicked(res.files, originKey);
+                if (res.errors.length > 0) {
+                    toast({
+                        title: res.errors.length === 1 ? res.errors[0] : `${res.errors.length} files could not be read`,
+                        ...(res.errors.length > 1 ? { message: res.errors.join(' ') } : {}),
+                        tone: 'warn',
+                        durationMs: 4000,
+                        document: doc,
+                    });
+                }
+            }
+        })
+            .catch((err) => {
+            if (rootSignal.aborted || isAbortError(err))
+                return;
+            surfacePickerError(err);
+        })
+            .finally(() => {
+            filePickerInflight = false;
+        });
+    };
+    attachBtn.addEventListener('pointerenter', () => {
+        if (!attachBtn.hidden && !isOfflineNow())
+            refreshRecents(RECENT_PREFETCH_THROTTLE_MS);
+    }, { passive: true, signal: rootSignal });
+    attachBtn.addEventListener('focus', () => {
+        if (!attachBtn.hidden && !isOfflineNow())
+            refreshRecents(RECENT_PREFETCH_THROTTLE_MS);
+    }, { signal: rootSignal });
     attachBtn.addEventListener('click', () => {
         if (isOpen)
             close(true);
@@ -2525,9 +4599,34 @@ function mountAttachmentPicker(opts) {
             open();
         }
     }, { signal: rootSignal });
+    sourcesAction.btn.addEventListener('click', () => openSourcesEntry(), { signal: rootSignal });
+    fileAction.btn.addEventListener('click', () => {
+        launchDeviceFilePicker('', stageDirectFiles);
+    }, { signal: rootSignal });
+    cameraAction.btn.addEventListener('click', () => {
+        syncCaptureAttributes();
+        cameraInput.value = '';
+        cameraInput.click();
+    }, { signal: rootSignal });
+    videoAction.btn.addEventListener('click', () => {
+        syncCaptureAttributes();
+        videoInput.value = '';
+        videoInput.click();
+    }, { signal: rootSignal });
+    cameraInput.addEventListener('change', () => handleDirectDeviceFiles(cameraInput), { signal: rootSignal });
+    videoInput.addEventListener('change', () => handleDirectDeviceFiles(videoInput), { signal: rootSignal });
+    for (const input of [fileInput, cameraInput, videoInput]) {
+        input.addEventListener('cancel', () => {
+            input.value = '';
+        }, { signal: rootSignal });
+    }
     backBtn.addEventListener('click', () => {
-        if (currentSources.length > 1)
+        if (activeView === 'source' && currentSources.length > 1) {
             renderSourceMenu(true);
+        }
+        else {
+            openTray(true);
+        }
     }, { signal: rootSignal });
     closeBtn.addEventListener('click', () => close(true), { signal: rootSignal });
     upBtn.addEventListener('click', () => {
@@ -2538,23 +4637,11 @@ function mountAttachmentPicker(opts) {
         searchInput.value = '';
         void loadSourceItems(src, parentPath, '');
     }, { signal: rootSignal });
-    uploadBtn.addEventListener('click', () => {
-        const src = findSource(activeSourceKey);
-        if (!src || !sourceSupportsUpload(src) || busy)
-            return;
-        fileInput.accept = src.accept ?? '';
-        fileInput.value = '';
-        fileInput.click();
-    }, { signal: rootSignal });
-    fileInput.addEventListener('change', () => {
-        const src = findSource(activeSourceKey);
-        const files = fileInput.files ? Array.from(fileInput.files) : [];
-        fileInput.value = '';
-        if (!src || files.length === 0 || busy)
+    const handleSourceUploadFiles = (src, files, originKey) => {
+        if (files.length === 0 || busy || rootSignal.aborted)
             return;
         void (async () => {
             clearError();
-            const originKey = opts.getOriginKey();
             const ac = new AbortController();
             actionAc = ac;
             setBusy(true);
@@ -2562,27 +4649,32 @@ function mountAttachmentPicker(opts) {
             let lastErr = null;
             let attachedAny = false;
             try {
-                for (const file of files) {
-                    try {
-                        const uploaded = await uploadViaSource(src, file, ac.signal);
-                        if (rootSignal.aborted || ac.signal.aborted)
-                            return;
-                        opts.onAttach(uploaded, originKey);
+                const remaining = Math.max(0, MAX_DRAFT_ATTACHMENTS - opts.getAttachmentCount(originKey));
+                const allowed = files.slice(0, remaining);
+                if (files.length > remaining) {
+                    const capErr = new AttachmentSourceError(`Maximum of ${MAX_DRAFT_ATTACHMENTS} attachments per message.`, { status: 400, code: 'invalid_request', reason: 'max_attachments' });
+                    lastErr = capErr;
+                    errors.push(capErr.message);
+                }
+                const results = await Promise.allSettled(allowed.map((file) => sourceUploadLimiter.run(() => uploadViaSource(src, file, originKey, ac.signal), ac.signal)));
+                if (rootSignal.aborted || ac.signal.aborted)
+                    return;
+                for (const res of results) {
+                    if (res.status === 'fulfilled') {
+                        opts.onAttach(res.value, originKey);
                         attachedAny = true;
                     }
-                    catch (err) {
-                        if (rootSignal.aborted || ac.signal.aborted)
-                            return;
-                        lastErr = err;
-                        errors.push(err instanceof Error ? err.message : String(err));
+                    else {
+                        lastErr = res.reason;
+                        errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
                     }
                 }
                 if (errors.length > 0) {
                     if (errors.length === 1 && lastErr instanceof AttachmentSourceError) {
-                        showError(lastErr);
+                        surfacePickerError(lastErr);
                     }
                     else {
-                        showError(new Error(errors.join(' ')));
+                        surfacePickerError(new Error(errors.join(' ')));
                     }
                 }
                 else if (attachedAny) {
@@ -2597,6 +4689,30 @@ function mountAttachmentPicker(opts) {
                 }
             }
         })();
+    };
+    uploadBtn.addEventListener('click', () => {
+        const src = findSource(activeSourceKey);
+        if (!src || !sourceSupportsUpload(src) || busy)
+            return;
+        const sourceKey = src.key;
+        launchDeviceFilePicker(src.accept ?? '', (files, originKey) => {
+            const live = findSource(sourceKey);
+            if (!live || !sourceSupportsUpload(live)) {
+                surfacePickerError(new AttachmentSourceError(`Attachment source '${src.label}' is no longer available.`, { code: 'unavailable', reason: 'source_disabled' }));
+                return;
+            }
+            handleSourceUploadFiles(live, files, originKey);
+        });
+    }, { signal: rootSignal });
+    fileInput.addEventListener('change', () => {
+        const src = activeView === 'source' ? findSource(activeSourceKey) : undefined;
+        if (!src) {
+            handleDirectDeviceFiles(fileInput);
+            return;
+        }
+        const files = fileInput.files ? Array.from(fileInput.files) : [];
+        fileInput.value = '';
+        handleSourceUploadFiles(src, files, opts.getOriginKey());
     }, { signal: rootSignal });
     searchInput.addEventListener('input', () => {
         const src = findSource(activeSourceKey);
@@ -2622,6 +4738,8 @@ function mountAttachmentPicker(opts) {
             close(true);
             return;
         }
+        if (activeView === 'tray')
+            return;
         const focusRow = (row) => {
             if (!row)
                 return;
@@ -2686,7 +4804,23 @@ function mountAttachmentPicker(opts) {
                 ev.preventDefault();
                 renderSourceMenu(true);
             }
+            else {
+                ev.preventDefault();
+                openTray(true);
+            }
         }
+    }, { signal: rootSignal });
+    doc.addEventListener('keydown', (ev) => {
+        if (!isOpen || ev.key !== 'Escape' || ev.defaultPrevented)
+            return;
+        const t = ev.target;
+        if (t && pickerEl.contains(t))
+            return;
+        if (t instanceof Element && t.closest('[data-imp-preserve-overlays]'))
+            return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        close(true);
     }, { signal: rootSignal });
     doc.addEventListener('pointerdown', (ev) => {
         if (!isOpen)
@@ -2698,11 +4832,32 @@ function mountAttachmentPicker(opts) {
             return;
         close(false);
     }, { capture: true, signal: rootSignal });
+    const win = doc.defaultView;
+    win?.addEventListener('resize', () => {
+        if (isOpen) {
+            syncCaptureAttributes();
+            syncFloat();
+        }
+    }, { passive: true, signal: rootSignal });
+    let lastView = opts.view.peek();
+    const stopViewEffect = effect(() => {
+        const nextView = opts.view.value;
+        if (nextView !== lastView) {
+            lastView = nextView;
+            untrack(() => close(false));
+        }
+    });
+    let lastOffline = isOfflineNow();
     const stopEffect = effect(() => {
         const next = sourcesSig.value;
+        const off = opts.offline?.value === true;
+        const offChanged = off !== lastOffline;
+        lastOffline = off;
         currentSources = next;
         const hasAny = next.length > 0;
         attachBtn.hidden = !hasAny;
+        // Keep the paperclip enabled offline so local File/Camera/Video staging and cached recents stay usable.
+        attachBtn.disabled = false;
         if (hasAny) {
             const label = next.length === 1 ? `Attach ${next[0].label.toLowerCase()}` : 'Attach';
             attachBtn.setAttribute('aria-label', label);
@@ -2711,18 +4866,46 @@ function mountAttachmentPicker(opts) {
         }
         if (!isOpen)
             return;
-        if (!hasAny) {
-            close(false);
-            return;
-        }
-        if (activeSourceKey !== null) {
-            const stillThere = next.find((s) => s.key === activeSourceKey);
-            if (stillThere) {
-                backBtn.hidden = next.length <= 1;
-                titleIcon.name = stillThere.icon && hasIcon(stillThere.icon) ? stillThere.icon : 'file';
-                titleText.textContent = stillThere.label;
-                footerEl.hidden = !sourceSupportsUpload(stillThere);
-                floatUpdate?.();
+        untrack(() => {
+            if (!hasAny) {
+                close(false);
+                return;
+            }
+            if (activeView === 'tray') {
+                syncSourcesActionBtn();
+                renderRecentTiles(true);
+                if (offChanged)
+                    refreshRecents(0);
+                return;
+            }
+            const hadFocus = pickerEl.contains(doc.activeElement);
+            const returnToTray = !shouldShowAttachmentSourcesAction(next)
+                || next.every((s) => isSourceOfflineDisabled(s, off));
+            if (activeSourceKey !== null) {
+                const stillThere = next.find((s) => s.key === activeSourceKey);
+                if (stillThere && !isSourceOfflineDisabled(stillThere, off)) {
+                    backBtn.hidden = false;
+                    backBtn.setAttribute('aria-label', next.length > 1 ? 'Back to attachment sources' : 'Back to attachment tray');
+                    titleIcon.name = stillThere.icon && hasIcon(stillThere.icon) ? stillThere.icon : 'file';
+                    titleText.textContent = stillThere.label;
+                    footerEl.hidden = !sourceSupportsUpload(stillThere);
+                    if (offChanged && sourceSupportsBrowse(stillThere)) {
+                        void loadSourceItems(stillThere, currentPath, currentQuery);
+                    }
+                    syncFloat();
+                }
+                else if (returnToTray) {
+                    openTray(hadFocus);
+                }
+                else if (next.length === 1) {
+                    openSource(next[0], false, false);
+                }
+                else {
+                    renderSourceMenu(false);
+                }
+            }
+            else if (returnToTray) {
+                openTray(hadFocus);
             }
             else if (next.length === 1) {
                 openSource(next[0], false, false);
@@ -2730,24 +4913,25 @@ function mountAttachmentPicker(opts) {
             else {
                 renderSourceMenu(false);
             }
-        }
-        else if (next.length === 1) {
-            openSource(next[0], false, false);
-        }
-        else {
-            renderSourceMenu(false);
-        }
+        });
     });
     rootSignal.addEventListener('abort', () => {
+        stopViewEffect();
         stopEffect();
+        recentRefreshAc?.abort();
+        recentRefreshAc = null;
+        tileObserver?.disconnect();
         close(false);
+        finalizeClose();
+        tileNodes.clear();
         attachBtn.remove();
         pickerEl.remove();
+        fileInput.remove();
+        cameraInput.remove();
+        videoInput.remove();
     }, { once: true });
-    return { close };
+    return { close, syncSelected, noteRecent, pruneRecent };
 }
-/** DOM id of the lazily mounted page-scoped `<imp-omnibox mode="search">` overlay. */
-export const PAGE_SEARCH_OMNIBOX_ID = 'imp-wb-page-search';
 /** Attribute applied briefly to the on-page element revealed by a page-search jump. */
 export const PAGE_SEARCH_HIGHLIGHT_ATTR = 'data-imp-search-highlight';
 const PAGE_SEARCH_HIGHLIGHT_MS = 2200;
@@ -2766,7 +4950,6 @@ const PAGE_SEARCH_BLOCK_TAGS = new Set([
     'DT', 'DD', 'SUMMARY', 'BUTTON', 'IMP-BUTTON',
 ]);
 const PAGE_SEARCH_DATA_ID_RE = /^data-(?:id|key|state|.*-id)$/;
-const PAGE_SEARCH_MAX_WIDTH_PX = 576;
 const PAGE_SEARCH_SCROLL_PAD_PX = 12;
 const PAGE_SEARCH_MAX_SCROLL_SETTLES = 4;
 const PAGE_SEARCH_SCROLL_IDLE_MS = 160;
@@ -3666,18 +5849,189 @@ export function collectPageSearchItems(root, opts = {}) {
     }
     return out;
 }
-/** Creates a single lazily mounted page-scoped search overlay reusing `<imp-omnibox mode="search">`. */
+const PAGE_SEARCH_PROVIDER_ID = 'workbench.page-search';
+const PAGE_TAGS_PROVIDER_ID = 'workbench.omnibox.tags';
+const WORKBENCH_TAG_EXCLUDE = Object.freeze({
+    tags: new Set(['channel', 'plugin_channel']),
+    prefixes: Object.freeze(['channel:']),
+});
+const findScopeFilterBox = (root) => root?.querySelector?.('imp-filter-box') ?? null;
+const readScopeQuery = (src, fb) => {
+    const fromSrc = src?.getFilter?.();
+    if (typeof fromSrc === 'string')
+        return fromSrc.trim();
+    return typeof fb?.value === 'string' ? fb.value.trim() : '';
+};
+const clearScopeFilter = (src, fb) => {
+    if (src?.clearFilter)
+        src.clearFilter();
+    else if (fb)
+        fb.clear('button');
+    else if (src?.applyFilter)
+        src.applyFilter('');
+};
+const isFocusableTrigger = (el) => Boolean(el && el.isConnected && !el.hidden && !el.closest?.('[hidden]'));
+const shortcutPrimaryTag = (sc) => {
+    const id = sc.id.trim().toLowerCase();
+    if (id.startsWith('status:'))
+        return id.slice('status:'.length);
+    if (id.startsWith('scope:'))
+        return id.slice('scope:'.length);
+    if (id === 'mentions')
+        return 'mention';
+    if (id === 'waiting' && sc.label.toLowerCase().includes('me'))
+        return 'waiting:me';
+    return id;
+};
+const findActiveShortcutForTag = (shortcuts, tag) => {
+    for (const sc of shortcuts) {
+        if (!sc.active || sc.disabled)
+            continue;
+        const id = sc.id.trim().toLowerCase();
+        if (shortcutPrimaryTag(sc) === tag || (id.startsWith('status:') && id === tag))
+            return sc;
+    }
+    return null;
+};
+const readBareStatusTokens = (rest) => {
+    const out = new Set();
+    for (const tok of rest.split(/\s+/)) {
+        const low = tok.toLowerCase();
+        if (!low.startsWith('status:'))
+            continue;
+        const val = low.slice('status:'.length);
+        if (val && val !== 'all' && isSearchTagBody(val))
+            out.add(val);
+    }
+    return out;
+};
+const stripBareStatusToken = (rest, statusVal) => rest
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && tok.toLowerCase() !== `status:${statusVal}`)
+    .join(' ');
+/**
+ * Projects a view/thread-owned `PageSearchSource` into toggleable `#` omnibox items
+ * (active first, then declared facets, then live tags with counts), strictly excluding
+ * `channel` / `plugin_channel` / `channel:*` so channels stay exclusively under `>`.
+ */
+export function buildWorkbenchTagItems(opts) {
+    const src = opts.source;
+    if (!src)
+        return [];
+    const q = opts.query.trim().replace(/^#+/, '').toLowerCase();
+    const raw = `#${q}`;
+    if (!isLeadingTagQuery(raw))
+        return [];
+    const fb = opts.filterBox ?? null;
+    const declared = untrack(() => src.getTags?.()) ?? [];
+    const items = untrack(() => src.getItems());
+    const activeQuery = untrack(() => readScopeQuery(src, fb));
+    const shortcuts = fb && Array.isArray(fb.shortcuts) ? fb.shortcuts : [];
+    const { tags: queryTags, rest } = splitSearchTagTokens(activeQuery);
+    const queryTagSet = new Set(queryTags);
+    const bareStatuses = readBareStatusTokens(rest);
+    const activeTags = new Set(queryTags);
+    for (const st of bareStatuses)
+        activeTags.add(st);
+    for (const sc of shortcuts) {
+        if (!sc.active || sc.disabled)
+            continue;
+        const pt = shortcutPrimaryTag(sc);
+        if (isSearchTagBody(pt))
+            activeTags.add(pt);
+    }
+    const declaredSet = new Set();
+    for (const d of declared) {
+        const k = d.tag.trim().replace(/^#/, '').toLowerCase();
+        if (isSearchTagBody(k))
+            declaredSet.add(k);
+    }
+    const parsed = parsePageSearchQuery(raw, raw.length);
+    const built = buildPageSearchTagItems(items, parsed, {
+        declared,
+        activeTags,
+        exclude: WORKBENCH_TAG_EXCLUDE,
+        preferDeclared: true,
+    });
+    if (built.length === 0)
+        return [];
+    const category = `${opts.scopeLabel} tags`;
+    const cap = built.length;
+    const applyQuery = (nextQ) => {
+        if (src.applyFilter) {
+            src.applyFilter(nextQ);
+            return true;
+        }
+        if (fb?.setQuery) {
+            fb.setQuery(nextQ);
+            return true;
+        }
+        return false;
+    };
+    return built.map((opt, i) => {
+        const tag = opt.tagToken;
+        const statusKey = tag.startsWith('status:') ? tag.slice('status:'.length) : tag;
+        const isActive = queryTagSet.has(tag)
+            || bareStatuses.has(statusKey)
+            || findActiveShortcutForTag(shortcuts, tag) !== null;
+        const tier = isActive ? 1000 : declaredSet.has(tag) ? 400 : 0;
+        const needsAliasKw = q.length > 0 && !tag.includes(q);
+        return {
+            id: `tag:${opts.scopeId}:${tag}`,
+            label: opt.label,
+            description: opt.description,
+            category,
+            icon: isActive ? 'check' : opt.icon,
+            badge: isActive ? `Active \u00b7 ${opt.badge}` : opt.badge,
+            ...(needsAliasKw ? { keywords: [tag, q] } : {}),
+            door: 'read',
+            tagToken: tag,
+            ...(isActive ? { tagActive: true } : {}),
+            scoreBoost: tier + (cap - i),
+            onSelect: () => {
+                const curQ = untrack(() => readScopeQuery(src, fb));
+                const curSplit = splitSearchTagTokens(curQ);
+                const curShortcuts = fb && Array.isArray(fb.shortcuts) ? fb.shortcuts : [];
+                const activeSc = findActiveShortcutForTag(curShortcuts, tag);
+                const hasHash = curSplit.tags.includes(tag);
+                const hasBare = readBareStatusTokens(curSplit.rest).has(statusKey);
+                if (activeSc || hasHash || hasBare) {
+                    if (activeSc && fb)
+                        fb.toggleShortcut(activeSc.id);
+                    if (hasHash || hasBare) {
+                        const nextRest = hasBare ? stripBareStatusToken(curSplit.rest, statusKey) : curSplit.rest;
+                        const base = [...curSplit.tags.map((t) => `#${t}`), nextRest].filter(Boolean).join(' ');
+                        const nextQ = hasHash ? toggleSearchTagQuery(base, tag) : normalizeApplicableSearchQuery(base);
+                        applyQuery(nextQ);
+                    }
+                    opts.onApplied?.();
+                    return;
+                }
+                const nextQ = toggleSearchTagQuery(curQ, tag);
+                if (applyQuery(nextQ))
+                    opts.onApplied?.();
+                else
+                    opts.onFallbackSearch?.(tag);
+            },
+        };
+    });
+}
+/** Wires page-scoped search, filter chips, `#tag` filtering, and active-filter pills onto the docked `<imp-omnibox>` `?` trigger. */
 export function createWorkbenchPageSearch(opts) {
-    const doc = opts.host.ownerDocument;
+    const box = opts.omnibox;
+    const doc = box.ownerDocument;
     const win = doc.defaultView;
     const openSig = signal(false);
     const activeActionIdSig = signal(null);
-    let activeBox = null;
-    let activeRefresh = null;
-    let activeTeardown = null;
-    let activeTrigger = null;
+    const filterRev = signal(0);
+    const bumpFilterRev = () => { filterRev.value = filterRev.peek() + 1; };
+    const measureShell = () => { opts.shell.measure?.(); };
+    let activeSession = null;
+    let pendingReq = null;
+    let inExplicitClose = false;
     let suppressedTrigger = null;
     let suppressTimer = null;
+    let syncActiveFiltersNow = () => { };
     const clearSuppress = () => {
         if (suppressTimer !== null) {
             clearTimeout(suppressTimer);
@@ -3685,62 +6039,109 @@ export function createWorkbenchPageSearch(opts) {
         }
         suppressedTrigger = null;
     };
-    const close = (restoreFocus = true) => {
-        const box = activeBox;
-        if (!box)
-            return;
-        box.closeModal(restoreFocus);
-        activeTeardown?.(false);
+    const blurBoxFocus = () => {
+        const ae = doc.activeElement;
+        if (ae && box.contains(ae))
+            ae.blur?.();
     };
-    const openFor = (req = {}) => {
-        if (opts.signal.aborted)
+    const applyCloseFocus = (restoreFocus, trigger) => {
+        if (!restoreFocus) {
+            blurBoxFocus();
             return;
-        if (activeBox)
-            close(false);
-        defineOmnibox();
+        }
+        if (isFocusableTrigger(trigger)) {
+            trigger.focus({ preventScroll: true });
+            return;
+        }
+        if (shouldSuppressAutoFocus(win)) {
+            blurBoxFocus();
+            return;
+        }
+        if (box.inputElement && doc.activeElement !== box.inputElement) {
+            box.inputElement.focus({ preventScroll: true });
+        }
+    };
+    const readVisibleScopes = () => {
+        const custom = opts.getScopes?.();
+        if (custom && custom.length > 0)
+            return custom;
+        const meta = opts.getViewMeta();
+        return [{ id: meta.view, label: meta.label, root: opts.getViewRoot(), meta }];
+    };
+    const ensureProviderAttached = () => {
+        if (!box.providers.some((p) => p.id === PAGE_SEARCH_PROVIDER_ID)) {
+            box.providers = [provider, ...box.providers];
+        }
+    };
+    const reevalProviders = () => {
+        box.providers = box.providers.some((p) => p.id === PAGE_SEARCH_PROVIDER_ID)
+            ? [...box.providers]
+            : [provider, ...box.providers];
+    };
+    const close = (restoreFocus = true) => {
+        const sess = activeSession;
+        pendingReq = null;
+        if (!sess)
+            return;
+        const trig = sess.trigger;
+        inExplicitClose = true;
+        try {
+            box.closeModal(restoreFocus);
+            sess.teardown();
+        }
+        finally {
+            inExplicitClose = false;
+        }
+        untrack(() => syncActiveFiltersNow());
+        applyCloseFocus(restoreFocus, trig);
+    };
+    const startSession = (req = {}) => {
         defineIcon();
         const sessionAc = new AbortController();
         const trigger = req.trigger ?? null;
-        const actionId = req.actionId ?? 'search';
-        const filterBox = req.filterBox ?? null;
-        const scopeRoot = req.scopeRoot ?? null;
-        const anchor = req.anchor ?? null;
         const syncTriggerAria = Boolean(req.syncTriggerAria && trigger);
         const syncTriggerPressed = syncTriggerAria && trigger.hasAttribute('aria-pressed');
         const prevTriggerControls = syncTriggerAria ? trigger.getAttribute('aria-controls') : null;
+        const prevAriaLabel = box.getAttribute('aria-label');
+        const prevPlaceholder = box.placeholder;
+        const prevEmptyText = box.dataset['emptyText'];
+        let appliedAriaLabel = '';
+        let appliedPlaceholder = '';
+        const inp = box.inputElement ?? box.querySelector('[data-part="input"]');
+        const popup = box.querySelector('[data-part="popup"]');
+        const list = box.querySelector('[data-part="list"]');
+        let scopeRoot = req.scopeRoot ?? null;
+        let explicitFilterBox = req.filterBox;
+        let meta = req.meta ?? opts.getViewMeta();
+        let scopeId = req.scopeId ?? meta.view;
+        let actionId = req.actionId ?? 'search';
+        let scopeAc = null;
+        let observer = null;
         const getRoot = () => scopeRoot ?? opts.getViewRoot();
-        const meta = req.meta ?? opts.getViewMeta();
-        const viewRoot = getRoot();
-        const sourceSig = signal(findPageSearch(viewRoot));
-        let curSource = sourceSig.peek();
+        const sourceSig = signal(null);
+        let curSource = null;
+        let filterBox = null;
+        let curItems = [];
+        let curDeclared;
         let lastQuery = '';
-        let frame = null;
-        let inp = null;
-        const scrim = doc.createElement('div');
-        scrim.className = 'imp-wb-page-search-scrim';
-        scrim.setAttribute('data-imp-scrim', '');
-        scrim.setAttribute('data-focus-live', 'scrim');
-        scrim.setAttribute('aria-hidden', 'true');
-        const box = doc.createElement('imp-omnibox');
-        box.id = PAGE_SEARCH_OMNIBOX_ID;
-        box.className = 'imp-wb-page-search';
-        box.mode = 'search';
-        box.dataset['widget'] = 'workbench.page-search';
-        box.dataset['searchView'] = meta.view;
+        let rafId = null;
+        let microQueued = false;
+        let tornDown = false;
         const applySourceChrome = () => {
             const label = curSource?.label ?? `Search ${meta.label}`;
+            const ph = curSource?.placeholder ?? meta.placeholder;
+            appliedAriaLabel = label;
+            appliedPlaceholder = ph;
+            box.dataset['searchView'] = meta.view;
             box.setAttribute('aria-label', label);
-            frame?.setAttribute('aria-label', label);
             inp?.setAttribute('aria-label', label);
-            box.placeholder = curSource?.placeholder ?? meta.placeholder;
+            popup?.setAttribute('aria-label', label);
+            box.placeholder = ph;
             if (curSource?.emptyText)
                 box.dataset['emptyText'] = curSource.emptyText;
             else
                 delete box.dataset['emptyText'];
         };
-        applySourceChrome();
-        let curItems = [];
-        let syncApplyBar = () => { };
         const matchesItemText = (it, text) => scoreOmniboxCandidate(text, it, 0, 0, true) !== null;
         const bindSourceItem = (it, boundary) => {
             if (it.onSelect || !it.resolveTarget)
@@ -3755,7 +6156,7 @@ export function createWorkbenchPageSearch(opts) {
                             return;
                         revealPageSearchTarget(el, {
                             boundary,
-                            fallbackFocus: trigger,
+                            fallbackFocus: isFocusableTrigger(trigger) ? trigger : null,
                             label: it.label,
                             ...(query ? { query } : {}),
                             signal: opts.signal,
@@ -3770,91 +6171,56 @@ export function createWorkbenchPageSearch(opts) {
                 },
             };
         };
-        const buildProvider = () => {
+        const rebuildItems = () => {
             const rootNow = getRoot();
             curSource = findPageSearch(rootNow);
             if (sourceSig.peek() !== curSource)
                 sourceSig.value = curSource;
-            const items = curSource
+            const nextFb = explicitFilterBox !== undefined ? explicitFilterBox : findScopeFilterBox(rootNow);
+            if (nextFb !== filterBox) {
+                filterBox = nextFb;
+                if (filterBox && scopeAc && !scopeAc.signal.aborted)
+                    filterBox.observe(scopeAc.signal);
+            }
+            curItems = curSource
                 ? curSource.getItems().map((it) => bindSourceItem(it, rootNow))
                 : rootNow
                     ? collectPageSearchItems(rootNow, {
                         defaultCategory: meta.label,
                         ...(meta.icon ? { defaultIcon: meta.icon } : {}),
-                        getFallbackFocus: () => trigger,
+                        getFallbackFocus: () => (isFocusableTrigger(trigger) ? trigger : null),
                         getQuery: () => lastQuery,
                         signal: opts.signal,
                     })
                     : [];
-            const declared = curSource?.getTags?.();
-            curItems = items;
-            return {
-                id: `workbench.page-search.${meta.view}`,
-                triggers: ['?'],
-                query: (ctx) => {
-                    const raw = ctx?.rawQuery ?? ctx?.query ?? '';
-                    lastQuery = ctx?.query ?? '';
-                    if (ctx)
-                        syncApplyBar(raw);
-                    if (!raw)
-                        return items;
-                    const caret = ctx?.caret ?? raw.length;
-                    const parsed = parsePageSearchQuery(raw, caret);
-                    if (parsed.tags.length > 0 || parsed.activeTag)
-                        lastQuery = parsed.text;
-                    const tagOpts = buildPageSearchTagItems(items, parsed, {
-                        ...(declared ? { declared } : {}),
-                        matchesText: matchesItemText,
-                    });
-                    return tagOpts.length > 0 ? [...tagOpts, ...items] : items;
-                },
-            };
+            curDeclared = curSource?.getTags?.();
         };
-        box.providers = [buildProvider()];
-        opts.host.append(scrim, box);
-        frame = box.querySelector('[data-part="frame"]');
-        const bar = box.querySelector('[data-part="bar"]');
-        inp = box.querySelector('[data-part="input"]');
-        const popup = box.querySelector('[data-part="popup"]');
-        const list = box.querySelector('[data-part="list"]');
-        if (bar && inp) {
-            const lead = createIconEl(doc, 'search', 'sm');
-            lead.className = 'imp-wb-page-search-icon';
-            bar.insertBefore(lead, inp);
-        }
-        // Preserve page-local <imp-filter-box> active query, shortcut toggles, and Clear (hidden when absent/inactive).
+        // Preserve split-scope chips, active query chip, <imp-filter-box> shortcut toggles, and Clear inside the upward popup.
         let shortcutsEl = null;
         let queryChip = null;
+        const scopeChipMap = new Map();
         const chipMap = new Map();
         let clearChip = null;
-        const readActiveQuery = () => {
-            const fromSrc = curSource?.getFilter?.();
-            if (typeof fromSrc === 'string')
-                return fromSrc.trim();
-            return typeof filterBox?.value === 'string' ? filterBox.value.trim() : '';
-        };
+        const readActiveQuery = () => readScopeQuery(curSource, filterBox);
         const clearPageFilters = (restoreFocus) => {
             batch(() => {
-                if (curSource?.clearFilter) {
-                    curSource.clearFilter();
-                }
-                else if (filterBox) {
-                    filterBox.clear('button');
-                }
-                else if (curSource?.applyFilter) {
-                    curSource.applyFilter('');
-                }
+                clearScopeFilter(curSource, filterBox);
+                bumpFilterRev();
                 close(restoreFocus);
             });
         };
+        let switchScope = () => { };
+        let scheduleRefresh = () => { };
         const syncShortcuts = () => {
             if (!popup || !list)
                 return;
+            const scopes = readVisibleScopes();
+            const showScopes = scopes.length > 1;
             const shortcuts = filterBox && Array.isArray(filterBox.shortcuts) ? filterBox.shortcuts : [];
             const activeQuery = readActiveQuery();
             const srcActive = Boolean(curSource?.filterActive?.peek() || activeQuery);
             const isActive = Boolean(filterBox?.active) || srcActive;
-            if (shortcuts.length === 0 && !isActive) {
+            if (!showScopes && shortcuts.length === 0 && !isActive) {
                 if (shortcutsEl)
                     shortcutsEl.hidden = true;
                 return;
@@ -3864,12 +6230,47 @@ export function createWorkbenchPageSearch(opts) {
                 shortcutsEl.className = 'imp-wb-page-search-shortcuts';
                 shortcutsEl.dataset['part'] = 'page-filters';
                 shortcutsEl.setAttribute('role', 'group');
-                shortcutsEl.setAttribute('aria-label', `${meta.label} filters`);
                 popup.insertBefore(shortcutsEl, list);
             }
+            const groupLabel = `${meta.label} filters`;
+            if (shortcutsEl.getAttribute('aria-label') !== groupLabel)
+                shortcutsEl.setAttribute('aria-label', groupLabel);
             shortcutsEl.hidden = false;
-            const keep = new Set();
             const ordered = [];
+            const keepScopes = new Set();
+            if (showScopes) {
+                for (const sc of scopes) {
+                    keepScopes.add(sc.id);
+                    let btn = scopeChipMap.get(sc.id);
+                    if (!btn) {
+                        btn = doc.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'imp-wb-page-search-chip imp-wb-page-search-scope';
+                        btn.dataset['part'] = 'page-search-scope';
+                        btn.dataset['scopeId'] = sc.id;
+                        btn.addEventListener('click', (ev) => {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            const target = readVisibleScopes().find((s) => s.id === sc.id);
+                            if (target)
+                                switchScope(target);
+                        }, { signal: sessionAc.signal });
+                        scopeChipMap.set(sc.id, btn);
+                    }
+                    if (btn.textContent !== sc.label)
+                        btn.textContent = sc.label;
+                    const on = sc.id === scopeId;
+                    btn.setAttribute('aria-pressed', String(on));
+                    btn.toggleAttribute('data-active', on);
+                    ordered.push(btn);
+                }
+            }
+            for (const [id, btn] of scopeChipMap) {
+                if (!keepScopes.has(id)) {
+                    btn.remove();
+                    scopeChipMap.delete(id);
+                }
+            }
             if (activeQuery && (curSource?.applyFilter || filterBox)) {
                 if (!queryChip) {
                     const btn = doc.createElement('button');
@@ -3890,6 +6291,7 @@ export function createWorkbenchPageSearch(opts) {
                             curSource.applyFilter('');
                         else
                             filterBox?.setQuery('');
+                        bumpFilterRev();
                         scheduleRefresh();
                         box.inputElement?.focus({ preventScroll: true });
                     }, { signal: sessionAc.signal });
@@ -3908,6 +6310,7 @@ export function createWorkbenchPageSearch(opts) {
             else if (queryChip?.btn.parentNode) {
                 queryChip.btn.remove();
             }
+            const keep = new Set();
             for (const s of shortcuts) {
                 keep.add(s.id);
                 let entry = chipMap.get(s.id);
@@ -3926,8 +6329,11 @@ export function createWorkbenchPageSearch(opts) {
                         if (btn.disabled || !filterBox)
                             return;
                         const restore = ev.detail === 0;
-                        filterBox.toggleShortcut(s.id);
-                        close(restore);
+                        batch(() => {
+                            filterBox.toggleShortcut(s.id);
+                            bumpFilterRev();
+                            close(restore);
+                        });
                     }, { signal: sessionAc.signal });
                     entry = { btn, label: lbl, count: cnt };
                     chipMap.set(s.id, entry);
@@ -3980,25 +6386,29 @@ export function createWorkbenchPageSearch(opts) {
         let applyBtn = null;
         let applyLabel = null;
         let applyCount = null;
-        const readBoxValue = () => (typeof box.value === 'string' ? box.value : '');
-        const applyCurrentFilter = (restoreFocus) => {
+        const readRawQuery = () => {
+            const v = typeof box.value === 'string' ? box.value : '';
+            return v.startsWith('?') ? v.slice(1) : v;
+        };
+        const applyCurrentFilter = (restoreFocus, rawOverride) => {
             const fn = curSource?.applyFilter;
             if (!fn)
                 return false;
-            const norm = normalizeApplicableSearchQuery(readBoxValue());
+            const norm = normalizeApplicableSearchQuery(rawOverride ?? readRawQuery());
             if (!norm)
                 return false;
             batch(() => {
                 fn(norm);
+                bumpFilterRev();
                 close(restoreFocus);
             });
             return true;
         };
-        syncApplyBar = (rawOverride) => {
+        const syncApplyBar = (rawOverride) => {
             if (!popup)
                 return;
             const fn = curSource?.applyFilter;
-            const norm = fn ? normalizeApplicableSearchQuery(rawOverride ?? readBoxValue()) : '';
+            const norm = fn ? normalizeApplicableSearchQuery(rawOverride ?? readRawQuery()) : '';
             const curFilter = fn ? normalizeApplicableSearchQuery(readActiveQuery()) : '';
             if (!fn || !norm || norm === curFilter) {
                 if (applyBtn)
@@ -4042,19 +6452,17 @@ export function createWorkbenchPageSearch(opts) {
             applyBtn.dataset['query'] = norm;
             applyBtn.hidden = false;
         };
-        let rafId = null;
-        let microQueued = false;
         const refreshNow = () => {
-            if (sessionAc.signal.aborted || activeBox !== box)
+            if (tornDown || sessionAc.signal.aborted || activeSession !== session)
                 return;
-            const prov = buildProvider();
+            rebuildItems();
             applySourceChrome();
             syncShortcuts();
-            box.providers = [prov];
+            reevalProviders();
             syncApplyBar();
         };
-        const scheduleRefresh = () => {
-            if (sessionAc.signal.aborted)
+        scheduleRefresh = () => {
+            if (tornDown || sessionAc.signal.aborted)
                 return;
             if (win && typeof win.requestAnimationFrame === 'function') {
                 if (rafId !== null)
@@ -4066,65 +6474,68 @@ export function createWorkbenchPageSearch(opts) {
                 queueMicrotask(() => { microQueued = false; refreshNow(); });
             }
         };
-        const positionOverlay = () => {
-            if (sessionAc.signal.aborted || !frame)
-                return;
-            const safe = resolveSafeWorkRect(opts.shell);
-            const tbRect = opts.topbar.getBoundingClientRect();
-            const vv = win?.visualViewport;
-            const vpTop = vv?.offsetTop ?? 0;
-            const vpLeft = vv?.offsetLeft ?? 0;
-            const vpW = vv?.width ?? win?.innerWidth ?? 0;
-            const vpH = vv?.height ?? win?.innerHeight ?? 0;
-            const safeTop = Math.max(vpTop, tbRect.bottom, safe.height > 0 ? safe.top : 0);
-            const safeLeft = safe.width > 0 ? safe.left : vpLeft;
-            const safeRight = safe.width > 0 ? safe.right : vpLeft + vpW;
-            let top = safeTop;
-            let left = safeLeft;
-            let right = safeRight;
-            let scopedScrim = false;
-            let scrimBottom = 0;
-            if (scopeRoot && anchor && !anchor.hidden && anchor.isConnected && scopeRoot.isConnected) {
-                const ar = anchor.getBoundingClientRect();
-                const sr = scopeRoot.getBoundingClientRect();
-                const sLeft = Math.max(safeLeft, sr.left);
-                const sRight = Math.min(safeRight, sr.right);
-                if (ar.width > 0 && ar.height > 0 && sRight - sLeft >= 240) {
-                    top = Math.max(safeTop, ar.bottom);
-                    left = sLeft;
-                    right = sRight;
-                    scopedScrim = true;
-                    const layoutH = win?.innerHeight ?? vpH;
-                    scrimBottom = sr.bottom > top && layoutH > 0 ? Math.max(0, Math.round(layoutH - sr.bottom)) : 0;
+        const bindScope = () => {
+            observer?.disconnect();
+            observer = null;
+            scopeAc?.abort();
+            const sac = new AbortController();
+            scopeAc = sac;
+            filterBox = null;
+            rebuildItems();
+            applySourceChrome();
+            syncShortcuts();
+            const viewRoot = getRoot();
+            if (viewRoot && typeof MutationObserver === 'function' && !curSource?.version) {
+                observer = new MutationObserver(() => scheduleRefresh());
+                observer.observe(viewRoot, {
+                    childList: true,
+                    subtree: true,
+                    characterData: true,
+                    attributes: true,
+                    attributeFilter: ['hidden', 'open', 'aria-expanded', 'aria-label', 'data-state', 'data-modified', 'value', 'title', 'subtitle', 'data-imp-page-search'],
+                });
+            }
+            let firstReactive = true;
+            const stopReactive = effect(() => {
+                const src = sourceSig.value;
+                if (src?.version)
+                    void src.version.value;
+                if (src?.filterActive)
+                    void src.filterActive.value;
+                if (opts.filterKey)
+                    void opts.filterKey.value;
+                if (opts.syncVersion)
+                    void opts.syncVersion.value;
+                if (filterBox) {
+                    void filterBox.value;
+                    void filterBox.shortcuts;
+                    void filterBox.active;
                 }
-            }
-            const span = Math.max(0, right - left);
-            const pad = span < 360 ? 12 : 16;
-            const width = Math.min(PAGE_SEARCH_MAX_WIDTH_PX, Math.max(0, span - pad * 2));
-            const frameLeft = Math.round(left + (span - width) / 2);
-            scrim.style.insetBlockStart = `${Math.round(top)}px`;
-            if (scopedScrim) {
-                scrim.style.insetBlockEnd = `${scrimBottom}px`;
-                scrim.style.left = `${Math.round(left)}px`;
-                scrim.style.right = 'auto';
-                scrim.style.inlineSize = `${Math.round(span)}px`;
-            }
-            else {
-                scrim.style.insetBlockEnd = '';
-                scrim.style.left = '';
-                scrim.style.right = '';
-                scrim.style.inlineSize = '';
-            }
-            frame.style.insetBlockStart = `${Math.round(top + 8)}px`;
-            frame.style.left = `${frameLeft}px`;
-            frame.style.right = 'auto';
-            frame.style.marginInline = '0';
-            if (width > 0)
-                frame.style.inlineSize = `${Math.round(width)}px`;
+                if (firstReactive) {
+                    firstReactive = false;
+                    return;
+                }
+                untrack(() => scheduleRefresh());
+            });
+            sac.signal.addEventListener('abort', stopReactive, { once: true });
         };
-        let tornDown = false;
-        let observer = null;
-        const teardown = (absorbScrimClick = false) => {
+        switchScope = (sc) => {
+            if (tornDown)
+                return;
+            if (sc.id !== scopeId) {
+                scopeId = sc.id;
+                scopeRoot = sc.root;
+                explicitFilterBox = sc.filterBox;
+                meta = sc.meta;
+                actionId = sc.actionId ?? `filter:${sc.id}`;
+                activeActionIdSig.value = actionId;
+                bindScope();
+                reevalProviders();
+                syncApplyBar();
+            }
+            box.inputElement?.focus({ preventScroll: true });
+        };
+        const teardown = () => {
             if (tornDown)
                 return;
             tornDown = true;
@@ -4134,32 +6545,30 @@ export function createWorkbenchPageSearch(opts) {
             }
             observer?.disconnect();
             observer = null;
+            scopeAc?.abort();
+            scopeAc = null;
             sessionAc.abort();
-            if (activeBox === box) {
-                activeBox = null;
-                activeRefresh = null;
-                activeTeardown = null;
-                activeTrigger = null;
+            if (activeSession === session)
+                activeSession = null;
+            shortcutsEl?.remove();
+            shortcutsEl = null;
+            applyBtn?.remove();
+            applyBtn = null;
+            delete box.dataset['searchView'];
+            if (box.getAttribute('aria-label') === appliedAriaLabel) {
+                if (prevAriaLabel !== null)
+                    box.setAttribute('aria-label', prevAriaLabel);
+                else
+                    box.removeAttribute('aria-label');
             }
-            box.remove();
-            if (absorbScrimClick && scrim.isConnected) {
-                scrim.dataset['closing'] = 'true';
-                let dropTimer = null;
-                const drop = () => {
-                    if (dropTimer !== null) {
-                        clearTimeout(dropTimer);
-                        dropTimer = null;
-                    }
-                    scrim.remove();
-                };
-                scrim.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); drop(); }, { once: true });
-                scrim.addEventListener('pointercancel', drop, { once: true });
-                dropTimer = setTimeout(drop, 200);
-                opts.signal.addEventListener('abort', drop, { once: true });
-            }
-            else {
-                scrim.remove();
-            }
+            inp?.setAttribute('aria-label', box.getAttribute('aria-label') ?? 'Message or command');
+            popup?.removeAttribute('aria-label');
+            if (box.placeholder === appliedPlaceholder && prevPlaceholder)
+                box.placeholder = prevPlaceholder;
+            if (prevEmptyText !== undefined)
+                box.dataset['emptyText'] = prevEmptyText;
+            else
+                delete box.dataset['emptyText'];
             if (syncTriggerAria && trigger) {
                 trigger.setAttribute('aria-expanded', 'false');
                 if (syncTriggerPressed)
@@ -4174,40 +6583,47 @@ export function createWorkbenchPageSearch(opts) {
                 activeActionIdSig.value = null;
             });
         };
-        activeBox = box;
-        activeRefresh = refreshNow;
-        activeTeardown = teardown;
-        activeTrigger = trigger;
+        const session = {
+            trigger,
+            getScopeId: () => scopeId,
+            query(ctx) {
+                const raw = ctx?.rawQuery ?? ctx?.query ?? '';
+                lastQuery = ctx?.query ?? '';
+                if (ctx)
+                    syncApplyBar(raw);
+                if (!raw)
+                    return curItems;
+                const caret = ctx?.caret ?? raw.length;
+                const parsed = parsePageSearchQuery(raw, caret);
+                if (parsed.tags.length > 0 || parsed.activeTag)
+                    lastQuery = parsed.text;
+                const tagOpts = buildPageSearchTagItems(curItems, parsed, {
+                    ...(curDeclared ? { declared: curDeclared } : {}),
+                    ...(ctx?.rangeOffset ? { rangeOffset: ctx.rangeOffset } : {}),
+                    matchesText: matchesItemText,
+                });
+                return tagOpts.length > 0 ? [...tagOpts, ...curItems] : curItems;
+            },
+            refresh: refreshNow,
+            teardown,
+        };
+        activeSession = session;
         if (syncTriggerAria && trigger) {
             trigger.setAttribute('aria-expanded', 'true');
             if (syncTriggerPressed)
                 trigger.setAttribute('aria-pressed', 'true');
-            trigger.setAttribute('aria-controls', PAGE_SEARCH_OMNIBOX_ID);
+            if (box.id)
+                trigger.setAttribute('aria-controls', box.id);
         }
         batch(() => {
             openSig.value = true;
             activeActionIdSig.value = actionId;
         });
-        opts.shell.measure?.();
-        filterBox?.observe(sessionAc.signal);
-        syncShortcuts();
-        positionOverlay();
-        // Register in capture phase before openAndFocus() so attachFloating reads the updated frame rect.
-        doc.addEventListener('imp-safe-rect-change', positionOverlay, { capture: true, signal: sessionAc.signal });
-        win?.addEventListener('resize', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
-        win?.visualViewport?.addEventListener('resize', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
-        win?.visualViewport?.addEventListener('scroll', positionOverlay, { capture: true, passive: true, signal: sessionAc.signal });
-        let absorbNext = false;
-        scrim.addEventListener('pointerdown', (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            absorbNext = true;
-            box.closeModal(false);
-            teardown(true);
-        }, { signal: sessionAc.signal });
+        measureShell();
+        bindScope();
         doc.addEventListener('pointerdown', (ev) => {
             const t = ev.target;
-            if (!t || box.contains(t) || t === scrim)
+            if (!t || box.contains(t))
                 return;
             const tEl = isElementNode(t) ? t : t.parentElement;
             if (tEl?.closest('[data-imp-preserve-overlays]'))
@@ -4222,48 +6638,383 @@ export function createWorkbenchPageSearch(opts) {
             }
             close(false);
         }, { capture: true, signal: sessionAc.signal });
-        box.addEventListener('imp-input', () => syncApplyBar(), { signal: sessionAc.signal });
+        box.addEventListener('imp-input', () => {
+            if (!tornDown)
+                syncApplyBar();
+        }, { signal: sessionAc.signal });
         box.addEventListener('imp-action', (ev) => {
             const d = ev.detail;
             if (d?.id === 'apply-filter')
-                applyCurrentFilter(true);
+                applyCurrentFilter(true, d.value);
         }, { signal: sessionAc.signal });
-        box.addEventListener('imp-close', () => teardown(absorbNext), { signal: sessionAc.signal });
-        if (viewRoot && typeof MutationObserver === 'function' && !curSource?.version) {
-            observer = new MutationObserver(() => scheduleRefresh());
-            observer.observe(viewRoot, {
+        box.addEventListener('imp-close', (ev) => {
+            const restore = Boolean(ev.detail?.restoreFocus);
+            const explicit = inExplicitClose;
+            teardown();
+            if (!explicit && restore)
+                applyCloseFocus(true, trigger);
+        }, { signal: sessionAc.signal });
+        return session;
+    };
+    const provider = {
+        id: PAGE_SEARCH_PROVIDER_ID,
+        triggers: ['?'],
+        pageSearch: true,
+        query: (ctx) => {
+            if (opts.signal.aborted)
+                return [];
+            let sess = activeSession;
+            if (!sess) {
+                const req = pendingReq ?? {};
+                pendingReq = null;
+                sess = untrack(() => startSession(req));
+            }
+            return sess.query(ctx);
+        },
+    };
+    // View/thread-scoped `#` tag provider with split-view `[data-part="tag-scopes"]` chips.
+    let tagScopeOverride = null;
+    let tagQuerySeq = 0;
+    let tagScopesEl = null;
+    const tagScopeChips = new Map();
+    const hideTagScopes = (resetOverride) => {
+        if (tagScopesEl)
+            tagScopesEl.hidden = true;
+        delete box.dataset['tagView'];
+        if (resetOverride)
+            tagScopeOverride = null;
+    };
+    const syncTagScopes = (scopes, activeId) => {
+        if (scopes.length <= 1) {
+            if (tagScopesEl)
+                tagScopesEl.hidden = true;
+            return;
+        }
+        const popup = box.querySelector('[data-part="popup"]');
+        const list = box.querySelector('[data-part="list"]');
+        if (!popup || !list)
+            return;
+        if (!tagScopesEl) {
+            tagScopesEl = doc.createElement('div');
+            tagScopesEl.className = 'imp-wb-page-search-shortcuts';
+            tagScopesEl.dataset['part'] = 'tag-scopes';
+            tagScopesEl.setAttribute('role', 'group');
+            tagScopesEl.setAttribute('aria-label', 'Tag scope');
+            popup.insertBefore(tagScopesEl, list);
+        }
+        tagScopesEl.hidden = false;
+        const keep = new Set();
+        const ordered = [];
+        for (const sc of scopes) {
+            keep.add(sc.id);
+            let btn = tagScopeChips.get(sc.id);
+            if (!btn) {
+                btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = 'imp-wb-page-search-chip imp-wb-page-search-scope';
+                btn.dataset['part'] = 'tag-scope';
+                btn.dataset['scopeId'] = sc.id;
+                btn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (tagScopeOverride === sc.id)
+                        return;
+                    tagScopeOverride = sc.id;
+                    reevalProviders();
+                    box.inputElement?.focus({ preventScroll: true });
+                }, { signal: opts.signal });
+                tagScopeChips.set(sc.id, btn);
+            }
+            if (btn.textContent !== sc.label)
+                btn.textContent = sc.label;
+            const on = sc.id === activeId;
+            btn.setAttribute('aria-pressed', String(on));
+            btn.toggleAttribute('data-active', on);
+            ordered.push(btn);
+        }
+        for (const [id, btn] of tagScopeChips) {
+            if (!keep.has(id)) {
+                btn.remove();
+                tagScopeChips.delete(id);
+            }
+        }
+        const changed = ordered.length !== tagScopesEl.children.length
+            || ordered.some((el, i) => tagScopesEl.children[i] !== el);
+        if (changed)
+            tagScopesEl.replaceChildren(...ordered);
+    };
+    const tagProvider = {
+        id: PAGE_TAGS_PROVIDER_ID,
+        triggers: ['#'],
+        query: (ctx) => {
+            if (opts.signal.aborted || ctx.signal.aborted)
+                return [];
+            const mySeq = ++tagQuerySeq;
+            const scopes = untrack(readVisibleScopes);
+            const defaultMeta = untrack(opts.getViewMeta);
+            const defaultRoot = untrack(opts.getViewRoot);
+            const activeScope = (tagScopeOverride ? scopes.find((s) => s.id === tagScopeOverride) : undefined)
+                ?? scopes.find((s) => s.id === defaultMeta.view || (defaultRoot !== null && s.root === defaultRoot))
+                ?? { id: defaultMeta.view, label: defaultMeta.label, root: defaultRoot, meta: defaultMeta };
+            box.dataset['tagView'] = activeScope.id;
+            syncTagScopes(scopes, activeScope.id);
+            ctx.signal.addEventListener('abort', () => {
+                if (tagQuerySeq !== mySeq)
+                    return;
+                const stillTag = isLeadingTagQuery(box.value) && Boolean(box.popupOpen);
+                hideTagScopes(!stillTag);
+                if (stillTag) {
+                    queueMicrotask(() => {
+                        if (tagQuerySeq === mySeq && (!box.popupOpen || !isLeadingTagQuery(box.value))) {
+                            tagScopeOverride = null;
+                        }
+                    });
+                }
+            }, { once: true });
+            const src = findPageSearch(activeScope.root);
+            const fb = activeScope.filterBox !== undefined ? activeScope.filterBox : findScopeFilterBox(activeScope.root);
+            return buildWorkbenchTagItems({
+                scopeId: activeScope.id,
+                scopeLabel: activeScope.label,
+                query: ctx.query,
+                source: src,
+                filterBox: fb,
+                onApplied: () => {
+                    tagScopeOverride = null;
+                    bumpFilterRev();
+                    untrack(() => syncActiveFiltersNow());
+                },
+                onFallbackSearch: (tag) => {
+                    tagScopeOverride = null;
+                    openFor({
+                        scopeId: activeScope.id,
+                        scopeRoot: activeScope.root,
+                        ...(activeScope.filterBox !== undefined ? { filterBox: activeScope.filterBox } : {}),
+                        meta: activeScope.meta,
+                        query: `#${tag} `,
+                    });
+                },
+            });
+        },
+    };
+    // 0px-when-inactive active-filter pill strip mounted right above the docked omnibox.
+    const filterHost = opts.filterBarHost ?? null;
+    let activeStrip = null;
+    let activeStripVisible = false;
+    let scopeWatchObs = null;
+    let watchedKey = '';
+    const pillMap = new Map();
+    const updateScopeWatchers = (entries) => {
+        if (typeof MutationObserver !== 'function' || !filterHost)
+            return;
+        const key = entries.map((e) => `${e.root ? (e.root.id || e.root.tagName) : '-'}:${e.hasSrc ? 1 : 0}`).join('|');
+        if (key === watchedKey)
+            return;
+        watchedKey = key;
+        scopeWatchObs?.disconnect();
+        scopeWatchObs = null;
+        const roots = entries.filter((e) => e.root !== null);
+        if (roots.length === 0)
+            return;
+        const obs = new MutationObserver((muts) => {
+            for (const m of muts) {
+                if (m.type === 'attributes') {
+                    bumpFilterRev();
+                    return;
+                }
+                for (const e of roots) {
+                    if (e.root && m.target === e.root) {
+                        bumpFilterRev();
+                        return;
+                    }
+                }
+                for (const n of m.addedNodes) {
+                    if (!isElementNode(n))
+                        continue;
+                    if (n.tagName === 'IMP-FILTER-BOX'
+                        || n.hasAttribute('data-imp-page-search')
+                        || n.querySelector?.('[data-imp-page-search], imp-filter-box')) {
+                        bumpFilterRev();
+                        return;
+                    }
+                }
+            }
+        });
+        for (const e of roots) {
+            obs.observe(e.root, {
                 childList: true,
-                subtree: true,
-                characterData: true,
+                subtree: !e.hasSrc,
                 attributes: true,
-                attributeFilter: ['hidden', 'open', 'aria-expanded', 'aria-label', 'data-state', 'data-modified', 'value', 'title', 'subtitle', 'data-imp-page-search'],
+                attributeFilter: ['data-imp-page-search', 'data-filter-active'],
             });
         }
-        let firstReactive = true;
-        const stopReactive = effect(() => {
-            const src = sourceSig.value;
-            if (src?.version)
-                void src.version.value;
-            if (src?.filterActive)
-                void src.filterActive.value;
-            if (opts.syncVersion)
-                void opts.syncVersion.value;
-            if (filterBox) {
-                void filterBox.value;
-                void filterBox.shortcuts;
-                void filterBox.active;
+        scopeWatchObs = obs;
+    };
+    const renderActiveFilters = () => {
+        if (!filterHost || opts.signal.aborted)
+            return;
+        const scopes = readVisibleScopes();
+        const multi = scopes.length > 1;
+        const watched = [];
+        const ordered = [];
+        const keep = new Set();
+        for (const sc of scopes) {
+            const src = findPageSearch(sc.root);
+            const fb = sc.filterBox !== undefined ? sc.filterBox : findScopeFilterBox(sc.root);
+            watched.push({ root: sc.root, hasSrc: Boolean(src) });
+            const srcFlag = Boolean(src?.filterActive?.value);
+            const fbActive = Boolean(fb?.active);
+            const fbVal = typeof fb?.value === 'string' ? fb.value.trim() : '';
+            const shortcuts = fb && Array.isArray(fb.shortcuts) ? fb.shortcuts : [];
+            const fromSrc = src?.getFilter?.();
+            const activeQuery = typeof fromSrc === 'string' ? fromSrc.trim() : fbVal;
+            const isActive = srcFlag || fbActive || activeQuery.length > 0;
+            const canClear = Boolean(fb || src?.clearFilter || src?.applyFilter);
+            if (!isActive || !canClear)
+                continue;
+            const parts = [];
+            if (activeQuery)
+                parts.push(activeQuery);
+            for (const s of shortcuts) {
+                if (s.active && s.label)
+                    parts.push(s.label);
             }
-            if (firstReactive) {
-                firstReactive = false;
-                return;
+            if (parts.length === 0) {
+                const fbLabel = sc.fallbackFilterLabel?.().trim();
+                parts.push(fbLabel || 'Filtered');
             }
-            untrack(() => scheduleRefresh());
-        });
-        sessionAc.signal.addEventListener('abort', stopReactive, { once: true });
-        if (trigger && trigger.isConnected && doc.activeElement !== trigger) {
-            trigger.focus({ preventScroll: true });
+            const summary = parts.join(' \u00b7 ');
+            const display = multi ? `${sc.label}: ${summary}` : summary;
+            keep.add(sc.id);
+            let pill = pillMap.get(sc.id);
+            if (!pill) {
+                defineIcon();
+                const wrap = doc.createElement('span');
+                wrap.className = 'imp-wb-active-filter';
+                wrap.dataset['part'] = 'active-filter';
+                wrap.dataset['scopeId'] = sc.id;
+                const edit = doc.createElement('button');
+                edit.type = 'button';
+                edit.className = 'imp-wb-active-filter-edit';
+                edit.dataset['action'] = 'edit-active-filter';
+                edit.dataset['scopeId'] = sc.id;
+                edit.setAttribute('aria-haspopup', 'listbox');
+                edit.setAttribute('aria-expanded', 'false');
+                const label = doc.createElement('span');
+                label.className = 'imp-wb-active-filter-label';
+                edit.append(createIconEl(doc, 'filter', 'sm'), label);
+                edit.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const cur = readVisibleScopes().find((s) => s.id === sc.id);
+                    if (!cur)
+                        return;
+                    toggle({
+                        trigger: edit,
+                        actionId: cur.actionId ?? `filter:${cur.id}`,
+                        scopeId: cur.id,
+                        scopeRoot: cur.root,
+                        ...(cur.filterBox !== undefined ? { filterBox: cur.filterBox } : {}),
+                        meta: cur.meta,
+                        syncTriggerAria: true,
+                    });
+                }, { signal: opts.signal });
+                const clear = doc.createElement('button');
+                clear.type = 'button';
+                clear.className = 'imp-wb-active-filter-clear';
+                clear.dataset['action'] = 'clear-active-filter';
+                clear.dataset['scopeId'] = sc.id;
+                clear.appendChild(createIconEl(doc, 'x', 'sm'));
+                clear.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const cur = readVisibleScopes().find((s) => s.id === sc.id);
+                    if (!cur)
+                        return;
+                    const curSrc = findPageSearch(cur.root);
+                    const curFb = cur.filterBox !== undefined ? cur.filterBox : findScopeFilterBox(cur.root);
+                    const fromKb = ev.detail === 0;
+                    batch(() => {
+                        clearScopeFilter(curSrc, curFb);
+                        bumpFilterRev();
+                        if (activeSession && activeSession.getScopeId() === cur.id)
+                            close(fromKb);
+                    });
+                    if (fromKb && !activeSession && !shouldSuppressAutoFocus(win)) {
+                        box.inputElement?.focus({ preventScroll: true });
+                    }
+                }, { signal: opts.signal });
+                wrap.append(edit, clear);
+                pill = { wrap, edit, label, clear };
+                pillMap.set(sc.id, pill);
+            }
+            if (pill.label.textContent !== display)
+                pill.label.textContent = display;
+            const editAria = `Edit ${sc.label} filter: ${summary}`;
+            if (pill.edit.getAttribute('aria-label') !== editAria)
+                pill.edit.setAttribute('aria-label', editAria);
+            if (pill.edit.title !== editAria)
+                pill.edit.title = editAria;
+            const clearAria = `Clear ${sc.label} filter`;
+            if (pill.clear.getAttribute('aria-label') !== clearAria)
+                pill.clear.setAttribute('aria-label', clearAria);
+            if (pill.clear.title !== clearAria)
+                pill.clear.title = clearAria;
+            const expanded = Boolean(activeSession && activeSession.getScopeId() === sc.id);
+            pill.edit.setAttribute('aria-expanded', String(expanded));
+            if (expanded && box.id)
+                pill.edit.setAttribute('aria-controls', box.id);
+            else
+                pill.edit.removeAttribute('aria-controls');
+            ordered.push(pill.wrap);
         }
-        box.openAndFocus();
+        updateScopeWatchers(watched);
+        for (const [id, pill] of pillMap) {
+            if (!keep.has(id)) {
+                pill.wrap.remove();
+                pillMap.delete(id);
+            }
+        }
+        const wantVis = ordered.length > 0;
+        if (wantVis) {
+            if (!activeStrip) {
+                activeStrip = doc.createElement('div');
+                activeStrip.className = 'imp-wb-active-filters';
+                activeStrip.dataset['part'] = 'active-filters';
+                activeStrip.setAttribute('role', 'group');
+                activeStrip.setAttribute('aria-label', 'Active filters');
+                if (box.parentNode === filterHost)
+                    filterHost.insertBefore(activeStrip, box);
+                else
+                    filterHost.appendChild(activeStrip);
+            }
+            activeStrip.hidden = false;
+            const changed = ordered.length !== activeStrip.children.length
+                || ordered.some((el, i) => activeStrip.children[i] !== el);
+            if (changed)
+                activeStrip.replaceChildren(...ordered);
+        }
+        else if (activeStrip) {
+            activeStrip.hidden = true;
+        }
+        if (wantVis !== activeStripVisible) {
+            activeStripVisible = wantVis;
+            untrack(measureShell);
+        }
+    };
+    syncActiveFiltersNow = renderActiveFilters;
+    const openFor = (req = {}) => {
+        if (opts.signal.aborted)
+            return;
+        if (activeSession)
+            close(false);
+        ensureProviderAttached();
+        pendingReq = req;
+        box.openBrowse('?', req.query ?? '');
+        if (!activeSession && pendingReq === req) {
+            pendingReq = null;
+            startSession(req);
+        }
     };
     const toggle = (req = {}) => {
         const trigger = req.trigger ?? null;
@@ -4271,32 +7022,61 @@ export function createWorkbenchPageSearch(opts) {
             clearSuppress();
             return;
         }
-        if (activeBox && (!trigger || activeTrigger === trigger || activeActionIdSig.peek() === (req.actionId ?? 'search'))) {
+        if (activeSession && (!trigger || activeSession.trigger === trigger || activeActionIdSig.peek() === (req.actionId ?? 'search'))) {
             close(true);
             return;
         }
         openFor(req);
     };
+    ensureProviderAttached();
+    const stopActiveFilters = filterHost
+        ? effect(() => {
+            void opts.routeKey.value;
+            if (opts.filterKey)
+                void opts.filterKey.value;
+            void openSig.value;
+            void activeActionIdSig.value;
+            void filterRev.value;
+            renderActiveFilters();
+        })
+        : null;
     let lastRoute = opts.routeKey.peek();
     const stopRoute = effect(() => {
         const next = opts.routeKey.value;
         if (next === lastRoute)
             return;
         lastRoute = next;
-        if (activeBox)
+        if (activeSession)
             untrack(() => close(false));
+        tagScopeOverride = null;
+        if (box.popupOpen && isLeadingTagQuery(box.value))
+            untrack(reevalProviders);
+        else
+            hideTagScopes(true);
     });
     opts.signal.addEventListener('abort', () => {
         stopRoute();
+        stopActiveFilters?.();
+        scopeWatchObs?.disconnect();
+        scopeWatchObs = null;
         clearSuppress();
         close(false);
+        hideTagScopes(true);
+        tagScopesEl?.remove();
+        tagScopesEl = null;
+        tagScopeChips.clear();
+        activeStrip?.remove();
+        activeStrip = null;
+        pillMap.clear();
     }, { once: true });
     return {
+        provider,
+        tagProvider,
         open: openSig,
         activeActionId: activeActionIdSig,
         openFor,
         toggle,
         close,
-        refresh: () => activeRefresh?.(),
+        refresh: () => activeSession?.refresh(),
     };
 }

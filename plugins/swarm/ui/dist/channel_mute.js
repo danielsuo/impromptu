@@ -18,7 +18,7 @@ const normSid = (raw) => {
     const s = raw?.trim() || 'default';
     return PROTO_KEYS.has(s) ? 'default' : s;
 };
-/** Strips a single leading `channel:` or `#` prefix without splitting on `::` namespaces. */
+/** Strips a single leading `channel:`, `>`, or `#` prefix without splitting on `::` namespaces. */
 export function normalizeChannelParam(raw) {
     if (typeof raw !== 'string')
         return '';
@@ -27,7 +27,7 @@ export function normalizeChannelParam(raw) {
         return '';
     if (lower.startsWith(CHANNEL_PREFIX))
         return lower.slice(CHANNEL_PREFIX.length).trim();
-    if (lower.startsWith('#'))
+    if (lower.startsWith('>') || lower.startsWith('#'))
         return lower.slice(1).trim();
     return lower;
 }

@@ -38,6 +38,12 @@ pub trait ShellSandbox: Send + Sync {
     fn sandbox_config(&self) -> Option<SandboxConfig> {
         None
     }
+
+    fn network_namespace_active(&self) -> bool {
+        self.sandbox_config().is_some_and(|sb| {
+            crate::sandbox::network_namespace_active(&sb, cached_sandbox_capabilities())
+        })
+    }
 }
 
 impl ShellSandbox for SandboxConfig {
@@ -424,7 +430,7 @@ fn prefix_matches(segment: &str, prefix: &str) -> bool {
 /// extracting embedded command/process substitutions (`$(...)`, `` `...` ``, `<(...)`, `>(...)`)
 /// — including `$(...)` and `` `...` `` inside double quotes — and marking any unclosed
 /// substitution or quote so prefix checks fail closed.
-fn split_prefix_segments_and_substitutions(
+pub(crate) fn split_prefix_segments_and_substitutions(
     src: &str,
 ) -> (Vec<String>, Vec<String>, Option<&'static str>) {
     let bytes = src.as_bytes();
@@ -616,13 +622,13 @@ fn split_prefix_segments_and_substitutions(
 }
 
 /// Extracts the inner body and end offset (past matching `)`) of a `$(...)` starting at `start`.
-fn extract_dollar_paren(src: &str, start: usize) -> Option<(String, usize)> {
+pub(crate) fn extract_dollar_paren(src: &str, start: usize) -> Option<(String, usize)> {
     debug_assert_eq!(&src.as_bytes()[start..start + 2], b"$(");
     extract_paren_group(src, start + 1)
 }
 
 /// Extracts the inner body and end offset (past matching `)`) of a `(...)` starting at `open_idx`.
-fn extract_paren_group(src: &str, open_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn extract_paren_group(src: &str, open_idx: usize) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if open_idx >= len || bytes[open_idx] != b'(' {
@@ -684,7 +690,7 @@ fn extract_paren_group(src: &str, open_idx: usize) -> Option<(String, usize)> {
 
 /// Extracts the inner body (with `\` escapes unescaped for nested `` \` ``) and end offset of a
 /// backtick substitution starting at `open_idx`.
-fn extract_backtick(src: &str, open_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn extract_backtick(src: &str, open_idx: usize) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     if open_idx >= len || bytes[open_idx] != b'`' {
@@ -758,14 +764,13 @@ fn collect_arith_substitutions(
     }
 }
 
-/// Strips a surrounding subshell `(...)` or brace group `{ ... }` (plus optional trailing
-/// redirections on the group) and returns the inner compound command list if `seg` is a grouped
-/// command.
-fn unwrap_compound_group(seg: &str) -> Option<&str> {
+/// Strips a surrounding subshell `(...)` or brace group `{ ... }` and returns
+/// `(inner_command_list, trailing_redirections)` if `seg` is a grouped command.
+pub(crate) fn unwrap_compound_group_with_rest(seg: &str) -> Option<(&str, &str)> {
     let s = seg.trim();
     if s.starts_with('(') {
         if let Some((_, end)) = extract_paren_group(s, 0) {
-            return Some(s[1..end - 1].trim());
+            return Some((s[1..end - 1].trim(), s[end..].trim()));
         }
     }
     if let Some(after_open) = s.strip_prefix('{') {
@@ -774,12 +779,16 @@ fn unwrap_compound_group(seg: &str) -> Option<&str> {
             if let Some(close_pos) = s.rfind('}') {
                 if close_pos > 1 {
                     let inner = s[1..close_pos].trim().trim_end_matches(';').trim();
-                    return Some(inner);
+                    return Some((inner, s[close_pos + 1..].trim()));
                 }
             }
         }
     }
     None
+}
+
+fn unwrap_compound_group(seg: &str) -> Option<&str> {
+    unwrap_compound_group_with_rest(seg).map(|(inner, _)| inner)
 }
 
 fn check_command_prefixes_depth(
@@ -890,7 +899,7 @@ fn check_command_prefixes_depth(
     Ok(())
 }
 
-fn strip_leading_compound_keyword(s: &str) -> &str {
+pub(crate) fn strip_leading_compound_keyword(s: &str) -> &str {
     for kw in ["then", "elif", "else", "while", "until", "if", "do"] {
         if let Some(rest) = s.strip_prefix(kw) {
             if rest.starts_with(char::is_whitespace) || rest.starts_with(['(', '{', '!']) {

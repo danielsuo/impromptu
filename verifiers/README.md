@@ -56,7 +56,9 @@ subdirectory via `bash verifiers/<stage>.sh`.
         `include_state = true`, `boundary-store-domain`, `security-door-class`
         incl. networked package-install ban, `docs-skill-paths`,
         `ui-skills-inventory-sync`, `agents-md-sync`, `oss-leak-guard` across
-        `specs/**/*.md` + `release-workflow-paths`, `specs-index-sync`
+        `specs/**/*.md` + `release-workflow-paths`, `mobile-version-sync` +
+        `mobile-workflow-contract` (for `.github/workflows/{ios,android}.yml`),
+        `specs-index-sync`
         validating `specs/*.md` YAML frontmatter and 1:1 `specs/README.md`
         bijection, `md-path-allowlist`, `crate-inventory-sync`,
         `docs-generated-parity`, `docs-dead-paths`, and `dep-budget` enforcing
@@ -111,7 +113,9 @@ subdirectory via `bash verifiers/<stage>.sh`.
      `verifiers/test_create_plugin.py` (deterministic scaffold and drift tests
      for `skills/create-plugin/` across `asset`, `oop` shell/Rust, and `inproc`
      flavors, `--with-ui`/`--with-skill`, `imp plugin {check,compat,test}`,
-     Rust compile/test checks, and `SKILL.md` budgets), and runs
+     Rust compile/test checks, and `SKILL.md` budgets) and
+     `verifiers/test_views_skill.py` (hermetic scaffold, validator, data-model,
+     taint, UX lint, and class-deletion tests for `ui/skills/views/`), and runs
      `./verifiers/pre_push_audit.sh --skip-tests` when present.
 
 4. **Stage 3 — `verifiers/mutants.sh`**:

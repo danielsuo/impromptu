@@ -577,7 +577,8 @@
   .imp-wb-settings-cat[hidden],
   .imp-wb-devices[hidden],
   .imp-wb-devices [hidden],
-  .imp-wb-pair-body [hidden] {
+  .imp-wb-pair-body [hidden],
+  [data-part='offline-shell'] [hidden] {
     display: none;
   }
 
@@ -834,6 +835,58 @@
     gap: var(--imp-space-2);
   }
 
+  .imp-wb-storage-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-2);
+    margin-block-start: var(--imp-space-1);
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  .imp-wb-storage-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--imp-space-2);
+    margin: var(--imp-space-2) 0 0;
+    padding: 0;
+  }
+
+  .imp-wb-storage-cell {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-0h);
+    padding: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-surface-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-storage-cell > dt {
+    font-size: var(--imp-fs-2xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-storage-cell > dd {
+    margin: 0;
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    color: var(--imp-fg);
+    font-variant-numeric: tabular-nums lining-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-storage-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--imp-space-2);
+    margin-block-start: var(--imp-space-3);
+  }
+
   @media (max-width: 767.98px) {
     .imp-wb-setting-row {
       grid-template-columns: minmax(0, 1fr);
@@ -855,6 +908,10 @@
 
     .imp-wb-device-actions {
       justify-content: flex-start;
+    }
+
+    .imp-wb-storage-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 

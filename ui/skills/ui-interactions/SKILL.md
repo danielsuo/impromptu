@@ -31,6 +31,10 @@ instant, predictable, and non-lossy.
     recover, how keyboard/command-palette actions dispatch, how URL/scroll/focus
     state survives updates, and how untracked/error states report honestly.
 -   **Don't use `ui-interactions` for**:
+    -   Declarative View Class & View Instance design, dashboard UX, Store data
+        modeling, `ViewSpec` / `UiDocument` validation, or class/instance
+        lifecycle -> **`views`** (`ui/skills/views/SKILL.md`; live SSE build
+        stages -> **`ui-construct`**).
     -   Motion durations, easing curves, springs, `@starting-style`, GPU
         compositor rules, or `prefers-reduced-motion` -> **`ui-animations`**.
     -   Table reconciliation, multi-segment SVG charts, `<select>`/`tree` DOM,

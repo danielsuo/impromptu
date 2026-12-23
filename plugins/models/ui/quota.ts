@@ -3,13 +3,14 @@
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
 import { formatNumber } from '@imp/core/format';
 import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion';
-import { untrack } from '@imp/core/reactive';
+import { signal as createSignal, untrack } from '@imp/core/reactive';
 import { defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { ImpElement, type PropSpec, defineComponent } from '@imp/components/element';
 import { defineIcon } from '@imp/components/icon';
 import { type ImpInput, type InputValueDetail, defineInput } from '@imp/components/input';
 import { defineMeter } from '@imp/components/meter';
+import { type PageSearchItem, registerPageSearch } from '@imp/components/omnibox_search';
 import '@imp/components/select';
 import type { ImpSelect, SelectOption } from '@imp/components/select';
 import { defineSkeleton } from '@imp/components/skeleton';
@@ -24,6 +25,8 @@ import {
   type ModelEndpointRow,
   type ModelEndpointsSummary,
   type ModelVisibilityFilter,
+  QUOTA_SEARCH_TAGS,
+  collectModelEndpointSearchTags,
   filterModelEndpoints,
   modelEndpointsSignature,
   projectModelEndpoints,
@@ -177,6 +180,7 @@ export class ImpModelsQuotaView extends ImpElement {
     loading: { kind: 'boolean' },
     refreshing: { kind: 'boolean' },
     readOnly: { kind: 'boolean', attr: 'read-only' },
+    offline: { kind: 'boolean' },
     error: { kind: 'string', default: '' },
     window: { kind: 'string', default: DEFAULT_QUOTA_WINDOW, values: ['5m', '1h', '6h', '24h', '7d'] },
     scope: { kind: 'string', default: 'shared-slot', values: ['shared-slot', 'models'] },
@@ -185,6 +189,7 @@ export class ImpModelsQuotaView extends ImpElement {
   declare loading: boolean;
   declare refreshing: boolean;
   declare readOnly: boolean;
+  declare offline: boolean;
   declare error: string;
   declare window: QuotaWindowId;
   declare scope: QuotaScopeFilter;
@@ -208,6 +213,9 @@ export class ImpModelsQuotaView extends ImpElement {
   #epSnap: QuotaSnapshot | null = null;
   #epRows: readonly ModelEndpointRow[] = [];
   #epSummary: ModelEndpointsSummary | null = null;
+  readonly #searchVersion = createSignal(0);
+  readonly #searchFilter = createSignal('');
+  readonly #searchActive = createSignal(false);
 
   #built = false;
   #hasRendered = false;
@@ -538,6 +546,37 @@ export class ImpModelsQuotaView extends ImpElement {
     }, { once: true });
     this.dataset['inShell'] = this.closest('[data-widget="workbench.shell"]') ? 'true' : 'false';
 
+    registerPageSearch(this, {
+      id: 'models.quota',
+      label: 'Search Quota',
+      placeholder: 'Search quota or #tag\u2026',
+      version: this.#searchVersion,
+      filterActive: this.#searchActive,
+      getTags: () => {
+        const { summary } = this.#getEndpoints(this.#snapshot);
+        if (summary.excluded === 0 && summary.dropped === 0) return QUOTA_SEARCH_TAGS;
+        return QUOTA_SEARCH_TAGS.map((t) =>
+          (t.tag === 'excluded' && summary.excluded > 0) || (t.tag === 'dropped' && summary.dropped > 0)
+            ? { ...t, alwaysShow: true }
+            : t,
+        );
+      },
+      getFilter: () => this.#searchFilter.value,
+      applyFilter: (q) => {
+        const next = q.trim();
+        this.#query = next;
+        if (this.#searchInput) this.#searchInput.value = next;
+        if (next && this.scope !== 'models') this.scope = 'models';
+        if (this.isConnected) this.#render();
+        this.#emitRoute({ replace: true });
+        this.bumpEpoch();
+      },
+      clearFilter: () => {
+        this.clearFilters();
+      },
+      getItems: () => this.#buildSearchItems(),
+    }, signal);
+
     this.#scopeTabs!.addEventListener(
       'imp-change',
       (ev) => this.#selectScope((ev as CustomEvent<TabsChangeDetail>).detail.value),
@@ -605,17 +644,22 @@ export class ImpModelsQuotaView extends ImpElement {
     this.effect(() => {
       void this.loading;
       void this.refreshing;
+      void this.offline;
       untrack(() => this.#syncRefreshUi());
     });
 
     this.effect(() => {
       void this.loading;
       const ro = this.readOnly;
+      const off = this.offline;
       void this.error;
       void this.window;
       void this.scope;
       untrack(() => {
-        if (this.#drawer) this.#drawer.readOnly = ro;
+        if (this.#drawer) {
+          this.#drawer.readOnly = ro;
+          this.#drawer.offline = off;
+        }
         this.#render();
       });
     });
@@ -732,6 +776,9 @@ export class ImpModelsQuotaView extends ImpElement {
           door: 'two-way',
           capabilities: ['plugin.action:models'],
           run: () => {
+            if (this.offline) {
+              throw Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_ONE_WAY' });
+            }
             this.#requestRefresh();
           },
         },
@@ -795,11 +842,12 @@ export class ImpModelsQuotaView extends ImpElement {
     tabs: { readonly value: string; readonly items: ReadonlyArray<{ readonly id: string; readonly label: string; readonly count?: string }> } | null,
   ): void {
     if (!inShell || !this.isConnected) return;
+    const off = this.offline;
     const tabsSig = tabs ? `${tabs.value}:${tabs.items.map((t) => `${t.id}=${t.label}#${t.count ?? ''}`).join('|')}` : '';
-    const sig = `${busy ? 1 : 0}:${refreshing ? 1 : 0}:${tabsSig}`;
+    const sig = `${busy ? 1 : 0}:${refreshing ? 1 : 0}:${off ? 1 : 0}:${tabsSig}`;
     if (sig === this.#lastViewActionsSig) return;
     this.#lastViewActionsSig = sig;
-    const label = refreshing ? 'Refreshing quota…' : 'Refresh quota';
+    const label = off ? 'Unavailable offline' : refreshing ? 'Refreshing quota…' : 'Refresh quota';
     this.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
       bubbles: true,
       detail: {
@@ -813,6 +861,7 @@ export class ImpModelsQuotaView extends ImpElement {
             part: 'refresh',
             ariaLabel: label,
             title: label,
+            ...(off ? { disabled: true } : {}),
             loading: busy,
             onActivate: this.#onTopbarRefresh,
             onTriggerChange: this.#onTopbarRefreshTrigger,
@@ -845,7 +894,7 @@ export class ImpModelsQuotaView extends ImpElement {
   }
 
   #requestRefresh(): void {
-    if (this.refreshing) return;
+    if (this.refreshing || this.offline) return;
     this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'view' });
   }
 
@@ -934,7 +983,10 @@ export class ImpModelsQuotaView extends ImpElement {
     this.#filterEmpty!.title = title;
     this.#filterEmpty!.description = description;
     this.#filterEmptyLabel!.textContent = btnLabel;
-    this.#filterEmptyBtn!.setAttribute('aria-label', btnLabel);
+    const offRefresh = mode === 'refresh' && this.offline;
+    this.#filterEmptyBtn!.disabled = offRefresh;
+    this.#filterEmptyBtn!.title = offRefresh ? 'Unavailable offline' : '';
+    this.#filterEmptyBtn!.setAttribute('aria-label', offRefresh ? 'Unavailable offline' : btnLabel);
     this.#filterEmpty!.hidden = false;
   }
 
@@ -1157,9 +1209,11 @@ export class ImpModelsQuotaView extends ImpElement {
   #syncRefreshUi(emitTopbar = true): void {
     if (!this.#built) return;
     const refreshing = this.refreshing;
+    const off = this.offline;
     const busy = refreshing || this.loading;
-    const label = refreshing ? 'Refreshing quota…' : 'Refresh quota';
+    const label = off ? 'Unavailable offline' : refreshing ? 'Refreshing quota…' : 'Refresh quota';
     this.#refreshBtn!.loading = busy;
+    this.#refreshBtn!.disabled = off;
     if (busy) this.#refreshBtn!.setAttribute('aria-busy', 'true');
     else this.#refreshBtn!.removeAttribute('aria-busy');
     this.#refreshBtn!.setAttribute('aria-label', label);
@@ -1167,9 +1221,18 @@ export class ImpModelsQuotaView extends ImpElement {
     if (this.#refreshLabel) {
       this.#refreshLabel.textContent = refreshing ? 'Refreshing…' : 'Refresh';
     }
-    if (this.#inlineRetryBtn) this.#inlineRetryBtn.loading = refreshing;
+    if (this.#inlineRetryBtn) {
+      this.#inlineRetryBtn.loading = refreshing;
+      this.#inlineRetryBtn.disabled = off;
+      this.#inlineRetryBtn.title = off ? 'Unavailable offline' : '';
+    }
     this.#statePrimaryBtn!.loading = refreshing;
-    if (this.#drawer) this.#drawer.refreshing = refreshing;
+    this.#statePrimaryBtn!.disabled = off;
+    this.#statePrimaryBtn!.title = off ? 'Unavailable offline' : '';
+    if (this.#drawer) {
+      this.#drawer.refreshing = refreshing;
+      this.#drawer.offline = off;
+    }
     if (emitTopbar && this.#hasRendered) {
       this.#emitViewActions(this.dataset['inShell'] === 'true', busy, refreshing, this.#lastTopbarTabs);
     }
@@ -1309,6 +1372,7 @@ export class ImpModelsQuotaView extends ImpElement {
     const sig = modelEndpointsSignature(filtered, summary, {
       visibility: this.#visibility,
       readOnly: this.readOnly,
+      offline: this.offline,
       highlightedModelId: this.#highlightedModelId,
       collapsedProviders: this.#collapsedProviders,
     });
@@ -1327,6 +1391,7 @@ export class ImpModelsQuotaView extends ImpElement {
         summary,
         visibility: this.#visibility,
         readOnly: this.readOnly,
+        offline: this.offline,
         highlightedModelId: this.#highlightedModelId,
         collapsedProviders: this.#collapsedProviders,
         onToggleProvider: (prov) => {
@@ -1339,7 +1404,7 @@ export class ImpModelsQuotaView extends ImpElement {
           this.inspectPool(bk, mid, op);
         },
         onSetDefaultModel: (modelId) => {
-          if (this.readOnly) return;
+          if (this.readOnly || this.offline) return;
           this.emit<ModelSetDefaultDetail>('imp-model-set-default', {
             modelId,
             previousModelId: this.#snapshot.defaultModel ?? null,
@@ -1384,6 +1449,57 @@ export class ImpModelsQuotaView extends ImpElement {
     }
   }
 
+  #syncSearchState(activeScope: QuotaScopeFilter): void {
+    const inModels = activeScope === 'models';
+    const q = inModels ? this.#query.trim() : '';
+    const active = inModels && (q.length > 0 || this.#provider.length > 0 || this.#visibility !== 'usable');
+    if (this.#searchFilter.peek() !== q) this.#searchFilter.value = q;
+    if (this.#searchActive.peek() !== active) this.#searchActive.value = active;
+    this.#searchVersion.value = this.#searchVersion.peek() + 1;
+  }
+
+  #buildSearchItems(): readonly PageSearchItem[] {
+    const snap = this.#snapshot;
+    const inModels = this.scope === 'models';
+    const out: PageSearchItem[] = [];
+    if (!inModels) {
+      for (const f of filterQuotaBuckets(snap, { scope: 'shared-slot', includeHidden: false })) {
+        const b = f.bucket;
+        out.push({
+          id: `quota:slot:${b.bucketKey}`,
+          label: b.displayName || b.bucketId,
+          description: [b.provider, b.freshnessText].filter(Boolean).join(' \u00b7 '),
+          category: 'Quota',
+          icon: 'gauge',
+          badge: 'Slot',
+          keywords: [b.bucketId, b.bucketKey, b.provider],
+          onSelect: () => { this.inspectPool(b.bucketKey); },
+        });
+      }
+    }
+    const { rows } = this.#getEndpoints(snap);
+    const vis = filterModelEndpoints(rows, {
+      provider: inModels ? this.#provider : '',
+      visibility: inModels ? this.#visibility : 'usable',
+      query: inModels ? this.#query : '',
+    });
+    for (const r of vis.slice(0, 200)) {
+      const m = r.model;
+      out.push({
+        id: `quota:model:${m.provider}:${m.id}`,
+        label: m.displayName || m.id,
+        description: [m.provider, r.headroomText, r.poolLabel].filter(Boolean).join(' \u00b7 '),
+        category: 'Quota',
+        icon: 'gauge',
+        badge: r.status.label,
+        keywords: [m.id, m.provider, ...m.aliases],
+        tags: collectModelEndpointSearchTags(r),
+        onSelect: () => { this.focusModel(m.id); },
+      });
+    }
+    return out;
+  }
+
   #render(): void {
     if (!this.#built) return;
     const snap = this.#snapshot;
@@ -1399,6 +1515,7 @@ export class ImpModelsQuotaView extends ImpElement {
 
     const activeScope: QuotaScopeFilter = this.scope === 'models' ? 'models' : 'shared-slot';
     this.dataset['scope'] = activeScope;
+    this.#syncSearchState(activeScope);
     const slotCount = snap.scopes.sharedSlot;
     const slotCountLabel = slotCount > 0 ? formatNumber(slotCount) : undefined;
     const tabs = [
@@ -1441,19 +1558,25 @@ export class ImpModelsQuotaView extends ImpElement {
     }
     this.#loadingEl!.hidden = true;
 
-    // State 2: Blocking error when no pools or models are loaded yet.
-    if (errMsg && !hasAnyData) {
+    // State 2: Blocking offline or error card when no pools or models are loaded yet.
+    if ((errMsg || (this.offline && !this.#hasData)) && !hasAnyData) {
       this.#loadingSince = null;
-      this.dataset['state'] = 'error';
+      const isOff = this.offline;
+      this.dataset['state'] = isOff ? 'offline' : 'error';
       this.removeAttribute('data-compact-slots');
       this.#setFilterControlsHidden(true);
       this.#syncTitlebarVisibility(inShell, true);
       this.#stateCard!.hidden = false;
-      this.#stateCard!.kind = 'error';
-      this.#stateCard!.title = 'Unable to load quota telemetry';
-      this.#stateCard!.description = errMsg;
+      this.#stateCard!.kind = isOff ? 'offline' : 'error';
+      this.#stateCard!.icon = isOff ? 'wifi-off' : '';
+      this.#stateCard!.title = isOff ? 'Quota not available offline' : 'Unable to load quota telemetry';
+      this.#stateCard!.description = isOff
+        ? (errMsg || 'Quota telemetry has not been cached on this device yet. Reconnect to load it.')
+        : errMsg;
       this.#statePrimaryLabel!.textContent = 'Retry';
-      this.#statePrimaryBtn!.setAttribute('aria-label', 'Retry loading quota');
+      this.#statePrimaryBtn!.disabled = isOff;
+      this.#statePrimaryBtn!.title = isOff ? 'Unavailable offline' : '';
+      this.#statePrimaryBtn!.setAttribute('aria-label', isOff ? 'Unavailable offline' : 'Retry loading quota');
       this.#stateSecondaryBtn!.hidden = true;
       this.#contentEl!.hidden = true;
       this.#inlineErrorEl!.hidden = true;
@@ -1473,7 +1596,9 @@ export class ImpModelsQuotaView extends ImpElement {
       this.#stateCard!.title = 'No model providers configured';
       this.#stateCard!.description = 'Configure a model provider in Settings, or refresh to check current slots and model endpoints.';
       this.#statePrimaryLabel!.textContent = 'Refresh';
-      this.#statePrimaryBtn!.setAttribute('aria-label', 'Refresh quota');
+      this.#statePrimaryBtn!.disabled = this.offline;
+      this.#statePrimaryBtn!.title = this.offline ? 'Unavailable offline' : '';
+      this.#statePrimaryBtn!.setAttribute('aria-label', this.offline ? 'Unavailable offline' : 'Refresh quota');
       this.#stateSecondaryBtn!.hidden = false;
       this.#contentEl!.hidden = true;
       this.#inlineErrorEl!.hidden = true;

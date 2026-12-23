@@ -189,11 +189,7 @@ impl ActorLiveness {
                     .map(|s| crate::actors::strip_agent_prefix(s).to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
             });
-            if let Some(ref trunk) = fork_of {
-                if crate::role_fork::is_live_detached_fork_pid(pid, Some(bare), Some(trunk)) {
-                    return Ok(None);
-                }
-            }
+            let _ = (fork_of, bare);
         }
 
         let work_edges = read_edges(sf, &format!("edges?src={}&kind=working_on", node.id)).await?;

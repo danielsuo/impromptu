@@ -2,7 +2,9 @@
 // (`specs/tasks.md` §§5, 7, 10.1 M2.1 + M2.2).
 // Zero cross-plugin imports: depends only on `@imp/core/*`, `@imp/components/*`, and structural Workbench host interfaces.
 
+import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 import type { ImpClient } from '@imp/core/client';
+import type { QueryResult } from '@imp/core/mount';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
 import type { JsonValue, SyncStatus } from '@imp/core/state';
 import type { WidgetRegistry } from '@imp/core/widgets';
@@ -16,8 +18,16 @@ import {
   registerWidgets as registerBoardAndDetailWidgets,
 } from './tasks_board.js';
 import {
+  TASKS_TOOL_ACCESS_SYNC_EVENT,
+  type MergeTrainSummary,
+  type NeedsYouCounts,
+  type StageCounts,
   type TaskDefaultTabSetting,
+  formatTasksBlocked,
   normalizeDefaultTabSetting,
+  parseMergeTrainSummary,
+  parseNeedsYouCounts,
+  parseStageCounts,
 } from './tasks_model.js';
 import {
   type TasksOfflineCacheLike,
@@ -30,11 +40,14 @@ import {
   type TaskMarkdownOptions,
   type TaskProfileLinkOptions,
   type TasksDetailHandle,
+  type TasksReadableState,
+  type TasksStoreNodeLike,
   type TasksUiHost,
   appendTaskInlineMarkdown,
   createTaskMarkdownTitleEl,
   createTaskPrincipalBadge,
   createTaskProfileLink,
+  createTaskResolutionBadge,
   createTaskWaitingBadge,
   flushTaskMarkdown,
   formatWaitingLabel,
@@ -54,6 +67,7 @@ export {
   createTaskMarkdownTitleEl,
   createTaskPrincipalBadge,
   createTaskProfileLink,
+  createTaskResolutionBadge,
   createTaskWaitingBadge,
   flushTaskMarkdown,
   formatWaitingLabel,
@@ -74,6 +88,7 @@ export type {
 };
 export * from './tasks_model.js';
 export * from './tasks_offline.js';
+export * from './tasks_views.js';
 
 export const TASKS_NAV_SLOT_ID = 'tasks' as const;
 export const TASKS_NAV_ORDER = 30;
@@ -82,6 +97,8 @@ export const DEFAULT_TASKS_BADGE_CAP = 99;
 
 export type TasksBadgePreset =
   | 'in_progress'
+  | 'needs_you'
+  | 'waiting_on_me'
   | 'needs_decision'
   | 'attention'
   | 'active'
@@ -114,11 +131,20 @@ export interface TasksSummarySnapshot {
   readonly needsDecisionCount: number | null;
   readonly attentionCount: number | null;
   readonly proposalCount: number | null;
+  readonly pendingToolAccessCount?: number | null;
   readonly activeCount: number | null;
   readonly openCount: number | null;
   readonly customCount: number | null;
   readonly total: number | null;
   readonly truncated: boolean;
+  readonly needsYouCounts?: NeedsYouCounts | null;
+  readonly stageCounts?: StageCounts | null;
+  readonly todoReadyCount?: number | null;
+  readonly runningCount?: number | null;
+  readonly done30mCount?: number | null;
+  readonly done24hCount?: number | null;
+  readonly defaultDeferMs?: number | null;
+  readonly mergeTrain?: MergeTrainSummary | null;
 }
 
 export interface TasksChromeSecondaryBadge {
@@ -190,6 +216,8 @@ export interface TasksSummaryWatcher {
 
 const VALID_PRESETS: ReadonlySet<TasksBadgePreset> = new Set([
   'in_progress',
+  'needs_you',
+  'waiting_on_me',
   'needs_decision',
   'attention',
   'active',
@@ -208,6 +236,8 @@ const VALID_TONES: ReadonlySet<TasksBadgeConcreteTone> = new Set([
 
 const DEFAULT_PRESET_TONE: Readonly<Record<TasksBadgePreset, TasksBadgeConcreteTone>> = Object.freeze({
   in_progress: 'accent',
+  needs_you: 'warn',
+  waiting_on_me: 'warn',
   needs_decision: 'warn',
   attention: 'warn',
   active: 'accent',
@@ -304,6 +334,12 @@ export function parseTasksSummaryPayload(raw: unknown): TasksSummarySnapshot | n
   const proposalCount = readNonNegInt(
     badge['proposal_count'] ?? badge['proposalCount'] ?? raw['proposal_count'],
   );
+  const pendingToolAccessCount = readNonNegInt(
+    raw['pending_tool_access_count']
+      ?? raw['pendingToolAccessCount']
+      ?? badge['pending_tool_access_count']
+      ?? badge['pendingToolAccessCount'],
+  );
   const activeCount = readNonNegInt(
     badge['active_count'] ?? badge['activeCount'] ?? raw['active_count'] ?? raw['active'],
   );
@@ -315,6 +351,14 @@ export function parseTasksSummaryPayload(raw: unknown): TasksSummarySnapshot | n
   );
   const total = readNonNegInt(badge['total'] ?? raw['total']);
   const truncated = Boolean(badge['truncated'] ?? raw['truncated']);
+  const needsYouCounts = parseNeedsYouCounts(raw['needs_you_counts'] ?? raw['needsYouCounts']);
+  const stageCounts = parseStageCounts(raw['stage_counts'] ?? raw['stageCounts']);
+  const todoReadyCount = readNonNegInt(raw['todo_ready_count'] ?? raw['todoReadyCount']);
+  const runningCount = readNonNegInt(raw['running_count'] ?? raw['runningCount']);
+  const done30mCount = readNonNegInt(raw['done_30m_count'] ?? raw['done30mCount']);
+  const done24hCount = readNonNegInt(raw['done_24h_count'] ?? raw['done24hCount']);
+  const defaultDeferMs = readNonNegInt(raw['default_defer_ms'] ?? raw['defaultDeferMs']);
+  const mergeTrain = parseMergeTrainSummary(raw['merge_train'] ?? raw['mergeTrain']);
 
   if (
     count === null
@@ -325,6 +369,8 @@ export function parseTasksSummaryPayload(raw: unknown): TasksSummarySnapshot | n
     && activeCount === null
     && openCount === null
     && customCount === null
+    && needsYouCounts === null
+    && pendingToolAccessCount === null
   ) {
     return null;
   }
@@ -342,11 +388,20 @@ export function parseTasksSummaryPayload(raw: unknown): TasksSummarySnapshot | n
     needsDecisionCount,
     attentionCount,
     proposalCount,
+    pendingToolAccessCount,
     activeCount,
     openCount,
     customCount,
     total,
     truncated,
+    needsYouCounts,
+    stageCounts,
+    todoReadyCount,
+    runningCount,
+    done30mCount,
+    done24hCount,
+    defaultDeferMs,
+    mergeTrain,
   });
 }
 
@@ -431,6 +486,10 @@ function formatPresetAriaLabel(preset: TasksBadgePreset, count: number): string 
   switch (preset) {
     case 'in_progress':
       return `Tasks · ${count} in progress`;
+    case 'needs_you':
+      return `Tasks · ${count} need you`;
+    case 'waiting_on_me':
+      return `Tasks · ${count} waiting on you`;
     case 'needs_decision':
       return `Tasks · ${count} waiting on decision`;
     case 'attention':
@@ -450,10 +509,20 @@ function selectPresetCount(summary: TasksSummarySnapshot, preset: TasksBadgePres
       return 0;
     case 'in_progress':
       return summary.inProgressCount ?? (summary.preset === 'in_progress' ? summary.count : null);
+    case 'needs_you':
+      return summary.needsYouCounts?.total
+        ?? (summary.preset === 'needs_you' ? summary.count : (summary.attentionCount ?? summary.pendingToolAccessCount ?? null));
+    case 'waiting_on_me':
+      return summary.needsYouCounts
+        ? summary.needsYouCounts.decision + summary.needsYouCounts.review + summary.needsYouCounts.triage
+        : (summary.preset === 'waiting_on_me' ? summary.count : (summary.needsDecisionCount ?? summary.pendingToolAccessCount ?? null));
     case 'needs_decision':
-      return summary.needsDecisionCount ?? (summary.preset === 'needs_decision' ? summary.count : null);
+      return summary.needsDecisionCount
+        ?? (summary.preset === 'needs_decision' ? summary.count : (summary.pendingToolAccessCount ?? null));
     case 'attention':
-      return summary.attentionCount ?? summary.needsDecisionCount ?? (summary.preset === 'attention' ? summary.count : null);
+      return summary.attentionCount
+        ?? summary.needsDecisionCount
+        ?? (summary.preset === 'attention' ? summary.count : (summary.pendingToolAccessCount ?? null));
     case 'active':
       return summary.activeCount ?? (summary.preset === 'active' ? summary.count : null);
     case 'open':
@@ -510,23 +579,37 @@ export function buildTasksBadgeIndicator(
       : (presetMatchesServer && summary.tone ? summary.tone : DEFAULT_PRESET_TONE[effectivePreset]);
 
   const blockedCount = Math.max(0, summary.blockedCount ?? 0);
+  const pendingApprovals = Math.max(0, summary.pendingToolAccessCount ?? 0);
+  const primaryIncludesApprovals =
+    effectivePreset === 'needs_you'
+    || effectivePreset === 'waiting_on_me'
+    || effectivePreset === 'needs_decision'
+    || effectivePreset === 'attention';
+  const secondaryApprovals = primaryIncludesApprovals ? 0 : pendingApprovals;
+  const secondaryCount = blockedCount + secondaryApprovals;
+  const secondaryTone: TasksBadgeConcreteTone = blockedCount > 0 ? 'danger' : 'warn';
   const primaryLabel = presetMatchesServer && summary.ariaLabel && count > 0
     ? summary.ariaLabel
     : formatPresetAriaLabel(effectivePreset, count);
+  const blockedLabel = blockedCount > 0 ? formatTasksBlocked(blockedCount) : '';
   const ariaLabel = blockedCount > 0
-    ? (count > 0 ? `${primaryLabel}, ${blockedCount} blocked` : `Tasks · ${blockedCount} blocked`)
+    ? (count > 0 ? `${primaryLabel}, ${blockedLabel}` : `Tasks · ${blockedLabel}`)
     : primaryLabel;
-  const tooltip = ariaLabel;
+  const tooltip = secondaryApprovals > 0
+    ? (count > 0 || blockedCount > 0
+        ? `${ariaLabel}, ${secondaryApprovals} awaiting approval`
+        : `Tasks · ${secondaryApprovals} awaiting approval`)
+    : ariaLabel;
 
   return Object.freeze({
     tone,
     count,
     cap: effectiveCap,
-    ...(blockedCount > 0
-      ? { secondary: Object.freeze({ tone: 'danger' as const, count: blockedCount, cap: effectiveCap }) }
+    ...(secondaryCount > 0
+      ? { secondary: Object.freeze({ tone: secondaryTone, count: secondaryCount, cap: effectiveCap }) }
       : {}),
     tooltip,
-    ariaLabel,
+    ariaLabel: tooltip,
   });
 }
 
@@ -565,15 +648,45 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
 
   let endpointMissing = false;
   let inFlight: AbortController | null = null;
+  let inFlightStoreKey: string | null = null;
+  let pendingRefresh = false;
+  let pendingForceProbe = false;
+  let pendingWaiters: Array<() => void> = [];
   let disposed = false;
+
+  const flushPendingWaiters = (): void => {
+    if (pendingWaiters.length === 0) return;
+    const waiters = pendingWaiters;
+    pendingWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
 
   const refresh = async (forceProbe = false): Promise<void> => {
     if (disposed || ac.signal.aborted || !opts.client) return;
     if (endpointMissing && !forceProbe) return;
-    inFlight?.abort();
+    const initSync = opts.state?.sync.peek();
+    const storeKey = (initSync?.storeId ?? '').trim();
+    const offline = initSync?.phase === 'offline';
+    if (inFlight && !inFlight.signal.aborted && inFlightStoreKey === storeKey && !offline) {
+      pendingRefresh = true;
+      if (forceProbe) pendingForceProbe = true;
+      return new Promise<void>((resolve) => { pendingWaiters.push(resolve); });
+    }
+    if (inFlight) {
+      pendingRefresh = false;
+      pendingForceProbe = false;
+      flushPendingWaiters();
+      inFlight.abort();
+    }
     const reqAc = new AbortController();
     inFlight = reqAc;
-    const onAcAbort = (): void => reqAc.abort();
+    inFlightStoreKey = storeKey;
+    const onAcAbort = (): void => {
+      pendingRefresh = false;
+      pendingForceProbe = false;
+      flushPendingWaiters();
+      reqAc.abort();
+    };
     ac.signal.addEventListener('abort', onAcAbort, { once: true });
     try {
       const sync = opts.state?.sync.peek();
@@ -618,7 +731,24 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       // Graceful offline/abort fallback: leave last known summary intact and emit zero console errors.
     } finally {
       ac.signal.removeEventListener('abort', onAcAbort);
-      if (inFlight === reqAc) inFlight = null;
+      if (inFlight === reqAc) {
+        inFlight = null;
+        inFlightStoreKey = null;
+        if (pendingRefresh && !disposed && !ac.signal.aborted && !reqAc.signal.aborted) {
+          const nextForce = pendingForceProbe;
+          const waiters = pendingWaiters;
+          pendingRefresh = false;
+          pendingForceProbe = false;
+          pendingWaiters = [];
+          void refresh(nextForce).finally(() => {
+            for (const resolve of waiters) resolve();
+          });
+        } else {
+          pendingRefresh = false;
+          pendingForceProbe = false;
+          flushPendingWaiters();
+        }
+      }
     }
   };
 
@@ -679,6 +809,14 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
         if (v === 'tasks') void refresh(true);
       });
     }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener(TASKS_TOOL_ACCESS_SYNC_EVENT, (ev: Event) => {
+        const detail = (ev as CustomEvent<{ readonly storeId?: string } | undefined>).detail;
+        const curStore = (opts.state?.sync.peek().storeId ?? 'default').trim() || 'default';
+        if (detail?.storeId && detail.storeId !== curStore) return;
+        scheduleRefresh(false);
+      }, { signal: ac.signal });
+    }
     ac.signal.addEventListener('abort', () => {
       if (timer !== null) {
         clearTimeout(timer);
@@ -703,6 +841,9 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       stopSeq?.();
       stopSettings?.();
       stopView?.();
+      pendingRefresh = false;
+      pendingForceProbe = false;
+      flushPendingWaiters();
       inFlight?.abort();
       opts.signal?.removeEventListener('abort', onOuterAbort);
       ac.abort();
@@ -786,8 +927,152 @@ export function createTasksNavPlugin(
   };
 }
 
+export interface TasksGoProviderOptions {
+  readonly signal: AbortSignal;
+  readonly omniboxConfig?: { readonly enabled?: boolean };
+  readonly view?: ReadonlySignal<string>;
+  readonly state?: TasksReadableState;
+  readonly navigate?: (next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }) => void;
+}
+
+export interface TasksRegisterWidgetsHost extends TasksBoardHost {
+  readonly view?: ReadonlySignal<string>;
+  readonly omniboxConfig?: { readonly enabled?: boolean };
+  readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
+}
+
+const TASK_GO_SLICES: readonly {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  readonly icon: string;
+  readonly badge: string;
+  readonly tab: 'global' | 'explore';
+  readonly status: string;
+  readonly filter: string;
+}[] = Object.freeze([
+  { id: 'global', label: 'Global', description: 'Needs You and lifecycle stages', icon: 'check-square', badge: 'View', tab: 'global', status: 'all', filter: '' },
+  { id: 'explore', label: 'Explore', description: 'Workstream containers and task DAG', icon: 'folder', badge: 'View', tab: 'explore', status: 'all', filter: '' },
+  { id: 'needs_you', label: 'Needs You', description: 'Decisions, reviews, triage, and stalled', icon: 'alert-circle', badge: 'Queue', tab: 'global', status: 'all', filter: 'needs_you' },
+  { id: 'triage', label: 'Triage', description: 'Pending triage items', icon: 'inbox', badge: 'Queue', tab: 'global', status: 'all', filter: 'reason:triage' },
+  { id: 'blocked', label: 'Blocked', description: 'Blocked tasks waiting to resume', icon: 'alert-triangle', badge: 'Queue', tab: 'global', status: 'blocked', filter: '' },
+  { id: 'in_review', label: 'In Review', description: 'Tasks awaiting review', icon: 'eye', badge: 'Queue', tab: 'global', status: 'in_review', filter: '' },
+  { id: 'in_progress', label: 'In Progress', description: 'Active tasks currently running', icon: 'play', badge: 'Queue', tab: 'global', status: 'in_progress', filter: '' },
+  { id: 'todo', label: 'To Do', description: 'Queued and ready tasks', icon: 'check-square', badge: 'Queue', tab: 'global', status: 'todo', filter: '' },
+  { id: 'done', label: 'Done', description: 'Completed tasks', icon: 'check-circle', badge: 'Queue', tab: 'global', status: 'done', filter: '' },
+]);
+
+const TASK_CONTAINER_TAG = 'task:container';
+const MAX_TASK_GO_CONTAINERS = 32;
+
+function trimTaskField(rec: Record<string, unknown> | null, key: string): string {
+  const v = rec?.[key];
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+/**
+ * Creates the opt-in `tasks.omnibox.go` provider (`>`) exposing Tasks sub-views,
+ * status queues, and lazily queried top-level container workstreams.
+ */
+export function createTasksGoProvider(opts: TasksGoProviderOptions): OmniboxProvider {
+  if (opts.omniboxConfig?.enabled !== true) {
+    return { id: 'tasks.omnibox.go', triggers: ['>'], query: () => [] };
+  }
+  const { signal: lifeSig, state } = opts;
+  let tasksQ: ReadonlySignal<QueryResult<TasksStoreNodeLike>> | null = null;
+  let queryAttempted = false;
+  const ensureTasksQuery = (): ReadonlySignal<QueryResult<TasksStoreNodeLike>> | null => {
+    if (queryAttempted || lifeSig.aborted || typeof state?.query !== 'function') return tasksQ;
+    queryAttempted = true;
+    try {
+      tasksQ = state.query({ kind: 'nodes', tags: ['task'] }, { signal: lifeSig });
+    } catch {
+      tasksQ = null;
+    }
+    return tasksQ;
+  };
+  if (opts.view && !lifeSig.aborted) {
+    const stopView = effect(() => {
+      if (opts.view!.value === 'tasks') ensureTasksQuery();
+    });
+    lifeSig.addEventListener('abort', stopView, { once: true });
+  }
+  const edgeCount = (id: string, dir: 'in' | 'out'): number => {
+    if (typeof state?.edges !== 'function') return 0;
+    try {
+      return state.edges(id, dir, 'subtask_of').peek().length;
+    } catch {
+      return 0;
+    }
+  };
+
+  return {
+    id: 'tasks.omnibox.go',
+    triggers: ['>'],
+    query: ({ query, signal: reqSig }) => {
+      if (reqSig.aborted || lifeSig.aborted) return [];
+      const inTasks = (opts.view?.peek() ?? '').trim().toLowerCase() === 'tasks';
+      const hasQuery = query.trim().length > 0;
+      if (!inTasks && !hasQuery) return [];
+      const out: OmniboxItem[] = TASK_GO_SLICES.map((s, idx) => ({
+        id: `tasks.go:${s.id}`,
+        label: s.label,
+        description: s.description,
+        category: 'Tasks',
+        icon: s.icon,
+        badge: s.badge,
+        keywords: [s.id, s.label, 'task', 'tasks', s.tab],
+        scoreBoost: (inTasks ? 560 : 120) - idx,
+        onSelect: () => {
+          opts.navigate?.({ view: 'tasks', tab: s.tab, status: s.status, filter: s.filter, focus: '', task: '', q: '' });
+        },
+      }));
+      const q = ensureTasksQuery();
+      if (!q) return out;
+      const containers: Array<{ readonly id: string; readonly title: string; readonly status: string; readonly ts: number }> = [];
+      for (const n of q.peek().items) {
+        if (!n || n.deleted) continue;
+        const tags = Array.isArray(n.tags) ? n.tags : [];
+        if (!tags.includes('task')) continue;
+        const body = isRecord(n.body) ? n.body : null;
+        const status = (tags.find((t) => t.startsWith('status:'))?.slice(7) || trimTaskField(body, 'status') || 'todo').trim().toLowerCase();
+        if (status === 'archived' || (!hasQuery && status === 'done')) continue;
+        const isContainer = tags.includes(TASK_CONTAINER_TAG)
+          || (body !== null && body['rollup'] !== undefined && body['rollup'] !== null)
+          || body?.['is_container'] === true
+          || edgeCount(n.id, 'in') > 0;
+        if (!isContainer) continue;
+        if (trimTaskField(body, 'parent_id') || edgeCount(n.id, 'out') > 0) continue;
+        const rawTs = (n as { readonly updated_at?: unknown }).updated_at;
+        const ts = typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : 0;
+        const title = trimTaskField(body, 'title') || trimTaskField(body, 'summary') || n.id;
+        containers.push({ id: n.id, title, status, ts });
+      }
+      containers
+        .sort((a, b) => b.ts - a.ts || a.id.localeCompare(b.id))
+        .slice(0, MAX_TASK_GO_CONTAINERS)
+        .forEach((c, idx) => {
+          out.push({
+            id: `tasks.go:container:${c.id}`,
+            label: c.title.length <= 68 ? c.title : `${c.title.slice(0, 67)}\u2026`,
+            description: `${c.id} \u00b7 ${c.status}`,
+            category: 'Workstreams',
+            icon: 'folder',
+            badge: c.status,
+            keywords: [c.id, c.title, c.status, 'container', 'workstream', 'task'],
+            scoreBoost: (inTasks ? 490 : 110) - Math.min(25, idx),
+            onSelect: () => {
+              opts.navigate?.({ view: 'tasks', tab: 'explore', focus: c.id, task: '' });
+            },
+          });
+        });
+      return out;
+    },
+  };
+}
+
 /** Registers `tasks.board` and `tasks.detail` v2 widgets with Workbench. */
-export function registerWidgets(registry: WidgetRegistry, host?: TasksBoardHost): void {
+export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWidgetsHost): void {
   const summarySignal = host?.summarySignal ?? latestTasksSummaryWatcher?.summary;
   registerBoardAndDetailWidgets(registry, {
     ...host,
@@ -807,6 +1092,15 @@ export function registerWidgets(registry: WidgetRegistry, host?: TasksBoardHost)
       void latestTasksSummaryWatcher?.refresh(true);
     },
   });
+  if (host?.registerOmniboxProvider && host.signal && host.omniboxConfig?.enabled === true) {
+    host.registerOmniboxProvider(createTasksGoProvider({
+      signal: host.signal,
+      omniboxConfig: host.omniboxConfig,
+      ...(host.view ? { view: host.view } : {}),
+      ...(host.state ? { state: host.state } : {}),
+      ...(host.navigate ? { navigate: host.navigate } : {}),
+    }), host.signal);
+  }
 }
 
 /** Standard Workbench v2 plugin entrypoint invoked by `plugins/workbench/ui/shell.ts`. */

@@ -28,6 +28,7 @@ backend = { type = ["string", "null"], minLength = 1, title = "Store backend", d
 path = { type = ["string", "null"], minLength = 1, title = "Store path", description = "Primary SQLite Store database path.", "x-reload" = "restart", "x-env" = ["IMP_STORE_PATH"] }
 principal = { type = ["string", "null"], minLength = 1, title = "Default principal", description = "Default Store caller principal when no per-call principal is provided.", "x-reload" = "hot" }
 role = { type = ["string", "null"], minLength = 1, title = "Default role", description = "Default Store caller role label.", "x-reload" = "hot" }
+schema_mode = { type = "string", enum = ["strict", "warn"], default = "strict", title = "Graph schema mode", description = "GraphSchemaRegistry enforcement mode (strict rejects unregistered node/edge kinds, untyped edges, and schema violations; warn is an explicit opt-in test override).", "x-reload" = "restart" }
 watch = { type = "boolean", default = false, title = "Enable Store watcher", description = "Subscribe this agent to incoming Store events.", "x-reload" = "hot" }
 watch_targets = { type = "array", items = { type = "string" }, default = [], title = "Watched targets", description = "Actor handles watched by the Store event watcher.", "x-reload" = "hot" }
 watch_kinds = { type = "array", items = { type = "string" }, default = [], title = "Watched event kinds", description = "Event/node kinds watched by the Store event watcher.", "x-reload" = "hot" }

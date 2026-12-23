@@ -1,7 +1,6 @@
 // Bidirectional message <-> task/goal provenance projection and preserveDom UI.
 
 import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
-import type { IconName, ImpIcon } from '@imp/components/icon.js';
 import type { ImpPopover } from '@imp/components/popover.js';
 import type { ImpClient } from '@imp/core/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
@@ -33,6 +32,39 @@ import {
   parseWaitingOn,
   readNodeWaiting,
 } from './waiting.js';
+import {
+  NO_BLOCKER_REASON,
+  type TaskBlockerInfo,
+  type TaskDepRef,
+  cleanStr,
+  clipText,
+  countProvBuckets,
+  formatBlockedPreviewNote,
+  indexUnresolvedDeps,
+  isRec,
+  mergeSeededWorkRef,
+  reconcileDomChildren,
+  resolveProvWorkBlocker,
+  stripInlineMd,
+  stripNodeRef,
+} from './task_blocker.js';
+import {
+  DAG_EDGE_KINDS,
+  type WorkReadSnapshot,
+  createWorkDetailView,
+  formatWorkMeta,
+  loadWorkReadSnapshot,
+  makeBadge,
+  makeIcon,
+  mkEl,
+  safeHumanTitle,
+  safeSnippet,
+  setAttr,
+  setData,
+  setFormattedTitle,
+  setHidden,
+  setText,
+} from './provenance_detail.js';
 
 export type DerivedWorkKind = 'task' | 'goal';
 
@@ -62,6 +94,7 @@ export interface DerivedWorkRef {
   readonly originMessageId?: string;
   readonly originThreadId?: string;
   readonly waitingOn?: readonly WaitTargetView[];
+  readonly blocker?: TaskBlockerInfo;
   readonly updatedAt: number;
 }
 
@@ -136,13 +169,19 @@ export interface ProvenanceControllerOptions {
   readonly host: HTMLElement;
   readonly signal: AbortSignal;
   readonly onNavigate: (target: ProvenanceNavTarget) => void;
+  readonly onOpenTask?: ((taskId: string) => void) | undefined;
+  readonly canOpenTask?: (() => boolean) | undefined;
   readonly onOpenProfile?: ((raw: string, kind?: 'human' | 'agent' | 'system') => void) | undefined;
   readonly onOpenAgent?: ((handle: string) => void) | undefined;
   readonly onOpenHuman?: ((handle: string) => void) | undefined;
   readonly getProfileContext?: (() => ProfileResolveContext | undefined) | undefined;
   readonly getCurrentThreadId?: () => string;
   readonly getWorkById?: () => ReadonlyMap<string, DerivedWorkRef>;
+  readonly getWorkNode?: ((workId: string) => NodeRecord | null | undefined) | undefined;
+  readonly getWorkEdges?: ((workId: string) => readonly EdgeRecord[]) | undefined;
+  readonly loadWorkSnapshot?: ((workId: string, signal: AbortSignal) => Promise<WorkReadSnapshot | null> | null) | undefined;
   readonly getOriginsForWork?: (workId: string) => readonly OriginMessageRef[];
+  readonly now?: (() => number) | undefined;
 }
 
 export interface ProvenanceController {
@@ -191,7 +230,6 @@ const BUCKET_TONE: Readonly<Record<ProvenanceBucket, ProvenanceTone>> = freeze({
 });
 
 const MAX_DETAIL_CHARS = 56;
-const MAX_SNIPPET_CHARS = 96;
 const MAX_INLINE_ORIGIN_CHARS = 48;
 const EDGE_STEP_OF = 'step_of';
 const TAG_SUPERSEDED = 'superseded';
@@ -208,117 +246,7 @@ export const EMPTY_PROVENANCE: ProvenanceProjection = freeze({
 const pillRollups = new WeakMap<HTMLElement, ProvenanceRollup>();
 const pillHandlers = new WeakMap<HTMLElement, (rollup: ProvenanceRollup, anchor: HTMLElement) => void>();
 
-function isRec(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function cleanStr(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
-
-function stripNodeRef(v: unknown): string {
-  const s = cleanStr(v);
-  return s.startsWith('node:') ? s.slice(5).trim() : s;
-}
-
-function clipText(raw: string, max: number): string {
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
-  if (collapsed.length <= max) return collapsed;
-  return `${collapsed.slice(0, max).trimEnd()}\u2026`;
-}
-
-function escapeAttr(raw: string): string {
-  return raw.replace(/["\\]/g, '\\$&');
-}
-
-function stripInlineMd(raw: string): string {
-  return raw.replace(/`([^`]+)`/g, '$1').replace(/\*\*|__|~~/g, '');
-}
-
-function safeHumanTitle(raw: string, kind: DerivedWorkKind): string {
-  const t = raw.replace(/\s+/g, ' ').trim();
-  if (!t || RAW_INTERNAL_ID_RE.test(t)) return kind === 'goal' ? 'Goal' : 'Task';
-  return t;
-}
-
-function safeSnippet(raw: string | undefined, max = MAX_SNIPPET_CHARS): string {
-  const trimmed = stripInlineMd(raw?.trim() ?? '');
-  if (!trimmed || RAW_INTERNAL_ID_RE.test(trimmed)) return '';
-  return clipText(trimmed, max);
-}
-
-function setText(el: HTMLElement, next: string): boolean {
-  if (el.textContent === next) return false;
-  el.textContent = next;
-  return true;
-}
-
-function setAttr(el: HTMLElement, name: string, next: string): boolean {
-  const cur = el.getAttribute(name) ?? '';
-  if (cur === next) return false;
-  if (next) el.setAttribute(name, next);
-  else el.removeAttribute(name);
-  return true;
-}
-
-function setData(el: HTMLElement, key: string, next: string): boolean {
-  const cur = el.dataset[key] ?? '';
-  if (cur === next) return false;
-  if (next) el.dataset[key] = next;
-  else delete el.dataset[key];
-  return true;
-}
-
-function setHidden(el: HTMLElement, next: boolean): boolean {
-  if (el.hidden === next) return false;
-  el.hidden = next;
-  return true;
-}
-
-function clearChildren(el: HTMLElement): void {
-  while (el.firstChild) el.removeChild(el.firstChild);
-}
-
-function mkEl<K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K, cls = ''): HTMLElementTagNameMap[K] {
-  const el = doc.createElement(tag);
-  if (cls) el.className = cls;
-  return el;
-}
-
-function setFormattedTitle(el: HTMLElement, text: string, linkOpts?: AgentLinkOptions): void {
-  if (el.dataset['raw'] === text) return;
-  el.dataset['raw'] = text;
-  clearChildren(el);
-  el.textContent = '';
-  const parts = text.split(/`([^`]+)`/);
-  if (parts.length === 1) { setMentionText(el, parts[0]!.replace(/\*\*|__|~~/g, ''), linkOpts); return; }
-  for (let i = 0; i < parts.length; i++) {
-    const v = i % 2 ? parts[i]! : parts[i]!.replace(/\*\*|__|~~/g, '');
-    if (!v) continue;
-    const s = mkEl(el.ownerDocument, i % 2 ? 'code' : 'span');
-    if (i % 2) s.textContent = v;
-    else setMentionText(s, v, linkOpts);
-    el.appendChild(s);
-  }
-}
-
-function makeIcon(doc: Document, name: IconName): ImpIcon {
-  const ic = doc.createElement('imp-icon') as ImpIcon;
-  ic.setAttribute('name', name);
-  ic.setAttribute('size', 'sm');
-  ic.setAttribute('aria-hidden', 'true');
-  return ic;
-}
-
-function makeBadge(doc: Document, label: string, tone: BadgeTone): ImpBadge {
-  const b = doc.createElement('imp-badge') as ImpBadge;
-  b.setAttribute('variant', 'soft');
-  b.setAttribute('size', 'sm');
-  b.setAttribute('dot', '');
-  b.setAttribute('tone', tone);
-  b.textContent = label;
-  return b;
-}
+const escapeAttr = (raw: string): string => raw.replace(/["\\]/g, '\\$&');
 
 const tagVal = (tags: readonly string[], p: string): string =>
   tags.find((t) => t.startsWith(p))?.slice(p.length).trim() ?? '';
@@ -402,6 +330,8 @@ function buildWorkRef(
   fallbackChannel: string,
   upd: unknown,
   rawWaiting?: unknown,
+  tags?: readonly string[],
+  deps?: readonly TaskDepRef[],
 ): DerivedWorkRef | null {
   const status = (rawStatus || (kind === 'task' ? 'todo' : 'active')).toLowerCase();
   if (status === TAG_SUPERSEDED) return null;
@@ -410,10 +340,8 @@ function buildWorkRef(
   const channel = cleanStr(b['channel']) || fallbackChannel;
   const activeForm = cleanStr(b['active_form'] ?? b['activeForm']);
   const bucket = formatDerivedStatus(status).bucket;
-  const blocker = bucket === 'blocked' || bucket === 'needs_decision'
-    ? cleanStr(b['blocked_reason']) || cleanStr(b['blocker']) || cleanStr(b['parked_reason']) || cleanStr(b['waiting_on'])
-    : '';
-  const summary = blocker || cleanStr(b['summary']);
+  const waitingOn = parseWaitingOn(rawWaiting);
+  const { summary, blocker } = resolveProvWorkBlocker(status, bucket, b, waitingOn, tags, deps);
   const rawWho = resolveWorkAssignee(b, status);
   const who = rawWho ? normalizePrincipal(rawWho).id : '';
   const assignee = who && !RAW_INTERNAL_ID_RE.test(who) ? who : '';
@@ -421,14 +349,14 @@ function buildWorkRef(
   const originTaskId = stripNodeRef(b['origin_task_id'] ?? b['originTaskId']);
   const originMessageId = stripNodeRef(b['origin_message_id'] ?? b['originMessageId']);
   const originThreadId = stripNodeRef(b['origin_thread_id'] ?? b['originThreadId']);
-  const waitingOn = parseWaitingOn(rawWaiting);
-  return Object.freeze({
+  return freeze({
     id,
     kind,
     title: safeHumanTitle(cleanStr(b['title']) || id, kind),
     status,
     ...(activeForm ? { activeForm } : {}),
     ...(summary ? { summary } : {}),
+    ...(blocker ? { blocker } : {}),
     ...(assignee ? { assignee } : {}),
     ...(threadId ? { threadId } : {}),
     ...(channel ? { channel } : {}),
@@ -441,7 +369,7 @@ function buildWorkRef(
   });
 }
 
-export function summarizeWorkNode(node: NodeRecord): DerivedWorkRef | null {
+export function summarizeWorkNode(node: NodeRecord, deps?: readonly TaskDepRef[]): DerivedWorkRef | null {
   if (node.deleted || node.tags.includes(TAG_SUPERSEDED)) return null;
   const isTask = node.tags.includes('task');
   if (!isTask && !node.tags.includes('goal')) return null;
@@ -455,6 +383,8 @@ export function summarizeWorkNode(node: NodeRecord): DerivedWorkRef | null {
     tagVal(node.tags, 'channel:'),
     node.updated_at,
     readNodeWaiting(node),
+    node.tags,
+    deps,
   );
 }
 
@@ -532,7 +462,7 @@ export function collectDerivedEdges(
   const seen = new Set<string>();
   const push = (list: readonly EdgeRecord[]): void => {
     for (const e of list) {
-      if (e.kind !== EDGE_DERIVED_FROM && e.kind !== EDGE_STEP_OF) continue;
+      if (e.kind !== EDGE_DERIVED_FROM && e.kind !== EDGE_STEP_OF && e.kind !== 'depends_on') continue;
       const k = `${e.src}\0${e.kind}\0${e.dst}`;
       if (!seen.has(k)) { seen.add(k); out.push(e); }
     }
@@ -585,8 +515,9 @@ export function projectDerivedWork(input: ProjectDerivedWorkInput): ProvenancePr
     }
   }
 
+  const depsById = indexUnresolvedDeps(input.workNodes, input.edges);
   for (const node of input.workNodes) {
-    const summary = summarizeWorkNode(node);
+    const summary = summarizeWorkNode(node, depsById.get(node.id));
     if (!summary) {
       if (node.deleted || node.tags.includes('task') || node.tags.includes('goal')) deadIds.add(node.id);
       continue;
@@ -615,11 +546,7 @@ export function projectDerivedWork(input: ProjectDerivedWorkInput): ProvenancePr
           ) {
             continue;
           }
-          const keepW = !live.waitingOn && seeded.waitingOn && live.updatedAt <= seeded.updatedAt;
-          const keepG = !live.goalId && seeded.goalId;
-          const merged = keepG || keepW
-            ? freeze({ ...live, ...(keepG ? { goalId: seeded.goalId } : {}), ...(keepW ? { waitingOn: seeded.waitingOn } : {}) })
-            : live;
+          const merged = mergeSeededWorkRef(live, seeded);
           if (merged !== live) workById.set(seeded.id, merged);
           addToMsg(mid, merged);
         } else {
@@ -770,25 +697,8 @@ export function resolveThreadOrigins(input: ResolveThreadOriginsInput): readonly
   return freeze(out);
 }
 
-function countBuckets(items: readonly DerivedWorkRef[]): {
-  readonly counts: Record<ProvenanceBucket, number>;
-  readonly top: ProvenanceBucket;
-  readonly label: string;
-} {
-  const counts: Record<ProvenanceBucket, number> = {
-    needs_decision: 0, blocked: 0, working: 0, in_review: 0, queued: 0, done: 0,
-  };
-  for (const it of items) counts[formatDerivedStatus(it.status).bucket] += 1;
-  const parts: string[] = [];
-  let top: ProvenanceBucket = 'done';
-  for (const b of BUCKET_ORDER) {
-    const n = counts[b];
-    if (n <= 0) continue;
-    if (parts.length === 0) top = b;
-    parts.push(`${n} ${BUCKET_PHRASE[b]}`);
-  }
-  return { counts, top, label: parts.join(' \u00b7 ') };
-}
+const countBuckets = (items: readonly DerivedWorkRef[]) =>
+  countProvBuckets(items.map((it) => formatDerivedStatus(it.status).bucket), BUCKET_ORDER, BUCKET_PHRASE, 'done');
 
 export function formatProvenanceRollup(rawItems: readonly DerivedWorkRef[] | null | undefined): ProvenanceRollup | null {
   if (!rawItems?.length) return null;
@@ -802,8 +712,11 @@ export function formatProvenanceRollup(rawItems: readonly DerivedWorkRef[] | nul
   if (items.length === 1) {
     const meta = formatDerivedStatus(primary.status);
     const title = stripInlineMd(safeHumanTitle(primary.title, primary.kind));
-    const step = meta.bucket === 'working' && primary.activeForm ? safeSnippet(primary.activeForm, MAX_DETAIL_CHARS) : '';
-    const full = `${meta.label}: ${title}${step ? ` \u2014 ${safeSnippet(primary.activeForm, 160)}` : ''}`;
+    const rawStep = meta.bucket === 'working'
+      ? primary.activeForm
+      : (meta.bucket === 'blocked' && primary.blocker && primary.blocker.summary !== NO_BLOCKER_REASON ? primary.blocker.summary : '');
+    const step = rawStep ? safeSnippet(rawStep, MAX_DETAIL_CHARS) : '';
+    const full = `${meta.label}: ${title}${step ? ` \u2014 ${safeSnippet(rawStep, 160)}` : ''}`;
     return freeze({ ...meta, detail: step || clipText(title, MAX_DETAIL_CHARS), ariaLabel: full, tooltip: full, ...base });
   }
 
@@ -937,38 +850,28 @@ interface WorkRowSlot {
   item: DerivedWorkRef;
 }
 
-const HUMAN_WORK_ID_RE = /^(?:task|goal)-\d+$/i;
-
-function reconcileChildren(parent: HTMLElement, desired: readonly HTMLElement[]): void {
-  const keep = new Set(desired);
-  for (const c of Array.from(parent.children) as HTMLElement[]) if (!keep.has(c)) c.remove();
-  const active = parent.ownerDocument.activeElement;
-  for (let i = 0; i < desired.length; i++) {
-    const n = desired[i]!;
-    const cur = parent.children[i];
-    if (cur === n) continue;
-    if (parent.insertBefore) parent.insertBefore(n, cur ?? null);
-    else parent.appendChild(n);
-    if (active === n) n.focus?.({ preventScroll: true });
-  }
-}
-
 export function createProvenanceController(opts: ProvenanceControllerOptions): ProvenanceController {
   const doc = opts.host.ownerDocument;
   let latest: ReadonlyMap<string, readonly DerivedWorkRef[]> = EMPTY_MAP;
-  let ui: { pop: ImpPopover; head: HTMLElement; sum: HTMLElement; body: HTMLDivElement } | null = null;
+  let ui: {
+    pop: ImpPopover; head: HTMLElement; sum: HTMLElement; note: HTMLElement; body: HTMLDivElement;
+    detail: ReturnType<typeof createWorkDetailView<DerivedWorkRef>>;
+  } | null = null;
   let stepsHead: HTMLElement | null = null;
   let originsHead: HTMLElement | null = null;
   let originKey = '';
   let originNodes: HTMLElement[] = [];
   let openAnchor: HTMLElement | null = null;
   let isWork = false;
+  let lastItems: readonly DerivedWorkRef[] = EMPTY_WORK;
   const slots = new Map<string, WorkRowSlot>();
 
   const clearAnchor = (): void => {
     if (openAnchor?.getAttribute('aria-haspopup')) openAnchor.setAttribute('aria-expanded', 'false');
     openAnchor = null;
     isWork = false;
+    lastItems = EMPTY_WORK;
+    ui?.detail.reset();
   };
 
   const close = (): boolean => {
@@ -997,19 +900,49 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
     x.setAttribute('aria-label', 'Close');
     x.appendChild(makeIcon(doc, 'x'));
     x.addEventListener('click', () => { close(); });
-    bar.append(box, x);
+    const note = mkEl(doc, 'div', 'swarm-prov-pop-note');
+    note.dataset['part'] = 'blocked-note';
+    note.dataset['tone'] = 'danger';
+    note.hidden = true;
     const body = mkEl(doc, 'div', 'swarm-prov-pop-body');
-    pop.append(bar, body);
+    const detail = createWorkDetailView<DerivedWorkRef>({
+      doc,
+      linkOpts,
+      formatStatus: formatDerivedStatus,
+      statusRank,
+      summarizeNode: (n) => summarizeWorkNode(n),
+      getBody: () => body,
+      getListRow: (id) => slots.get(id)?.row,
+      getCloseBtn: () => x,
+      onRender: () => { if (isWork) patchWork(lastItems); },
+      onOpenThread: (it) => {
+        if (!it.threadId) return;
+        close();
+        opts.onNavigate({ threadId: it.threadId, channel: it.channel ?? '' });
+      },
+      onOpenTask: opts.onOpenTask ? (id) => { close(); opts.onOpenTask!(id); } : undefined,
+      canOpenTask: opts.canOpenTask,
+      getWorkById: opts.getWorkById,
+      getWorkNode: opts.getWorkNode,
+      getWorkEdges: opts.getWorkEdges,
+      loadWorkSnapshot: opts.loadWorkSnapshot,
+      now: opts.now,
+    });
+    detail.bindEscape(pop, opts.signal);
+    bar.append(detail.back, box, x);
+    pop.append(bar, note, body, detail.foot);
     pop.addEventListener('imp-close', clearAnchor);
     opts.host.appendChild(pop);
-    return (ui = { pop, head, sum, body });
+    return (ui = { pop, head, sum, note, body, detail });
   };
 
-  const setHead = (title: string, sub = ''): void => {
-    const { pop, head, sum } = ensure();
+  const setHead = (title: string, sub = '', noteText = ''): void => {
+    const { pop, head, sum, note } = ensure();
     setText(head, title);
     setText(sum, sub);
     setHidden(sum, !sub);
+    setText(note, noteText);
+    setHidden(note, !noteText);
     setAttr(pop, 'aria-label', sub ? `${title}: ${sub}` : title);
   };
 
@@ -1035,7 +968,7 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
   const makeOriginRow = (o: OriginMessageRef): HTMLElement => {
     const fmt = formatOriginLabel(o);
     if (o.deleted) {
-      const n = mkEl(doc, 'div', 'swarm-prov-pop-muted');
+      const n = mkEl(doc, 'div', 'swarm-prov-pop-sub');
       n.textContent = fmt.label;
       return n;
     }
@@ -1054,71 +987,72 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
     return row;
   };
 
-  const syncRow = (item: DerivedWorkRef, curThread: string, seen: Set<string>): HTMLElement => {
+  const syncRow = (item: DerivedWorkRef, seen: Set<string>): HTMLElement => {
     const st = formatDerivedStatus(item.status);
-    const jump = Boolean(item.threadId && item.threadId !== curThread);
-    const key = `${item.id}:${jump ? 1 : 0}`;
-    seen.add(key);
-    let s = slots.get(key);
+    seen.add(item.id);
+    let s = slots.get(item.id);
     if (!s) {
-      const row = mkEl(doc, 'div', 'swarm-prov-pop-item');
+      const row = mkEl(doc, 'div', 'swarm-prov-pop-item imp-control');
       const top = mkEl(doc, 'span', 'swarm-prov-pop-row');
       const badge = makeBadge(doc, st.label, st.tone);
       const meta = mkEl(doc, 'span', 'swarm-prov-pop-meta');
-      top.append(badge, meta);
+      top.append(badge, meta, makeIcon(doc, 'chevron-right'));
       const title = mkEl(doc, 'span', 'swarm-prov-pop-title');
       const sub = mkEl(doc, 'span', 'swarm-prov-pop-sub');
       row.append(top, title, sub);
       const c: WorkRowSlot = { row, badge, meta, title, sub, item };
-      if (jump) {
-        row.className = 'swarm-prov-pop-item imp-control';
-        top.appendChild(makeIcon(doc, 'chevron-right'));
-        bindButtonRole(row, () => {
-          if (!c.item.threadId) return;
-          close();
-          opts.onNavigate({ threadId: c.item.threadId, channel: c.item.channel ?? '' });
-        });
-      }
-      slots.set(key, (s = c));
+      bindButtonRole(row, () => { ui?.detail.open(c.item.id, true); });
+      slots.set(item.id, (s = c));
     }
     s.item = item;
     setData(s.row, 'workId', item.id);
     setData(s.row, 'kind', item.kind);
     setAttr(s.badge, 'tone', st.tone);
     setText(s.badge, st.label);
-    const id = HUMAN_WORK_ID_RE.test(item.id) ? item.id : (item.kind === 'goal' ? 'Goal' : '');
-    const mt = [id, item.assignee ? `@${item.assignee}` : ''].filter(Boolean).join(' \u00b7 ');
+    const blk = item.blocker;
+    setData(s.row, 'blockerCategory', blk?.category ?? '');
+    const mt = formatWorkMeta(item, blk);
     setMentionText(s.meta, mt, linkOpts);
     setHidden(s.meta, !mt);
     const raw = safeHumanTitle(item.title, item.kind);
     setFormattedTitle(s.title, raw, linkOpts);
-    const sub = safeSnippet(st.bucket === 'working' && item.activeForm ? item.activeForm : item.summary, 400);
+    const sub = safeSnippet(blk ? blk.summary : (st.bucket === 'working' && item.activeForm ? item.activeForm : item.summary), 400);
     setMentionText(s.sub, sub, linkOpts);
     setHidden(s.sub, !sub);
     const full = [st.label, mt, stripInlineMd(raw), sub].filter(Boolean).join(' \u2014 ');
     setAttr(s.row, 'title', full);
-    if (jump) setAttr(s.row, 'aria-label', full);
+    setAttr(s.row, 'aria-label', full);
     return s.row;
   };
 
   const patchWork = (items: readonly DerivedWorkRef[]): void => {
-    const { body } = ensure();
+    lastItems = items;
+    const { pop, body, detail } = ensure();
     const cur = opts.getCurrentThreadId?.() ?? '';
     const only = items.length === 1 ? items[0]! : null;
-    setHead(
-      only ? (only.kind === 'goal' ? 'Linked goal' : 'Linked task') : `Linked work (${items.length})`,
-      only ? '' : countBuckets(items).label,
-    );
-    const seen = new Set<string>();
-    const out = items.map((it) => syncRow(it, cur, seen));
+    const listTitle = only ? (only.kind === 'goal' ? 'Linked goal' : 'Linked task') : `Linked work (${items.length})`;
     const all = only?.kind === 'goal' ? opts.getWorkById?.() : undefined;
-    if (only && all) {
-      const steps = Array.from(all.values()).filter((w) => w.kind === 'task' && w.goalId === only.id);
-      if (steps.length) {
-        setText((stepsHead ??= mkEl(doc, 'div', 'swarm-prov-pop-head')), `Steps (${steps.length})`);
-        out.push(stepsHead, ...sortWork(steps).map((w) => syncRow(w, cur, seen)));
+    const steps = only && all ? Array.from(all.values()).filter((w) => w.kind === 'task' && w.goalId === only.id) : [];
+    const combined = steps.length ? [...items, ...steps] : items;
+    const wasDetail = detail.isActive();
+    if (wasDetail) {
+      const dv = detail.render(combined, listTitle, cur);
+      if (dv) {
+        setData(pop, 'view', 'detail');
+        setHead(dv.title, dv.sub);
+        reconcileDomChildren(body, dv.nodes);
+        return;
       }
     }
+    detail.hideChrome();
+    setData(pop, 'view', 'list');
+    const seen = new Set<string>();
+    const out = items.map((it) => syncRow(it, seen));
+    if (steps.length) {
+      setText((stepsHead ??= mkEl(doc, 'div', 'swarm-prov-pop-head')), `Steps (${steps.length})`);
+      out.push(stepsHead, ...sortWork(steps).map((w) => syncRow(w, seen)));
+    }
+    setHead(listTitle, only ? '' : countBuckets(items).label, formatBlockedPreviewNote(combined));
     const origins = only ? (opts.getOriginsForWork?.(only.id) ?? EMPTY_ORIGINS) : EMPTY_ORIGINS;
     if (origins.length) {
       setText(
@@ -1133,7 +1067,8 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
       originNodes = [];
     }
     for (const k of slots.keys()) if (!seen.has(k)) slots.delete(k);
-    reconcileChildren(body, out);
+    reconcileDomChildren(body, out);
+    if (wasDetail) body.scrollTop = detail.getListScroll();
   };
 
   const refresh = (): void => {
@@ -1146,18 +1081,23 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
   const activateRollup = (rollup: ProvenanceRollup, anchor: HTMLElement): void => {
     const items = rollup.allItems;
     if (!items.length || (ui?.pop.open && openAnchor === anchor)) { close(); return; }
+    ui?.detail.reset();
     patchWork(items);
     show(anchor, true);
+    lastItems = items;
   };
 
   const openOrigins = (origins: readonly OriginMessageRef[], anchor: HTMLElement): void => {
     if (!origins.length) return;
     if (ui?.pop.open && openAnchor === anchor) { close(); return; }
+    const { pop, body, detail } = ensure();
+    detail.reset();
+    setData(pop, 'view', 'origins');
     slots.clear();
     originKey = '';
     originNodes = [];
     setHead(`Linked from (${origins.length})`);
-    reconcileChildren(ensure().body, origins.map(makeOriginRow));
+    reconcileDomChildren(body, origins.map(makeOriginRow));
     show(anchor, false);
   };
 
@@ -1309,17 +1249,41 @@ function mergeWork(tasks: readonly NodeRecord[], goals: readonly NodeRecord[]): 
   return goals.length === 0 ? tasks : (tasks.length === 0 ? goals : [...tasks, ...goals]);
 }
 
+function collectWorkEdges(state: AnyUiState, id: string, fb?: () => readonly EdgeRecord[]): readonly EdgeRecord[] {
+  const out: EdgeRecord[] = [];
+  const add = (xs: readonly EdgeRecord[]): void => { for (const e of xs) if (DAG_EDGE_KINDS.has(e.kind)) out.push(e); };
+  if (fb) add(fb());
+  if (hasFullEdges(state)) { add(state.edges(id, 'out').value); add(state.edges(id, 'in').value); }
+  return out;
+}
+
 function makePaneProvenance(opts: PaneProvenanceOptions) {
   const { doc, host, ctx, bus } = opts;
   const sig = ctx.signal;
   const goalQuery = queryNodes(ctx.state, undefined, sig, ['goal']);
   let taskQuery: NodeItemsSig | null = null;
   let latest: ProvenanceProjection = EMPTY_PROVENANCE;
+  const getWorkNode = (id: string): NodeRecord | undefined =>
+    (ctx.state.node?.(id).peek() as unknown as NodeRecord | undefined)
+    ?? mergeWork(taskQuery?.peek().items ?? [], goalQuery.peek().items).find((n) => n.id === id);
   const ctrl = createProvenanceController({
     host,
     signal: sig,
     getCurrentThreadId: opts.getThread,
     getWorkById: () => latest.workById,
+    getWorkNode,
+    getWorkEdges: (id) => collectWorkEdges(ctx.state, id, opts.getEdges),
+    loadWorkSnapshot: opts.client ? (id, signal) => {
+      const s = ctx.state.sync?.peek() as { phase?: string; authRequired?: boolean } | undefined;
+      if (s?.phase === 'offline' || s?.authRequired) return null;
+      const storeId = opts.getStoreId?.() || ctx.state.sync?.peek().storeId || '';
+      return loadWorkReadSnapshot(opts.client!, id, { storeId, signal, hasNode: (nid) => Boolean(getWorkNode(nid)) });
+    } : undefined,
+    canOpenTask: () => Boolean(doc.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])')),
+    onOpenTask: (taskId) => {
+      opts.beforeNav?.();
+      void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task: taskId })).catch(() => {});
+    },
     getOriginsForWork: (workId) => resolveThreadOrigins({
       rootId: workId,
       workNodes: mergeWork(taskQuery?.peek().items ?? [], goalQuery.peek().items),

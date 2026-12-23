@@ -1289,6 +1289,196 @@ async fn dispatcher_fast_tracks_small_ui_cl_without_spawning_reviewer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fast_track_and_review_gate_honor_canonical_pending_and_submitted_change() {
+    let root = TempDir::new().unwrap();
+    let provider = Arc::new(MapDiffProvider::default());
+    let mk_rep = |cid: &str| report(cid, HASH_A, vec![file_stat("ui/a.css", 2, 1)]);
+    for cid in ["42031", "42032", "42033", "ssyqwrsx", "42040", "42050"] {
+        provider.set(cid, Ok(mk_rep(cid)));
+    }
+    let (store, spawn, _bridge, remote, dispatcher, _ctx) = setup_harness(
+        &root,
+        "[swarm.review_fast_track]\nenabled = true\n",
+        Some(Arc::clone(&provider) as Arc<dyn DiffStatProvider>),
+        true,
+    );
+    let tcfg = impromptu_tasks::TasksConfig::default();
+
+    // 1. Tasks updated solely via impromptu_tasks::update_task_in_store (no pending_cl key):
+    //    "cl/<n>", structured object, and non-numeric OSS jj token; plus dual-key precedence.
+    for (id, pc) in [
+        ("t-ft-pref", json!("cl/42031")),
+        ("t-ft-obj", json!({ "id": "cl/42032" })),
+        ("t-ft-oss", json!("ssyqwrsx")),
+    ] {
+        put_in_review_task(&store, id, &[], json!({ "pending_cl": "111" }));
+        let upd = impromptu_tasks::update_task_in_store(
+            &store,
+            &Caller::new(format!("worker-{id}")),
+            &tcfg,
+            impromptu_tasks::TaskUpdateReq {
+                task_id: id.into(),
+                pending_change: Some(pc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(upd.node.body.get("pending_cl").is_none());
+    }
+    put_in_review_task(
+        &store,
+        "t-ft-dual",
+        &[],
+        json!({ "pending_change": "42033", "pending_cl": "111" }),
+    );
+    let sweep = dispatcher.run_once().await.unwrap();
+    let mut ft = sweep.fast_tracked.clone();
+    ft.sort();
+    assert_eq!(ft, vec!["t-ft-dual", "t-ft-obj", "t-ft-oss", "t-ft-pref"]);
+    assert!(remote.principals().is_empty(), "expected 0 spawned reviewers");
+
+    // 2. ReviewGate blocks fast-track entry when submitted_change is already set (no submitted_cl),
+    //    and fails closed when canonical pending_change is malformed alongside valid legacy pending_cl.
+    put_in_review_task(&store, "t-ft-sub", &[], json!({ "pending_change": "42050" }));
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &Caller::new("lead"),
+        &tcfg,
+        impromptu_tasks::TaskUpdateReq {
+            task_id: "t-ft-sub".into(),
+            submitted_change: Some(json!("deadbeef12")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sub_cur = store.node_get("t-ft-sub").unwrap().unwrap();
+    assert!(sub_cur.body.get("submitted_cl").is_none());
+    let r50 = match evaluate_fast_track(&enabled_cfg(), "42050", &mk_rep("42050"), 100) {
+        FastTrackDecision::Eligible(r) => r,
+        FastTrackDecision::Ineligible(e) => panic!("{e}"),
+    };
+    let sr50 = impromptu_swarm::FastTrackStateReceipt::build(
+        "t-ft-sub",
+        sub_cur.version,
+        &enabled_cfg(),
+        "agent:lead",
+        r50.clone(),
+    )
+    .unwrap();
+    impromptu_swarm::commit_fast_track_state_receipt(&store, &Caller::new("lead"), &sr50).unwrap();
+    let mut sub_app = sub_cur.body.clone();
+    sub_app["status"] = json!("approved");
+    sub_app[BODY_FAST_TRACK_APPROVAL] = json!(r50);
+    let approved_tags = vec!["task".into(), "status:approved".into(), "channel:main".into()];
+    assert!(store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some("t-ft-sub".into()),
+                tags: approved_tags.clone(),
+                body: sub_app,
+                expected_version: Some(sub_cur.version),
+            },
+        )
+        .is_err());
+    assert!(DiffInspectRequest::from_task_body(
+        "t-bad",
+        &json!({ "pending_change": 0, "pending_cl": "42050" })
+    )
+    .is_none());
+
+    // 3. ReviewGate post-approval guards on dual-key pending_change + canonical submitted_change.
+    put_in_review_task(
+        &store,
+        "t-ft-guard",
+        &[],
+        json!({ "pending_change": "cl/42040", "pending_cl": "111" }),
+    );
+    let gcur = store.node_get("t-ft-guard").unwrap().unwrap();
+    let r40 = match evaluate_fast_track(&enabled_cfg(), "42040", &mk_rep("42040"), 100) {
+        FastTrackDecision::Eligible(r) => r,
+        FastTrackDecision::Ineligible(e) => panic!("{e}"),
+    };
+    let sr40 = impromptu_swarm::FastTrackStateReceipt::build(
+        "t-ft-guard",
+        gcur.version,
+        &enabled_cfg(),
+        "agent:lead",
+        r40.clone(),
+    )
+    .unwrap();
+    impromptu_swarm::commit_fast_track_state_receipt(&store, &Caller::new("lead"), &sr40).unwrap();
+    let mut gapp_body = gcur.body.clone();
+    gapp_body["status"] = json!("approved");
+    gapp_body[BODY_FAST_TRACK_APPROVAL] = json!(r40);
+    let gapp = store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some("t-ft-guard".into()),
+                tags: approved_tags.clone(),
+                body: gapp_body,
+                expected_version: Some(gcur.version),
+            },
+        )
+        .unwrap();
+
+    // Swapping pending_change, clearing both without submitted_change, clearing only pending_change
+    // (exposing stale pending_cl), or implementer recording submitted_change are all vetoed.
+    let try_put = |actor: &str, tags: Vec<String>, body: Value, ver: u64| {
+        store.node_put(
+            &Caller::new(actor),
+            NodePutReq {
+                id: Some("t-ft-guard".into()),
+                tags,
+                body,
+                expected_version: Some(ver),
+            },
+        )
+    };
+    let mut swap = gapp.body.clone();
+    swap["pending_change"] = json!("999");
+    assert!(try_put("lead", approved_tags.clone(), swap, gapp.version).is_err());
+
+    let mut clear_both = gapp.body.clone();
+    clear_both.as_object_mut().unwrap().remove("pending_change");
+    clear_both.as_object_mut().unwrap().remove("pending_cl");
+    assert!(try_put("lead", approved_tags.clone(), clear_both.clone(), gapp.version).is_err());
+
+    let mut clear_one = gapp.body.clone();
+    clear_one.as_object_mut().unwrap().remove("pending_change");
+    clear_one["submitted_change"] = json!(42041);
+    assert!(try_put("lead", approved_tags.clone(), clear_one, gapp.version).is_err());
+
+    let mut worker_sub = clear_both.clone();
+    worker_sub["submitted_change"] = json!("cl/42041");
+    assert!(try_put("worker-t-ft-guard", approved_tags.clone(), worker_sub, gapp.version).is_err());
+
+    // Supervisor clearing both pending keys and recording canonical submitted_change succeeds;
+    // altering submitted_change afterwards is vetoed, while equivalent numeric form passes.
+    let mut lead_sub = clear_both;
+    lead_sub["submitted_change"] = json!("cl/42041");
+    let gsub = try_put("lead", approved_tags.clone(), lead_sub, gapp.version).unwrap();
+
+    let mut alter = gsub.body.clone();
+    alter["submitted_change"] = json!(42099);
+    assert!(try_put("lead", approved_tags, alter, gsub.version).is_err());
+
+    let mut done = gsub.body.clone();
+    done["status"] = json!("done");
+    done["submitted_change"] = json!(42041);
+    try_put(
+        "lead",
+        vec!["task".into(), "status:done".into(), "channel:main".into()],
+        done,
+        gsub.version,
+    )
+    .unwrap();
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dispatcher_fails_closed_to_reviewer_for_ineligible_and_spoofed_cls() {
     let root = TempDir::new().unwrap();
     let provider = Arc::new(MapDiffProvider::default());

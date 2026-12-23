@@ -6,7 +6,7 @@ cmd = ["impromptu-flywheel"]
 handshake = true
 handshake_timeout_ms = 5000
 consumes = ["store.commit.before", "store.commit.after"]
-reads_edges = ["depends_on", "blocks", "replies_to", "working_on"]
+reads_edges = ["depends_on", "blocks", "replies_to", "superseded_by", "working_on"]
 emits = [
     "trace.flywheel_landing_blocked",
     "trace.flywheel_cleanup",
@@ -131,8 +131,10 @@ integration_stack_cmd = { type = ["array", "null"], items = { type = "string", m
 integration_rebase_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Integration rebase command", description = "Optional argv command checking external HEAD advancement and rebasing Batch K+1 before submit.", "x-reload" = "hot", "x-advanced" = true }
 pre_submit_verify_cmds = { type = "array", items = { type = "array", items = { type = "string", minLength = 1 } }, default = [], title = "Parallel pre-submit verify commands", description = "Optional list of argv commands run concurrently across separate OS processes against the merged Batch K+1 integration tree.", "x-reload" = "hot", "x-advanced" = true }
 max_concurrent_submits = { type = "integer", minimum = 1, maximum = 32, default = 4, title = "Max concurrent submits", description = "Maximum number of disjoint-scope approved tasks submitted concurrently.", "x-reload" = "hot" }
+max_batch_size = { type = ["integer", "null"], minimum = 1, maximum = 64, title = "Max merge-train batch size", description = "Optional maximum number of approved tasks assembled into a single speculative MergeTrain batch (unbounded when unset).", "x-reload" = "hot" }
 submit_timeout_secs = { type = "integer", minimum = 1, default = 300, title = "Submit command timeout (seconds)", description = "Hard wall-clock timeout for each submit_cmd invocation.", "x-reload" = "hot" }
-retry_backoff_ms = { type = "integer", minimum = 0, default = 30000, title = "Submit retry backoff (ms)", description = "Per-task retry backoff on transient EX_TEMPFAIL submit failures.", "x-reload" = "hot" }
+verify_timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Stack verify timeout (seconds)", description = "Optional hard wall-clock timeout for each parallel pre_submit_verify_cmds invocation (must be >= submit_timeout_secs when set; defaults to submit_timeout_secs when unset).", "x-reload" = "hot" }
+retry_backoff_ms = { type = "integer", minimum = 0, default = 30000, title = "Submit retry backoff (ms)", description = "Per-task retry backoff on transient EX_TEMPFAIL submit failures, and base backoff for MergeTrain batch failures.", "x-reload" = "hot" }
 max_consecutive_failures = { type = "integer", minimum = 1, default = 3, title = "Max consecutive submit failures", description = "Number of consecutive non-conflict submit failures before returning a task to in_progress.", "x-reload" = "hot" }
 
 [[config_schema."x-sections"]]
@@ -527,11 +529,34 @@ description = "Optional structured rejection reason when outcome is rejected."
 [ui]
 entry = "ui/dist/index.js"
 styles = ["ui/flywheel.css"]
-widgets = ["flywheel.dashboard"]
-route = "?view=flywheel"
 
 [ui.omnibox]
 enabled = true
+
+[[ui.blocks]]
+kind = "flywheel.dashboard"
+title = "Flywheel"
+description = "Queueing pressure, stage dwell times, and landing throughput across executors."
+icon = "pinwheel"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:tasks",
+  "state.read:flywheel",
+]
+reads = ["tasks", "flywheel"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/index.js"
 
 [ui.capabilities]
 capabilities = [
@@ -542,13 +567,39 @@ capabilities = [
 ]
 reads = ["tasks", "flywheel"]
 
-[[ui.chrome]]
+[[ui.pages]]
 id = "flywheel"
-region = "bottom-nav"
-order = 35
+title = "Flywheel"
+description = "Open Flywheel project health, queueing pressure & landing throughput view."
 icon = "pinwheel"
 aria_label = "Flywheel"
-view = "flywheel"
+nav = "primary"
+nav_order = 35
+default_priority = 30
+mode = "module"
+layout = "pane"
+widget = "flywheel.dashboard"
+params = ["tab", "window", "scope", "executor", "source", "focus"]
+filter_params = ["window", "executor", "source"]
+keep_inactive_filters = true
+unwind_params = ["focus", "scope", "executor", "source"]
+slash = "flywheel"
+slash_arg_param = "scope"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Flywheel"
+placeholder = "Search Flywheel…"
+icon = "pinwheel"
+
+[[ui.layouts]]
+id = "flywheel"
+title = "Flywheel"
+description = "Open Flywheel queueing pressure & landing throughput view."
+command = "workbench.view.flywheel"
+icon = "pinwheel"
 
 [[ui.commands]]
 id = "flywheel.open"

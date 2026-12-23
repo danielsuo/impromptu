@@ -212,7 +212,6 @@ async fn viewer_username_bootstrap_header_override_and_wake_router_human_post() 
         .install_hook_plugin(&impromptu_swarm::AttentionCap {
             enabled: true,
             window_ms: 0,
-            max_open_ideas_per_scope: 20,
             deliver_leading_edge: true,
         })
         .unwrap();
@@ -247,5 +246,398 @@ async fn viewer_username_bootstrap_header_override_and_wake_router_human_post() 
     assert!(
         lead_woke,
         "expected WakeRouter to deliver human_post wake to agent:lead; evs={evs:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swarm_hooks() {
+    use impromptu_store::{
+        in_memory_store, Caller, CommitMeta, CommitOp, Precondition, RpcStoreOpener,
+    };
+    use impromptu_swarm::{
+        actor_upsert, configure_swarm_store, ActorUpsertReq, Swarm, EDGE_KIND_REPLIES_TO,
+        EVENT_WAKE_DELIVER,
+    };
+    use std::sync::Arc;
+
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let dir = tempfile::tempdir().unwrap();
+    let db_p = dir.path().join("reply_hooks.db");
+    let store = in_memory_store();
+    configure_swarm_store(&store);
+    store.install_hook_plugin(&Swarm::default()).unwrap();
+
+    let admin = Caller::human("owner").unwrap();
+    for (id, role) in [("lead", "lead"), ("worker1", "worker")] {
+        actor_upsert(
+            &store,
+            &admin,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![format!("agent:{id}"), format!("role:{role}")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let mut srv_cfg = impromptu_ui::ServerConfig::new(db_p.clone())
+        .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "swarm",
+            assets: impromptu_swarm::EMBEDDED_UI_ASSETS,
+        }])
+        .with_preopened_store(
+            store.clone(),
+            db_p.clone(),
+            Arc::new(RpcStoreOpener::default()),
+        );
+    srv_cfg.port = 0;
+    let srv = impromptu_ui::start_server(srv_cfg).await.unwrap();
+    let u = Ui::from_parts(dir, db_p, store, srv);
+
+    // 1. Embedded `plugins/swarm/ui/dist/{graph,feed,thread}.js` served by the UI server must
+    //    emit canonical `replies_to` (never retired `reply_to`) and allow `channel:*` replies.
+    let plugins = u.req("GET", "/api/mvp/plugins", None, 200).await;
+    let swarm_sha = plugins["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "swarm")
+        .and_then(|p| p["sha16"].as_str())
+        .expect("swarm UI plugin must be served");
+    let graph_js =
+        raw_http(u.addr, "GET", &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/graph.js"), &[], None)
+            .await;
+    assert_eq!(graph_js.status, 200);
+    assert!(
+        graph_js.body().contains("putRepliesToEdge("),
+        "served graph.js must emit typed putRepliesToEdge(...) on reply writes"
+    );
+    assert!(
+        !graph_js.body().contains("kind: EDGE_REPLY_TO")
+            && !graph_js.body().contains("export const EDGE_REPLY_TO"),
+        "served graph.js must not emit or export retired EDGE_REPLY_TO"
+    );
+    let msg_body_js = raw_http(
+        u.addr,
+        "GET",
+        &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/message_body.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(msg_body_js.status, 200);
+    assert!(
+        msg_body_js.body().contains("EDGE_REPLIES_TO") && msg_body_js.body().contains("'channel:*'"),
+        "served message_body.js SWARM_CHAT_WRITES must allow EDGE_REPLIES_TO and 'channel:*'"
+    );
+    assert!(
+        !msg_body_js.body().contains("'reply_to'"),
+        "served message_body.js must not list retired 'reply_to'"
+    );
+    for bundle in ["feed.js", "thread.js"] {
+        let js = raw_http(
+            u.addr,
+            "GET",
+            &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/{bundle}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(js.status, 200);
+        assert!(
+            js.body().contains("writes: SWARM_CHAT_WRITES") && !js.body().contains("'reply_to'"),
+            "served {bundle} capabilities.writes must bind SWARM_CHAT_WRITES"
+        );
+    }
+
+    // Seed a top-level human message, an agent reply under it, a nested reply under the agent
+    // reply, and a non-main channel root message.
+    let mk_ui_commit = |id: &str,
+                        op_id: &str,
+                        text: &str,
+                        reply_to: Option<&str>,
+                        channel: Option<&str>,
+                        mention_agent: Option<&str>,
+                        edge_kind: &str,
+                        ts: i64| {
+        let mut body = json!({
+            "body": text,
+            "author": "human:owner",
+            "created_at": ts,
+            "client_op_id": op_id,
+        });
+        let mut tags = vec![json!("message")];
+        if let Some(ch) = channel {
+            body["channel"] = json!(ch);
+            tags.push(json!(format!("channel:{ch}")));
+        }
+        if let Some(parent) = reply_to {
+            body["thread_id"] = json!(parent);
+            body["reply_to"] = json!(parent);
+        }
+        if let Some(m) = mention_agent {
+            body["to"] = json!([m]);
+        }
+        let mut ops = vec![json!({ "PutNode": { "id": id, "tags": tags, "body": body } })];
+        if let Some(parent) = reply_to {
+            ops.push(json!({ "PutEdge": { "src": id, "dst": format!("node:{parent}"), "kind": edge_kind } }));
+        }
+        if let Some(m) = mention_agent {
+            ops.push(json!({ "PutEdge": { "src": id, "dst": format!("agent:{m}"), "kind": "mentions" } }));
+        }
+        let mut ev_payload = json!({ "message_id": id, "client_op_id": op_id });
+        if let Some(parent) = reply_to {
+            ev_payload["reply_to"] = json!(parent);
+        }
+        if let Some(m) = mention_agent {
+            ev_payload["to"] = json!([m]);
+        }
+        ops.push(json!({
+            "EmitEvent": { "kind": "message", "target": reply_to.unwrap_or(id), "payload": ev_payload }
+        }));
+        json!({
+            "client_op_id": op_id,
+            "preconditions": [{ "NodeVersion": { "id": id, "expected": 0 } }],
+            "ops": ops,
+        })
+    };
+
+    // Root human message.
+    let root_payload = mk_ui_commit("msg-root", "op-root", "Root question", None, None, None, EDGE_KIND_REPLIES_TO, 1_000);
+    u.req("POST", "/api/commit", Some(&root_payload.to_string()), 200).await;
+
+    // Agent reply under `msg-root` and nested agent reply under `msg-agent-1`.
+    let worker = Caller::agent("worker1").unwrap();
+    u.store
+        .commit_with_meta(
+            &worker,
+            &[Precondition::NodeVersion { id: "msg-agent-1".into(), expected: 0 }],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-agent-1".into()),
+                    tags: vec!["message".into()],
+                    owner: worker.principal.clone(),
+                    body: json!({
+                        "body": "Agent reply 1",
+                        "author": "agent:worker1",
+                        "created_at": 1_100,
+                        "thread_id": "msg-root",
+                        "reply_to": "msg-root",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: worker.principal.clone(),
+                    src: "msg-agent-1".into(),
+                    dst: impromptu_store::Handle::Node("msg-root".into()),
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                },
+            ],
+            CommitMeta::default(),
+        )
+        .unwrap();
+    u.store
+        .commit_with_meta(
+            &worker,
+            &[Precondition::NodeVersion { id: "msg-nested-2".into(), expected: 0 }],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-nested-2".into()),
+                    tags: vec!["message".into()],
+                    owner: worker.principal.clone(),
+                    body: json!({
+                        "body": "Nested thread reply 2",
+                        "author": "agent:worker1",
+                        "created_at": 1_200,
+                        "thread_id": "msg-agent-1",
+                        "reply_to": "msg-agent-1",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: worker.principal.clone(),
+                    src: "msg-nested-2".into(),
+                    dst: impromptu_store::Handle::Node("msg-agent-1".into()),
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                },
+            ],
+            CommitMeta::default(),
+        )
+        .unwrap();
+
+    // 2. Retired `kind: "reply_to"` is vetoed 403 by live `Swarm` `store.commit.before` and leaves
+    //    zero ghost node/edge in Store.
+    let bad = mk_ui_commit("msg-vetoed", "op-vetoed", "Old client reply", Some("msg-root"), None, None, "reply_to", 1_250);
+    let veto = u.req("POST", "/api/commit", Some(&bad.to_string()), 403).await;
+    let veto_err = veto["error"].as_str().unwrap_or("");
+    assert!(
+        veto_err.contains("legacy edge kind 'reply_to' is retired")
+            && veto_err.contains("replies_to"),
+        "unexpected veto error: {veto}"
+    );
+    assert!(u.store.node_get("msg-vetoed").unwrap().is_none());
+
+    // 3. Canonical `replies_to` replies succeed with HTTP 200 across:
+    //    (a) top-level human message -> wakes `agent:lead`
+    //    (b) agent reply -> wakes `agent:worker1`
+    //    (c) nested thread message -> wakes `agent:lead`
+    //    (d) non-main channel thread -> wakes `agent:lead`
+    let cases = [
+        ("msg-rep-root", "op-rep-root", "Follow-up on root", "msg-root", None, None, "agent:lead", 1_300),
+        ("msg-rep-agent", "op-rep-agent", "Thanks @worker1, ship it", "msg-agent-1", None, Some("worker1"), "agent:worker1", 1_400),
+        ("msg-rep-nested", "op-rep-nested", "Reply on nested message", "msg-nested-2", None, None, "agent:lead", 1_500),
+    ];
+    for (id, op_id, text, parent, ch, mention, expected_wake, ts) in cases {
+        let before_seq = u.store.head_seq().unwrap();
+        let req = mk_ui_commit(id, op_id, text, Some(parent), ch, mention, EDGE_KIND_REPLIES_TO, ts);
+        let resp = u.req("POST", "/api/commit", Some(&req.to_string()), 200).await;
+        assert_eq!(resp["client_op_id"], op_id);
+        let edges = u.store.edge_list_kind(Some(id), None, Some(EDGE_KIND_REPLIES_TO)).unwrap();
+        assert_eq!(edges.len(), 1, "expected 1 replies_to edge for {id}");
+        assert_eq!(edges[0].dst, format!("node:{parent}"));
+        assert!(
+            u.store.edge_list_kind(Some(id), None, Some("reply_to")).unwrap().is_empty(),
+            "zero retired reply_to edges may be written for {id}"
+        );
+        u.store.replay_after_cursor().await.unwrap();
+        let evs = u.store.events_since(before_seq, None).unwrap();
+        assert!(
+            evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER && e.target == expected_wake),
+            "reply {id} -> {parent} must wake {expected_wake}; evs={evs:?}"
+        );
+    }
+
+    // Non-main channel root + reply.
+    let ops_root = mk_ui_commit("msg-ops-root", "op-ops-root", "Ops root", None, Some("ops"), None, EDGE_KIND_REPLIES_TO, 1_600);
+    u.req("POST", "/api/commit", Some(&ops_root.to_string()), 200).await;
+    let before_ops = u.store.head_seq().unwrap();
+    let ops_rep = mk_ui_commit("msg-ops-rep", "op-ops-rep", "Ops thread reply", Some("msg-ops-root"), Some("ops"), None, EDGE_KIND_REPLIES_TO, 1_700);
+    u.req("POST", "/api/commit", Some(&ops_rep.to_string()), 200).await;
+    let ops_edges = u.store.edge_list_kind(Some("msg-ops-rep"), None, Some(EDGE_KIND_REPLIES_TO)).unwrap();
+    assert_eq!(ops_edges.len(), 1);
+    assert_eq!(ops_edges[0].dst, "node:msg-ops-root");
+    u.store.replay_after_cursor().await.unwrap();
+    assert!(
+        u.store
+            .events_since(before_ops, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:lead"),
+        "non-main channel reply must wake agent:lead"
+    );
+
+    // 4. `GET /api/feed` rolls up all 5 replies (agent + nested + 3 human replies) under `msg-root`
+    //    and `GET /api/feed?thread=msg-root` returns the full reply chain with canonical `replies_to`.
+    let feed = u.req("GET", "/api/feed?channel=main&limit=20", None, 200).await;
+    assert_eq!(feed["reply_summaries"]["msg-root"]["count"], 5, "feed={feed}");
+    let thread = u
+        .req("GET", "/api/feed?thread_root_id=msg-root&limit=20", None, 200)
+        .await;
+    let reply_ids: Vec<&str> = thread["replies"]
+        .as_array()
+        .or_else(|| thread["posts"].as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    for expected in ["msg-agent-1", "msg-nested-2", "msg-rep-root", "msg-rep-agent", "msg-rep-nested"] {
+        assert!(reply_ids.contains(&expected), "missing {expected} in thread replies {reply_ids:?}");
+    }
+
+    // 5. Fallback `POST /api/reply` and `POST /api/nodes/{id}/reply` also pass live Swarm hooks
+    //    and write only canonical `replies_to` edges.
+    let api_rep = u
+        .req("POST", "/api/reply", Some(r#"{"body":"API reply","thread_id":"msg-nested-2"}"#), 201)
+        .await;
+    let api_rep_id = api_rep["message"]["id"].as_str().unwrap();
+    assert_eq!(
+        u.store.edge_list_kind(Some(api_rep_id), None, Some(EDGE_KIND_REPLIES_TO)).unwrap().len(),
+        1
+    );
+    let node_rep = u
+        .req("POST", "/api/nodes/msg-root/reply", Some(r#"{"message":"Node note reply"}"#), 201)
+        .await;
+    let note_id = node_rep["note"]["id"].as_str().unwrap();
+    assert_eq!(
+        u.store.edge_list_kind(Some(note_id), None, Some(EDGE_KIND_REPLIES_TO)).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn ts_canonical_write_edge_kinds_match_rust_graph_schema_registry() {
+    use impromptu_services::register_inbox_graph_schemas;
+    use impromptu_store::GraphSchemaRegistry;
+    use impromptu_swarm::{
+        register_swarm_graph_schemas, register_waiting_graph_schemas, EDGE_KIND_REPLIES_TO,
+    };
+    use impromptu_tasks::register_tasks_graph_schemas;
+    use std::collections::BTreeSet;
+
+    // 1. Authoritative Rust `GraphSchemaRegistry` union across all workspace providers.
+    let mut reg = GraphSchemaRegistry::new();
+    register_swarm_graph_schemas(&mut reg).unwrap();
+    register_waiting_graph_schemas(&mut reg).unwrap();
+    register_tasks_graph_schemas(&mut reg).unwrap();
+    register_inbox_graph_schemas(&mut reg).unwrap();
+    let rust_kinds: BTreeSet<String> = reg
+        .edge_schemas()
+        .into_iter()
+        .map(|es| es.kind.as_str().to_string())
+        .collect();
+    assert!(rust_kinds.contains(EDGE_KIND_REPLIES_TO));
+    assert!(!rust_kinds.contains("reply_to"));
+    assert!(!rust_kinds.contains(""));
+
+    // 2. Compiled & embedded `@imp/core/idb.js` `CANONICAL_WRITE_EDGE_KINDS` tuple (hermetic in
+    //    both Cargo and sandboxed test runners).
+    let u = Ui::start_cfg("edge_kinds_parity.db", |c| c).await;
+    let manifest_hash = &impromptu_ui::asset_pack::embedded_asset_manifest().asset_manifest_hash;
+    let idb_js = raw_http(
+        u.addr,
+        "GET",
+        &format!("/assets/{manifest_hash}/ui/core/idb.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(idb_js.status, 200);
+    let idb_src = idb_js.body();
+    let marker = "export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze([";
+    let start = idb_src
+        .find(marker)
+        .expect("ui/core/idb.js must export CANONICAL_WRITE_EDGE_KINDS")
+        + marker.len();
+    let end = idb_src[start..]
+        .find("]);")
+        .expect("CANONICAL_WRITE_EDGE_KINDS must close with ]);")
+        + start;
+    let raw_list = &idb_src[start..end];
+    let ts_vec: Vec<String> = raw_list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .or_else(|| s.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
+                .unwrap_or_else(|| panic!("non-literal entry in CANONICAL_WRITE_EDGE_KINDS: {s}"))
+                .to_string()
+        })
+        .collect();
+    let ts_kinds: BTreeSet<String> = ts_vec.iter().cloned().collect();
+    assert_eq!(
+        ts_vec.len(),
+        ts_kinds.len(),
+        "CANONICAL_WRITE_EDGE_KINDS must contain zero duplicates: {ts_vec:?}"
+    );
+    assert!(!ts_kinds.contains("reply_to"), "retired 'reply_to' must never appear in TS write kinds");
+    assert!(!ts_kinds.contains(""), "empty '' must never appear in TS write kinds");
+    assert_eq!(
+        ts_kinds, rust_kinds,
+        "TS CanonicalWriteEdgeKind drifted from Rust GraphSchemaRegistry"
+    );
+    assert!(
+        idb_src.contains("export function putRepliesToEdge(")
+            && idb_src.contains("kind: 'replies_to'"),
+        "ui/core/idb.js must export typed putRepliesToEdge emitting canonical 'replies_to'"
     );
 }

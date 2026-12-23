@@ -15,7 +15,6 @@ set +x
 
 readonly DEFAULT_REPO="danielsuo/impromptu"
 readonly DEFAULT_BUNDLE_ID="is.suo.impromptu"
-readonly DEFAULT_VERSION="0.0.1"
 readonly DEFAULT_APP_NAME="Impromptu"
 readonly DEFAULT_APP_SKU="impromptu-ios"
 readonly ASC_API_BASE="https://api.appstoreconnect.apple.com/v1"
@@ -28,7 +27,7 @@ ISSUER_ID="${ASC_API_ISSUER_ID:-}"
 KEY_PATH="${ASC_API_KEY_PATH:-}"
 REPO="${DEFAULT_REPO}"
 BUNDLE_ID="${DEFAULT_BUNDLE_ID}"
-VERSION="${DEFAULT_VERSION}"
+VERSION=""
 DRY_RUN=0
 SKIP_TRIGGER=0
 NO_WAIT=0
@@ -62,7 +61,7 @@ ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_PATH):
 Options:
   --repo <OWNER/REPO>  GitHub repository (default: ${DEFAULT_REPO})
   --bundle-id <ID>     iOS Bundle ID (default: ${DEFAULT_BUNDLE_ID})
-  --version <X.Y[.Z]>  Marketing version for TestFlight upload (default: ${DEFAULT_VERSION})
+  --version <X.Y[.Z]>  Optional marketing version override (default: repo lockstep MARKETING_VERSION)
   --dry-run            Validate inputs, key, and local ES256 JWT signing; print planned steps without network calls
   --skip-trigger       Complete Apple + GitHub setup without triggering ios.yml
   --no-wait            Do not block waiting for interactive App Store Connect app creation
@@ -217,7 +216,7 @@ fi
 if [[ ! "${BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
   die "--bundle-id must be a valid reverse-DNS bundle identifier (got: ${BUNDLE_ID})."
 fi
-if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+if [[ -n "${VERSION}" && ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   die "--version must match X.Y or X.Y.Z (got: ${VERSION})."
 fi
 
@@ -455,8 +454,20 @@ print_new_app_instructions() {
 EOF
 }
 
+version_label() {
+  if [[ -n "${VERSION}" ]]; then
+    printf '%s' "${VERSION}"
+  else
+    printf 'lockstep (from Config/Signing.xcconfig on main)'
+  fi
+}
+
 print_manual_trigger_cmd() {
-  printf '  gh workflow run ios.yml --repo %s -f upload_testflight=true -f marketing_version=%s\n' "${REPO}" "${VERSION}"
+  if [[ -n "${VERSION}" ]]; then
+    printf '  gh workflow run ios.yml --repo %s -f upload_testflight=true -f marketing_version=%s\n' "${REPO}" "${VERSION}"
+  else
+    printf '  gh workflow run ios.yml --repo %s -f upload_testflight=true\n' "${REPO}"
+  fi
 }
 
 # Always validate local ES256 JWT generation (even in --dry-run, zero network).
@@ -469,7 +480,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   team:        ${TEAM_ID}
   key-id:      ${KEY_ID}
   bundle-id:   ${BUNDLE_ID}
-  version:     ${VERSION}
+  version:     $(version_label)
   asc-jwt:     ES256 P-256 signature generated & staged in 0600 temp config
 
 Planned steps:
@@ -482,8 +493,10 @@ EOF
   printf '  3. GET %s/apps?filter[bundleId]=%s (wait=%s)\n' "${ASC_API_BASE}" "${BUNDLE_ID}" "$([[ "${NO_WAIT}" == "1" ]] && echo no || echo interactive)"
   if [[ "${SKIP_TRIGGER}" == "1" ]]; then
     printf '  4. [skip] --skip-trigger set (would skip gh workflow run ios.yml)\n'
-  else
+  elif [[ -n "${VERSION}" ]]; then
     printf '  4. gh workflow run ios.yml --repo %s -f upload_testflight=true -f marketing_version=%s\n' "${REPO}" "${VERSION}"
+  else
+    printf '  4. gh workflow run ios.yml --repo %s -f upload_testflight=true\n' "${REPO}"
   fi
   exit 0
 fi
@@ -629,14 +642,17 @@ if [[ "${SKIP_TRIGGER}" == "1" ]]; then
   exit 0
 fi
 
-printf '[4/4] Triggering TestFlight build & upload on %s (ios.yml, version=%s)...\n' "${REPO}" "${VERSION}"
-gh workflow run ios.yml \
-  --repo "${REPO}" \
-  -f upload_testflight=true \
-  -f "marketing_version=${VERSION}"
+printf '[4/4] Triggering TestFlight build & upload on %s (ios.yml, version=%s)...\n' "${REPO}" "$(version_label)"
+DISPATCH_ARGS=(workflow run ios.yml --repo "${REPO}" -f upload_testflight=true)
+DISPATCH_SUMMARY="upload_testflight=true"
+if [[ -n "${VERSION}" ]]; then
+  DISPATCH_ARGS+=(-f "marketing_version=${VERSION}")
+  DISPATCH_SUMMARY="${DISPATCH_SUMMARY}, marketing_version=${VERSION}"
+fi
+gh "${DISPATCH_ARGS[@]}"
 
 cat <<EOF
-  [ok] Dispatched ios.yml (upload_testflight=true, marketing_version=${VERSION}).
+  [ok] Dispatched ios.yml (${DISPATCH_SUMMARY}).
   Track progress:
     https://github.com/${REPO}/actions/workflows/ios.yml
     gh run list --repo ${REPO} --workflow ios.yml --limit 3

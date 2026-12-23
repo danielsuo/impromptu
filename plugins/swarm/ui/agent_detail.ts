@@ -5,13 +5,34 @@ import { type AvatarStatus, defineAvatar, type ImpAvatar } from '@imp/components
 import { type BadgeTone, defineBadge, type ImpBadge } from '@imp/components/badge.js';
 import { defineButton, type ImpButton } from '@imp/components/button.js';
 import { type CalloutTone, defineCallout, type ImpCallout } from '@imp/components/callout.js';
-import { defineIcon, type IconName, type ImpIcon } from '@imp/components/icon.js';
-import { defineRow, type ImpRow } from '@imp/components/row.js';
+import { defineIcon, type IconName } from '@imp/components/icon.js';
+import { defineRow } from '@imp/components/row.js';
 import { defineScroll, type ImpScroll } from '@imp/components/scroll.js';
 import { defineStack, type ImpStack } from '@imp/components/stack.js';
 import { defineStateCard, type ImpStateCard } from '@imp/components/state_card.js';
 import { formatDate, formatRelativeTime } from '@imp/core/format.js';
-import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
+import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
+
+import {
+  type AgentNavCaps,
+  type AgentRowDetail,
+  type ParsedSteps,
+  buildAgentLiveRows,
+  buildMessageDetail,
+  buildReviewDetail,
+  buildWorkDetail,
+  createAgentRowList,
+  indexSubtaskRollups,
+  makeMessageTarget,
+  makeWorkTarget,
+  parseDetailTs as parseTimestamp,
+  parseTaskSteps,
+  readLiveActorContext,
+  readNodeChannel,
+  readTagValue,
+  readWorkbenchNavCaps,
+  watchWorkbenchNavCaps,
+} from './agent_detail_rows.js';
 
 import {
   type AgentActiveThread,
@@ -39,25 +60,39 @@ import {
   parseEphemeralAgentHint,
   parsePoolDetailKey,
   projectRolePoolDetail,
-  syncRowPartMentions,
 } from './role_pool.js';
 import { makeIconEl } from './message_body.js';
+import {
+  NO_BLOCKER_REASON,
+  type TaskBlockerInfo,
+  blockerBadgeTone,
+  cleanStr as asStr,
+  formatReviewVerdict as formatVerdict,
+  indexUnresolvedDeps,
+  isRec as isObj,
+  resolveNodeBlocker,
+  stripNodeRef as stripNodePrefix,
+} from './task_blocker.js';
 
 export { cleanPreviewText, compactWorkspacePath, parsePoolDetailKey };
+export type { AgentNavCaps, AgentRowDetail };
 
 /** Human-readable status badge label shown in the Agent Detail header. */
 export type AgentDetailStatusLabel = 'Working' | 'Needs attention' | 'Idle' | 'Offline';
 /** Normalized kanban task status recognized by the Agent Detail projection. */
 export type AgentTaskStatus = 'in_progress' | 'blocked' | 'in_review' | 'approved' | 'todo' | 'done';
 
-/** Navigation destination in Omni-Chat for a task, review, or message row. */
+/** Canonical navigation destination (task, chat thread/message/channel, or agent/human profile). */
 export interface AgentNavTarget {
+  readonly taskId?: string;
   readonly threadId?: string;
   readonly focusId?: string;
   readonly channel?: string;
+  readonly agentId?: string;
+  readonly humanId?: string;
 }
 
-/** Active owned task, pending review assignment, or live-work row in Working on. */
+/** Active owned task/goal, pending review assignment, or live-work row in Working on. */
 export interface AgentWorkItem {
   readonly key: string;
   readonly kind: 'task' | 'pending-review' | 'live-work' | 'goal';
@@ -70,6 +105,7 @@ export interface AgentWorkItem {
   readonly icon: IconName;
   readonly updatedAt: number;
   readonly target: AgentNavTarget | null;
+  readonly detail?: AgentRowDetail;
 }
 
 /** Live progress, authored message, review verdict, or completed task row in Recent activity. */
@@ -84,6 +120,7 @@ export interface AgentActivityItem {
   readonly icon: IconName;
   readonly timestampMs: number | null;
   readonly target: AgentNavTarget | null;
+  readonly detail?: AgentRowDetail;
 }
 
 /** Projected view model consumed by the Agent Detail renderer. */
@@ -150,6 +187,7 @@ export interface AgentDetailCallbacks {
   readonly onOpenAgent?: (agentId: string) => void;
   readonly onOpenHuman?: (handle: string) => void;
   readonly getProfileContext?: () => ProfileResolveContext | undefined;
+  readonly getNavCaps?: () => AgentNavCaps;
   readonly onChangeModel?: (agentId: string) => void;
   readonly onEdit?: (agentId: string) => void;
   readonly onDelete?: (agentId: string) => void;
@@ -159,7 +197,7 @@ export interface AgentDetailCallbacks {
 /** Handle for the persistent, keyed in-place Agent Detail DOM view. */
 export interface AgentDetailView {
   readonly element: ImpScroll;
-  update(model: AgentDetailModel, nowMs: number): void;
+  update(model: AgentDetailModel, nowMs: number, offline?: boolean): void;
   focusHeading(): void;
   reset(): void;
 }
@@ -170,6 +208,8 @@ const REVIEW_AUDIT_RE = /^\[task\]\s+(\S+)\s+review:\s+(\S+)\s+by\s+/i;
 
 const ACTIVE_STATUS_RANK: Readonly<Record<string, number>> = {
   in_progress: 0,
+  active: 0,
+  waiting_on_human: 1,
   blocked: 1,
   in_review: 2,
   approved: 3,
@@ -178,6 +218,8 @@ const ACTIVE_STATUS_RANK: Readonly<Record<string, number>> = {
 
 const TASK_STATUS_META: Readonly<Record<string, { readonly label: string; readonly tone: BadgeTone }>> = {
   in_progress: { label: 'In progress', tone: 'ok' },
+  active: { label: 'Goal', tone: 'accent' },
+  waiting_on_human: { label: 'Needs input', tone: 'warn' },
   blocked: { label: 'Blocked', tone: 'warn' },
   in_review: { label: 'In review', tone: 'info' },
   approved: { label: 'Approved', tone: 'accent' },
@@ -190,23 +232,7 @@ const AVATAR_STATUS: Readonly<Record<AgentState, AvatarStatus>> = {
   working: 'online', idle: 'idle', offline: 'offline',
 };
 
-function isObj(v: unknown): v is Record<string, JsonValue> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-function asStr(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
-function asNum(v: unknown): number | null {
-  return typeof v === 'number' && Number.isFinite(v) ? v : null;
-}
-function asBool(v: unknown): boolean {
-  return v === true;
-}
-
-function stripNodePrefix(raw: string): string {
-  const s = raw.trim();
-  return s.startsWith('node:') ? s.slice(5) : s;
-}
+const asBool = (v: unknown): boolean => v === true;
 
 /** Strips leading `@` and `agent:` prefix while preserving display casing. */
 export const stripAgentId = stripAgentPrincipal;
@@ -227,16 +253,6 @@ export function normalizeAgentKey(raw: string): string {
   if (norm.kind !== 'agent') return '';
   const id = norm.id.trim().replace(/^@+/, '');
   return id ? id.toLowerCase() : '';
-}
-
-function parseTimestamp(v: unknown): number | null {
-  const n = asNum(v);
-  if (n !== null && n > 0) return n;
-  if (typeof v === 'string' && v.trim()) {
-    const parsed = Date.parse(v.trim());
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return null;
 }
 
 function resolveStatusBadge(state: AgentState): { readonly label: AgentDetailStatusLabel; readonly tone: BadgeTone } {
@@ -296,7 +312,7 @@ function readActorExtras(node: NodeRecord | null): ActorExtras | null {
   const b = node.body;
   const meta = isObj(b['meta']) ? b['meta'] : null;
   const spec = isObj(b['spec']) ? b['spec'] : null;
-  const pick = (k: string): JsonValue | undefined => b[k] ?? meta?.[k] ?? spec?.[k];
+  const pick = (k: string): unknown => b[k] ?? meta?.[k] ?? spec?.[k];
 
   const rawWs = pick('workspace_id') ?? pick('workspaceId') ?? pick('workspace');
   const workspace = typeof rawWs === 'string'
@@ -341,41 +357,19 @@ function readActorExtras(node: NodeRecord | null): ActorExtras | null {
   };
 }
 
-function summarizeSteps(raw: unknown): { readonly current: string; readonly progress: string } {
-  if (!Array.isArray(raw) || raw.length === 0) return { current: '', progress: '' };
-  let done = 0;
-  let total = 0;
-  let current = '';
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const s = item.trim();
-    if (!s) continue;
-    total++;
-    if (/^\[[xX]\]\s*/.test(s)) {
-      done++;
-    } else if (!current && /^\[~\]\s*/.test(s)) {
-      current = cleanPreviewText(s.replace(/^\[~\]\s*/, ''), 120);
-    }
-  }
-  return { current, progress: total > 0 ? `${done}/${total} steps` : '' };
-}
-
-function normalizeTaskStatus(node: NodeRecord): string {
-  const fromBody = asStr(node.body['status']).toLowerCase();
-  const fromTag = node.tags.find((t) => t.startsWith('status:'))?.slice(7).trim().toLowerCase() ?? '';
-  const raw = fromBody || fromTag || 'todo';
-  if (raw === 'completed' || raw === 'closed') return 'done';
+function normalizeTaskStatus(node: NodeRecord, isGoal: boolean): string {
+  const raw = (asStr(node.body['status']) || readTagValue(node.tags, 'status:') || (isGoal ? 'active' : 'todo')).toLowerCase();
+  if (raw === 'completed' || raw === 'closed' || (isGoal && raw === 'shipped')) return 'done';
   if (raw === 'needs_decision') return 'blocked';
   return raw;
 }
 
-function isTaskNode(node: NodeRecord): boolean {
-  return !node.deleted && node.tags.includes('task') && !node.tags.includes('message');
-}
-
-function isReviewNode(node: NodeRecord): boolean {
-  return !node.deleted && node.tags.includes('review') && !node.tags.includes('message') && !node.tags.includes('task');
-}
+const isTaskNode = (n: NodeRecord): boolean => !n.deleted && n.tags.includes('task') && !n.tags.includes('message');
+const isGoalNode = (n: NodeRecord): boolean =>
+  !n.deleted && !n.tags.includes('task') && n.tags.includes('goal')
+  && !n.tags.includes('message') && !n.tags.includes('superseded') && !asStr(n.body['superseded_by']);
+const isReviewNode = (n: NodeRecord): boolean =>
+  !n.deleted && n.tags.includes('review') && !n.tags.includes('message') && !n.tags.includes('task');
 
 function isAgentActorNode(node: NodeRecord): boolean {
   return !node.deleted
@@ -385,40 +379,23 @@ function isAgentActorNode(node: NodeRecord): boolean {
     && !node.tags.includes('message');
 }
 
-function makeTaskTarget(threadId: string, taskId: string): AgentNavTarget {
-  return threadId ? { threadId } : { threadId: taskId };
-}
-
-function makeMessageTarget(msg: GraphMessage): AgentNavTarget {
-  if (msg.rootId) return { threadId: msg.rootId, focusId: msg.id };
-  if (msg.replyCount > 0) return { threadId: msg.id, focusId: msg.id };
-  return { focusId: msg.id };
-}
-
-function formatVerdict(raw: string): { readonly label: string; readonly tone: BadgeTone; readonly verb: string } {
-  const v = raw.trim().toLowerCase();
-  if (v === 'approve' || v === 'approved' || v === 'approves') {
-    return { label: 'Approved', tone: 'ok', verb: 'Approved' };
-  }
-  if (v === 'changes' || v === 'changes_requested' || v === 'requests_changes' || v === 'request_changes') {
-    return { label: 'Changes', tone: 'warn', verb: 'Requested changes on' };
-  }
-  return { label: 'Review', tone: 'info', verb: 'Reviewed' };
-}
-
 interface ParsedTask {
+  readonly node: NodeRecord;
   readonly id: string;
+  readonly isGoal: boolean;
   readonly title: string;
   readonly status: string;
+  readonly hasOwner: boolean;
   readonly ownerKey: string;
   readonly ownerLabel: string;
   readonly reviewers: Set<string>;
   readonly activeForm: string;
-  readonly currentStep: string;
-  readonly stepProgress: string;
-  readonly blocker: string;
+  readonly steps: ParsedSteps;
+  readonly blocker: TaskBlockerInfo | null;
   readonly summary: string;
   readonly threadId: string;
+  readonly originMsg: string;
+  readonly channel: string;
   readonly updatedAt: number;
 }
 
@@ -508,15 +485,25 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
     }
   }
 
-  // Parse all task nodes once (also maps task_id -> title/thread_id for review rows).
+  // Parse all task/goal nodes once (also maps task_id -> title/thread_id for review & live rows).
+  const workingOnRef = liveAgent?.workingOn || extras?.workingOn || '';
+  const liveCtx = readLiveActorContext(rawActor, workingOnRef);
+  const lookedUp = liveCtx.scopeTaskId ? input.lookupNode?.(liveCtx.scopeTaskId) : undefined;
+  const workInput = lookedUp && !lookedUp.deleted && (isTaskNode(lookedUp) || isGoalNode(lookedUp))
+    ? [...input.taskAndReviewNodes, lookedUp]
+    : input.taskAndReviewNodes;
   const tasksById = new Map<string, ParsedTask>();
+  const depsById = indexUnresolvedDeps(workInput, input.edges);
+  const rollupsById = indexSubtaskRollups(workInput, input.edges);
   const dispOwned = new Set<string>();
   const reviewNodes: NodeRecord[] = [];
-  for (const node of input.taskAndReviewNodes) {
-    if (isTaskNode(node)) {
+  for (const node of workInput) {
+    const isTask = isTaskNode(node);
+    const isGoal = !isTask && isGoalNode(node);
+    if (isTask || isGoal) {
       if (tasksById.has(node.id)) continue;
       const b = node.body;
-      const status = normalizeTaskStatus(node);
+      const status = normalizeTaskStatus(node, isGoal);
       const rawOwner = asStr(b['owner']);
       const displayOwner = resolveWorkAssignee(b, status, { preferReviewer: false });
       const reviewers = new Set<string>();
@@ -529,33 +516,44 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
       const disp = matchDispatchedTask(b, key, normalizeAgentKey);
       if (disp === 'worker') dispOwned.add(node.id);
       if (disp === 'reviewer' || edgeReviewTasks.has(node.id)) reviewers.add(key);
-      const steps = summarizeSteps(b['steps']);
-      const threadId = stripNodePrefix(asStr(b['thread_id'] ?? b['threadId']));
+      const threadId = stripNodePrefix(b['thread_id'] || b['threadId'] || b['origin_thread_id'] || b['originThreadId']);
       const updatedAt = parseTimestamp(b['updated_at_ms'] ?? b['active_form_at_ms'] ?? b['updated_at']) ?? node.updated_at;
       tasksById.set(node.id, {
+        node,
         id: node.id,
+        isGoal,
         title: cleanPreviewText(asStr(b['title'] ?? b['summary']) || node.id, 140),
         status,
+        hasOwner: Boolean(rawOwner),
         ownerKey: normalizeAgentKey(rawOwner),
         ownerLabel: displayOwner
           ? (normalizeAgentKey(displayOwner) ? stripAgentId(displayOwner) : normalizePrincipal(displayOwner, input.selfId).id)
           : '',
         reviewers,
         activeForm: cleanPreviewText(asStr(b['active_form'] ?? b['activeForm']), 140),
-        currentStep: steps.current,
-        stepProgress: steps.progress,
-        blocker: cleanPreviewText(
-          asStr(b['blocked_reason'] ?? b['blocker'] ?? b['parked_reason'] ?? b['waiting_on']),
-          140,
-        ),
+        steps: parseTaskSteps(b['steps']),
+        blocker: resolveNodeBlocker(node, depsById.get(node.id), status),
         summary: cleanPreviewText(asStr(b['summary']), 140),
         threadId,
+        originMsg: stripNodePrefix(b['origin_message_id'] ?? b['originMessageId']),
+        channel: readNodeChannel(node),
         updatedAt,
       });
     } else if (isReviewNode(node)) {
       reviewNodes.push(node);
     }
   }
+
+  const taskTarget = (t: ParsedTask): AgentNavTarget | null =>
+    makeWorkTarget(t.id, t.threadId, t.channel, t.threadId ? '' : t.originMsg);
+  const taskDetail = (t: ParsedTask, subtitle: string): AgentRowDetail | undefined => {
+    const deps = depsById.get(t.id);
+    return buildWorkDetail({
+      node: t.node, status: t.status, title: t.title, subtitle, blocker: t.blocker,
+      ...(deps ? { deps } : {}), steps: t.steps, rollup: rollupsById.get(t.id) ?? null,
+      viewerKey: key, ...(input.selfId ? { selfId: input.selfId } : {}), updatedAt: t.updatedAt,
+    });
+  };
 
   const ownedActive: AgentWorkItem[] = [];
   const pendingReviews: AgentWorkItem[] = [];
@@ -564,51 +562,65 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
 
   for (const t of tasksById.values()) {
     // Task `node.owner` is the creator; `body.owner`, dispatched worker, or assigned_to/working_on edge denotes assignee.
-    const isOwner = t.ownerKey === key || (!t.ownerKey && edgeOwnedTasks.has(t.id)) || dispOwned.has(t.id);
     const isReviewer = t.reviewers.has(key);
+    const isOwner = t.ownerKey === key
+      || (!t.ownerKey && edgeOwnedTasks.has(t.id))
+      || dispOwned.has(t.id)
+      || (!t.hasOwner && !isReviewer && Boolean(liveCtx.scopeTaskId) && t.id === liveCtx.scopeTaskId);
+    const isActive = t.isGoal
+      ? (t.status === 'active' || t.status === 'waiting_on_human')
+      : (t.status !== 'active' && t.status !== 'waiting_on_human' && Object.prototype.hasOwnProperty.call(ACTIVE_STATUS_RANK, t.status));
     if (isOwner) {
       hasTaskHistory = true;
       if (t.status === 'done') {
         completedTasks.push(t);
-      } else if (Object.prototype.hasOwnProperty.call(ACTIVE_STATUS_RANK, t.status)) {
+      } else if (isActive) {
         const sm = TASK_STATUS_META[t.status] ?? { label: t.status, tone: 'neutral' as const };
+        const blk = t.blocker;
+        const blkLine = blk ? cleanPreviewText(blk.summary, 140) : '';
+        const isBlk = t.status === 'blocked' || t.status === 'waiting_on_human';
+        const rollup = rollupsById.get(t.id);
         const detailLine = t.status === 'blocked'
-          ? (t.blocker || t.activeForm || t.currentStep || t.summary)
-          : (t.activeForm || t.currentStep || t.blocker || t.summary);
-        const subBits = [detailLine, t.stepProgress].filter(Boolean);
+          ? (blkLine || NO_BLOCKER_REASON)
+          : (blkLine || t.activeForm || t.steps.current || (t.isGoal ? rollup?.summary : '') || t.summary);
+        const subtitle = [t.isGoal ? t.id : '', detailLine, t.steps.progress].filter(Boolean).join(' · ');
+        const detail = taskDetail(t, subtitle);
         ownedActive.push({
-          key: `task:${t.id}`,
-          kind: 'task',
+          key: `${t.isGoal ? 'goal' : 'task'}:${t.id}`,
+          kind: t.isGoal ? 'goal' : 'task',
           taskId: t.id,
           title: t.title,
-          subtitle: subBits.join(' · '),
+          subtitle,
           status: t.status,
-          badgeLabel: sm.label,
-          badgeTone: sm.tone,
-          icon: t.status === 'blocked' ? 'alert-triangle' : 'check-circle',
+          badgeLabel: t.status === 'blocked' && blk ? blk.label : sm.label,
+          badgeTone: t.status === 'blocked' && blk ? blockerBadgeTone(blk.category, sm.tone) : sm.tone,
+          icon: isBlk ? 'alert-triangle' : (t.isGoal ? 'target' : 'check-circle'),
           updatedAt: t.updatedAt,
-          target: makeTaskTarget(t.threadId, t.id),
+          target: taskTarget(t),
+          ...(detail ? { detail } : {}),
         });
       }
     } else if (isReviewer) {
       hasTaskHistory = true;
       if (t.status === 'in_review' && !edgeApprovedTasks.has(t.id)) {
-        const subBits = [
+        const subtitle = [
           t.ownerLabel ? `from @${t.ownerLabel}` : '',
           t.activeForm || t.summary,
-        ].filter(Boolean);
+        ].filter(Boolean).join(' · ');
+        const detail = taskDetail(t, subtitle);
         pendingReviews.push({
           key: `review-req:${t.id}`,
           kind: 'pending-review',
           taskId: t.id,
           title: t.title,
-          subtitle: subBits.join(' · '),
+          subtitle,
           status: 'in_review',
           badgeLabel: 'Review',
           badgeTone: 'warn',
           icon: 'eye',
           updatedAt: t.updatedAt,
-          target: makeTaskTarget(t.threadId, t.id),
+          target: taskTarget(t),
+          ...(detail ? { detail } : {}),
         });
       }
     }
@@ -641,19 +653,26 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
       reviewStamps.set(dk, arr);
     }
     const task = taskId ? tasksById.get(taskId) : undefined;
-    const comment = cleanPreviewText(asStr(b['comment'] ?? b['body']), 120);
-    const threadId = stripNodePrefix(asStr(b['thread_id'] ?? b['threadId'])) || task?.threadId || '';
+    const rawComment = asStr(b['comment'] ?? b['body']);
+    const threadId = stripNodePrefix(b['thread_id'] ?? b['threadId']) || task?.threadId || '';
+    const ch = readNodeChannel(node) || task?.channel || '';
+    const tsMs = ts > 0 ? ts : null;
+    const detail = buildReviewDetail({
+      verdictLabel: verdict.label, comment: rawComment, defectClass: asStr(b['defect_class']),
+      taskId, ...(task ? { taskTitle: task.title } : {}), threadId, channel: ch, timestampMs: tsMs,
+    });
     history.push({
       key: `rev:${node.id}`,
       kind: 'review',
       title: `${verdict.verb} ${task?.title || taskId || 'task'}`,
-      subtitle: comment,
+      subtitle: cleanPreviewText(rawComment, 120),
       badgeLabel: verdict.label,
       badgeTone: verdict.tone,
       badgeDot: false,
       icon: verdict.tone === 'ok' ? 'check-circle' : 'eye',
-      timestampMs: ts > 0 ? ts : null,
-      target: threadId || taskId ? makeTaskTarget(threadId, taskId) : null,
+      timestampMs: tsMs,
+      target: makeWorkTarget(taskId, threadId, ch),
+      ...(detail ? { detail } : {}),
     });
   }
 
@@ -675,6 +694,13 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
       }
       const verdict = formatVerdict(rawV);
       const task = tasksById.get(tid);
+      const tsMs = msg.createdAt > 0 ? msg.createdAt : null;
+      const detail = buildReviewDetail({
+        verdictLabel: verdict.label, comment: msg.body, taskId: tid,
+        ...(task ? { taskTitle: task.title } : {}),
+        threadId: msg.rootId || (msg.replyCount > 0 ? msg.id : ''),
+        focusId: msg.id, channel: asStr(msg.channel) || readTagValue(msg.tags, 'channel:'), timestampMs: tsMs,
+      });
       history.push({
         key: `msg:${msg.id}`,
         kind: 'review',
@@ -684,14 +710,16 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
         badgeTone: verdict.tone,
         badgeDot: false,
         icon: verdict.tone === 'ok' ? 'check-circle' : 'eye',
-        timestampMs: msg.createdAt > 0 ? msg.createdAt : null,
+        timestampMs: tsMs,
         target: makeMessageTarget(msg),
+        ...(detail ? { detail } : {}),
       });
       continue;
     }
     if (msg.isAudit) { hasAudit = true; continue; }
     const preview = cleanPreviewText(msg.body, 140) || (msg.attachments.length > 0 ? 'Shared attachment' : 'Message');
     const threadNote = msg.rootId ? `Reply in #${shortMessageId(msg.rootId)}` : '';
+    const msgDetail = buildMessageDetail(msg, preview, input.messagesById);
     history.push({
       key: `msg:${msg.id}`,
       kind: 'message',
@@ -703,10 +731,12 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
       icon: 'message-circle',
       timestampMs: msg.createdAt > 0 ? msg.createdAt : null,
       target: makeMessageTarget(msg),
+      ...(msgDetail ? { detail: msgDetail } : {}),
     });
   }
 
   for (const t of completedTasks) {
+    const detail = taskDetail(t, t.summary);
     history.push({
       key: `done:${t.id}`,
       kind: 'completed-task',
@@ -717,7 +747,8 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
       badgeDot: false,
       icon: 'check-circle',
       timestampMs: t.updatedAt > 0 ? t.updatedAt : null,
-      target: makeTaskTarget(t.threadId, t.id),
+      target: taskTarget(t),
+      ...(detail ? { detail } : {}),
     });
   }
 
@@ -736,70 +767,32 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
   const retired = !liveAgent && Boolean(extras?.retired || rawActor || (!hasHistory && ephem));
   const historicalOnly = !liveAgent && !rawActor;
   const id = liveAgent?.id || extras?.id || displayFallback;
-  const activeForm = liveAgent?.activeForm || extras?.activeForm || '';
-  const activeTool = extras?.activeTool || '';
-  const workingOnRef = liveAgent?.workingOn || extras?.workingOn || '';
-  const activeThreadId = liveAgent?.activeThreadId || extras?.activeThreadId || '';
-  const activeMessageId = liveAgent?.activeMessageId || extras?.activeMessageId || '';
+  const scopeTask = liveCtx.scopeTaskId ? tasksById.get(liveCtx.scopeTaskId) : undefined;
   const activeThread = resolveAgentActiveThread(
     state, workingOnRef, rawActor, input.messagesById, input.lookupNode,
   );
-  const liveTarget: AgentNavTarget | null = activeThread?.target ?? (activeThreadId
-    ? { threadId: activeThreadId }
-    : (activeMessageId ? { focusId: activeMessageId } : null));
-
-  // Live turn/tool/run progress row at the top of Recent activity.
-  const isLiveRunning = state === 'working' && (Boolean(extras?.activeTurn) || Boolean(activeTool) || Boolean(activeForm) || Boolean(streamingMsg));
-  const activity: AgentActivityItem[] = [];
-  if (streamingMsg) {
-    activity.push({
-      key: 'live',
-      kind: 'live',
-      title: cleanPreviewText(streamingMsg.body, 140) || 'Streaming response…',
-      subtitle: activeTool ? `Running ${activeTool}` : 'Turn in progress',
-      badgeLabel: 'Live',
-      badgeTone: 'ok',
-      badgeDot: true,
-      icon: 'terminal',
-      timestampMs: streamingMsg.updatedAt > 0 ? streamingMsg.updatedAt : (extras?.lastTurnMs ?? null),
-      target: makeMessageTarget(streamingMsg),
-    });
-  } else if (isLiveRunning || (state === 'working' && workingOnRef)) {
-    const title = activeTool
-      ? `Running ${activeTool}`
-      : (activeForm || (workingOnRef ? `Working on ${workingOnRef}` : 'Turn in progress'));
-    const subtitle = activeTool && activeForm ? activeForm : (activeForm && extras?.activeTurn ? 'Turn in progress' : '');
-    activity.push({
-      key: 'live',
-      kind: 'live',
-      title,
-      subtitle,
-      badgeLabel: 'Live',
-      badgeTone: 'ok',
-      badgeDot: true,
-      icon: 'terminal',
-      timestampMs: extras?.lastTurnMs ?? liveAgent?.lastActiveMs ?? null,
-      target: liveTarget,
-    });
-  }
-  for (const item of history.slice(0, maxActivity)) activity.push(item);
-
   const workingOn: AgentWorkItem[] = [...ownedActive, ...pendingReviews];
-  if (workingOn.length === 0 && state === 'working' && (activeForm || workingOnRef)) {
-    workingOn.push({
-      key: 'live-work',
-      kind: 'live-work',
-      taskId: null,
-      title: activeForm || workingOnRef,
-      subtitle: activeTool ? `Running ${activeTool}` : (activeForm && workingOnRef ? workingOnRef : ''),
-      status: 'working',
-      badgeLabel: 'Active',
-      badgeTone: 'ok',
-      icon: 'terminal',
-      updatedAt: liveAgent?.lastActiveMs ?? 0,
-      target: liveTarget,
-    });
-  }
+  const { liveActivity, liveWork } = buildAgentLiveRows({
+    state,
+    activeTurn: Boolean(extras?.activeTurn),
+    activeTool: extras?.activeTool || '',
+    activeForm: liveAgent?.activeForm || extras?.activeForm || '',
+    workingOnRef,
+    activeThreadId: extras?.activeThreadId || '',
+    activeMessageId: extras?.activeMessageId || '',
+    lastThreadId: liveAgent?.activeThreadId || '',
+    lastMessageId: liveAgent?.activeMessageId || '',
+    activeThread,
+    streamingMsg,
+    ...(scopeTask ? { scopeTask } : {}),
+    lastTurnMs: extras?.lastTurnMs ?? null,
+    lastActiveMs: liveAgent?.lastActiveMs ?? null,
+    hasWork: workingOn.length > 0,
+    ctx: liveCtx,
+  });
+  const activity: AgentActivityItem[] = liveActivity ? [liveActivity] : [];
+  for (const item of history.slice(0, maxActivity)) activity.push(item);
+  if (liveWork) workingOn.push(liveWork);
 
   const latestHistoryMs = history[0]?.timestampMs ?? null;
   const lastSeenMs = liveAgent?.lastActiveMs ?? extras?.lastSeenMs ?? latestHistoryMs;
@@ -840,30 +833,6 @@ export function projectAgentDetail(input: ProjectAgentDetailInput): AgentDetailM
     workingEmptyText,
     activity,
   };
-}
-
-interface RowSpec {
-  readonly key: string;
-  readonly kind: string;
-  readonly taskId?: string | null;
-  readonly title: string;
-  readonly subtitle: string;
-  readonly icon: IconName;
-  readonly badgeLabel: string;
-  readonly badgeTone: BadgeTone;
-  readonly badgeDot: boolean;
-  readonly timeText: string;
-  readonly timeTitle: string;
-  readonly target: AgentNavTarget | null;
-}
-
-interface RowSlot {
-  readonly el: ImpRow;
-  readonly iconEl: ImpIcon;
-  readonly badgeEl: ImpBadge;
-  readonly timeEl: HTMLSpanElement;
-  sig: string;
-  target: AgentNavTarget | null;
 }
 
 let detailSeq = 0;
@@ -1064,84 +1033,27 @@ export function createAgentDetailView(
   inner.append(nav, stateCard, head, attnBanner, workingSec.sec, activitySec.sec);
   scroll.appendChild(inner);
 
-  const workingSlots = new Map<string, RowSlot>();
-  const activitySlots = new Map<string, RowSlot>();
-
-  const reconcileRows = (container: HTMLElement, slots: Map<string, RowSlot>, specs: readonly RowSpec[]): void => {
-    const wanted = new Set<string>();
-    for (let i = 0; i < specs.length; i++) {
-      const sp = specs[i]!;
-      wanted.add(sp.key);
-      const nextSig = `${sp.kind}\0${sp.taskId ?? ''}\0${sp.title}\0${sp.subtitle}\0${sp.icon}\0${sp.badgeLabel}\0${sp.badgeTone}\0${sp.badgeDot ? 1 : 0}\0${sp.timeText}\0${sp.target ? 1 : 0}`;
-      let slot = slots.get(sp.key);
-      if (!slot) {
-        const el = doc.createElement('imp-row') as ImpRow;
-        el.dataset['key'] = sp.key;
-        const iconEl = makeIconEl(doc, sp.icon);
-        iconEl.dataset['slot'] = 'leading';
-        const trail = doc.createElement('imp-stack') as ImpStack;
-        trail.direction = 'row';
-        trail.gap = '2';
-        trail.align = 'center';
-        trail.dataset['slot'] = 'trailing';
-        const badgeEl = doc.createElement('imp-badge') as ImpBadge;
-        badgeEl.size = 'sm';
-        const timeEl = doc.createElement('span');
-        timeEl.className = 'swarm-agent-num';
-        trail.append(badgeEl, timeEl);
-        el.append(iconEl, trail);
-        const created: RowSlot = { el, iconEl, badgeEl, timeEl, sig: '', target: sp.target };
-        el.addEventListener('imp-action', () => {
-          if (created.target) cb.onOpenTarget(created.target);
-        }, { signal: sig });
-        slots.set(sp.key, created);
-        slot = created;
-      }
-      slot.target = sp.target;
-      if (slot.sig !== nextSig) {
-        slot.sig = nextSig;
-        slot.el.dataset['kind'] = sp.kind;
-        if (sp.taskId) slot.el.dataset['taskId'] = sp.taskId;
-        else delete slot.el.dataset['taskId'];
-        if (sp.target?.threadId) slot.el.dataset['threadId'] = sp.target.threadId;
-        else delete slot.el.dataset['threadId'];
-        slot.el.interactive = sp.target !== null;
-        slot.el.title = sp.title;
-        slot.el.subtitle = sp.subtitle;
-        slot.el.setAttribute('aria-label', [sp.title, sp.badgeLabel, sp.subtitle, sp.timeText].filter(Boolean).join(', '));
-        slot.iconEl.name = sp.icon;
-        slot.badgeEl.hidden = !sp.badgeLabel;
-        if (sp.badgeLabel) {
-          slot.badgeEl.variant = sp.badgeDot ? 'dot' : 'soft';
-          slot.badgeEl.tone = sp.badgeTone;
-          slot.badgeEl.textContent = sp.badgeLabel;
-        }
-        slot.timeEl.hidden = !sp.timeText;
-        slot.timeEl.textContent = sp.timeText;
-        slot.timeEl.title = sp.timeTitle;
-      }
-      const curAt = container.children[i];
-      if (curAt !== slot.el) {
-        container.insertBefore(slot.el, curAt ?? null);
-      }
-      const curSlot = slot;
-      syncRowPartMentions(slot.el, sp.title, sp.subtitle, linkOpts, sig, () => curSlot.sig === nextSig);
-    }
-    for (const [k, slot] of slots) {
-      if (!wanted.has(k)) {
-        slot.el.remove();
-        slots.delete(k);
-      }
-    }
-  };
+  const readCaps = (): AgentNavCaps => cb.getNavCaps ? cb.getNavCaps() : readWorkbenchNavCaps(doc);
+  const workingList = createAgentRowList(doc, workingSec.list, sig, {
+    linkOpts, onOpenTarget: cb.onOpenTarget, idPrefix: `swarm-ad-${uid}-w`,
+  });
+  const activityList = createAgentRowList(doc, activitySec.list, sig, {
+    linkOpts, onOpenTarget: cb.onOpenTarget, idPrefix: `swarm-ad-${uid}-a`,
+  });
 
   let lastKey = '';
   let lastMetaSig = '';
   let lastActiveSig = '';
   let lastCwdSig = '';
   let lastAttnSig = '';
+  let lastModel: AgentDetailModel | null = null;
+  let lastNowMs = 0;
+  let lastOffline = false;
 
-  const update = (m: AgentDetailModel, nowMs: number): void => {
+  const update = (m: AgentDetailModel, nowMs: number, offline = false): void => {
+    lastModel = m;
+    lastNowMs = nowMs;
+    lastOffline = offline;
     const inShell = Boolean(scroll.closest('[data-widget="workbench.shell"]'));
     const isHuman = m.isHuman === true;
     const compactHead = inShell && !isHuman;
@@ -1159,10 +1071,8 @@ export function createAgentDetailView(
       lastActiveSig = '';
       lastCwdSig = '';
       lastAttnSig = '';
-      workingSlots.clear();
-      activitySlots.clear();
-      workingSec.list.replaceChildren();
-      activitySec.list.replaceChildren();
+      workingList.reset(m.key);
+      activityList.reset(m.key);
       scroll.scrollTop = 0;
     }
 
@@ -1232,22 +1142,27 @@ export function createAgentDetailView(
     retiredBadge.hidden = !subTag;
     setMentionText(retiredBadge, subTag, agentLinkOpts);
 
+    const offSfx = offline ? ' (Unavailable offline)' : '';
     setBtnLabel(msgBtn, `Message ${handle}`);
-    setBtnLabel(editBtn, `Edit ${handle}`);
+    setBtnLabel(modelBtn, `Change model${offSfx}`);
+    setBtnLabel(editBtn, `Edit ${handle}${offSfx}`);
     const poolDelLocked = isPool && m.poolWritable === false;
-    setBtnLabel(delBtn, poolDelLocked
-      ? `Delete ${handle} (${(!m.poolCommand && m.poolReadonlyReason) || 'config is read-only'})`
-      : `Delete ${handle}`);
+    setBtnLabel(delBtn, offline
+      ? `Delete ${handle}${offSfx}`
+      : poolDelLocked
+        ? `Delete ${handle} (${(!m.poolCommand && m.poolReadonlyReason) || 'config is read-only'})`
+        : `Delete ${handle}`);
     const readOnly = m.historicalOnly || m.retired || isPool;
     msgBtn.hidden = readOnly || (isHuman && Boolean(m.isSelf));
     if (settingsBtn) settingsBtn.hidden = !(isHuman && m.isSelf);
     if (modelBtn) {
       modelBtn.hidden = !isPool || m.poolModelEditable === false || m.poolWritable === false;
+      modelBtn.disabled = offline;
     }
-    if (editBtn) editBtn.hidden = readOnly || isHuman;
+    if (editBtn) { editBtn.hidden = readOnly || isHuman; editBtn.disabled = offline; }
     if (delBtn) {
       delBtn.hidden = isHuman || (!isPool && readOnly);
-      delBtn.disabled = poolDelLocked;
+      delBtn.disabled = poolDelLocked || offline;
     }
     actions.hidden = Array.from(actions.children).every((c) => (c as HTMLElement).hidden);
 
@@ -1321,13 +1236,14 @@ export function createAgentDetailView(
       s.empty.hidden = n > 0;
       if (n === 0 && s.empty.textContent !== emptyText) s.empty.textContent = emptyText;
     };
+    const caps = readCaps();
     syncSec(workingSec, isHuman ? 'Active tasks & goals' : 'Working on', m.workingOn.length, m.workingEmptyText);
-    reconcileRows(workingSec.list, workingSlots, m.workingOn.map((w) => ({
+    workingList.update(m.workingOn.map((w) => ({
       ...w,
       badgeDot: false,
       timeText: '',
       timeTitle: '',
-    })));
+    })), nowMs, caps);
 
     syncSec(
       activitySec,
@@ -1335,11 +1251,11 @@ export function createAgentDetailView(
       m.activity.length,
       isHuman ? 'No recent messages yet.' : 'No recent activity yet.',
     );
-    reconcileRows(activitySec.list, activitySlots, m.activity.map((a) => ({
+    activityList.update(m.activity.map((a) => ({
       ...a,
       timeText: a.timestampMs !== null ? formatRelativeTime(a.timestampMs, { now: nowMs, style: 'short' }) : '',
       timeTitle: a.timestampMs !== null ? formatDate(a.timestampMs) : '',
-    })));
+    })), nowMs, caps);
 
     if (sameAgent && prevScrollTop > 0 && scroll.scrollTop !== prevScrollTop) {
       scroll.scrollTop = prevScrollTop;
@@ -1361,10 +1277,17 @@ export function createAgentDetailView(
     }
   };
 
+  watchWorkbenchNavCaps(doc, sig, readCaps, () => {
+    if (lastModel && !scroll.hidden) update(lastModel, lastNowMs, lastOffline);
+  });
+
   const reset = (): void => {
     lastKey = '';
+    lastModel = null;
     currentAgentId = '';
     currentActiveTarget = null;
+    workingList.reset();
+    activityList.reset();
     delete scroll.dataset['agentId'];
     delete scroll.dataset['state'];
     delete scroll.dataset['profileKind'];

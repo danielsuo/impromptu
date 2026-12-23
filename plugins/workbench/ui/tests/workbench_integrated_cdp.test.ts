@@ -12,7 +12,7 @@
 //   #3 Omnibox real Omni-Chat send + `thread:<id>` send + `@mention` (`swarm.omnibox.mentions`)
 //      + `/model` & `/quota` (`models.omnibox.models` on Chat when only `quota_pill` mounted)
 //      + draft preservation across `Chat -> Quota -> Agents -> Settings -> F5` + strict
-//      2-shortcut keymap (`Mod+Shift+f`, `Mod+Shift+p`) + live `[ui.shortcuts]` override/unbind/
+//      3-shortcut keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live `[ui.shortcuts]` override/unbind/
 //      reset + offline queue & exact-order `0`-dup reconnect.
 //   #4 Silent secret-masked `workbench.feedback` viewport capture + lazy `<imp-canvas-annotator>`
 //      annotation + real `POST /api/feedback` persistence + `recent_errors === []`.
@@ -840,7 +840,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
         },
       },
     },
-    { PutEdge: { src: 'msg-0101-r1', dst: `node:${rootThreadId}`, kind: 'reply_to' } },
+    { PutEdge: { src: 'msg-0101-r1', dst: `node:${rootThreadId}`, kind: 'replies_to' } },
     {
       PutNode: {
         id: 'msg-0101-r2',
@@ -854,7 +854,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
         },
       },
     },
-    { PutEdge: { src: 'msg-0101-r2', dst: `node:${rootThreadId}`, kind: 'reply_to' } },
+    { PutEdge: { src: 'msg-0101-r2', dst: `node:${rootThreadId}`, kind: 'replies_to' } },
     // Root message 2 (markdown + concise Rust code block)
     {
       PutNode: {
@@ -1666,14 +1666,14 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assertZeroRuntimeErrors('Oracle #2');
   });
 
-  it('Oracle #3: Omnibox real Omni-Chat + thread:<id> sends, @mention & /model+/quota providers on Chat, cross-view+F5 draft persistence, strict 2-shortcut keymap + override, and offline 0-dup queue drain', async () => {
+  it('Oracle #3: Omnibox real Omni-Chat + thread:<id> sends, @mention & /model+/quota providers on Chat, cross-view+F5 draft persistence, strict 3-shortcut keymap + override, and offline 0-dup queue drain', async () => {
     const { cdp } = chrome;
     chrome.resetErrors();
     await setViewport(cdp, 1440, 900, false);
     await navigateAndWaitReady(cdp, `${srv.baseUrl}/`);
     await waitFor(cdp, `document.querySelector('[data-widget="swarm.feed"]')`, 6_000, 'feed mounted');
 
-    // 3a. Verify strict 2-shortcut built-in keymap + `@mention` (`swarm.omnibox.mentions`) + `/model` & `/quota` (`models.omnibox.models`) right from Chat!
+    // 3a. Verify strict 3-shortcut built-in keymap + `@mention` (`swarm.omnibox.mentions`) + `/model` & `/quota` (`models.omnibox.models`) right from Chat!
     const providerAudit = await evalJs<{
       builtinBindings: string[];
       mentionItems: string[];
@@ -1703,7 +1703,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       input.dispatchEvent(new Event('input', { bubbles: true }));
       return { builtinBindings: snap.builtinBindings, mentionItems, modelItems, quotaItems };
     })()`);
-    assert.equal(providerAudit.builtinBindings.length, 2, `strict 2-shortcut built-in keymap: ${JSON.stringify(providerAudit.builtinBindings)}`);
+    assert.deepEqual(
+      [...providerAudit.builtinBindings].sort(),
+      ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'],
+      `strict 3-shortcut built-in keymap: ${JSON.stringify(providerAudit.builtinBindings)}`,
+    );
     assert.ok(providerAudit.mentionItems.some((t) => /builder/i.test(t)), `swarm.omnibox.mentions must suggest @builder: ${JSON.stringify(providerAudit.mentionItems)}`);
     assert.ok(providerAudit.modelItems.some((t) => /claude-opus-4-6|Opus 4\.6/i.test(t)), `models.omnibox.models must suggest claude-opus-4-6 on Chat with only quota_pill mounted: ${JSON.stringify(providerAudit.modelItems)}`);
     assert.ok(providerAudit.quotaItems.length > 0, `models.omnibox.models must answer /quota on Chat: ${JSON.stringify(providerAudit.quotaItems)}`);
@@ -1740,7 +1744,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       }
       assert.ok(mentionEdges.length >= 2, 'real Store must record mentions edge to agent:builder');
 
-      // 3c. Open reply thread -> omnibox retargets to `Thread #<short> ×` -> send thread reply -> commits real `reply_to` edge & survives F5 reload!
+      // 3c. Open reply thread -> omnibox retargets to `Thread #<short> ×` -> send thread reply -> commits real `replies_to` edge & survives F5 reload!
       await evalJs(cdp, `window.__impWorkbench.openThread(${JSON.stringify(seeded.rootThreadId)}, { focusOmnibox: true })`);
       await waitFor(cdp, `document.querySelector('[data-widget="swarm.thread"]') && window.__impWorkbench.inspect().target.kind === 'thread'`, 6_000, 'thread opened & omnibox targeted to thread');
       await evalJs(cdp, `(() => {
@@ -3638,7 +3642,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           Math.abs(m.taHeight - rootMeas.taHeight) <= 2 && Math.abs(m.barHeight - rootMeas.barHeight) <= 2,
           `${vp.width}x${vp.height} ${vp.theme}: thread composer resting height (${m.barHeight}/${m.taHeight}px) must stay single-line matching root chat (${rootMeas.barHeight}/${rootMeas.taHeight}px)`,
         );
-        assert.equal(m.placeholder, 'Reply \u00b7 ? \u00b7 / \u00b7 @', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
+        assert.equal(m.placeholder, 'Reply \u00b7 ? > # / @', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
         assert.equal(m.headerHidden, true, `${vp.width}x${vp.height} ${vp.theme}: redundant mobile .swarm-thread-header must be hidden (replaced by topbar breadcrumb)`);
         assert.equal(m.titleText, 'Thread', `${vp.width}x${vp.height} ${vp.theme}: clean 'Thread' breadcrumb without raw #id`);
         assert.doesNotMatch(m.headerText, /#\d+/, `${vp.width}x${vp.height} ${vp.theme}: thread breadcrumb must not leak raw #<digits> node ID`);
@@ -3697,7 +3701,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(triggersOk.mentionPopup, true, '@mention completion must still open in clean thread composer');
       assert.equal(triggersOk.slashPopup, true, '/ command completion must still open in clean thread composer');
 
-      // Submit a reply from the clean mobile thread composer -> posts to threadA (NOT root chat) & header shows '1 reply'.
+      // Submit a reply from the clean mobile thread composer -> posts to threadA (NOT root chat),
+      // updates the in-thread divider/count to '1 reply', and keeps the topbar breadcrumb free of reply-count meta.
       const mobileReplyText = 'Clean mobile thread reply via task-6254 @builder';
       await evalJs(cdp, `(() => {
         const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
@@ -3710,21 +3715,22 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       })()`);
       await waitFor(
         cdp,
-        `document.querySelector('.swarm-thread')?.textContent.includes(${JSON.stringify(mobileReplyText)}) && document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]')?.textContent === '1 reply'`,
+        `document.querySelector('.swarm-thread')?.textContent.includes(${JSON.stringify(mobileReplyText)}) && document.querySelector('.swarm-thread .swarm-thread-count')?.textContent === '1 reply'`,
         8_000,
-        'mobile thread reply rendered and breadcrumb meta updated to 1 reply',
+        'mobile thread reply rendered and in-thread count updated to 1 reply',
       );
-      const afterFirstReply = await evalJs<{ countText: string; countHidden: boolean; inRootFeed: boolean }>(cdp, `(() => {
-        const countEl = document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]');
+      const afterFirstReply = await evalJs<{ dividerText: string; crumbMetaHidden: boolean; inRootFeed: boolean }>(cdp, `(() => {
+        const metaEl = document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]');
+        const dividerEl = document.querySelector('.swarm-thread [data-part="replies-divider"]');
         const rootFeed = document.querySelector('[data-widget="swarm.feed"]');
         return {
-          countText: (countEl?.textContent || '').trim(),
-          countHidden: !countEl || countEl.hidden || getComputedStyle(countEl).display === 'none',
+          dividerText: (dividerEl?.textContent || '').trim(),
+          crumbMetaHidden: !metaEl || metaEl.hidden || getComputedStyle(metaEl).display === 'none',
           inRootFeed: Boolean(rootFeed && (rootFeed.textContent || '').includes(${JSON.stringify(mobileReplyText)})),
         };
       })()`);
-      assert.equal(afterFirstReply.countText, '1 reply');
-      assert.equal(afterFirstReply.countHidden, false, 'reply count must appear once replyCount >= 1');
+      assert.equal(afterFirstReply.dividerText, '1 reply');
+      assert.equal(afterFirstReply.crumbMetaHidden, true, 'topbar thread breadcrumb omits reply-count meta');
       assert.equal(afterFirstReply.inRootFeed, false, 'thread reply must land in active thread, NOT root chat feed');
 
       // Switch to threadB (explicit human subject) -> breadcrumb shows 'Release checklist' and hides '0 replies'.
@@ -3800,7 +3806,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(desktopOpen.chipHidden, true, 'desktop 1440x900 split view must not render redundant Thread #id chip');
       assert.ok(desktopOpen.taRatio >= 0.7, `desktop textarea ratio must be >=0.7 (got ${desktopOpen.taRatio})`);
       assert.ok(Math.abs(desktopOpen.barHeight - desktopRoot.barHeight) <= 2, 'desktop thread composer must match root single-line height');
-      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 ? \u00b7 / \u00b7 @');
+      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 ? > # / @');
       assert.equal(desktopOpen.titleText, 'Thread');
       assert.doesNotMatch(desktopOpen.headerText, /#\d+/);
       assert.equal(desktopOpen.countText, '1 reply');
@@ -4013,7 +4019,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
             },
           },
         });
-        ops.push({ PutEdge: { src: rid, dst: `node:${threadRootId}`, kind: 'reply_to' } });
+        ops.push({ PutEdge: { src: rid, dst: `node:${threadRootId}`, kind: 'replies_to' } });
       }
       for (let i = 0; i < ops.length; i += 60) {
         await batch(feedSrv.baseUrl, ops.slice(i, i + 60));
@@ -5253,11 +5259,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         await setVp(vp.w, vp.h, vp.mobile);
         const pfx = `${vp.w}x${vp.h}`;
 
-        // 1. Agents roster: filter toggle + add-agent inline in topbar, zero top status tabs on mobile & desktop.
+        // 1. Agents roster: add-agent inline in topbar (no search button), zero top status tabs on mobile & desktop.
         await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 6_000, `${pfx} agents topbar ready`);
         const gAgents = await measureTopbar();
-        assert.deepEqual(gAgents.actionIds, ['filter', 'add-agent'], `${pfx} agents topbar actions`);
+        assert.deepEqual(gAgents.actionIds, ['add-agent'], `${pfx} agents topbar actions`);
         assertInlineGeo(gAgents, `${pfx} agents`, vp.mobile);
         const agentsBody = await evalJs<{ addCount: number; toolsH: number; barH: number; hasPills: boolean; hasTabsAttr: boolean }>(cdp, `(() => {
           const wrap = document.querySelector('.swarm-agents');
@@ -5333,20 +5339,20 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           }
         }
 
-        // 3. SPA -> Chat: only Chat's top-right filter action, zero leaked Quota/Agents actions or tabs.
+        // 3. SPA -> Chat: zero search/view actions (omnibox ? owns search), zero leaked Quota/Agents actions or tabs.
         await evalJs(cdp, `window.__impWorkbench.navigateView('chat')`);
-        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="toggle-chat-filter"]'))`, 4_000, `${pfx} chat filter action ready`);
+        await waitFor(cdp, `document.querySelector('[data-widget="workbench.shell"]')?.dataset?.view === 'chat' && !document.querySelector('#pane-topbar [data-part="view-actions"]')`, 4_000, `${pfx} chat topbar ready`);
         const chatBar = await measureTopbar();
-        assert.deepEqual(chatBar.actionIds, ['filter'], `${pfx} chat: only filter view-action`);
+        assert.deepEqual(chatBar.actionIds, [], `${pfx} chat: zero view-actions`);
         assert.deepEqual(chatBar.tabIds, [], `${pfx} chat: zero view-tabs`);
         assertInlineGeo(chatBar, `${pfx} chat`, vp.mobile, true);
         assert.ok(Math.abs(chatBar.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} chat: feedback button 0px shift`);
 
-        // 4. SPA -> Settings: Search + View TOML inline, single [data-action="view-toml"] in DOM.
+        // 4. SPA -> Settings: View TOML inline (no search button), single [data-action="view-toml"] in DOM.
         await evalJs(cdp, `window.__impWorkbench.navigateView('settings')`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 6_000, `${pfx} settings topbar ready`);
         const gSettings = await measureTopbar();
-        assert.deepEqual(gSettings.actionIds, ['search', 'view-toml'], `${pfx} settings: search + view-toml actions`);
+        assert.deepEqual(gSettings.actionIds, ['view-toml'], `${pfx} settings: view-toml action only`);
         assert.deepEqual(gSettings.tabIds, [], `${pfx} settings: zero view-tabs`);
         assertInlineGeo(gSettings, `${pfx} settings`, vp.mobile);
         assert.ok(Math.abs(gSettings.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} settings: feedback button 0px shift`);
@@ -5357,7 +5363,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         await evalJs(cdp, `window.__impWorkbench.navigateView('agents')`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 4_000, `${pfx} agents restored`);
         const gAgentsBack = await measureTopbar();
-        assert.deepEqual(gAgentsBack.actionIds, ['filter', 'add-agent'], `${pfx} agents restored actions`);
+        assert.deepEqual(gAgentsBack.actionIds, ['add-agent'], `${pfx} agents restored actions`);
         assert.deepEqual(gAgentsBack.tabIds, [], `${pfx} agents restored with zero tabs`);
         assertInlineGeo(gAgentsBack, `${pfx} agents-back`, vp.mobile);
 
@@ -5376,48 +5382,48 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       //    Quota refresh dispatch + drawer depth=2 tab hide, Settings View TOML dialog + focus restore, Chat thread pane.
       await setVp(443, 862, true);
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
-      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]'))`, 6_000, 'agents interactive ready');
-      await evalJs(cdp, `document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]').click()`);
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]')) && !document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`, 6_000, 'agents interactive ready');
+      await evalJs(cdp, `window.__impWorkbench.omnibox.element.openBrowse('?', '')`);
       await waitFor(
         cdp,
-        `Boolean(document.querySelector('#imp-wb-page-search[open][mode="search"]')) && document.activeElement === document.querySelector('#imp-wb-page-search')?.inputElement`,
+        `Boolean(document.querySelector('#workbench-omnibox[data-page-search][data-search-view="agents"]')) && document.activeElement === document.querySelector('#workbench-omnibox')?.inputElement`,
         4_000,
-        'agents search icon opens and focuses page-scoped omnibox',
+        'omnibox ? opens and focuses agents page search',
       );
       await evalJs(cdp, `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
       await waitFor(
         cdp,
-        `!document.querySelector('#imp-wb-page-search') && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
+        `!document.querySelector('#workbench-omnibox[data-page-search]') && document.querySelector('#workbench-omnibox')?.value === ''`,
         4_000,
-        'Escape closes page-scoped omnibox and restores focus to topbar search icon',
+        'Escape closes omnibox ? page search and clears transient ?',
       );
       await evalJs(cdp, `(() => { const b = document.querySelector('#pane-topbar [data-action="add-agent"]'); b.focus(); b.click(); })()`);
       await waitFor(cdp, `Boolean(document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open)`, 4_000, 'topbar + opens Add agent dialog');
       await evalJs(cdp, `document.querySelector('imp-dialog[data-part="agent-form-dialog"]').close?.() ?? (document.querySelector('imp-dialog[data-part="agent-form-dialog"]').open = false)`);
       await waitFor(cdp, `!document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open`, 4_000, 'Add agent dialog closed');
 
-      // Deep-linked ?status=attention keeps the docked filter box collapsed, lights the topbar indicator,
-      // and surfaces/clears via the canonical page-scoped omnibox (task-220).
+      // Deep-linked ?status=attention keeps the docked filter box collapsed, shows the active-filter pill,
+      // and surfaces/clears via the unified docked omnibox ? (task-220, task-306).
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&status=attention`);
       await waitFor(
         cdp,
-        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"] [data-part="action-indicator"]')?.hidden === false && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
+        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && Boolean(document.querySelector('[data-part="active-filters"]:not([hidden]) [data-action="edit-active-filter"][data-scope-id="agents"][aria-expanded="false"]')) && !document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
         6_000,
-        'deep-linked ?status=attention keeps docked filter hidden and lights topbar indicator without tabs',
+        'deep-linked ?status=attention keeps docked filter hidden and shows active-filter pill without tabs',
       );
-      await evalJs(cdp, `document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]').click()`);
+      await evalJs(cdp, `document.querySelector('[data-action="edit-active-filter"][data-scope-id="agents"]').click()`);
       await waitFor(
         cdp,
-        `document.querySelector('#imp-wb-page-search[open][mode="search"] [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'status:attention' && Boolean(document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]'))`,
+        `document.querySelector('#workbench-omnibox[data-page-search] [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'status:attention' && Boolean(document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]'))`,
         4_000,
-        'page-scoped omnibox shows active status:attention query chip and Clear',
+        'omnibox ? shows active status:attention query chip and Clear',
       );
-      await evalJs(cdp, `document.querySelector('#imp-wb-page-search [data-action="clear-page-filters"]').click()`);
+      await evalJs(cdp, `document.querySelector('#workbench-omnibox [data-action="clear-page-filters"]').click()`);
       await waitFor(
         cdp,
-        `!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('#imp-wb-page-search') && Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
+        `!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('#workbench-omnibox[data-page-search]') && !document.querySelector('[data-part="active-filters"]:not([hidden])') && Boolean(document.querySelector('.swarm-agents-tools')?.hidden)`,
         4_000,
-        'Clear removes status:attention, dismisses omnibox, keeps docked filter hidden, and restores focus',
+        'Clear removes status:attention, dismisses omnibox ?, hides active-filter pill, and keeps docked filter hidden',
       );
       for (const scheme of ['light', 'dark'] as const) {
         await evalJs(cdp, `document.documentElement.setAttribute('data-theme', 'terminal'); document.documentElement.setAttribute('data-scheme', '${scheme}');`);
@@ -5432,7 +5438,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.documentElement.removeAttribute('data-theme'); document.documentElement.removeAttribute('data-scheme');`);
       await setVp(443, 862, true);
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: 'builder', replace: true })`);
-      await waitFor(cdp, `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.querySelector('#pane-topbar [data-action="toggle-agent-filter"] [data-part="action-indicator"]')?.hidden === false && !document.querySelector('.swarm-agents-pills')`, 4_000, 'non-empty ?q= lights topbar indicator with docked filter hidden and no status pills');
+      await waitFor(cdp, `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && Boolean(document.querySelector('[data-part="active-filters"]:not([hidden]) [data-scope-id="agents"]')) && !document.querySelector('.swarm-agents-pills')`, 4_000, 'non-empty ?q= shows active-filter pill with docked filter hidden and no status pills');
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: '', agent: 'builder', replace: true })`);
       await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 4_000, 'agent detail clears roster topbar actions and tabs');
 
@@ -5476,12 +5482,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         'closing View TOML restores focus to topbar trigger',
       );
 
-      // Chat thread pane at 390x844 has zero overflow/overlap and exposes only thread search (depth >= 2: Chat › [channel ›] Thread).
+      // Chat thread pane at 390x844 has zero overflow/overlap and zero topbar search buttons (depth >= 2: Chat › [channel ›] Thread).
       await setVp(390, 844, true);
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
       await waitFor(cdp, `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('.swarm-thread[data-open="true"]'))`, 6_000, '390x844 chat thread ready');
       const gThread = await measureTopbar();
-      assert.deepEqual(gThread.actionIds, ['search-thread']);
+      assert.deepEqual(gThread.actionIds, []);
       assert.deepEqual(gThread.tabIds, []);
       assertInlineGeo(gThread, '390x844 chat-thread', true, true);
       await setVp(1440, 900, false);

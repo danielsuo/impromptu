@@ -7,8 +7,8 @@ use impromptu_core::{Context, Event, EventQueue, Plugin};
 use impromptu_store::{in_memory_store, verify_store_auth_token, Caller, CommitOp, Handle, NodePutReq, Store, DEFAULT_AUTH_SCOPE, STORE_AUTH_TOKEN_ENV};
 use impromptu_swarm::{actor_get, actor_upsert, ActorUpsertReq, EDGE_KIND_BLOCKS, EDGE_KIND_DEPENDS_ON};
 use impromptu_swarm::{
-    idea_fingerprint, patterns_overlap, ActorBridge, ActorBridgeConfig, ActorLiveness,
-    AgentSpawnArgs, AttentionCap, PathLocks, ReviewGate, Spawn, SpawnConfig, PROC_SCHEME,
+    patterns_overlap, ActorBridge, ActorBridgeConfig, ActorLiveness, AgentSpawnArgs, AttentionCap,
+    PathLocks, ReviewGate, Spawn, SpawnConfig, PROC_SCHEME,
     Swarm, WakeRouter, EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES,
     EDGE_REVIEW_BY, EDGE_SUBSCRIBES, EDGE_WORKING_ON, ENV_STORE_ADMIN_TOKEN, EVENT_CRON_TICK,
     EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED, EVENT_TASK_UNBLOCKED,
@@ -604,18 +604,12 @@ async fn pool_caps_and_actor_bridge_veto_spawn_before_launch_and_mint_scoped_hma
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wake_router_and_attention_cap_symmetric_delivery_coalescing_and_idea_dedup() {
-    assert_eq!(
-        idea_fingerprint(&json!({"title": "Add  retry   backoff!!"})),
-        idea_fingerprint(&json!({"title": "add retry backoff"}))
-    );
-
+async fn wake_router_and_attention_cap_symmetric_delivery_and_coalescing() {
     let st = hooked_store();
     st.install_hook_plugin(&WakeRouter::default()).unwrap();
     st.install_hook_plugin(&AttentionCap {
         enabled: true,
         window_ms: 10_000,
-        max_open_ideas_per_scope: 2,
         deliver_leading_edge: false,
     })
     .unwrap();
@@ -644,7 +638,8 @@ async fn wake_router_and_attention_cap_symmetric_delivery_coalescing_and_idea_de
     )
     .unwrap();
 
-    // 1. Open `idea` fingerprint dedup + per-scope ceiling (max 2 in scope `impromptu`).
+    // 1. AttentionCap does not gate `idea` nodes on `store.commit.before` (duplicate/open
+    //    idea clustering passes through freely).
     put_node(
         &st,
         &agent("w1"),
@@ -653,59 +648,12 @@ async fn wake_router_and_attention_cap_symmetric_delivery_coalescing_and_idea_de
         json!({"title": "Cache plugin manifests on boot"}),
     )
     .unwrap();
-    let dup = put_node(
+    put_node(
         &st,
         &agent("w2"),
         "idea-dup",
         &["idea", "scope:impromptu"],
         json!({"title": "  cache PLUGIN manifests on boot! "}),
-    )
-    .unwrap_err();
-    assert!(dup.to_ascii_lowercase().contains("duplicate"), "{dup}");
-
-    put_node(
-        &st,
-        &agent("w2"),
-        "idea-2",
-        &["idea", "scope:impromptu"],
-        json!({"title": "Add parallel workspace verifier"}),
-    )
-    .unwrap();
-    let cap_err = put_node(
-        &st,
-        &agent("w1"),
-        "idea-3",
-        &["idea", "scope:impromptu"],
-        json!({"title": "Third open idea exceeds cap"}),
-    )
-    .unwrap_err();
-    assert!(cap_err.contains("2"), "{cap_err}");
-
-    // Different scope is unaffected; closing `idea-1` frees a slot in `scope:impromptu`.
-    put_node(
-        &st,
-        &agent("w1"),
-        "idea-other",
-        &["idea", "scope:ui"],
-        json!({"title": "Third open idea exceeds cap"}),
-    )
-    .unwrap();
-    st.commit_as(
-        &agent("w1"),
-        &[],
-        &[CommitOp::AddTags {
-            id: "idea-1".into(),
-            tags: vec![STATUS_DONE.into()],
-            actor: "agent:w1".into(),
-        }],
-    )
-    .unwrap();
-    put_node(
-        &st,
-        &agent("w1"),
-        "idea-3",
-        &["idea", "scope:impromptu"],
-        json!({"title": "Third open idea now fits"}),
     )
     .unwrap();
 
@@ -774,7 +722,7 @@ async fn wake_router_and_attention_cap_symmetric_delivery_coalescing_and_idea_de
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swarm_bundle_atomic_disable_and_strict_config_and_zero_banned_names() {
-    assert_eq!(SWARM_STORE_GROUPS.len(), 8);
+    assert_eq!(SWARM_STORE_GROUPS.len(), 7);
     assert!(
         Swarm::from_config_value(&json!({"unknown_group": {}})).is_err(),
         "Swarm must reject unknown config fields"
@@ -820,7 +768,12 @@ async fn swarm_bundle_atomic_disable_and_strict_config_and_zero_banned_names() {
 #[test]
 fn review_gate_and_path_locks_block_verdict_forgery_atomic_strip_and_lease_theft() {
     let st = in_memory_store();
-    st.install_hook_plugin(&Swarm::default()).unwrap();
+    assert!(!PathLocks::default().enabled, "path_locks must be opt-in by default");
+    st.install_hook_plugin(&Swarm {
+        path_locks: PathLocks { enabled: true, ..PathLocks::default() },
+        ..Swarm::default()
+    })
+    .unwrap();
     let w1 = agent("w1");
     let w2 = agent("w2");
     let rev = agent("rev");
@@ -1164,39 +1117,17 @@ fn r1_p1_anonymous_put_node_vetoed_by_pool_and_idea_caps_and_state_keys_injectiv
             "sanitize_state_segment must not collide '{a}' and '{b}'"
         );
         assert_ne!(AttentionCap::pending_key(a), AttentionCap::pending_key(b));
-        assert_ne!(AttentionCap::ideas_key(a), AttentionCap::ideas_key(b));
     }
-
-    let st = hooked_store();
-    st.install_hook_plugin(&Swarm {
-        attention_cap: AttentionCap { max_open_ideas_per_scope: 1, ..AttentionCap::default() },
-        ..Swarm::default()
-    })
-    .unwrap();
-    let lead = Caller::new("human:lead");
-
-    // 2. AttentionCap open-idea tracking rejects anonymous PutNode (id: None).
-    assert!(
-        st.commit_as(
-            &lead,
-            &[],
-            &[CommitOp::PutNode {
-                id: None,
-                tags: vec!["idea".into(), "scope:core".into()],
-                owner: lead.principal.clone(),
-                body: json!({"title": "anon idea"}),
-            }],
-        )
-        .is_err(),
-        "AttentionCap must reject anonymous open idea PutNode (id: None)"
-    );
-    put_node(&st, &lead, "idea:1", &["idea", "scope:core"], json!({"title": "real idea"})).unwrap();
 }
 
 #[test]
 fn r1_p1_path_locks_tag_delete_rewrite_normalization_dir_glob_and_linear_globstar() {
     let st = hooked_store();
-    st.install_hook_plugin(&Swarm::default()).unwrap();
+    st.install_hook_plugin(&Swarm {
+        path_locks: PathLocks { enabled: true, ..PathLocks::default() },
+        ..Swarm::default()
+    })
+    .unwrap();
     let w1 = Caller::new("agent:w1");
     let w2 = Caller::new("agent:w2");
 
@@ -1424,22 +1355,25 @@ fn r1_p1_after_hook_state_patch_uses_node_version_cas_against_concurrent_before_
 #[test]
 fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
     use impromptu_services::{ContractGraph, EntityScope};
-    use impromptu_swarm::{GoalSync, SpawnLimits};
+    use impromptu_swarm::SpawnLimits;
 
     let st = hooked_store();
-    st.install_hook_plugin(&Swarm {
-        goal_sync: GoalSync::default(),
-        ..Swarm::default()
-    })
-    .expect("install Swarm on Store");
+    st.install_hook_plugin(&Swarm::default()).expect("install Swarm on Store");
 
-    // 1. Live Store ContractGraph covers store + protected_writes + all 7 Swarm Store rules
-    //    with 0 errors and 0 warnings.
+    // 1. Live Store ContractGraph covers store + protected_writes + all Swarm Store rules
+    //    with 0 errors and 0 warnings (`path_locks` is opt-in and disabled by default).
     let store_cg = ContractGraph::from_context(
         st.hooks_context_snapshot().expect("store hooks").as_ref(),
         EntityScope::Store,
     );
     for name in SWARM_STORE_GROUPS {
+        if *name == "path_locks" {
+            assert!(
+                store_cg.group(EntityScope::Store, name).is_none(),
+                "opt-in path_locks must not register when disabled by default"
+            );
+            continue;
+        }
         let g = store_cg
             .group(EntityScope::Store, name)
             .unwrap_or_else(|| panic!("missing Store group {name}"));
@@ -1963,6 +1897,7 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
     //    and ReviewGate / PathLocks veto whitespace-padded `" approves "` and `" claims "`.
     for mode in ["field_disabled", "group_disabled"] {
         let mut sw = Swarm::default();
+        sw.path_locks.enabled = true;
         if mode == "field_disabled" {
             sw.actor_liveness.enabled = false;
         } else {

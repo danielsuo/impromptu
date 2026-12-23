@@ -24,13 +24,13 @@ const normSid = (raw?: string): string => {
   return PROTO_KEYS.has(s) ? 'default' : s;
 };
 
-/** Strips a single leading `channel:` or `#` prefix without splitting on `::` namespaces. */
+/** Strips a single leading `channel:`, `>`, or `#` prefix without splitting on `::` namespaces. */
 export function normalizeChannelParam(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
   const lower = raw.trim().toLowerCase();
   if (!lower) return '';
   if (lower.startsWith(CHANNEL_PREFIX)) return lower.slice(CHANNEL_PREFIX.length).trim();
-  if (lower.startsWith('#')) return lower.slice(1).trim();
+  if (lower.startsWith('>') || lower.startsWith('#')) return lower.slice(1).trim();
   return lower;
 }
 

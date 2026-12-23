@@ -32,6 +32,20 @@ fn open_memory_store_with_swarm() -> Store {
     store
 }
 
+fn open_memory_store_with_path_locks() -> Store {
+    let store = in_memory_store();
+    store
+        .install_hook_plugin(&Swarm {
+            path_locks: impromptu_swarm::PathLocks {
+                enabled: true,
+                ..impromptu_swarm::PathLocks::default()
+            },
+            ..Swarm::default()
+        })
+        .expect("install Swarm store rules with opt-in path_locks");
+    store
+}
+
 fn put_task(
     store: &Store,
     id: &str,
@@ -220,7 +234,7 @@ fn pure_planner_enforces_disjoint_locks_wip_cap_and_deps() {
 #[tokio::test]
 async fn dispatcher_serializes_locks_caps_wip_and_spawns_isolated_dev_sandbox() {
     let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
+    let store = open_memory_store_with_path_locks();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
     put_task(&store, "t1", "todo", 1, &["ui"], json!({}));
@@ -416,6 +430,318 @@ async fn stale_worker_exit_retries_once_then_parks() {
     assert!(parked.tags.contains(&"parked".to_string()));
     assert!(parked.tags.contains(&"circuit-open".to_string()));
     assert_eq!(extract_task_file_scopes(&parked), vec!["core/**"]);
+}
+
+#[tokio::test]
+async fn sweep_clears_stale_parked_state_on_terminal_tasks_and_keeps_blocked_intact() {
+    use impromptu_swarm::{
+        role_slot_key, PoolBinding, RoleLifecycle, RoleSlotState, RunOutcome, TaskDispatchRecord,
+    };
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    // 1. Drive a real task into auto-parked state via two consecutive worker crashes.
+    put_task(&store, "t-auto-land", "todo", 1, &["core"], json!({}));
+    for idx in 1..=2 {
+        let rep = dispatcher.run_once().await.unwrap();
+        assert_eq!(rep.dispatched.len(), 1);
+        spawn
+            .handle()
+            .tool_stop(impromptu_swarm::AgentStopArgs {
+                principal: rep.dispatched[0].worker_id.clone(),
+                delete: Some(true),
+                reason: Some(format!("simulated_crash_{idx}")),
+            })
+            .await
+            .unwrap();
+    }
+    let trip = dispatcher.run_once().await.unwrap();
+    assert_eq!(trip.circuit_opened, vec!["t-auto-land"]);
+    let mut ledger = dispatcher.load_ledger().unwrap();
+    let auto_before = ledger.tasks["t-auto-land"].clone();
+    assert!(auto_before.parked);
+    assert_eq!(auto_before.consecutive_failures, 2);
+    assert_eq!(auto_before.dispatch_attempts, 2);
+
+    // Move the auto-parked task to `status:done` (normal landing) while leaving stale
+    // `parked`/`circuit-open` node tags in place, matching older live closeouts.
+    let auto_node = store.node_get("t-auto-land").unwrap().unwrap();
+    let mut auto_tags: Vec<String> =
+        auto_node.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
+    auto_tags.push("status:done".into());
+    let mut auto_body = auto_node.body.clone();
+    auto_body["status"] = json!("done");
+    auto_body["required_approvals"] = json!(0);
+    auto_body["submitted_cl"] = json!(9001);
+    store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some("t-auto-land".into()),
+                tags: auto_tags,
+                body: auto_body,
+                expected_version: Some(auto_node.version),
+            },
+        )
+        .unwrap();
+
+    // 2. Seed historical parked terminal, deleted/missing, and still-active parked tasks.
+    let make_parked_slot = |principal: &str, attempt: u32, round: u32, retired: bool| RoleSlotState {
+        role: "worker".into(),
+        seat: 1,
+        binding: PoolBinding::TaskClaim,
+        lifecycle: RoleLifecycle::Scoped,
+        principal: principal.into(),
+        attempt,
+        round,
+        retired,
+        parked: true,
+        consecutive_failures: 2,
+        next_retry_at_ms: Some(999_999_999),
+        last_outcome: Some(RunOutcome::Failed),
+        last_error: Some("context_length_exceeded".into()),
+        ..Default::default()
+    };
+
+    put_task(&store, "t-legacy-done", "done", 1, &["parked"], json!({ "submitted_cl": 1001 }));
+    ledger.tasks.insert(
+        "t-legacy-done".into(),
+        TaskDispatchRecord {
+            parked: true,
+            consecutive_failures: 2,
+            dispatch_attempts: 2,
+            last_worker: Some("w-t-legacy-done".into()),
+            last_dispatched_ms: Some(12_345),
+            next_retry_at_ms: Some(999_999_999),
+            last_error: Some("old crash".into()),
+            last_workspace_id: Some("dev-t-legacy-done-a2".into()),
+            prior_workspace_ids: vec![
+                "dev-t-legacy-done-a1".into(),
+                "dev-t-legacy-done-a2".into(),
+            ],
+            submitted_cl: Some(1001),
+            stage_cleaned: true,
+            ..Default::default()
+        },
+    );
+
+    put_task(&store, "t-canary-done", "done", 1, &[], json!({ "submitted_cl": 1002 }));
+    let mut canary_rec = TaskDispatchRecord {
+        parked: true,
+        canary_failures: 2,
+        dispatch_attempts: 3,
+        last_error: Some("canary failed".into()),
+        submitted_cl: Some(1002),
+        ..Default::default()
+    };
+    canary_rec
+        .role_slots
+        .insert(role_slot_key("worker", 1), make_parked_slot("worker-t-canary-done", 3, 4, true));
+    ledger.tasks.insert("t-canary-done".into(), canary_rec);
+
+    for (id, resolution, pending_cl) in [
+        ("t-shipped", "already_shipped", Some("4001")),
+        ("t-superseded", "superseded", None),
+        ("t-duplicate", "duplicate", None),
+    ] {
+        put_task(
+            &store,
+            id,
+            "done",
+            1,
+            &["parked", "circuit-open"],
+            json!({ "resolution": resolution }),
+        );
+        ledger.tasks.insert(
+            id.into(),
+            TaskDispatchRecord {
+                parked: true,
+                consecutive_failures: 2,
+                dispatch_attempts: 1,
+                next_retry_at_ms: Some(999_999_999),
+                last_error: Some("prior dispatch error".into()),
+                pending_cl: pending_cl.map(str::to_string),
+                ..Default::default()
+            },
+        );
+    }
+
+    put_task(&store, "t-archived", "archived", 1, &["parked"], json!({}));
+    ledger.tasks.insert(
+        "t-archived".into(),
+        TaskDispatchRecord {
+            parked: true,
+            consecutive_failures: 1,
+            canary_failures: 2,
+            dispatch_attempts: 2,
+            next_retry_at_ms: Some(999_999_999),
+            last_error: Some("archived after failure".into()),
+            ..Default::default()
+        },
+    );
+
+    put_task(&store, "t-deleted", "blocked", 1, &["parked"], json!({}));
+    store.node_delete(&Caller::new("human:owner"), "t-deleted", None).unwrap();
+    for id in ["t-deleted", "t-missing"] {
+        ledger.tasks.insert(
+            id.into(),
+            TaskDispatchRecord {
+                parked: true,
+                consecutive_failures: 2,
+                dispatch_attempts: 1,
+                last_error: Some("gone".into()),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Genuine non-terminal parked entries must remain intact (including `blocked` with an
+    // unclosed `already_shipped` + `pending_cl` conflict and `approved`, which is scope-terminal
+    // for role pools but NOT hard-terminal for the task).
+    put_task(
+        &store,
+        "t-blocked-active",
+        "blocked",
+        1,
+        &["parked", "circuit-open"],
+        json!({ "circuit_open": true, "parked_reason": "still failing" }),
+    );
+    let mut blocked_rec = TaskDispatchRecord {
+        parked: true,
+        consecutive_failures: 2,
+        canary_failures: 1,
+        dispatch_attempts: 2,
+        next_retry_at_ms: Some(999_999_999),
+        last_error: Some("still failing".into()),
+        ..Default::default()
+    };
+    blocked_rec
+        .role_slots
+        .insert(role_slot_key("worker", 1), make_parked_slot("worker-t-blocked-active", 2, 2, true));
+    ledger.tasks.insert("t-blocked-active".into(), blocked_rec);
+
+    put_task(
+        &store,
+        "t-blocked-conflict",
+        "blocked",
+        1,
+        &["parked", "circuit-open"],
+        json!({ "resolution": "already_shipped", "pending_cl": "4401" }),
+    );
+    ledger.tasks.insert(
+        "t-blocked-conflict".into(),
+        TaskDispatchRecord {
+            parked: true,
+            consecutive_failures: 2,
+            last_error: Some("pending_cl conflict".into()),
+            ..Default::default()
+        },
+    );
+
+    put_task(&store, "t-approved-parked", "approved", 1, &["parked", "circuit-open"], json!({}));
+    ledger.tasks.insert(
+        "t-approved-parked".into(),
+        TaskDispatchRecord {
+            parked: true,
+            canary_failures: 2,
+            last_error: Some("canary hold".into()),
+            ..Default::default()
+        },
+    );
+
+    seed_ledger(&store, "lead", &ledger);
+
+    // 3. Startup/reconcile sweep with a fresh dispatcher clears only terminal/missing entries.
+    let restarted = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = restarted.run_once().await.unwrap();
+    assert!(rep.dispatched.is_empty());
+    assert!(rep.promoted.is_empty());
+
+    let after = restarted.load_ledger().unwrap();
+    for id in [
+        "t-auto-land",
+        "t-legacy-done",
+        "t-canary-done",
+        "t-shipped",
+        "t-superseded",
+        "t-duplicate",
+        "t-archived",
+        "t-deleted",
+        "t-missing",
+    ] {
+        let rec = &after.tasks[id];
+        assert!(!rec.parked, "{id} must clear parked");
+        assert_eq!(rec.consecutive_failures, 0, "{id} must reset consecutive_failures");
+        assert_eq!(rec.canary_failures, 0, "{id} must reset canary_failures");
+        assert_eq!(rec.next_retry_at_ms, None, "{id} must clear next_retry_at_ms");
+        assert_eq!(rec.last_error, None, "{id} must clear last_error");
+        for (slot_key, slot) in &rec.role_slots {
+            assert!(!slot.parked, "{id}/{slot_key} must clear slot.parked");
+            assert_eq!(slot.consecutive_failures, 0, "{id}/{slot_key} must reset slot failures");
+            assert_eq!(slot.next_retry_at_ms, None, "{id}/{slot_key} must clear slot backoff");
+        }
+    }
+
+    // Historical telemetry, workspace, CL, and slot history remain intact.
+    assert_eq!(after.tasks["t-auto-land"].dispatch_attempts, auto_before.dispatch_attempts);
+    assert_eq!(after.tasks["t-auto-land"].runs.len(), auto_before.runs.len());
+    let legacy = &after.tasks["t-legacy-done"];
+    assert_eq!(legacy.dispatch_attempts, 2);
+    assert_eq!(legacy.last_worker.as_deref(), Some("w-t-legacy-done"));
+    assert_eq!(legacy.last_dispatched_ms, Some(12_345));
+    assert_eq!(legacy.last_workspace_id.as_deref(), Some("dev-t-legacy-done-a2"));
+    assert_eq!(
+        legacy.prior_workspace_ids,
+        vec!["dev-t-legacy-done-a1", "dev-t-legacy-done-a2"]
+    );
+    assert_eq!(legacy.submitted_cl, Some(1001));
+    assert!(legacy.stage_cleaned);
+    let canary_slot = &after.tasks["t-canary-done"].role_slots[&role_slot_key("worker", 1)];
+    assert_eq!(canary_slot.attempt, 3);
+    assert_eq!(canary_slot.round, 4);
+    assert!(canary_slot.retired);
+    assert_eq!(canary_slot.last_outcome, Some(RunOutcome::Failed));
+    assert_eq!(canary_slot.last_error.as_deref(), Some("context_length_exceeded"));
+    assert_eq!(after.tasks["t-shipped"].pending_cl.as_deref(), Some("4001"));
+
+    // Active parked tasks remain parked with failure counters intact.
+    let blocked = &after.tasks["t-blocked-active"];
+    assert!(blocked.parked);
+    assert_eq!(blocked.consecutive_failures, 2);
+    assert_eq!(blocked.canary_failures, 1);
+    assert_eq!(blocked.next_retry_at_ms, Some(999_999_999));
+    assert_eq!(blocked.last_error.as_deref(), Some("still failing"));
+    let blocked_slot = &blocked.role_slots[&role_slot_key("worker", 1)];
+    assert!(blocked_slot.parked);
+    assert_eq!(blocked_slot.consecutive_failures, 2);
+    assert_eq!(blocked_slot.next_retry_at_ms, Some(999_999_999));
+
+    let conflict = &after.tasks["t-blocked-conflict"];
+    assert!(conflict.parked);
+    assert_eq!(conflict.consecutive_failures, 2);
+    assert_eq!(conflict.last_error.as_deref(), Some("pending_cl conflict"));
+
+    let approved = &after.tasks["t-approved-parked"];
+    assert!(approved.parked);
+    assert_eq!(approved.canary_failures, 2);
+    assert_eq!(approved.last_error.as_deref(), Some("canary hold"));
+
+    // 4. Repeat sweep is a strict 0-write no-op on the ledger node.
+    let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    let v_after = store.node_get(&sid).unwrap().unwrap().version;
+    restarted.run_once().await.unwrap();
+    assert_eq!(store.node_get(&sid).unwrap().unwrap().version, v_after);
 }
 
 #[test]
@@ -831,7 +1157,7 @@ async fn human_owned_viewport_task_dispatches_via_inproc_preserves_owner_and_acq
     use tokio::sync::Notify;
 
     let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
+    let store = open_memory_store_with_path_locks();
 
     let task_id = "task-fb-node-1797279103424-8";
     store
@@ -2654,7 +2980,7 @@ async fn persisted_keep_alive_worker_revives_on_supervisor_restart_while_stopped
 #[tokio::test]
 async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoint_first() {
     let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
+    let store = open_memory_store_with_path_locks();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
     // An in_review viewport card must NOT wedge overlapping viewport todo tasks when each worker
@@ -2756,7 +3082,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
 #[tokio::test]
 async fn shared_tree_without_dev_workspace_strictly_serializes_overlapping_scopes() {
     let root = TempDir::new().unwrap();
-    let store = open_memory_store_with_swarm();
+    let store = open_memory_store_with_path_locks();
     let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
 
     put_task(&store, "t-rev", "in_review", 0, &["scope:viewport"], json!({}));
@@ -3265,6 +3591,123 @@ async fn zero_diff_already_shipped_skips_submit_and_promote_without_receipt_and_
 }
 
 #[tokio::test]
+async fn superseded_and_duplicate_approved_tasks_skip_submit_and_promote_and_leave_unapproved_alone() {
+    use impromptu_swarm::{TAG_CIRCUIT_OPEN, TAG_PARKED};
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    impromptu_swarm::configure_swarm_store(&store);
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    let ran_marker = root.path().join("gate_ran");
+    let touch_cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'; exit 99", ran_marker.display()),
+    ];
+    let wait_tag = impromptu_swarm::WaitTarget::parse("human:owner").unwrap().to_tag();
+    let attn_tag = impromptu_swarm::AttentionReason::Decision.to_tag();
+    put_task(
+        &store,
+        "t-sup",
+        "approved",
+        1,
+        &["ui", TAG_PARKED, TAG_CIRCUIT_OPEN, &wait_tag, &attn_tag],
+        json!({
+            "resolution": impromptu_swarm::RESOLUTION_SUPERSEDED,
+            "superseded_by": "t-repl",
+            "pending_cl": "4402",
+            "parked_reason": "stale conflict",
+            "parked_stage": "submit",
+            "circuit_open": true,
+        }),
+    );
+    put_task(
+        &store,
+        "t-dup",
+        "approved",
+        2,
+        &["ui"],
+        json!({
+            "resolution": impromptu_swarm::RESOLUTION_DUPLICATE,
+            "pending_cl": "4403",
+        }),
+    );
+    put_task(
+        &store,
+        "t-ship-repl",
+        "approved",
+        3,
+        &["ui"],
+        json!({
+            "resolution": impromptu_swarm::RESOLUTION_ALREADY_SHIPPED,
+            "superseded_by": "t-repl",
+            "pending_cl": "4404",
+        }),
+    );
+    // Unapproved tasks must NEVER be auto-closed by TaskDispatcher (no confused deputy).
+    put_task(
+        &store,
+        "t-in-rev",
+        "in_review",
+        1,
+        &["ui"],
+        json!({ "resolution": impromptu_swarm::RESOLUTION_ALREADY_SHIPPED }),
+    );
+    put_task(
+        &store,
+        "t-blk",
+        "blocked",
+        1,
+        &["ui"],
+        json!({ "resolution": impromptu_swarm::RESOLUTION_SUPERSEDED }),
+    );
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        submit_cmd: Some(touch_cmd.clone()),
+        canary_verify_cmd: Some(touch_cmd.clone()),
+        lkg_promote_cmd: Some(touch_cmd),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+
+    assert!(!ran_marker.exists(), "terminal-done resolutions must never invoke submit/canary/promote");
+    assert_eq!(rep.skipped_terminal_resolution, vec!["t-sup", "t-dup"]);
+    assert_eq!(rep.skipped_already_shipped, vec!["t-ship-repl"]);
+    assert!(rep.promoted.is_empty() && rep.failed.is_empty(), "rep={rep:?}");
+
+    let sup = store.node_get("t-sup").unwrap().unwrap();
+    assert!(sup.has_tag("status:done") && sup.has_tag("superseded"));
+    assert!(!sup.has_tag(TAG_PARKED) && !sup.has_tag(TAG_CIRCUIT_OPEN));
+    assert!(impromptu_swarm::collect_waiting_tags(&sup.tags).is_empty());
+    assert!(!sup.tags.iter().any(|t| impromptu_swarm::is_attention_tag(t)));
+    assert_eq!(sup.body["resolution"], json!("superseded"));
+    assert_eq!(sup.body["superseded_by"], json!("t-repl"));
+    assert!(sup.body.get("promotion_receipt").is_none());
+    assert!(sup.body.get("parked_reason").is_none() && sup.body.get("circuit_open").is_none());
+    assert!(store
+        .events_since(0, None)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == impromptu_swarm::EVENT_WAIT_RESOLVED
+            && e.payload["node_id"] == json!("t-sup")));
+
+    let dup = store.node_get("t-dup").unwrap().unwrap();
+    assert!(dup.has_tag("status:done") && !dup.has_tag("superseded"));
+    assert_eq!(dup.body["resolution"], json!("duplicate"));
+
+    let ship_repl = store.node_get("t-ship-repl").unwrap().unwrap();
+    assert!(ship_repl.has_tag("status:done") && ship_repl.has_tag("superseded"));
+    assert_eq!(ship_repl.body["resolution"], json!("already_shipped"));
+
+    assert!(store.node_get("t-in-rev").unwrap().unwrap().has_tag("status:in_review"));
+    assert!(store.node_get("t-blk").unwrap().unwrap().has_tag("status:blocked"));
+}
+
+#[tokio::test]
 async fn retry_carries_pending_cl_and_reuses_existing_workspace() {
     let root = TempDir::new().unwrap();
     let store = in_memory_store();
@@ -3340,6 +3783,88 @@ async fn retry_carries_pending_cl_and_reuses_existing_workspace() {
     let rec = &ledger.tasks["t-retry"];
     assert_eq!(rec.pending_cl.as_deref(), Some("cl/4501"));
     assert_eq!(rec.prior_workspace_ids, vec![ws1_id]);
+    let t2 = store.node_get("t-retry").unwrap().unwrap();
+    assert_eq!(t2.body.get("pending_change"), Some(&json!("cl/4501")));
+    assert!(t2.body.get("pending_cl").is_none());
+}
+
+#[tokio::test]
+async fn task_dispatch_prefers_canonical_change_fields_and_clears_both_pending_keys() {
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    // Dual-key todo task: canonical pending_change wins over stale legacy pending_cl and
+    // dispatch strips legacy pending_cl while preserving structured pending_change.
+    put_task(
+        &store,
+        "t-dual",
+        "todo",
+        1,
+        &["ui"],
+        json!({
+            "pending_change": { "id": "cl/4510", "url": "https://example.invalid/4510" },
+            "pending_cl": "111",
+        }),
+    );
+    // Approved task with canonical submitted_change + stale pending_change & pending_cl.
+    put_task(
+        &store,
+        "t-done-sub",
+        "approved",
+        1,
+        &["docs"],
+        json!({
+            "pending_change": "4509",
+            "pending_cl": "110",
+            "submitted_change": "cl/4520",
+            "submitted_cl": 100,
+        }),
+    );
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep.dispatched.len(), 1, "rep={rep:?}");
+    assert_eq!(rep.promoted, vec!["t-done-sub"], "rep={rep:?}");
+
+    let spec = remote.spawned.lock().unwrap()[0].clone();
+    assert_eq!(spec.env.get("IMP_PENDING_CL").map(String::as_str), Some("cl/4510"));
+    assert!(spec.prompt.as_deref().unwrap_or("").contains("pending_change="));
+    let dual = store.node_get("t-dual").unwrap().unwrap();
+    assert_eq!(dual.body["pending_change"]["id"], json!("cl/4510"));
+    assert!(dual.body.get("pending_cl").is_none());
+
+    let done = store.node_get("t-done-sub").unwrap().unwrap();
+    assert_eq!(done.body.get("submitted_change"), Some(&json!(4520)));
+    assert!(done.body.get("submitted_cl").is_none());
+    assert!(done.body.get("pending_change").is_none());
+    assert!(done.body.get("pending_cl").is_none());
+
+    // Approved task updated via task_update with non-numeric OSS submitted_change clears pending keys.
+    put_task(&store, "t-oss-done", "approved", 1, &["eval"], json!({ "pending_cl": "112" }));
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &Caller::new("lead"),
+        &impromptu_tasks::TasksConfig::default(),
+        impromptu_tasks::TaskUpdateReq {
+            task_id: "t-oss-done".into(),
+            pending_change: Some(json!("ssyqwrsx")),
+            submitted_change: Some(json!("deadbeef12")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rep2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep2.promoted, vec!["t-oss-done"], "rep2={rep2:?}");
+    let oss_done = store.node_get("t-oss-done").unwrap().unwrap();
+    assert_eq!(oss_done.body.get("submitted_change"), Some(&json!("deadbeef12")));
+    assert!(oss_done.body.get("pending_change").is_none());
+    assert!(oss_done.body.get("pending_cl").is_none());
 }
 
 #[tokio::test]
@@ -6047,7 +6572,8 @@ async fn worker_stop_and_resume_round_trip_preserves_workspace_cl_checkpoint_and
     assert_eq!(resumed_task.body["status"], "in_progress");
     assert_eq!(resumed_task.body["workspace_id"], ws_id);
     assert_eq!(resumed_task.body["workspace_path"], ws_path);
-    assert_eq!(resumed_task.body["pending_cl"], "123456");
+    assert_eq!(resumed_task.body["pending_change"], "123456");
+    assert!(resumed_task.body.get("pending_cl").is_none());
     assert!(resumed_task.body.get("parked_stage").is_none());
     assert!(resumed_task.body.get("parked_reason").is_none());
     assert!(!resumed_task.tags.iter().any(|t| t == TAG_PARKED || t == TAG_CIRCUIT_OPEN));
@@ -6227,19 +6753,23 @@ async fn worker_resume_clears_circuit_open_handles_canary_without_resubmit_and_r
     assert!(cap_node.body.get("parked_reason").is_none());
     assert!(cap_node.body.get("parked_stage").is_none());
     assert_eq!(cap_node.body["workspace_id"], "dev-t-cap-a1");
-    assert_eq!(cap_node.body["pending_cl"], "555111");
+    assert_eq!(cap_node.body["pending_change"], "555111");
+    assert!(cap_node.body.get("pending_cl").is_none());
 
     // Resume canary-parked worker: restores status:approved and promotes without calling submit().
     let can_out = dispatcher.resume_worker("worker-t-can").await.unwrap();
     assert_eq!(can_out.resume_stage.as_deref(), Some("canary"));
     let can_node = store.node_get("t-can").unwrap().unwrap();
     assert_eq!(can_node.body["status"], "approved");
-    assert_eq!(can_node.body["submitted_cl"], 777_888);
+    assert_eq!(can_node.body["submitted_change"], 777_888);
+    assert!(can_node.body.get("submitted_cl").is_none());
     assert!(can_node.body.get("parked_stage").is_none());
 
     let sweep = dispatcher.run_once().await.unwrap();
     assert_eq!(sweep.promoted, vec!["t-can"]);
-    assert_eq!(store.node_get("t-can").unwrap().unwrap().body["submitted_cl"], 777_888);
+    let can_done = store.node_get("t-can").unwrap().unwrap();
+    assert_eq!(can_done.body["submitted_change"], 777_888);
+    assert!(can_done.body.get("submitted_cl").is_none());
     assert_eq!(sweep.dispatched.len(), 1);
     assert_eq!(sweep.dispatched[0].task_id, "t-cap");
     assert_eq!(std::fs::read_to_string(ws_dir.join("wip.rs")).unwrap(), "// dirty");
@@ -6345,4 +6875,1419 @@ async fn worker_resume_clears_circuit_open_handles_canary_without_resubmit_and_r
     let count_before = remote.spawned.lock().unwrap().len();
     assert!(bridge.handle_control_event(&resume_ev).await.unwrap());
     assert_eq!(remote.spawned.lock().unwrap().len(), count_before);
+}
+
+#[tokio::test]
+async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures() {
+    use impromptu_core::Output;
+    use impromptu_swarm::role_pool::{role_slot_key, PoolBinding, RoleLifecycle, RoleSlotState};
+    use impromptu_swarm::task_dispatch::TaskDispatchRecord;
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    // 1. `t-retry`: parked in ledger with 2 failures and retired worker#1, now reset to `todo`
+    //    with `circuit_reset_at_ms = 10_000`.
+    put_task(
+        &store,
+        "t-retry",
+        "todo",
+        1,
+        &["ui"],
+        json!({
+            "title": "Retried task",
+            "circuit_reset_at_ms": 10_000,
+            "last_dispatch_error": "turn step cap reached",
+            "dispatched_worker": "worker-t-retry-a2",
+            "workspace_id": "dev-t-retry-a1",
+        }),
+    );
+    // 2. `t-no-reset`: parked only in ledger without `circuit_reset_at_ms` -> must stay parked.
+    put_task(&store, "t-no-reset", "todo", 1, &["store"], json!({ "title": "Veto parked" }));
+    // 3. `t-pre-reset`: carries a pre-existing `circuit_reset_at_ms = 5_000` with NO prior ledger
+    //    entry, then gets vetoed twice -> stale 5_000 must NOT wipe the new failure/park.
+    put_task(
+        &store,
+        "t-pre-reset",
+        "todo",
+        1,
+        &["core"],
+        json!({ "title": "Pre-reset vetoed", "circuit_reset_at_ms": 5_000 }),
+    );
+
+    let mut veto_ctx = Context::new();
+    veto_ctx.on(
+        "test_veto_pre_reset",
+        [impromptu_store::EVENT_STORE_COMMIT_BEFORE],
+        |inp, _| async move {
+            let payload = &inp.event.payload;
+            let caller = payload.get("caller").and_then(Value::as_str).unwrap_or("");
+            if caller == "agent:lead"
+                && payload["ops"].as_array().is_some_and(|ops| {
+                    ops.iter().any(|op| {
+                        op.get("PutNode").and_then(|p| p.get("id")).and_then(Value::as_str)
+                            == Some("t-pre-reset")
+                    })
+                })
+            {
+                return Err("simulated commit veto on t-pre-reset".to_string());
+            }
+            Ok(Output::default())
+        },
+    );
+    store.install_hook_plugin(&VetoHookPlugin(veto_ctx)).unwrap();
+
+    let mut ledger = DispatchLedger::default();
+    let mut retry_rec = TaskDispatchRecord {
+        parked: true,
+        consecutive_failures: 2,
+        canary_failures: 1,
+        dispatch_attempts: 2,
+        next_retry_at_ms: Some(999_999_999),
+        last_error: Some("turn step cap reached".into()),
+        last_worker: Some("worker-t-retry-a2".into()),
+        last_workspace_id: Some("dev-t-retry-a1".into()),
+        prior_workspace_ids: vec!["dev-t-retry-a1".into()],
+        stage_cleaned: true,
+        ..Default::default()
+    };
+    retry_rec.role_slots.insert(
+        role_slot_key("worker", 1),
+        RoleSlotState {
+            role: "worker".into(),
+            seat: 1,
+            binding: PoolBinding::TaskClaim,
+            lifecycle: RoleLifecycle::Scoped,
+            principal: "worker-t-retry-a2".into(),
+            attempt: 2,
+            round: 2,
+            retired: true,
+            parked: true,
+            consecutive_failures: 2,
+            next_retry_at_ms: Some(999_999_999),
+            ..Default::default()
+        },
+    );
+    ledger.tasks.insert("t-retry".into(), retry_rec);
+    ledger.tasks.insert(
+        "t-no-reset".into(),
+        TaskDispatchRecord {
+            parked: true,
+            consecutive_failures: 2,
+            last_error: Some("vetoed".into()),
+            ..Default::default()
+        },
+    );
+    seed_ledger(&store, "lead", &ledger);
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        canary_retry_backoff_ms: 0,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let r1 = disp.run_once().await.unwrap();
+    assert_eq!(
+        r1.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-retry"],
+        "fresh circuit_reset_at_ms must unpark and dispatch t-retry (not t-no-reset)"
+    );
+    assert_eq!(r1.failed, vec!["t-pre-reset"]);
+
+    let l1 = disp.load_ledger().unwrap();
+    let rec = &l1.tasks["t-retry"];
+    assert!(!rec.parked);
+    assert_eq!(rec.consecutive_failures, 0);
+    assert_eq!(rec.canary_failures, 0);
+    assert_eq!(rec.next_retry_at_ms, None);
+    assert!(!rec.stage_cleaned);
+    assert_eq!(rec.dispatch_attempts, 3, "preserves historical attempt counter");
+    assert_eq!(rec.last_workspace_id.as_deref(), Some("dev-t-retry-a1"));
+    assert!(l1.tasks["t-no-reset"].parked);
+    assert_eq!(l1.tasks["t-pre-reset"].consecutive_failures, 1);
+
+    // Second sweep trips t-pre-reset (5_000 did not reset failure #1); third sweep keeps it parked.
+    let r2 = disp.run_once().await.unwrap();
+    assert_eq!(r2.circuit_opened, vec!["t-pre-reset"]);
+    let r3 = disp.run_once().await.unwrap();
+    assert!(r3.failed.is_empty());
+    assert!(r3.circuit_opened.is_empty());
+    assert!(disp.load_ledger().unwrap().tasks["t-pre-reset"].parked);
+
+    // A strictly newer reset (5_001) unparks t-pre-reset once again.
+    let human = Caller::human("alice").unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("t-pre-reset".into()),
+                tags: vec!["task".into(), "status:todo".into(), "priority:1".into(), "core".into()],
+                body: json!({ "title": "Pre-reset vetoed", "status": "todo", "priority": 1, "circuit_reset_at_ms": 5_001 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let r4 = disp.run_once().await.unwrap();
+    assert_eq!(r4.failed, vec!["t-pre-reset"]);
+    assert_eq!(disp.load_ledger().unwrap().tasks["t-pre-reset"].consecutive_failures, 1);
+}
+
+#[test]
+fn plan_dispatch_cycle_skips_todo_and_redispatch_with_live_claim_worker() {
+    use impromptu_swarm::role_pool::{role_slot_key, PoolBinding, RoleLifecycle, RoleSlotState};
+    use impromptu_swarm::task_dispatch::TaskDispatchRecord;
+
+    let store = open_memory_store_with_swarm();
+    put_task(
+        &store,
+        "t-live-body",
+        "todo",
+        1,
+        &["ui"],
+        json!({ "title": "Live dispatched_worker", "dispatched_worker": "worker-t-live-body" }),
+    );
+    put_task(
+        &store,
+        "t-live-slot",
+        "in_progress",
+        1,
+        &["store"],
+        json!({ "title": "Live claim slot", "auto_dispatched": true, "needs_redispatch": true }),
+    );
+    put_task(&store, "t-free", "todo", 1, &["swarm"], json!({ "title": "Ready task" }));
+
+    let mut ledger = DispatchLedger::default();
+    let mut slot_rec = TaskDispatchRecord::default();
+    slot_rec.role_slots.insert(
+        role_slot_key("worker", 1),
+        RoleSlotState {
+            role: "worker".into(),
+            seat: 1,
+            binding: PoolBinding::TaskClaim,
+            lifecycle: RoleLifecycle::Scoped,
+            principal: "worker-t-live-slot".into(),
+            active: true,
+            ..Default::default()
+        },
+    );
+    ledger.tasks.insert("t-live-slot".into(), slot_rec);
+
+    let nodes = store.node_query(Default::default()).unwrap();
+    let edges = store.edge_list(None, None).unwrap();
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        ..TaskDispatchConfig::default()
+    };
+    let running: HashSet<String> =
+        ["worker-t-live-body".to_string(), "worker-t-live-slot".to_string()].into_iter().collect();
+    let plan_live = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        &nodes,
+        &LockIndex::default(),
+        &edges,
+        &running,
+        &ledger,
+    );
+    assert_eq!(
+        plan_live.dispatches.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-free"],
+        "must not spawn a duplicate worker while a claim worker is still running"
+    );
+
+    // Once both workers exit, both tasks become dispatchable again.
+    let plan_after = plan_dispatch_cycle(
+        20_000,
+        &cfg,
+        &nodes,
+        &LockIndex::default(),
+        &edges,
+        &HashSet::new(),
+        &ledger,
+    );
+    let mut ids: Vec<&str> = plan_after.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["t-free", "t-live-body", "t-live-slot"]);
+}
+
+#[tokio::test]
+async fn operator_retry_and_direct_todo_unpark_circuit_and_stopped_tasks_then_rearm_breaker() {
+    use impromptu_tasks::{TaskStatus, TaskUpdateReq, TasksConfig};
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let human = Caller::human("owner").unwrap();
+    let tasks_cfg = TasksConfig::default();
+
+    put_task(&store, "t-ui-retry", "todo", 1, &["ui"], json!({ "title": "UI Retry task" }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        max_consecutive_failures: 2,
+        canary_retry_backoff_ms: 120_000,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Crash twice to trip the real per-task circuit breaker (`status:blocked` + `parked` +
+    // `circuit-open` + `ledger.tasks["t-ui-retry"].parked == true`).
+    for crash_no in 1..=2 {
+        let r = disp.run_once().await.unwrap();
+        let wid = r.dispatched[0].worker_id.clone();
+        spawn
+            .handle()
+            .tool_stop(impromptu_swarm::AgentStopArgs {
+                principal: wid,
+                delete: Some(true),
+                reason: Some(format!("crash_{crash_no}")),
+            })
+            .await
+            .unwrap();
+    }
+    let tripped = disp.run_once().await.unwrap();
+    assert_eq!(tripped.circuit_opened, vec!["t-ui-retry"]);
+    assert!(tripped.dispatched.is_empty());
+    let parked_node = store.node_get("t-ui-retry").unwrap().unwrap();
+    assert!(parked_node.has_tag("status:blocked"));
+    assert!(parked_node.has_tag("parked"));
+    assert!(parked_node.has_tag("circuit-open"));
+    assert_eq!(parked_node.body["circuit_open"], json!(true));
+    assert_eq!(parked_node.body["parked_stage"], json!("dispatch"));
+    let parked_ledger = disp.load_ledger().unwrap();
+    assert!(parked_ledger.tasks["t-ui-retry"].parked);
+    assert_eq!(parked_ledger.tasks["t-ui-retry"].consecutive_failures, 2);
+    assert_eq!(
+        parked_ledger.tasks.values().filter(|r| r.parked).count(),
+        1,
+        "partial breaker has 1 parked task before Retry"
+    );
+
+    // 1. Canonical UI Retry payload clears tags, body fields, and ledger.parked -> dispatches now.
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &human,
+        &tasks_cfg,
+        TaskUpdateReq {
+            task_id: "t-ui-retry".into(),
+            expected_version: Some(parked_node.version),
+            status: Some(TaskStatus::Todo),
+            parked_reason: Some(String::new()),
+            remove_tags: vec!["parked".into(), "circuit-open".into()],
+            comment: Some("Retry requested".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_ui_retry = disp.run_once().await.unwrap();
+    assert_eq!(after_ui_retry.dispatched.len(), 1);
+    assert_eq!(after_ui_retry.dispatched[0].task_id, "t-ui-retry");
+    let healthy_ledger = disp.load_ledger().unwrap();
+    assert_eq!(
+        healthy_ledger.tasks.values().filter(|r| r.parked).count(),
+        0,
+        "Breaker must return to healthy (0 parked) immediately after UI Retry"
+    );
+    let rec1 = &healthy_ledger.tasks["t-ui-retry"];
+    assert!(!rec1.parked);
+    assert_eq!(rec1.consecutive_failures, 0);
+    assert_eq!(rec1.next_retry_at_ms, None);
+    let live_node = store.node_get("t-ui-retry").unwrap().unwrap();
+    assert!(!live_node.has_tag("parked") && !live_node.has_tag("circuit-open"));
+    assert!(live_node.body.get("circuit_open").is_none());
+    assert!(live_node.body.get("parked_stage").is_none());
+    assert!(live_node.body.get("parked_reason").is_none());
+
+    // 2. Automatic circuit-breaking on fresh repeated failures is NOT weakened after Retry.
+    let w_retry1 = after_ui_retry.dispatched[0].worker_id.clone();
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: w_retry1,
+            delete: Some(true),
+            reason: Some("fresh_crash_1".into()),
+        })
+        .await
+        .unwrap();
+    let re_f1 = disp.run_once().await.unwrap();
+    assert_eq!(re_f1.failed, vec!["t-ui-retry"]);
+    assert_eq!(disp.load_ledger().unwrap().tasks["t-ui-retry"].consecutive_failures, 1);
+    let w_retry2 = re_f1.dispatched[0].worker_id.clone();
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: w_retry2,
+            delete: Some(true),
+            reason: Some("fresh_crash_2".into()),
+        })
+        .await
+        .unwrap();
+    let re_trip = disp.run_once().await.unwrap();
+    assert_eq!(re_trip.circuit_opened, vec!["t-ui-retry"]);
+    assert!(disp.load_ledger().unwrap().tasks["t-ui-retry"].parked);
+
+    // 3. Direct `task_update(status: 'todo')` (without remove_tags/parked_reason) ALSO unparks
+    //    and dispatches immediately.
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &human,
+        &tasks_cfg,
+        TaskUpdateReq {
+            task_id: "t-ui-retry".into(),
+            status: Some(TaskStatus::Todo),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_direct = disp.run_once().await.unwrap();
+    assert_eq!(after_direct.dispatched.len(), 1);
+    assert_eq!(after_direct.dispatched[0].task_id, "t-ui-retry");
+    assert!(!disp.load_ledger().unwrap().tasks["t-ui-retry"].parked);
+
+    // 4. Operator stop (`manually_stopped` worker + `last_exit.stopped_by_parent` + queued
+    //    `shutdown` event + `parked_stage: "stopped"`) followed by Retry OR Unblock releases
+    //    `manually_stopped`, clears `last_exit.stopped_by_parent`, advances the watcher cursor
+    //    past the stale `shutdown` event, and re-dispatches without re-parking on `user_stopped`.
+    let w_stopped = after_direct.dispatched[0].worker_id.clone();
+    disp.stop_worker(&w_stopped, "human:owner", Some("paused by operator"))
+        .await
+        .unwrap();
+    let shutdown_seq = store
+        .emit_event(
+            &Caller::new("agent:lead"),
+            impromptu_swarm::EVENT_KIND_SHUTDOWN,
+            &format!("agent:{w_stopped}"),
+            Some(json!({ "reason": "paused by operator" })),
+        )
+        .unwrap()
+        .seq;
+    assert!(
+        impromptu_swarm::watcher_cursor_get(&store, &w_stopped)
+            .unwrap()
+            .unwrap_or(0)
+            < shutdown_seq
+    );
+    assert!(disp.load_ledger().unwrap().tasks["t-ui-retry"].parked);
+    let stopped_node = store.node_get("t-ui-retry").unwrap().unwrap();
+    assert!(stopped_node.has_tag("parked"));
+    assert_eq!(stopped_node.body["parked_stage"], json!("stopped"));
+
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &human,
+        &tasks_cfg,
+        TaskUpdateReq {
+            task_id: "t-ui-retry".into(),
+            status: Some(TaskStatus::Todo),
+            comment: Some("Retry requested".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_stop_retry = disp.run_once().await.unwrap();
+    assert_eq!(after_stop_retry.dispatched.len(), 1);
+    assert_eq!(after_stop_retry.dispatched[0].task_id, "t-ui-retry");
+    assert!(!disp.load_ledger().unwrap().tasks["t-ui-retry"].parked);
+    if let Some(actor) = impromptu_swarm::actor_get(&store, &w_stopped).unwrap() {
+        assert_ne!(
+            actor.meta.get(impromptu_swarm::META_MANUALLY_STOPPED),
+            Some(&json!(true)),
+            "Retry must clear manually_stopped on retained worker actor"
+        );
+        assert!(
+            impromptu_swarm::watcher_cursor_get(&store, &w_stopped)
+                .unwrap()
+                .unwrap_or(0)
+                >= shutdown_seq,
+            "Retry must advance retained worker watcher cursor past queued shutdown event"
+        );
+    }
+
+    // 4b. Operator stop on a worker with a live pause checkpoint + queued `shutdown` event,
+    //     followed by UI Unblock (`buildTaskUnblockUpdate` -> `status: in_progress`,
+    //     `parked_reason: ""`, `remove_tags: ["parked", "circuit-open"]`), clears
+    //     `last_exit.stopped_by_parent` and `manually_stopped` before `reconcile_role_slots`
+    //     runs (so checkpoint resume succeeds on the SAME worker principal) AND advances the
+    //     watcher cursor past the queued `shutdown` event.
+    use impromptu_swarm::checkpoint::{
+        checkpoint_path_for_principal, write_checkpoint_atomic, PauseCheckpoint, ShutdownReason,
+        PAUSE_CHECKPOINT_SCHEMA_VERSION,
+    };
+    let w_unblock = after_stop_retry.dispatched[0].worker_id.clone();
+    let slot_before = disp.load_ledger().unwrap().tasks["t-ui-retry"]
+        .role_slots
+        .get(&impromptu_swarm::role_slot_key("worker", 1))
+        .unwrap()
+        .clone();
+    let state_dir = root.path().join("spawn_state");
+    let ckpt_path = checkpoint_path_for_principal(&state_dir, &w_unblock).unwrap();
+    write_checkpoint_atomic(
+        &ckpt_path,
+        &PauseCheckpoint {
+            schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
+            principal: w_unblock.clone(),
+            role: slot_before.role.clone(),
+            scope_id: "t-ui-retry".into(),
+            trace_id: slot_before.trace_id.clone().unwrap_or_default(),
+            session_id: slot_before.session_id.clone(),
+            active_form: Some("resumable work".into()),
+            turn: 1,
+            step: 3,
+            completed_steps_in_run: 2,
+            shutdown_reason: ShutdownReason::GracefulShutdown,
+            created_at_ms: 5_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    disp.stop_worker(&w_unblock, "human:owner", Some("pause before unblock"))
+        .await
+        .unwrap();
+    let shutdown_seq_2 = store
+        .emit_event(
+            &Caller::new("agent:lead"),
+            impromptu_swarm::EVENT_KIND_SHUTDOWN,
+            &format!("agent:{w_unblock}"),
+            Some(json!({ "reason": "pause before unblock" })),
+        )
+        .unwrap()
+        .seq;
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &human,
+        &tasks_cfg,
+        TaskUpdateReq {
+            task_id: "t-ui-retry".into(),
+            status: Some(TaskStatus::InProgress),
+            parked_reason: Some(String::new()),
+            remove_tags: vec!["parked".into(), "circuit-open".into()],
+            comment: Some("Unblocked".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_stop_unblock = disp.run_once().await.unwrap();
+    assert!(
+        !disp.load_ledger().unwrap().tasks["t-ui-retry"].parked,
+        "UI Unblock must consume circuit_reset_at_ms and keep task unparked: {after_stop_unblock:?}"
+    );
+    assert_eq!(
+        after_stop_unblock.dispatched.len(),
+        1,
+        "UI Unblock must clear last_exit.stopped_by_parent so checkpoint resume fires: {after_stop_unblock:?}"
+    );
+    assert_eq!(after_stop_unblock.dispatched[0].worker_id, w_unblock);
+    assert!(spawn.handle().is_running(&w_unblock));
+    assert!(
+        impromptu_swarm::watcher_cursor_get(&store, &w_unblock)
+            .unwrap()
+            .unwrap_or(0)
+            >= shutdown_seq_2,
+        "UI Unblock must advance watcher cursor past queued shutdown event"
+    );
+    assert!(
+        impromptu_swarm::actor_get(&store, &w_unblock).unwrap().is_none_or(|a| {
+            a.meta.get(impromptu_swarm::META_MANUALLY_STOPPED) != Some(&json!(true))
+        }),
+        "UI Unblock must clear manually_stopped on the stopped worker actor"
+    );
+
+    // 5. Non-tripping retry backoff (`consecutive_failures = 1`, `next_retry_at_ms` 120s in the
+    //    future) stays held on automatic sweep, then dispatches immediately on operator Retry.
+    put_task(&store, "t-backoff", "todo", 1, &["core"], json!({ "title": "Backoff retry" }));
+    let mut b_ledger = disp.load_ledger().unwrap();
+    b_ledger.tasks.insert(
+        "t-backoff".into(),
+        impromptu_swarm::TaskDispatchRecord {
+            consecutive_failures: 1,
+            next_retry_at_ms: Some(i64::MAX / 2),
+            last_error: Some("transient failure".into()),
+            ..Default::default()
+        },
+    );
+    seed_ledger(&store, "lead", &b_ledger);
+    let held = disp.run_once().await.unwrap();
+    assert!(
+        !held.dispatched.iter().any(|d| d.task_id == "t-backoff"),
+        "automatic sweep must honor active next_retry_at_ms"
+    );
+    impromptu_tasks::update_task_in_store(
+        &store,
+        &human,
+        &tasks_cfg,
+        TaskUpdateReq {
+            task_id: "t-backoff".into(),
+            status: Some(TaskStatus::Todo),
+            comment: Some("Retry requested".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let released = disp.run_once().await.unwrap();
+    assert!(
+        released.dispatched.iter().any(|d| d.task_id == "t-backoff"),
+        "operator Retry must clear next_retry_at_ms and dispatch immediately"
+    );
+    let b_rec = &disp.load_ledger().unwrap().tasks["t-backoff"];
+    assert_eq!(b_rec.next_retry_at_ms, None);
+    assert_eq!(b_rec.consecutive_failures, 0);
+}
+
+#[test]
+fn backfill_typed_graph_migrates_prose_only_parked_reasons_idempotently() {
+    use impromptu_store::{CommitOp, GraphSchemaRegistry};
+    use impromptu_swarm::{
+        backfill_typed_graph, register_swarm_graph_schemas, EDGE_KIND_DEPENDS_ON,
+        EVENT_TASK_UNBLOCKED, TAG_PARKED,
+    };
+
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::agent("lead").unwrap();
+    let human = Caller::human("owner").unwrap();
+    let mut registry = GraphSchemaRegistry::strict();
+    register_swarm_graph_schemas(&mut registry).unwrap();
+    impromptu_tasks::register_tasks_graph_schemas(&mut registry).unwrap();
+
+    // Seed completed prerequisites + active prerequisite graph mirroring the 7 live pre-W2 tasks.
+    for done_id in [
+        "task-81", "task-83", "task-87", "task-95", "task-110", "task-112", "task-121",
+        "task-143", "task-148", "task-165", "task-182", "task-183", "task-184",
+    ] {
+        put_task(&store, done_id, "done", 1, &[], json!({ "title": done_id }));
+    }
+    let seed_blocked_prose = |id: &str, actor: &Caller, extra_tags: &[&str], body: Value| {
+        let mut tags = vec!["task".to_string(), "status:blocked".to_string(), TAG_PARKED.into()];
+        tags.extend(extra_tags.iter().map(|t| (*t).to_string()));
+        store
+            .commit_as(
+                actor,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags,
+                    owner: actor.principal.clone(),
+                    body,
+                }],
+            )
+            .unwrap();
+    };
+
+    for (id, reason) in [
+        (
+            "task-88",
+            "Sequenced directly behind parallel CL-1 (task-83) and CL-2 (task-87); move to status:todo as soon as both land at @HEAD.",
+        ),
+        (
+            "task-122",
+            "Sequenced behind task-81 (Offline M1 TS changes) and task-121 (R2 doctor.sh); flip to status:todo once both land at @HEAD.",
+        ),
+        (
+            "task-123",
+            "Sequenced behind task-81 (Offline M1 ui/core/{sw,idb,state}.ts) and task-110 (specs/{offline,mobile-native}.md); flip to status:todo once both land at @HEAD.",
+        ),
+        (
+            "task-124",
+            "Sequenced behind task-81 (Offline M1 ui/core/{sw,idb,state}.ts); flip to status:todo as soon as task-81 lands at @HEAD.",
+        ),
+        (
+            "task-125",
+            "Sequenced behind P0 task-95/task-112 and task-88 (plugins/flywheel tree-digest/promote hoist); flip to status:todo once they land at @HEAD.",
+        ),
+        (
+            "task-185",
+            "Sequenced behind task-148 (WaitTarget sole ownership) and task-182/183/184 (Tasks Global | Explore | Pipeline); flip to status:todo once they land at @HEAD.",
+        ),
+        (
+            "task-186",
+            "Sequenced behind task-148, task-143, task-165, and task-182/183/184/185 (Tasks M2.3); flip to status:todo once they land at @HEAD.",
+        ),
+    ] {
+        seed_blocked_prose(
+            id,
+            &lead,
+            &[],
+            json!({ "title": id, "status": "blocked", "parked_reason": reason }),
+        );
+    }
+
+    // Must-preserve edge cases: human-parked, external wait, non-task prose, superseded note,
+    // failure-stage card, missing task target, and cycle rejection.
+    seed_blocked_prose(
+        "task-human-park",
+        &human,
+        &[],
+        json!({ "title": "human", "status": "blocked", "parked_reason": "Waiting on task-81" }),
+    );
+    seed_blocked_prose(
+        "task-ext-wait",
+        &lead,
+        &[],
+        json!({
+            "title": "ext",
+            "status": "blocked",
+            "parked_reason": "Waiting on task-81 and external:vendor approval",
+        }),
+    );
+    seed_blocked_prose(
+        "task-plain-hold",
+        &lead,
+        &[],
+        json!({ "title": "hold", "status": "blocked", "parked_reason": "Hold for release cut" }),
+    );
+    seed_blocked_prose(
+        "task-superseded-note",
+        &lead,
+        &[],
+        json!({
+            "title": "sup",
+            "status": "blocked",
+            "parked_reason": "Superseded by continuation task-81",
+        }),
+    );
+    seed_blocked_prose(
+        "task-stage-fail",
+        &lead,
+        &["circuit-open"],
+        json!({
+            "title": "fail",
+            "status": "blocked",
+            "parked_stage": "dispatch",
+            "parked_reason": "Waiting on task-81",
+        }),
+    );
+    seed_blocked_prose(
+        "task-missing-ref",
+        &lead,
+        &[],
+        json!({ "title": "missing", "status": "blocked", "parked_reason": "Waiting on task-9999" }),
+    );
+
+    let deps_of = |id: &str| -> Vec<String> {
+        let mut out: Vec<String> = store
+            .edge_list_kind(Some(id), None, Some(EDGE_KIND_DEPENDS_ON))
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.dst.strip_prefix("node:").map(str::to_string))
+            .collect();
+        out.sort();
+        out
+    };
+
+    let r1 = backfill_typed_graph(&store, &Caller::store(), &registry).unwrap();
+    assert_eq!(r1.task_prose_parked_cleared, 7);
+    assert_eq!(r1.task_dependency_unblocked, 5);
+    assert_eq!(r1.task_depends_on_added, 23);
+
+    // 5 tasks with all prereqs `done` unpark and auto-transition to `status:todo`.
+    for ready_id in ["task-88", "task-122", "task-123", "task-124", "task-185"] {
+        let n = store.node_get(ready_id).unwrap().unwrap();
+        assert!(n.has_tag("status:todo"), "{ready_id} should be todo: {:?}", n.tags);
+        assert!(!n.has_tag(TAG_PARKED), "{ready_id} should be unparked");
+        assert!(n.body.get("parked_reason").is_none(), "{ready_id} parked_reason left");
+        assert!(n.body.get("blocked_kind").is_none());
+    }
+    // 2 tasks with still-incomplete prereqs (`task-88`, `task-185`) stay `blocked` with
+    // `blocked_kind: "dependency"`, unparked, and full slash-chained `depends_on` edges.
+    assert_eq!(deps_of("task-125"), vec!["task-112", "task-88", "task-95"]);
+    assert_eq!(
+        deps_of("task-186"),
+        vec![
+            "task-143", "task-148", "task-165", "task-182", "task-183", "task-184", "task-185"
+        ]
+    );
+    for gated_id in ["task-125", "task-186"] {
+        let n = store.node_get(gated_id).unwrap().unwrap();
+        assert!(n.has_tag("status:blocked"));
+        assert!(!n.has_tag(TAG_PARKED));
+        assert!(n.body.get("parked_reason").is_none());
+        assert_eq!(n.body["blocked_kind"], json!("dependency"));
+    }
+
+    // `task.unblocked` emitted for all 5 auto-unblocked tasks.
+    let unblocked_targets: std::collections::BTreeSet<String> = store
+        .events_since(0, Some(256))
+        .unwrap()
+        .into_iter()
+        .filter(|ev| ev.kind == EVENT_TASK_UNBLOCKED)
+        .map(|ev| ev.target)
+        .collect();
+    for ready_id in ["task-88", "task-122", "task-123", "task-124", "task-185"] {
+        assert!(unblocked_targets.contains(ready_id), "missing task.unblocked for {ready_id}");
+    }
+
+    // Guard cases preserve valid human/external/non-task/superseded/failure/unresolved holds.
+    assert_eq!(deps_of("task-human-park"), vec!["task-81"]);
+    let hp = store.node_get("task-human-park").unwrap().unwrap();
+    assert!(hp.has_tag(TAG_PARKED) && hp.has_tag("status:blocked"));
+    assert_eq!(hp.body["parked_reason"], json!("Waiting on task-81"));
+
+    assert_eq!(deps_of("task-ext-wait"), vec!["task-81"]);
+    let ew = store.node_get("task-ext-wait").unwrap().unwrap();
+    assert!(ew.has_tag(TAG_PARKED) && ew.has_tag("status:blocked"));
+    assert_eq!(ew.body["parked_reason"], json!("Waiting on task-81 and external:vendor approval"));
+
+    for untouched in ["task-plain-hold", "task-superseded-note", "task-stage-fail", "task-missing-ref"] {
+        assert!(deps_of(untouched).is_empty(), "{untouched} should have 0 backfilled deps");
+        let n = store.node_get(untouched).unwrap().unwrap();
+        assert!(n.has_tag(TAG_PARKED) && n.has_tag("status:blocked"));
+        assert!(n.body["parked_reason"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // Strict idempotency: second run performs 0 mutations.
+    let r2 = backfill_typed_graph(&store, &Caller::store(), &registry).unwrap();
+    assert_eq!(r2.task_depends_on_added, 0);
+    assert_eq!(r2.task_prose_parked_cleared, 0);
+    assert_eq!(r2.task_dependency_unblocked, 0);
+    assert_eq!(r2.total_mutations(), 0);
+}
+
+#[tokio::test]
+async fn pending_change_precedence_and_diff_amend_closeout_and_owner_pause() {
+    use impromptu_swarm::{
+        task_pending_cl, EDGE_KIND_RELATES_TO, EVENT_TASK_PROMOTED, TAG_HOLD_PENDING,
+    };
+
+    // 1. `task_pending_cl` reads canonical `pending_change` before legacy `pending_cl`,
+    //    skipping null/empty values.
+    assert_eq!(
+        task_pending_cl(&json!({ "pending_change": "git:abc123", "pending_cl": "111" })).as_deref(),
+        Some("git:abc123")
+    );
+    assert_eq!(
+        task_pending_cl(&json!({ "pending_change": null, "pending_cl": "222" })).as_deref(),
+        Some("222")
+    );
+    assert_eq!(
+        task_pending_cl(&json!({ "pending_change": "  ", "pending_cl": 333 })).as_deref(),
+        Some("333")
+    );
+    assert_eq!(task_pending_cl(&json!({ "pending_change": 444 })).as_deref(), Some("444"));
+    assert_eq!(task_pending_cl(&json!({ "pending_change": 0, "pending_cl": "" })), None);
+
+    // 2. `TaskDispatcher` enforces `hold_pending` + changed `diff_result.result_snapshot_hash`,
+    //    rejects duplicate `pending_change`, and rejects worker-self-added `hold_pending`.
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    impromptu_swarm::configure_swarm_store(&store);
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    let ran_marker = root.path().join("gate_ran");
+    let touch_cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'; exit 99", ran_marker.display()),
+    ];
+
+    put_task(
+        &store,
+        "t-amend-ok",
+        "approved",
+        1,
+        &[TAG_HOLD_PENDING],
+        json!({
+            "diff_context": {
+                "mode": "amend",
+                "change_ref": "git:@head",
+                "base_snapshot_hash": "sha256:aaa",
+                "reviewed_task_id": "t-owner",
+            },
+            "diff_result": { "result_snapshot_hash": "sha256:bbb" },
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-same",
+        "approved",
+        2,
+        &[TAG_HOLD_PENDING],
+        json!({
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:aaa" },
+            "diff_result": { "result_snapshot_hash": "sha256:aaa" },
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-missing-hash",
+        "approved",
+        3,
+        &[TAG_HOLD_PENDING],
+        json!({
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:aaa" },
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-no-hold",
+        "approved",
+        4,
+        &[],
+        json!({
+            "hold_pending": true,
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:aaa" },
+            "diff_result": { "result_snapshot_hash": "sha256:bbb" },
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-dup-pending",
+        "approved",
+        5,
+        &[TAG_HOLD_PENDING],
+        json!({
+            "pending_change": "git:dup",
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:aaa" },
+            "diff_result": { "result_snapshot_hash": "sha256:bbb" },
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-self-tag",
+        "approved",
+        6,
+        &[],
+        json!({
+            "dispatched_worker": "worker-1",
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:aaa" },
+            "diff_result": { "result_snapshot_hash": "sha256:bbb" },
+        }),
+    );
+    store
+        .commit_as(
+            &Caller::new("agent:worker-1"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "t-amend-self-tag".into(),
+                tags: vec![TAG_HOLD_PENDING.into()],
+                actor: "agent:worker-1".into(),
+            }],
+        )
+        .unwrap();
+
+    // Owning task paused while an active `amend` fix task (`t-amend-active`) links via `relates_to`.
+    put_task(
+        &store,
+        "t-owner-paused",
+        "in_progress",
+        1,
+        &[],
+        json!({
+            "auto_dispatched": true,
+            "needs_redispatch": true,
+            "pending_change": "git:owner-1",
+        }),
+    );
+    put_task(
+        &store,
+        "t-amend-active",
+        "in_review",
+        2,
+        &[TAG_HOLD_PENDING],
+        json!({
+            "diff_context": { "mode": "amend", "base_snapshot_hash": "sha256:111" },
+        }),
+    );
+    store
+        .commit_as(
+            &Caller::new("lead"),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:lead".into(),
+                src: "t-amend-active".into(),
+                dst: Handle::Node("t-owner-paused".into()),
+                kind: Some(EDGE_KIND_RELATES_TO.into()),
+            }],
+        )
+        .unwrap();
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        submit_cmd: Some(touch_cmd.clone()),
+        canary_verify_cmd: Some(touch_cmd.clone()),
+        lkg_promote_cmd: Some(touch_cmd),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+
+    assert!(!ran_marker.exists(), "amend closeout must never invoke submit/canary/promote");
+    assert_eq!(rep.skipped_amend_closeout, vec!["t-amend-ok"]);
+    assert!(rep.promoted.is_empty());
+    assert_eq!(
+        rep.failed,
+        vec![
+            "t-amend-same",
+            "t-amend-missing-hash",
+            "t-amend-no-hold",
+            "t-amend-dup-pending",
+            "t-amend-self-tag",
+        ]
+    );
+    assert!(
+        rep.deferred_blocked.contains(&"t-owner-paused".to_string()),
+        "owning task must pause while linked amend fix task is active: {rep:?}"
+    );
+    assert!(rep.dispatched.iter().all(|d| d.task_id != "t-owner-paused"));
+
+    let ok_node = store.node_get("t-amend-ok").unwrap().unwrap();
+    assert!(ok_node.has_tag("status:done"));
+    assert!(ok_node.has_tag(TAG_HOLD_PENDING));
+    assert!(ok_node.body.get("promotion_receipt").is_none());
+    let evs = store.events_since(0, None).unwrap();
+    assert!(evs.iter().all(|e| e.kind != EVENT_TASK_PROMOTED));
+    let self_tag = store.node_get("t-amend-self-tag").unwrap().unwrap();
+    assert!(self_tag.body["last_submit_error"].as_str().unwrap().contains("self-added"));
+
+    // 3. `Swarm` (`ReviewGate`) vetoes worker self-exemption and `base_snapshot_hash` tampering
+    //    on existing tasks (zero new `store.commit.before` hooks).
+    let gated = open_memory_store_with_swarm();
+    let owner = Caller::human("alice").unwrap();
+    let worker = Caller::new("agent:w1");
+    gated
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("t-reg".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({ "title": "regular", "status": "in_progress" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let err = gated
+        .node_put(
+            &worker,
+            NodePutReq {
+                id: Some("t-reg".into()),
+                tags: vec!["task".into(), "status:in_progress".into(), TAG_HOLD_PENDING.into()],
+                body: json!({
+                    "title": "regular",
+                    "status": "in_progress",
+                    "diff_context": { "mode": "amend", "base_snapshot_hash": "h1" },
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("self-exempt"), "{err}");
+
+    gated
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("t-fix".into()),
+                tags: vec!["task".into(), "status:in_progress".into(), TAG_HOLD_PENDING.into()],
+                body: json!({
+                    "title": "fix",
+                    "status": "in_progress",
+                    "diff_context": { "mode": "amend", "base_snapshot_hash": "h1" },
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    // Worker cannot rewrite `base_snapshot_hash` or strip `amend` mode, but may record `diff_result`.
+    assert!(gated
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-fix".into(),
+                patch: json!({ "diff_context": { "mode": "amend", "base_snapshot_hash": "h0" } }),
+                actor: worker.principal.clone(),
+            }],
+        )
+        .is_err());
+    assert!(gated
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-fix".into(),
+                patch: json!({ "diff_context": { "mode": "follow_up", "base_snapshot_hash": "h1" } }),
+                actor: worker.principal.clone(),
+            }],
+        )
+        .is_err());
+    gated
+        .commit_as(
+            &worker,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-fix".into(),
+                patch: json!({ "diff_result": { "result_snapshot_hash": "h2" } }),
+                actor: worker.principal.clone(),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn step_cap_retry_falls_back_from_pinned_model_to_pool_default_with_recovery_guidance() {
+    use impromptu_swarm::role_pool::{PoolScope, RunOutcome};
+    use impromptu_swarm::{RoleRunReceipt, TaskDispatchRecord};
+
+    let store = in_memory_store();
+    let lead = Caller::agent("lead").unwrap();
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        default_worker_model: Some("pool-default-fast".into()),
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 3,
+        ..TaskDispatchConfig::default()
+    };
+    let make_pinned = |id: &str, wl: &str| {
+        store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:todo".into(), format!("wl:model:{wl}")],
+                    body: json!({"title": format!("Slice {id}"), "status": "todo", "model": wl}),
+                    expected_version: None,
+                },
+            )
+            .unwrap()
+    };
+    let task = make_pinned("task-256", "pinned-spiral");
+
+    // 1. Fresh attempt 1 honors the task's pinned `wl:model:`.
+    let p1 = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        std::slice::from_ref(&task),
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert_eq!(p1.dispatches.len(), 1);
+    assert_eq!(p1.dispatches[0].model.as_deref(), Some("pinned-spiral"));
+
+    // 2. After a step-cap failure on `pinned-spiral` (including after operator `circuit_reset_at_ms`
+    //    clears `consecutive_failures` and `last_error`, leaving only the `RoleRunReceipt`), retry
+    //    automatically switches to the pool default model (`pool-default-fast`).
+    let step_cap_receipt = RoleRunReceipt {
+        role: "worker".into(),
+        scope_kind: PoolScope::Task,
+        scope_id: "task-256".into(),
+        scope_title: Some("Slice task-256".into()),
+        thread_id: None,
+        seat: 1,
+        principal: "worker-task-256".into(),
+        round: 1,
+        attempt: 1,
+        resumed: false,
+        resumed_from: None,
+        session_id: None,
+        tape_path: None,
+        trace_id: "tr-1".into(),
+        model: Some("pinned-spiral".into()),
+        started_at_ms: 1_000,
+        finished_at_ms: Some(9_000),
+        outcome: RunOutcome::Failed,
+        summary: Some("[turn step cap reached: step 101 exceeds max_steps_per_turn 100]".into()),
+    };
+    let mut ledger = DispatchLedger::default();
+    ledger.tasks.insert(
+        "task-256".into(),
+        TaskDispatchRecord {
+            dispatch_attempts: 1,
+            runs: vec![step_cap_receipt],
+            ..TaskDispatchRecord::default()
+        },
+    );
+    let p2 = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        std::slice::from_ref(&task),
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &ledger,
+    );
+    assert_eq!(p2.dispatches.len(), 1);
+    assert_eq!(p2.dispatches[0].model.as_deref(), Some("pool-default-fast"));
+
+    // 3. Explicit operator re-pin to a new model is honored; active cooldown on `pool-default-fast`
+    //    falls back to `pinned-spiral`; non-budget failures keep `pinned-spiral`.
+    let repinned = make_pinned("task-256", "operator-picked");
+    let p3 = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        std::slice::from_ref(&repinned),
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &ledger,
+    );
+    assert_eq!(p3.dispatches[0].model.as_deref(), Some("operator-picked"));
+
+    let cool_sid = format_state_node_id("agent:lead", "quota.mark.pool-default-fast").unwrap();
+    let cooldown_node = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(cool_sid),
+                tags: vec!["state".into()],
+                body: json!({"until_ms": 70_000_u64, "marked_at_ms": 9_000_u64}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let p4 = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        &[task.clone(), cooldown_node],
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &ledger,
+    );
+    assert_eq!(p4.dispatches[0].model.as_deref(), Some("pinned-spiral"));
+
+    let mut non_budget_ledger = DispatchLedger::default();
+    non_budget_ledger.tasks.insert(
+        "task-256".into(),
+        TaskDispatchRecord {
+            consecutive_failures: 1,
+            dispatch_attempts: 1,
+            last_error: Some("compile failed: exit status 101".into()),
+            ..TaskDispatchRecord::default()
+        },
+    );
+    let p5 = plan_dispatch_cycle(
+        10_000,
+        &cfg,
+        std::slice::from_ref(&task),
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &non_budget_ledger,
+    );
+    assert_eq!(p5.dispatches[0].model.as_deref(), Some("pinned-spiral"));
+}
+
+#[test]
+fn backfill_demotes_pure_dependency_sequencing_park_on_already_linked_blocked_tasks() {
+    use impromptu_store::GraphSchemaRegistry;
+    use impromptu_swarm::{
+        backfill_typed_graph, EDGE_KIND_DEPENDS_ON, TAG_PARKED,
+    };
+
+    let store = in_memory_store();
+    let registry = GraphSchemaRegistry::default();
+    let lead = Caller::agent("lead").unwrap();
+    store
+        .node_put(
+            &Caller::store(),
+            NodePutReq {
+                id: Some("lead".into()),
+                tags: vec!["actor".into(), "agent".into(), "role:lead".into()],
+                body: json!({}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    for (id, st) in [("task-256", "in_progress"), ("task-250", "done")] {
+        store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), format!("status:{st}")],
+                    body: json!({"title": id, "status": st}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    // Live `task-254` shape: typed `depends_on` already present + generic sequencing `parked_reason`.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-254".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), TAG_PARKED.into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Diff Mode M2b",
+                        "status": "blocked",
+                        "blocked_kind": "dependency",
+                        "parked_reason": "Sequenced immediately after prerequisite wave-1/M2a slices land at @HEAD; sync with [[ui.pages]] contract on start.",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "task-254".into(),
+                    dst: Handle::Node("task-256".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                // Live `task-255` shape: typed `depends_on` already matches the `task-*` ref in `parked_reason`.
+                CommitOp::PutNode {
+                    id: Some("task-255".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), TAG_PARKED.into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Diff Mode M3",
+                        "status": "blocked",
+                        "parked_reason": "Sequenced immediately after task-254 (plugins/diff/ui + /?view=diff route) and all prior Diff Mode slices are submitted.",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "task-255".into(),
+                    dst: Handle::Node("task-254".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                // Already-satisfied prerequisite with stale sequencing park auto-unblocks to `todo`.
+                CommitOp::PutNode {
+                    id: Some("task-ready".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), TAG_PARKED.into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Ready consumer",
+                        "status": "blocked",
+                        "parked_reason": "Sequenced immediately after task-250 lands.",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "task-ready".into(),
+                    dst: Handle::Node("task-250".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+                // Mixed hold (`blocked_reason` carries non-dependency hold) stays parked.
+                CommitOp::PutNode {
+                    id: Some("task-mixed-hold".into()),
+                    tags: vec!["task".into(), "status:blocked".into(), TAG_PARKED.into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Mixed hold",
+                        "status": "blocked",
+                        "parked_reason": "Sequenced immediately after task-250 lands.",
+                        "blocked_reason": "Hold for release window sign-off",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "task-mixed-hold".into(),
+                    dst: Handle::Node("task-250".into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let r1 = backfill_typed_graph(&store, &Caller::store(), &registry).unwrap();
+    assert_eq!(r1.task_depends_on_added, 0);
+    assert_eq!(r1.task_prose_parked_cleared, 3);
+    assert_eq!(r1.task_dependency_unblocked, 1);
+
+    for id in ["task-254", "task-255"] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert!(!n.has_tag(TAG_PARKED), "{id} must drop TAG_PARKED: {:?}", n.tags);
+        assert!(n.has_tag("status:blocked"));
+        assert!(n.body.get("parked_reason").is_none());
+        assert_eq!(n.body["blocked_kind"], json!("dependency"));
+        assert!(n.body["blocked_reason"].as_str().unwrap().starts_with("Sequenced immediately"));
+    }
+    let ready = store.node_get("task-ready").unwrap().unwrap();
+    assert!(!ready.has_tag(TAG_PARKED) && ready.has_tag("status:todo"));
+    assert_eq!(ready.body["status"], json!("todo"));
+
+    let mixed = store.node_get("task-mixed-hold").unwrap().unwrap();
+    assert!(mixed.has_tag(TAG_PARKED) && mixed.has_tag("status:blocked"));
+
+    let r2 = backfill_typed_graph(&store, &Caller::store(), &registry).unwrap();
+    assert_eq!(r2.total_mutations(), 0);
+}
+
+#[tokio::test]
+async fn goal_pm_resolves_legacy_goal_id_children_without_retired_step_of_edge() {
+    use impromptu_swarm::goal_pm::parent_child_ids;
+    use impromptu_swarm::{resolve_active_pm_for_task_state, resolve_active_pm_for_task_sync};
+
+    let store = Arc::new(in_memory_store());
+    let sc = Caller::store();
+    store
+        .node_put(
+            &sc,
+            NodePutReq {
+                id: Some("agent:pm-task-247".into()),
+                tags: vec!["actor".into(), "agent".into(), "role:pm".into()],
+                body: json!({"goal_id": "task-247"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &sc,
+            NodePutReq {
+                id: Some("task-247".into()),
+                tags: vec!["goal".into(), "status:active".into()],
+                body: json!({
+                    "title": "Build Diff Mode",
+                    "status": "active",
+                    "owner": "agent:pm-task-247",
+                    "pm_assigned_ms": 1_700_000_000_000_i64,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    // Re-sliced M2a children created after `step_of` write retirement: carry `body.goal_id` only.
+    for id in ["task-300", "task-301"] {
+        store
+            .node_put(
+                &sc,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:in_progress".into()],
+                    body: json!({"title": format!("Diff Mode {id}"), "status": "in_progress", "goal_id": "task-247"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    // Explicitly unbound task (`goal_id: "none"`) must not bind to any PM.
+    store
+        .node_put(
+            &sc,
+            NodePutReq {
+                id: Some("task-302".into()),
+                tags: vec!["task".into(), "status:todo".into()],
+                body: json!({"title": "Unbound", "status": "todo", "goal_id": "none"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        parent_child_ids(&store, "task-247").unwrap(),
+        vec!["task-300".to_string(), "task-301".to_string()]
+    );
+    let sync_pm = resolve_active_pm_for_task_sync(&store, "task-300").unwrap().unwrap();
+    assert_eq!(sync_pm.goal_id, "task-247");
+    assert_eq!(sync_pm.pm_id, "agent:pm-task-247");
+    assert!(resolve_active_pm_for_task_sync(&store, "task-302").unwrap().is_none());
+
+    let sf = store.scoped_state_fn("agent:lead");
+    let state_pm = resolve_active_pm_for_task_state("task-300", &sf).await.unwrap().unwrap();
+    assert_eq!(state_pm, sync_pm);
+    assert!(resolve_active_pm_for_task_state("task-302", &sf).await.unwrap().is_none());
 }

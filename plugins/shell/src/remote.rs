@@ -145,6 +145,10 @@ impl BashOperations for ContainerBackend {
     async fn would_refuse(&self, command: &str) -> DryRunRefusal {
         remote_would_refuse("container_backend", self.validate(), command)
     }
+
+    fn applies_network_namespace(&self, sandbox: &crate::sandbox::SandboxConfig) -> bool {
+        matches!(self.target, ContainerTarget::Run { .. }) && sandbox.network_namespace
+    }
 }
 
 /// Remote SSH [`BashOperations`] backend (`ssh -T -o BatchMode=yes ... -- <dest> <cmd>`).
@@ -200,5 +204,9 @@ impl BashOperations for RemoteSshBackend {
 
     async fn would_refuse(&self, command: &str) -> DryRunRefusal {
         remote_would_refuse("remote_ssh_backend", self.validate(), command)
+    }
+
+    fn applies_network_namespace(&self, _sandbox: &crate::sandbox::SandboxConfig) -> bool {
+        false
     }
 }

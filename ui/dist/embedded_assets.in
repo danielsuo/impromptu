@@ -79,6 +79,7 @@
     EmbeddedUiAsset { path: "ui/components/progress.js", bytes: include_bytes!("../components/dist/progress.js") },
     EmbeddedUiAsset { path: "ui/components/row.css", bytes: include_bytes!("../components/row.css") },
     EmbeddedUiAsset { path: "ui/components/row.js", bytes: include_bytes!("../components/dist/row.js") },
+    EmbeddedUiAsset { path: "ui/components/row_helpers.js", bytes: include_bytes!("../components/dist/row_helpers.js") },
     EmbeddedUiAsset { path: "ui/components/scroll.css", bytes: include_bytes!("../components/scroll.css") },
     EmbeddedUiAsset { path: "ui/components/scroll.js", bytes: include_bytes!("../components/dist/scroll.js") },
     EmbeddedUiAsset { path: "ui/components/scroll_helpers.js", bytes: include_bytes!("../components/dist/scroll_helpers.js") },

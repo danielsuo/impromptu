@@ -28,21 +28,25 @@ pub const DEFAULT_LAYOUT_PATH: &str = "ui/layouts/default.layout.json";
 pub const DEFAULT_LAYOUT_JSON: &str = include_str!("../ui/layouts/default.layout.json");
 pub const DEFAULT_DRAFT_LIMIT: usize = 64;
 pub const MAX_DRAFT_LIMIT: usize = 64;
+pub const MAX_PAGE_ID_LEN: usize = 32;
 pub const WORKBENCH_STATE_KEY: &str = "workbench.config";
 
-/// Strict two-shortcut built-in keymap (`Mod+Shift+f`, `Mod+Shift+p`).
+/// Strict three-shortcut built-in keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`).
 pub const BUILTIN_GLOBAL_CHORDS: &[(&str, &str)] = &[
     ("Mod+Shift+f", "workbench.feedback.open"),
     ("Mod+Shift+p", "workbench.omnibox.focus"),
+    ("Mod+p", "omnibox.focus"),
 ];
 
 /// Compile-time embedded `/plugin-assets/workbench/<sha16>/*` bundle for standalone `imp` binaries.
 pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
     ("ui/bottombar.css", include_bytes!("../ui/bottombar.css")),
+    ("ui/dist/approvals.js", include_bytes!("../ui/dist/approvals.js")),
     ("ui/dist/boot.js", include_bytes!("../ui/dist/boot.js")),
     ("ui/dist/bottombar.js", include_bytes!("../ui/dist/bottombar.js")),
     ("ui/dist/feedback.js", include_bytes!("../ui/dist/feedback.js")),
+    ("ui/dist/frame_host.js", include_bytes!("../ui/dist/frame_host.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/dist/ios_shell_warm.js", include_bytes!("../ui/dist/ios_shell_warm.js")),
     ("ui/dist/offline_cache.js", include_bytes!("../ui/dist/offline_cache.js")),
@@ -58,30 +62,14 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/topbar.css", include_bytes!("../ui/topbar.css")),
 ];
 
-/// Primary views routed by `param.view` in `default.layout.json`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkbenchView {
-    #[default]
-    Chat,
-    Tasks,
-    Flywheel,
-    Quota,
-    Agents,
-    Settings,
-}
-
-impl WorkbenchView {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Chat => "chat",
-            Self::Tasks => "tasks",
-            Self::Flywheel => "flywheel",
-            Self::Quota => "quota",
-            Self::Agents => "agents",
-            Self::Settings => "settings",
-        }
-    }
+/// Validates a canonical Workbench page identifier (`^[a-z][a-z0-9_-]{0,31}$`).
+pub fn is_valid_page_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && bytes.len() <= MAX_PAGE_ID_LEN
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
 const fn default_true() -> bool {
@@ -96,8 +84,10 @@ const fn default_draft_limit() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkbenchConfig {
-    /// Initial Workbench view opened when no explicit `?view=` URL parameter is set.
-    pub default_view: WorkbenchView,
+    /// Initial Workbench page ID opened when no explicit `?view=` URL parameter is set (`""` = automatic by `default_priority`).
+    #[serde(default)]
+    #[schemars(length(max = 32), regex(pattern = r"^(|[a-z][a-z0-9_-]{0,31})$"))]
+    pub default_view: String,
     /// Enable silent secret-masked viewport capture by default when opening Send Feedback.
     #[serde(default = "default_true")]
     pub feedback_include_screenshot: bool,
@@ -109,7 +99,7 @@ pub struct WorkbenchConfig {
 impl Default for WorkbenchConfig {
     fn default() -> Self {
         Self {
-            default_view: WorkbenchView::Chat,
+            default_view: String::new(),
             feedback_include_screenshot: true,
             draft_limit: DEFAULT_DRAFT_LIMIT,
         }
@@ -118,6 +108,12 @@ impl Default for WorkbenchConfig {
 
 impl WorkbenchConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if !self.default_view.is_empty() && !is_valid_page_id(&self.default_view) {
+            return Err(format!(
+                "plugins.workbench.default_view must be empty or match ^[a-z][a-z0-9_-]{{0,31}}$, got {:?}",
+                self.default_view
+            ));
+        }
         if !(1..=MAX_DRAFT_LIMIT).contains(&self.draft_limit) {
             return Err(format!(
                 "plugins.workbench.draft_limit must be in 1..={MAX_DRAFT_LIMIT}, got {}",

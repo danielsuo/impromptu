@@ -3728,7 +3728,7 @@ async fn m0b_immutable_assets_plugin_isolation_cors_and_symlink_confinement() {
     let cfg_toml = tmp.path().join("config.toml");
     std::fs::write(
         &cfg_toml,
-        "[plugins.muted]\nenabled = false\n[plugins.muted_real]\nenabled = false\n",
+        "[plugins.alpha]\nallow = [\"widgets\"]\n[plugins.canonical]\nallow = [\"widgets\"]\n[plugins.muted]\nenabled = false\n[plugins.muted_real]\nenabled = false\n",
     )
     .unwrap();
 
@@ -4727,9 +4727,12 @@ async fn m0b_v2_shell_live_chrome_cdp_csp_and_opaque_cors() {
         impromptu_ui::asset_pack::compute_plugin_assets_hash(&plugins_root.join("alpha"))
             .expect("plugin tree hash");
     let pr = plugins_root.join("alpha");
+    let cdp_cfg = plug_tmp.path().join("config.toml");
+    std::fs::write(&cdp_cfg, "[plugins.alpha]\nallow = [\"widgets\"]\n").unwrap();
 
     let u = Ui::start_cfg("m0b_cdp.db", move |mut c| {
         c.plugin_roots = vec![pr];
+        c.config_path = Some(cdp_cfg);
         c
     })
     .await;

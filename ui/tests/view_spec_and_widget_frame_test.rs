@@ -120,14 +120,18 @@ import { getResolvedTheme } from '@imp/theme';
 import { defineBadge } from '@imp/components/badge.js';
 import { isReducedMotion } from '@imp/core/motion';
 import { can } from '@imp/core/doors';
-import type { WidgetMount } from '@imp/sdk';
 
-export const mount: WidgetMount = async (root, env) => {
+export const mount = async (root: HTMLElement): Promise<() => void> => {
   defineBadge();
   const theme = getResolvedTheme();
+  const bridge = window.impFrame ? await window.impFrame.ready : undefined;
+  const caps = bridge?.capabilities ?? { capabilities: [] };
+  const unsub = bridge?.onSync(() => {}) ?? (() => {});
   const badge = document.createElement('imp-badge');
-  badge.textContent = `${env.surfaceId}:${theme.scheme}:${isReducedMotion()}:${can('ui.read', { capabilities: env.capabilities })}`;
+  badge.textContent = `${bridge?.frameId ?? 'local'}:${theme.scheme}:${isReducedMotion()}:${can('ui.read', caps)}`;
   root.appendChild(badge);
+  bridge?.notifyReady();
+  return unsub;
 };
 "#
         .into(),
@@ -174,12 +178,43 @@ export const mount = (root: HTMLElement): void => {
 }
 
 #[test]
+fn surface_verify_rejects_legacy_imp_sdk_and_imp_widget_confirm_one_way() {
+    let legacy = WidgetVerifyRequest {
+        title: "Legacy Bridge".into(),
+        module_ts: r#"
+import type { WidgetMount } from '@imp/sdk';
+export const mount = async (root: HTMLElement): Promise<void> => {
+  void root;
+  await window.IMP_WIDGET.confirmOneWay({ title: 'Delete' });
+};
+"#
+        .into(),
+        reads: vec![],
+        capabilities: vec!["ui.read".into()],
+        tainted: false,
+    };
+    let errs = verify_widget_spec(&legacy, &WidgetVerifyOptions::default())
+        .expect_err("legacy @imp/sdk and window.IMP_WIDGET.confirmOneWay must fail verification");
+    assert!(
+        errs.iter().any(|d| d.code == "forbidden_import" && d.message.contains("@imp/sdk")),
+        "expected forbidden_import for @imp/sdk, got {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|d| d.code == "forbidden_legacy_bridge"),
+        "expected forbidden_legacy_bridge, got {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|d| d.code == "forbidden_confirm"),
+        "expected forbidden_confirm, got {errs:?}"
+    );
+}
+
+#[test]
 fn view_spec_rpc_sources_chart_atom_and_shortcuts_validation() {
     let valid_spec = json!({
         "v": 1, "id": "rpc-charts-demo", "title": "RPC Charts Demo", "layout": "stack",
-        "capabilities": ["api.read:/api/state", "rpc.read:metrics", "rpc.call:metrics:dash"],
+        "capabilities": ["rpc.read:metrics", "rpc.call:metrics:dash"],
         "sources": {
-            "api_nodes": { "rpc": { "endpoint": "/api/state", "query": { "limit": "50" }, "rows_path": "nodes", "poll_ms": 5000 } },
             "plugin_series": { "rpc": { "plugin": "metrics", "kind": "dash", "action": "query_series", "payload": { "window": "1h" }, "rows_path": "state.rows" } }
         },
         "actions": {
@@ -196,15 +231,39 @@ fn view_spec_rpc_sources_chart_atom_and_shortcuts_validation() {
                 ]
             },
             {
-                "kind": "chart", "id": "bar-chart", "source": "api_nodes", "label": "Nodes by Kind",
-                "unit": "nodes", "explain": "Count of active Store nodes per kind", "chart_type": "bar",
-                "x_path": "$row.kind", "y_path": "$row.count", "empty_label": "No nodes"
+                "kind": "chart", "id": "bar-chart", "source": "plugin_series", "label": "Requests by Kind",
+                "unit": "req", "explain": "Count of sampled requests per kind", "chart_type": "bar",
+                "x_path": "$row.kind", "y_path": "$row.count", "empty_label": "No samples"
             }
         ]
     });
     let verified = verify_view_spec_json(&valid_spec.to_string(), false)
         .unwrap_or_else(|e| panic!("expected valid RPC+chart ViewSpec to pass: {e:?}"));
     assert_eq!(verified.spec.atoms.len(), 2);
+
+    // OD-8(A): ViewSpec strictly caps direct sources at <= 1 (0 and 1 pass; >= 2 fails).
+    let zero_source = json!({
+        "v": 1, "id": "zero-src", "title": "Static Note", "layout": "stack",
+        "atoms": [{ "kind": "text", "variant": "body", "template": "ready" }]
+    });
+    assert!(verify_view_spec_json(&zero_source.to_string(), false).is_ok());
+
+    let two_source = json!({
+        "v": 1, "id": "two-src", "title": "Multi Source", "layout": "stack",
+        "capabilities": ["api.read:/api/state", "rpc.read:metrics"],
+        "sources": {
+            "api_nodes": { "rpc": { "endpoint": "/api/state", "query": { "limit": "50" }, "rows_path": "nodes", "poll_ms": 5000 } },
+            "plugin_series": { "rpc": { "plugin": "metrics", "kind": "dash", "action": "query_series", "payload": { "window": "1h" }, "rows_path": "state.rows" } }
+        },
+        "atoms": [{ "kind": "text", "variant": "body", "template": "fan-in" }]
+    });
+    let multi_err = verify_view_spec_json(&two_source.to_string(), false)
+        .expect_err("ViewSpec with > 1 source must be rejected");
+    assert!(
+        multi_err.iter().any(|d| d.code == "too_many_sources"
+            && d.hint.as_deref().is_some_and(|h| h.contains("aggregator block"))),
+        "expected too_many_sources with aggregator block hint: {multi_err:?}"
+    );
 
     // P0 regression: tainted mode MUST reject plugin POST RPC sources (tainted_plugin_rpc_blocked).
     let tainted_err = verify_view_spec_json(&valid_spec.to_string(), true)
@@ -1284,6 +1343,888 @@ finally:
     }
 
     u.end().await;
+}
+
+fn find_optional_node_bin() -> Option<String> {
+    if let Ok(explicit) = std::env::var("NODE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let ok = Command::new(trimmed)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(
+                ok,
+                "explicit NODE_BIN={trimmed} missing or not executable"
+            );
+            return Some(trimmed.to_string());
+        }
+    }
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| "node".to_string())
+}
+
+fn collect_doc_nodes(doc: &impromptu_ui::UiDocument) -> Vec<&impromptu_ui::UiNode> {
+    fn walk<'a>(n: &'a impromptu_ui::UiNode, out: &mut Vec<&'a impromptu_ui::UiNode>) {
+        out.push(n);
+        if let Some(ref each) = n.each {
+            walk(&each.template, out);
+        }
+        for c in n.children.iter().flatten() {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for n in &doc.nodes {
+        walk(n, &mut out);
+    }
+    if let impromptu_ui::view_compiler::UiRoot::Node(ref r) = doc.root {
+        walk(r, &mut out);
+    }
+    out
+}
+
+fn all_twelve_atoms_view_spec(tainted: bool) -> serde_json::Value {
+    json!({
+        "v": 1,
+        "id": "ops.all-twelve",
+        "title": "All Twelve Atoms",
+        "layout": "stack",
+        "tainted": tainted,
+        "capabilities": [
+            "store.read:node:task",
+            "store.write:node:task",
+            "store.delete:node:task",
+            "ui.read"
+        ],
+        "params": {
+            "q": { "type": "string", "default": "" },
+            "status": { "type": "string", "default": "todo" },
+            "sort": { "type": "string", "default": "newest" }
+        },
+        "sources": {
+            "tasks": {
+                "read": { "Nodes": { "tags": ["task"], "limit": 25 } },
+                "sort": { "path": "$row.updated_at", "dir": "desc" }
+            }
+        },
+        "actions": {
+            "peek_task": {
+                "label": "Peek",
+                "door": "read",
+                "capability": "ui.read",
+                "target": "ui.inspect"
+            },
+            "tag_task": {
+                "label": "Tag Task",
+                "door": "two_way",
+                "capability": "store.write:node:task",
+                "target": "store.tags.add",
+                "args": { "id": "$arg.id", "tags": ["task"] }
+            },
+            "delete_task": {
+                "label": "Delete Task",
+                "door": "one_way",
+                "capability": "store.delete:node:task",
+                "target": "store.tags.remove",
+                "args": { "id": "task-1", "tags": ["task"] },
+                "confirm": {
+                    "title": "Delete task?",
+                    "summary": "Remove task tag permanently.",
+                    "blast_radius": "1 task node",
+                    "confirm_label": "Delete",
+                    "tone": "bad"
+                }
+            }
+        },
+        "atoms": [
+            {
+                "kind": "filter_bar",
+                "id": "filters",
+                "source": "tasks",
+                "search_param": "q",
+                "placeholder": "Filter tasks",
+                "filters": [{
+                    "param": "status",
+                    "label": "Status",
+                    "options": [
+                        { "id": "todo", "label": "To Do" },
+                        { "id": "done", "label": "Done" }
+                    ]
+                }],
+                "sort_param": "sort",
+                "sort_options": [
+                    { "id": "newest", "label": "Newest" },
+                    { "id": "oldest", "label": "Oldest" }
+                ]
+            },
+            {
+                "kind": "metric_chip",
+                "id": "kpi-total",
+                "label": "Failing Tasks",
+                "source": "tasks",
+                "agg": "count",
+                "unit": "tasks",
+                "explain": "Count of active task nodes",
+                "tone": "bad",
+                "empty_label": "No tasks"
+            },
+            {
+                "kind": "text",
+                "id": "banner",
+                "variant": "banner",
+                "title": "Status",
+                "template": "Live Store feed",
+                "tone": "bad"
+            },
+            {
+                "kind": "list",
+                "id": "task-list",
+                "source": "tasks",
+                "row_key": "$row.id",
+                "primary": "$row.body.title",
+                "secondary": "$row.body.status",
+                "badge": "$row.body.priority",
+                "empty_label": "No list items",
+                "select_as": "selected",
+                "row_actions": ["tag_task"]
+            },
+            {
+                "kind": "feed",
+                "id": "task-feed",
+                "source": "tasks",
+                "row_key": "$row.id",
+                "author": "$row.owner",
+                "body": "$row.body.title",
+                "empty_label": "No feed messages",
+                "select_as": "selected_msg"
+            },
+            {
+                "kind": "table",
+                "id": "task-table",
+                "source": "tasks",
+                "row_key": "$row.id",
+                "columns": [
+                    { "key": "title", "label": "Title", "path": "$row.body.title", "empty_label": "Untitled" },
+                    { "key": "lat", "label": "Latency", "path": "$row.body.latency", "numeric": true, "format": "compact" }
+                ],
+                "select_as": "selected_row",
+                "empty_label": "No table rows"
+            },
+            {
+                "kind": "board",
+                "id": "task-board",
+                "source": "tasks",
+                "row_key": "$row.id",
+                "lane_path": "$row.body.status",
+                "lanes": [
+                    { "id": "todo", "label": "To Do", "tone": "warn" },
+                    { "id": "blocked", "label": "Blocked", "tone": "bad" }
+                ],
+                "card_title": "$row.body.title",
+                "card_meta": "$row.owner",
+                "move_action": "tag_task",
+                "empty_lane_label": "Empty lane"
+            },
+            {
+                "kind": "kv",
+                "id": "task-kv",
+                "source": "tasks",
+                "title": "Top Task",
+                "fields": [
+                    { "label": "Title", "path": "$row.body.title", "empty_label": "None" },
+                    { "label": "Latency", "path": "$row.body.latency", "format": "duration" }
+                ],
+                "empty_label": "No details"
+            },
+            {
+                "kind": "sparkline",
+                "id": "lat-spark",
+                "source": "tasks",
+                "value_path": "$row.body.latency",
+                "label": "Latency Trend",
+                "unit": "ms",
+                "explain": "Per-task latency samples",
+                "tone": "bad",
+                "fill": true,
+                "show_min_max": true,
+                "empty_label": "No sparkline data"
+            },
+            {
+                "kind": "chart",
+                "id": "lat-chart",
+                "source": "tasks",
+                "label": "Latency Chart",
+                "unit": "ms",
+                "explain": "Task latency distribution",
+                "chart_type": "line",
+                "x_path": "$row.id",
+                "empty_label": "No chart points",
+                "series": [
+                    { "key": "p95", "label": "p95", "value_path": "$row.body.latency", "tone": "bad" }
+                ]
+            },
+            {
+                "kind": "button",
+                "id": "btn-tag",
+                "label": "Tag Selected",
+                "action_id": "tag_task",
+                "args": { "id": "task-1" },
+                "variant": "primary"
+            },
+            {
+                "kind": "confirm_gate",
+                "id": "gate-delete",
+                "action_id": "delete_task",
+                "trigger_label": "Delete Task",
+                "title": "Confirm permanent delete",
+                "summary": "Removes the task tag irreversibly.",
+                "blast_radius": "task-1 (1 node)",
+                "confirm_label": "Delete Now",
+                "cancel_label": "Keep",
+                "tone": "bad"
+            }
+        ]
+    })
+}
+
+#[test]
+fn view_compiler_lowers_all_12_atoms_actions_aggregates_rpc_taint_and_caps() {
+    use impromptu_ui::surface_verify::MetricAgg;
+    use impromptu_ui::{
+        compile_view_spec_json, compile_view_spec_json_with_options, compute_metric_agg,
+        validate_ui_document, MountMode, UiNode, ViewCompileErrorCode, ViewCompileOptions,
+    };
+    use std::collections::BTreeMap;
+
+    // OD-1(A): `ui/core/view_spec.ts` remains deleted; compilation lives purely in Rust.
+    let view_spec_ts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("core/view_spec.ts");
+    assert!(!view_spec_ts.exists(), "ui/core/view_spec.ts must stay absent");
+
+    let sample_rows = vec![
+        json!({ "id": "task-1", "owner": "lead", "body": { "title": "Alpha", "status": "todo", "priority": "P1", "latency": 10.0, "ok": true } }),
+        json!({ "id": "task-2", "owner": "worker", "body": { "title": "Beta", "status": "blocked", "priority": "P2", "latency": 30.0, "ok": false } }),
+    ];
+    let opts = ViewCompileOptions {
+        source_snapshots: BTreeMap::from([("tasks".to_string(), sample_rows.clone())]),
+        ..Default::default()
+    };
+    let spec_str = all_twelve_atoms_view_spec(false).to_string();
+
+    for mode in [MountMode::Inline, MountMode::Widget, MountMode::Layout] {
+        let doc = compile_view_spec_json_with_options(&spec_str, mode, false, &opts)
+            .unwrap_or_else(|e| panic!("compile in {mode:?} failed: {e:?}"));
+        let nodes = collect_doc_nodes(&doc);
+        let by_id: BTreeMap<&str, &UiNode> = nodes.iter().map(|n| (n.id.as_str(), *n)).collect();
+
+        // Zero `<imp-confirm-gate>` in any mode; ConfirmGate -> `<imp-button>` + one-way confirm.
+        assert!(nodes.iter().all(|n| n.tag != "imp-confirm-gate"));
+        let gate = by_id["gate-delete"];
+        assert_eq!(gate.tag, "imp-button");
+        assert_eq!(gate.props["door"], json!("one-way"));
+        assert_eq!(gate.props["tone"], json!("danger"));
+        assert_eq!(gate.props["variant"], json!("danger"));
+        assert_eq!(gate.props["cancel-label"], json!("Keep"));
+        let gate_cmd_id = &gate.on["imp-action"].command;
+        let gate_cmd = doc.commands.iter().find(|c| &c.id == gate_cmd_id).expect("gate command");
+        assert_eq!(gate_cmd.door, "one-way");
+        let cfm = gate_cmd.confirm.as_ref().expect("one-way confirm");
+        assert_eq!(cfm.title, "Confirm permanent delete");
+        assert_eq!(cfm.target.as_deref(), Some("task-1 (1 node)"));
+        assert_eq!(cfm.action_label.as_deref(), Some("Delete Now"));
+        assert_eq!(cfm.tone.as_deref(), Some("danger"));
+
+        // Board & Kv lower to `<imp-stack>` in inline (zero `<imp-grid>`) and `<imp-grid>` in widget/layout.
+        let kv_fields = by_id["task-kv-fields"];
+        if mode == MountMode::Inline {
+            assert!(nodes.iter().all(|n| n.tag != "imp-grid"), "inline emitted imp-grid");
+            assert_eq!(by_id["task-board"].tag, "imp-stack");
+            assert_eq!(kv_fields.tag, "imp-stack");
+        } else {
+            assert_eq!(by_id["task-board"].tag, "imp-grid");
+            assert_eq!(kv_fields.tag, "imp-grid");
+        }
+
+        // Remaining atoms, `unit`/`explain`/`empty-label` preservation, `'bad'` -> `'danger'`, kebab-case doors.
+        assert_eq!(by_id["task-list"].tag, "imp-list");
+        assert_eq!(by_id["task-list"].props["empty-label"], json!("No list items"));
+        assert_eq!(by_id["task-feed"].tag, "imp-feed");
+        assert_eq!(by_id["task-feed"].props["empty-label"], json!("No feed messages"));
+        assert_eq!(by_id["task-table"].tag, "imp-table");
+        assert_eq!(by_id["task-table"].props["empty-label"], json!("No table rows"));
+        assert_eq!(by_id["task-kv"].tag, "imp-section");
+        assert_eq!(by_id["task-kv"].props["empty-label"], json!("No details"));
+        assert_eq!(by_id["filters"].tag, "imp-toolbar");
+        assert_eq!(by_id["filters-search"].tag, "imp-filter-box");
+        assert_eq!(by_id["filters-filter-0"].tag, "imp-select");
+        assert_eq!(by_id["banner"].tag, "imp-callout");
+        assert_eq!(by_id["banner"].props["tone"], json!("danger"));
+        for (aid, tag, unit, explain, empty) in [
+            ("kpi-total", "imp-kpi", "tasks", "Count of active task nodes", "No tasks"),
+            ("lat-spark", "imp-sparkline", "ms", "Per-task latency samples", "No sparkline data"),
+            ("lat-chart", "imp-plot", "ms", "Task latency distribution", "No chart points"),
+        ] {
+            let n = by_id[aid];
+            assert_eq!(n.tag, tag);
+            assert_eq!(n.props["unit"], json!(unit));
+            assert_eq!(n.props["explain"], json!(explain));
+            assert_eq!(n.props["empty-label"], json!(empty));
+        }
+        assert_eq!(by_id["kpi-total"].props["tone"], json!("danger"));
+        assert_eq!(by_id["lat-spark"].props["tone"], json!("danger"));
+        assert_eq!(by_id["lat-spark"].props["values"], json!([10.0, 30.0]));
+        assert_eq!(by_id["lat-chart"].props["marks"][0]["tone"], json!("danger"));
+        assert_eq!(by_id["btn-tag"].tag, "imp-button");
+        assert_eq!(by_id["btn-tag"].props["door"], json!("two-way"));
+        assert!(doc.commands.iter().all(|c| matches!(c.door.as_str(), "read" | "two-way" | "one-way")));
+        let tag_cmd = doc.commands.iter().find(|c| c.title == "Tag Task").expect("Tag Task cmd");
+        assert_eq!(tag_cmd.door, "two-way");
+        assert_eq!(tag_cmd.capabilities, vec!["state.write:task".to_string()]);
+        assert_eq!(
+            json!(tag_cmd.op),
+            json!({ "AddTags": { "id": { "$ref": "args.id" }, "tags": ["task"] } })
+        );
+    }
+
+    // Text heading/body/muted variants -> `<imp-markdown>`.
+    let text_doc = compile_view_spec_json(
+        &json!({
+            "v": 1, "id": "text-variants", "title": "Text", "layout": "stack",
+            "atoms": [
+                { "kind": "text", "id": "h", "variant": "heading", "template": "Overview" },
+                { "kind": "text", "id": "b", "variant": "body", "template": "Hello" },
+                { "kind": "text", "id": "m", "variant": "muted", "template": "Subtle", "tone": "bad" }
+            ]
+        })
+        .to_string(),
+        MountMode::Inline,
+        false,
+    )
+    .expect("text variants compile");
+    let tnodes = collect_doc_nodes(&text_doc);
+    assert_eq!(tnodes.iter().filter(|n| n.tag == "imp-markdown").count(), 3);
+    assert_eq!(tnodes.iter().find(|n| n.id == "m").unwrap().props["tone"], json!("danger"));
+
+    // DeclarativeCommand.call + `plugin.action:<target>` + snapshot RpcSourceSpec (zero fetch).
+    let rpc_spec = json!({
+        "v": 1, "id": "plugin.call-demo", "title": "Plugin Call Demo", "layout": "stack",
+        "params": { "window": { "type": "string", "default": "1h" } },
+        "sources": {
+            "series": {
+                "rpc": {
+                    "plugin": "metrics", "kind": "dash", "action": "list",
+                    "payload": {}, "rows_path": "data.rows"
+                },
+                "where": [{ "path": "$row.active", "op": "eq", "value": true }],
+                "sort": { "path": "$row.val", "dir": "asc" }
+            }
+        },
+        "actions": {
+            "sync_rpc": {
+                "label": "Sync RPC",
+                "door": "two_way",
+                "capability": "rpc.call:metrics:dash",
+                "target": "rpc:metrics:dash:sync",
+                "args": { "window": "$params.window", "id": "$row.id" }
+            },
+            "pin_item": {
+                "label": "Pin Item",
+                "door": "one_way",
+                "capability": "plugin.action:knowledge.viewer.pin",
+                "target": "knowledge.viewer.pin",
+                "args": { "force": true },
+                "confirm": {
+                    "title": "Pin item",
+                    "summary": "Pin into shared workspace.",
+                    "blast_radius": "1 workspace",
+                    "confirm_label": "Pin"
+                }
+            }
+        },
+        "atoms": [
+            { "kind": "metric_chip", "id": "m-sum", "label": "Sum", "source": "series", "agg": "sum", "value_path": "$row.val", "unit": "ms", "explain": "Sum", "empty_label": "n/a" },
+            { "kind": "metric_chip", "id": "m-avg", "label": "Avg", "source": "series", "agg": "avg", "value_path": "$row.val", "unit": "ms", "explain": "Avg", "empty_label": "n/a" },
+            { "kind": "metric_chip", "id": "m-min", "label": "Min", "source": "series", "agg": "min", "value_path": "$row.val", "unit": "ms", "explain": "Min", "empty_label": "n/a" },
+            { "kind": "metric_chip", "id": "m-max", "label": "Max", "source": "series", "agg": "max", "value_path": "$row.val", "unit": "ms", "explain": "Max", "empty_label": "n/a" },
+            { "kind": "metric_chip", "id": "m-pct", "label": "Pct", "source": "series", "agg": "pct", "value_path": "$row.ok", "unit": "%", "explain": "Pct", "empty_label": "n/a" },
+            { "kind": "metric_chip", "id": "m-empty", "label": "Empty", "source": "series", "agg": "avg", "value_path": "$row.missing", "unit": "ms", "explain": "Missing", "empty_label": "no samples" },
+            { "kind": "button", "id": "b-sync", "label": "Sync", "action_id": "sync_rpc" },
+            { "kind": "button", "id": "b-pin", "label": "Pin", "action_id": "pin_item" }
+        ]
+    });
+    let rpc_opts = ViewCompileOptions {
+        rpc_payloads: BTreeMap::from([(
+            "series".to_string(),
+            json!({
+                "data": {
+                    "rows": [
+                        { "id": "r2", "active": true, "val": 40.0, "ok": false, "__proto__": { "polluted": 1 }, "constructor": "bad" },
+                        { "id": "r1", "active": true, "val": 20.0, "ok": true },
+                        { "id": "r3", "active": false, "val": 999.0, "ok": true }
+                    ]
+                }
+            }),
+        )]),
+        ..Default::default()
+    };
+    let rpc_doc = compile_view_spec_json_with_options(
+        &rpc_spec.to_string(),
+        MountMode::Widget,
+        false,
+        &rpc_opts,
+    )
+    .expect("rpc + call compile");
+    assert!(rpc_doc.queries.is_empty(), "RpcSourceSpec must use snapshot form, not queries");
+    let rpc_json = serde_json::to_string(&rpc_doc).unwrap();
+    assert!(!rpc_json.contains("fetch(") && !rpc_json.contains("__proto__") && !rpc_json.contains("\"constructor\""));
+    let sync_cmd = rpc_doc.commands.iter().find(|c| c.title == "Sync RPC").unwrap();
+    assert_eq!(sync_cmd.capabilities, vec!["plugin.action:metrics.dash.sync".to_string()]);
+    assert_eq!(
+        json!(sync_cmd.op),
+        json!({
+            "call": {
+                "method": "metrics.dash.sync",
+                "args": { "id": { "$ref": "args.id" }, "window": { "$ref": "param.window" } }
+            }
+        })
+    );
+    let pin_cmd = rpc_doc.commands.iter().find(|c| c.title == "Pin Item").unwrap();
+    assert_eq!(pin_cmd.door, "one-way");
+    assert_eq!(pin_cmd.capabilities, vec!["plugin.action:knowledge.viewer.pin".to_string()]);
+    assert_eq!(
+        json!(pin_cmd.op),
+        json!({ "call": { "method": "knowledge.viewer.pin", "args": { "force": true } } })
+    );
+    let mf = rpc_doc.capabilities.as_ref().unwrap();
+    assert!(mf.capabilities.contains(&"plugin.action:metrics.dash.sync".to_string()));
+    assert!(mf.capabilities.contains(&"plugin.action:knowledge.viewer.pin".to_string()));
+
+    let rnodes: BTreeMap<_, _> = collect_doc_nodes(&rpc_doc).into_iter().map(|n| (n.id.as_str(), n)).collect();
+    assert_eq!(rnodes["m-sum"].props["value"], json!(60.0));
+    assert_eq!(rnodes["m-avg"].props["value"], json!(30.0));
+    assert_eq!(rnodes["m-min"].props["value"], json!(20.0));
+    assert_eq!(rnodes["m-max"].props["value"], json!(40.0));
+    assert_eq!(rnodes["m-pct"].props["value"], json!(50.0));
+    assert_eq!(rnodes["m-empty"].props["value"], json!("no samples"));
+
+    // Non-count aggregate edge cases: empty, NaN/Inf, zero-denominator, negative zero.
+    for agg in [MetricAgg::Sum, MetricAgg::Avg, MetricAgg::Min, MetricAgg::Max, MetricAgg::Pct] {
+        assert_eq!(compute_metric_agg(agg, &[], Some("$row.v")), None);
+        assert_eq!(compute_metric_agg(agg, &[json!({"v": "nan"}), json!({"v": null})], Some("$row.v")), None);
+    }
+    assert_eq!(
+        impromptu_ui::view_compiler::compute_metric_agg_f64(
+            MetricAgg::Avg,
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 4.0, 8.0]
+        ),
+        Some(6.0)
+    );
+    assert_eq!(
+        impromptu_ui::view_compiler::compute_metric_agg_f64(MetricAgg::Pct, &[f64::NAN]),
+        None
+    );
+    assert_eq!(impromptu_ui::view_compiler::compute_metric_pct(5.0, 0.0), None);
+    assert_eq!(impromptu_ui::view_compiler::compute_metric_pct(f64::NAN, 10.0), None);
+    assert_eq!(impromptu_ui::view_compiler::compute_metric_pct(0.0, 4.0), Some(0.0));
+
+    // Wildcard call target rejected fail-closed.
+    let bad_call = json!({
+        "v": 1, "id": "bad-call", "title": "Bad Call", "layout": "stack",
+        "actions": { "wild": { "label": "Wild", "door": "two_way", "capability": "ui.read", "target": "metrics.dash.*" } },
+        "atoms": [{ "kind": "button", "label": "Wild", "action_id": "wild" }]
+    });
+    assert_eq!(
+        compile_view_spec_json(&bad_call.to_string(), MountMode::Widget, false).unwrap_err().code,
+        ViewCompileErrorCode::CapabilityDenied
+    );
+
+    // Tainted spec: clamps `tainted: true`, drops all non-read & plugin.action commands, disables mutating buttons.
+    let tainted_doc = compile_view_spec_json_with_options(
+        &all_twelve_atoms_view_spec(true).to_string(),
+        MountMode::Widget,
+        false,
+        &opts,
+    )
+    .expect("tainted compile");
+    let tmf = tainted_doc.capabilities.as_ref().unwrap();
+    assert_eq!(tmf.tainted, Some(true));
+    assert!(tmf.writes.is_none());
+    assert!(tmf.capabilities.iter().all(|c| c == "ui.read" || c == "state.read" || c.starts_with("state.read:")));
+    assert!(tainted_doc.commands.iter().all(|c| c.door == "read"));
+    assert_eq!(tainted_doc.commands.len(), 1);
+    let tmap: BTreeMap<_, _> = collect_doc_nodes(&tainted_doc).into_iter().map(|n| (n.id.as_str(), n)).collect();
+    assert_eq!(tmap["btn-tag"].props["disabled"], json!(true));
+    assert!(tmap["btn-tag"].on.is_empty());
+    assert_eq!(tmap["gate-delete"].props["disabled"], json!(true));
+    assert!(tmap["gate-delete"].on.is_empty());
+
+    // Tainted override also drops plugin.action call commands (even door: read).
+    let tainted_call = compile_view_spec_json(
+        &json!({
+            "v": 1, "id": "tainted-call", "title": "Tainted Call", "layout": "stack",
+            "actions": {
+                "read_call": { "label": "Read Call", "door": "read", "capability": "plugin.action:metrics.dash.get", "target": "metrics.dash.get" },
+                "mut_call": { "label": "Mut Call", "door": "two_way", "capability": "plugin.action:metrics.dash.set", "target": "metrics.dash.set" }
+            },
+            "atoms": [
+                { "kind": "button", "id": "b1", "label": "R", "action_id": "read_call" },
+                { "kind": "button", "id": "b2", "label": "M", "action_id": "mut_call" }
+            ]
+        })
+        .to_string(),
+        MountMode::Widget,
+        true,
+    )
+    .expect("tainted call clamped");
+    assert!(tainted_call.commands.is_empty());
+    assert_eq!(tainted_call.capabilities.as_ref().unwrap().tainted, Some(true));
+
+    // MODES caps: inline max_nodes (64), max_depth (8), max_bytes (32 KiB), max_queries (4), disallowed tags, unsafe URL, proto key.
+    let many_boards = json!({
+        "v": 1, "id": "too-many-nodes", "title": "Too Many Nodes", "layout": "stack",
+        "sources": { "s": { "read": { "Nodes": { "tags": ["task"] } } } },
+        "atoms": (0..12).map(|i| json!({
+            "kind": "board", "id": format!("b-{i}"), "source": "s", "row_key": "$row.id",
+            "lane_path": "$row.body.status",
+            "lanes": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" },
+                { "id": "c", "label": "C" }
+            ],
+            "card_title": "$row.body.title"
+        })).collect::<Vec<_>>()
+    });
+    assert_eq!(
+        compile_view_spec_json(&many_boards.to_string(), MountMode::Inline, false).unwrap_err().code,
+        ViewCompileErrorCode::MaxNodes
+    );
+    assert!(compile_view_spec_json(&many_boards.to_string(), MountMode::Widget, false).is_ok());
+
+    // Oversized snapshot trips inline 32 KiB size cap fail-closed.
+    let big_opts = ViewCompileOptions {
+        rpc_payloads: BTreeMap::from([(
+            "api".to_string(),
+            json!((0..400).map(|i| json!({ "id": format!("row-{i}"), "msg": "x".repeat(90) })).collect::<Vec<_>>()),
+        )]),
+        ..Default::default()
+    };
+    let big_rpc = json!({
+        "v": 1, "id": "big-inline", "title": "Big Inline", "layout": "stack",
+        "sources": { "api": { "rpc": { "endpoint": "/api/state" } } },
+        "atoms": [{ "kind": "list", "source": "api", "row_key": "$row.id", "primary": "$row.msg", "empty_label": "Empty" }]
+    });
+    assert_eq!(
+        compile_view_spec_json_with_options(&big_rpc.to_string(), MountMode::Inline, false, &big_opts)
+            .unwrap_err()
+            .code,
+        ViewCompileErrorCode::SizeLimit
+    );
+
+    // Deep node chain trips max_depth (8 in inline, 12 in widget).
+    let mut deep = UiNode::new("n-9", "imp-badge");
+    for i in (1..9).rev() {
+        let mut parent = UiNode::new(format!("n-{i}"), "imp-stack");
+        parent.children = Some(vec![deep]);
+        deep = parent;
+    }
+    let mut sample_doc = text_doc.clone();
+    sample_doc.root = impromptu_ui::view_compiler::UiRoot::Node(Box::new(deep));
+    assert_eq!(
+        validate_ui_document(&sample_doc, MountMode::Inline).unwrap_err().code,
+        ViewCompileErrorCode::MaxDepth
+    );
+    assert!(validate_ui_document(&sample_doc, MountMode::Widget).is_ok());
+
+    // Disallowed tag, unsafe URL, and blocked/proto prop key fail closed.
+    let mut bad_gate = text_doc.clone();
+    bad_gate.root = impromptu_ui::view_compiler::UiRoot::Node(Box::new(UiNode::new("root", "imp-confirm-gate")));
+    assert_eq!(
+        validate_ui_document(&bad_gate, MountMode::Layout).unwrap_err().code,
+        ViewCompileErrorCode::DisallowedTag
+    );
+    let mut bad_url = text_doc.clone();
+    let mut link = UiNode::new("root", "imp-button");
+    link.props.insert("href".into(), json!("javascript:alert(1)"));
+    bad_url.root = impromptu_ui::view_compiler::UiRoot::Node(Box::new(link));
+    assert_eq!(
+        validate_ui_document(&bad_url, MountMode::Widget).unwrap_err().code,
+        ViewCompileErrorCode::UnsafeUrl
+    );
+    let mut bad_prop = text_doc.clone();
+    let mut pnode = UiNode::new("root", "imp-stack");
+    pnode.props.insert("innerHTML".into(), json!("<b>x</b>"));
+    bad_prop.root = impromptu_ui::view_compiler::UiRoot::Node(Box::new(pnode));
+    assert_eq!(
+        validate_ui_document(&bad_prop, MountMode::Widget).unwrap_err().code,
+        ViewCompileErrorCode::ProtoKey
+    );
+    let mut too_many_q = text_doc;
+    for i in 0..5 {
+        too_many_q.queries.insert(
+            format!("q{i}"),
+            impromptu_ui::UiQuerySpec::Nodes {
+                owner: None, tags: vec!["task".into()], any_tags: vec![], exclude_tags: vec![],
+                order_by: None, limit: Some(5),
+            },
+        );
+    }
+    assert_eq!(
+        validate_ui_document(&too_many_q, MountMode::Inline).unwrap_err().code,
+        ViewCompileErrorCode::MaxQueries
+    );
+
+    // Call method parity with `ui/core/mount.ts` `isMethod` (dotted alpha-leading segments, <= 128 chars).
+    for bad_target in ["metrics:dash.sync", "1metrics.dash", "metrics.1dash", &format!("a.{}", "b".repeat(127))] {
+        let bad_call = json!({
+            "v": 1, "id": "bad-call", "title": "Bad Call", "layout": "stack",
+            "actions": { "run": { "label": "Run", "door": "two_way", "capability": format!("plugin.action:{bad_target}"), "target": bad_target } },
+            "atoms": [{ "kind": "button", "id": "b", "label": "Run", "action_id": "run" }]
+        });
+        assert!(compile_view_spec_json(&bad_call.to_string(), MountMode::Widget, false).is_err(), "{bad_target}");
+    }
+}
+
+#[test]
+fn view_compiler_all_12_atoms_mount_cleanly_in_real_mount_js() {
+    use impromptu_ui::{compile_view_spec_json_with_options, MountMode, ViewCompileOptions};
+    use std::collections::BTreeMap;
+
+    let Some(node_bin) = find_optional_node_bin() else {
+        eprintln!("skipping real mount.js check (NODE_BIN / node not in PATH)");
+        return;
+    };
+    let mount_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("core/dist/mount.js");
+    if !mount_js.is_file() {
+        eprintln!("skipping real mount.js check ({} absent in hermetic runfiles)", mount_js.display());
+        return;
+    }
+
+    let rows = vec![
+        json!({ "id": "task-1", "owner": "lead", "body": { "title": "Alpha", "status": "todo", "priority": "P1", "latency": 12.5 } }),
+        json!({ "id": "task-2", "owner": "worker", "body": { "title": "Beta", "status": "blocked", "priority": "P2", "latency": 27.5 } }),
+    ];
+    let opts = ViewCompileOptions {
+        source_snapshots: BTreeMap::from([("tasks".to_string(), rows.clone())]),
+        ..Default::default()
+    };
+    let spec = all_twelve_atoms_view_spec(false).to_string();
+    let widget_doc = compile_view_spec_json_with_options(&spec, MountMode::Widget, false, &opts).unwrap();
+    let inline_doc = compile_view_spec_json_with_options(&spec, MountMode::Inline, false, &opts).unwrap();
+    let layout_doc = compile_view_spec_json_with_options(&spec, MountMode::Layout, false, &opts).unwrap();
+    let tainted_doc = compile_view_spec_json_with_options(
+        &all_twelve_atoms_view_spec(true).to_string(),
+        MountMode::Widget,
+        false,
+        &opts,
+    )
+    .unwrap();
+    let rpc_doc = compile_view_spec_json_with_options(
+        &json!({
+            "v": 1, "id": "rpc.snapshot", "title": "RPC Snapshot", "layout": "stack",
+            "sources": { "api": { "rpc": { "endpoint": "/api/state", "rows_path": "items" } } },
+            "atoms": [
+                { "kind": "metric_chip", "id": "avg-lat", "label": "Avg Latency", "source": "api", "agg": "avg", "value_path": "$row.ms", "unit": "ms", "explain": "Mean latency", "empty_label": "No data" },
+                { "kind": "list", "id": "rpc-list", "source": "api", "row_key": "$row.id", "primary": "$row.name", "empty_label": "No items" }
+            ]
+        })
+        .to_string(),
+        MountMode::Inline,
+        false,
+        &ViewCompileOptions {
+            rpc_payloads: BTreeMap::from([(
+                "api".to_string(),
+                json!({ "items": [{ "id": "a", "name": "One", "ms": 10 }, { "id": "b", "name": "Two", "ms": 20 }] }),
+            )]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let call_doc = compile_view_spec_json_with_options(
+        &json!({
+            "v": 1, "id": "plugin.call-mount", "title": "Plugin Call", "layout": "stack",
+            "actions": {
+                "sync_now": {
+                    "label": "Sync Now", "door": "two_way",
+                    "capability": "plugin.action:metrics.dash.sync",
+                    "target": "metrics.dash.sync",
+                    "args": { "scope": "all" }
+                }
+            },
+            "atoms": [{ "kind": "button", "id": "btn-sync", "label": "Sync", "action_id": "sync_now" }]
+        })
+        .to_string(),
+        MountMode::Widget,
+        false,
+        &ViewCompileOptions::default(),
+    )
+    .unwrap();
+
+    let payload = json!({
+        "coreDist": mount_js.parent().unwrap().to_str().unwrap(),
+        "mountSrcHasCall": std::fs::read_to_string(&mount_js).unwrap_or_default().contains("callAction"),
+        "rows": rows,
+        "widgetDoc": widget_doc,
+        "inlineDoc": inline_doc,
+        "layoutDoc": layout_doc,
+        "taintedDoc": tainted_doc,
+        "rpcDoc": rpc_doc,
+        "callDoc": call_doc,
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let data_path = tmp.path().join("payload.json");
+    std::fs::write(&data_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+    let script = r#"
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const data = JSON.parse(readFileSync(process.argv[1], 'utf8'));
+const imp = (f) => import(pathToFileURL(`${data.coreDist}/${f}`).href);
+const { mountDocument } = await imp('mount.js');
+const { createDispatcher } = await imp('dispatch.js');
+const { FIRST_PARTY_MANIFEST, createConfirmSeal } = await imp('doors.js');
+
+class El extends EventTarget {
+  constructor(tag, doc) { super(); this.nodeType = 1; this.tagName = tag.toUpperCase(); this.ownerDocument = doc; this.parentElement = null; this.children = []; this.attrs = new Map(); this.hidden = false; this.inert = false; }
+  get isConnected() { for (let n = this; n; n = n.parentElement) if (n === this.ownerDocument.body) return true; return false; }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  getAttribute(k) { return this.attrs.get(k) ?? null; }
+  hasAttribute(k) { return this.attrs.has(k); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  appendChild(c) { c.remove(); c.parentElement = this; this.children.push(c); return c; }
+  replaceChildren(...ks) { for (const c of this.children) c.parentElement = null; this.children = []; for (const c of ks) this.appendChild(c); }
+  remove() { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); if (i >= 0) this.parentElement.children.splice(i, 1); this.parentElement = null; }
+  contains(o) { for (let n = o; n; n = n.parentElement) if (n === this) return true; return false; }
+  all() { const out = [this]; for (const c of this.children) out.push(...c.all()); return out; }
+}
+class Doc extends EventTarget {
+  constructor() { super(); this.body = new El('body', this); this.activeElement = null; }
+  createElement(t) { return new El(t, this); }
+  contains(e) { return this.body.contains(e); }
+}
+
+const mutations = [];
+const confirms = [];
+const calls = [];
+const makeState = () => ({
+  query: () => ({ value: { items: data.rows, completeness: 'complete' }, peek: () => ({ items: data.rows, completeness: 'complete' }) }),
+  queryTable: () => ({ value: { items: [], completeness: 'complete' }, peek: () => ({ items: [], completeness: 'complete' }) }),
+  mutate: async (tx) => { mutations.push(tx); return { ok: true }; },
+  local: (_sc, _k, fb) => { let v = fb; return { get value() { return v; }, peek: () => v, set value(nx) { v = nx; } }; },
+});
+
+for (const [mode, udoc] of [['widget', data.widgetDoc], ['inline', data.inlineDoc], ['layout', data.layoutDoc]]) {
+  const doc = new Doc();
+  const box = doc.body.appendChild(doc.createElement('div'));
+  const ac = new AbortController();
+  const seal = createConfirmSeal();
+  seal.seal(async (intent) => { confirms.push(intent); return true; });
+  const disp = createDispatcher({ confirmSeal: seal });
+  const res = mountDocument(box, udoc, { state: makeState(), manifest: FIRST_PARTY_MANIFEST, scopeId: `s-${mode}`, mode, signal: ac.signal, dispatcher: disp });
+  assert.equal(res.ok, true, `${mode} failed: ${JSON.stringify(res.diagnostics)}`);
+  for (const c of disp.listCommands(box)) {
+    const toolName = c.id.replace(/\./g, '__');
+    assert.match(toolName, /^[a-z][a-z0-9_-]{1,63}$/, `invalid WebMCP tool name ${toolName}`);
+  }
+  const els = res.root.all();
+  const tags = new Set(els.map((e) => e.tagName.toLowerCase()));
+  assert.equal(tags.has('imp-confirm-gate'), false, `${mode} must never emit imp-confirm-gate`);
+  for (const t of ['imp-list', 'imp-row', 'imp-feed', 'imp-message', 'imp-table', 'imp-section', 'imp-sparkline', 'imp-plot', 'imp-filter-box', 'imp-select', 'imp-kpi', 'imp-callout', 'imp-button']) {
+    assert.equal(tags.has(t), true, `${mode} missing ${t}`);
+  }
+  assert.equal(tags.has('imp-grid'), mode !== 'inline', `${mode} imp-grid mismatch`);
+  const byId = new Map(els.map((e) => [e.getAttribute('data-node-id'), e]));
+  assert.equal(byId.get('kpi-total').getAttribute('tone'), 'danger');
+  assert.equal(byId.get('kpi-total').getAttribute('unit'), 'tasks');
+  assert.equal(byId.get('kpi-total').getAttribute('value'), '2');
+  assert.equal(byId.get('gate-delete').getAttribute('door'), 'one-way');
+  if (mode === 'widget') {
+    const bRes = await disp.dispatch(udoc.commands.find((c) => c.title === 'Tag Task').id, { id: 'task-1' }, { source: 'mount', target: byId.get('btn-tag'), manifest: FIRST_PARTY_MANIFEST, signal: ac.signal });
+    assert.equal(bRes.ok, true, JSON.stringify(bRes));
+    const gCmd = udoc.commands.find((c) => c.door === 'one-way' && c.confirm?.title === 'Confirm permanent delete');
+    const gRes = await disp.dispatch(gCmd.id, {}, { source: 'mount', target: byId.get('gate-delete'), manifest: FIRST_PARTY_MANIFEST, signal: ac.signal });
+    assert.equal(gRes.ok, true, JSON.stringify(gRes));
+  }
+  ac.abort();
+}
+assert.equal(mutations.length, 2);
+assert.deepEqual(JSON.parse(JSON.stringify(mutations[0].ops)), [{ AddTags: { id: 'task-1', tags: ['task'] } }]);
+assert.equal(mutations[1].door, 'one-way');
+assert.deepEqual(JSON.parse(JSON.stringify(mutations[1].ops)), [{ RemoveTags: { id: 'task-1', tags: ['task'] } }]);
+assert.equal(confirms.length, 1);
+assert.equal(confirms[0].tone, 'danger');
+
+// Tainted document mounts cleanly with read-only clamping and disabled mutating buttons.
+{
+  const doc = new Doc();
+  const box = doc.body.appendChild(doc.createElement('div'));
+  const ac = new AbortController();
+  const disp = createDispatcher();
+  const res = mountDocument(box, data.taintedDoc, { state: makeState(), manifest: FIRST_PARTY_MANIFEST, scopeId: 'tainted', mode: 'widget', signal: ac.signal, dispatcher: disp });
+  assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+  const byId = new Map(res.root.all().map((e) => [e.getAttribute('data-node-id'), e]));
+  assert.equal(byId.get('btn-tag').hasAttribute('disabled'), true);
+  assert.equal(byId.get('gate-delete').hasAttribute('disabled'), true);
+  ac.abort();
+}
+
+// RpcSourceSpec snapshot mounts with 0 queries, 0 fetch, and computed avg aggregate.
+{
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => { throw new Error('unexpected guest fetch'); };
+  try {
+    const doc = new Doc();
+    const box = doc.body.appendChild(doc.createElement('div'));
+    const ac = new AbortController();
+    const res = mountDocument(box, data.rpcDoc, { state: makeState(), manifest: FIRST_PARTY_MANIFEST, scopeId: 'rpc', mode: 'inline', signal: ac.signal, dispatcher: createDispatcher() });
+    assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+    const els = res.root.all();
+    assert.equal(els.find((e) => e.getAttribute('data-node-id') === 'avg-lat').getAttribute('value'), '15');
+    assert.equal(els.filter((e) => e.tagName === 'IMP-ROW').length, 2);
+    ac.abort();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// Sibling M1c.1 (`DeclarativeCommand.call`) is at @HEAD — exercise it end-to-end via real `mountDocument`.
+assert.equal(data.mountSrcHasCall, true, 'mount.js must support DeclarativeCommand.call');
+{
+  const doc = new Doc();
+  const box = doc.body.appendChild(doc.createElement('div'));
+  const ac = new AbortController();
+  const disp = createDispatcher();
+  const mf = { capabilities: ['ui.read', 'plugin.action:metrics.dash.sync'] };
+  const res = mountDocument(box, data.callDoc, {
+    state: makeState(), manifest: mf, scopeId: 'call', mode: 'widget', signal: ac.signal, dispatcher: disp,
+    callAction: async (req) => { calls.push(req); return { synced: true }; },
+  });
+  assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
+  const r = await disp.dispatch(data.callDoc.commands[0].id, {}, { source: 'mount', target: res.root, manifest: mf, signal: ac.signal });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'metrics.dash.sync');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].args)), { scope: 'all' });
+  ac.abort();
+}
+console.log('VIEW_COMPILER_MOUNT_JS_OK');
+"#;
+
+    let out = Command::new(&node_bin)
+        .args(["--input-type=module", "-e", script, data_path.to_str().unwrap()])
+        .output()
+        .expect("run node mount.js verification");
+    assert!(
+        out.status.success(),
+        "mount.js verification failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("VIEW_COMPILER_MOUNT_JS_OK"));
 }
 
 

@@ -1,0 +1,329 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    tags: ['mobile-v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'ui/**'
+      - 'plugins/*/ui/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+    inputs:
+      upload_play_internal:
+        description: 'Build signed release and upload AAB to Google Play Internal testing (requires signing and Play secrets)'
+        type: boolean
+        required: false
+        default: false
+      version_name:
+        description: 'Optional Android VERSION_NAME override (X.Y.Z)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect Android Changes & Version Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      android_touched: ${{ steps.detect.outputs.android_touched }}
+      has_gradlew: ${{ steps.detect.outputs.has_gradlew }}
+      mode: ${{ steps.detect.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify lockstep version & detect substantive Android changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+              --root . \
+              --before "${BEFORE_SHA}" \
+              --after "${AFTER_SHA}" \
+              --forced "${FORCED:-false}" \
+              --fetch-missing-before \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RESULT}"
+            python3 - "${RESULT}" "${VERSION}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print(f"### Android change detection (`v{sys.argv[2]}`)")
+          print(f"- Mode: `{d['mode']}`")
+          print(f"- Substantive Android change: `{str(d['android_touched']).lower()}` ({d['matched_android_count']} matched)")
+          print(f"- Gradle wrapper present: `{str(d['has_gradlew']).lower()}`")
+          PY
+          else
+            HAS_GRADLEW="false"
+            if [[ -f mobile/android/gradlew ]]; then
+              HAS_GRADLEW="true"
+            fi
+            {
+              echo "android_touched=false"
+              printf 'has_gradlew=%s\n' "${HAS_GRADLEW}"
+              printf 'mode=%s\n' "${EVENT_NAME}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-test:
+    name: Web Sync, Gradle Tests & Release Build
+    needs: [changes]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.android_touched == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    concurrency:
+      group: android-build-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+      cancel-in-progress: false
+    outputs:
+      has_gradlew: ${{ steps.android_build.outputs.has_gradlew }}
+      built: ${{ steps.android_build.outputs.built }}
+      version_name: ${{ steps.android_build.outputs.version_name }}
+      version_code: ${{ steps.android_build.outputs.version_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned TypeScript compiler outside workspace
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+
+      - name: Build frontend & sync Zone A web assets
+        run: |
+          set -euo pipefail
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          ./mobile/scripts/build_android.sh --sync-only --force-build
+
+      - name: Validate mobile release scripts & version sync
+        run: |
+          set -euo pipefail
+          bash -n mobile/scripts/build_android.sh
+          bash -n mobile/tests/mobile_release_test.sh
+          ./mobile/tests/mobile_release_test.sh
+
+      - name: Setup JDK 21
+        if: needs.changes.outputs.has_gradlew == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        if: needs.changes.outputs.has_gradlew == 'true'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: Run Android Gradle tests & release APK/AAB build
+        id: android_build
+        env:
+          IMP_ANDROID_APPLICATION_ID: ${{ vars.IMP_ANDROID_APPLICATION_ID }}
+          RAW_REF: ${{ github.ref }}
+          RAW_VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_VERSION_NAME}"
+          if [[ -z "${VERSION}" && "${RAW_REF}" == refs/tags/mobile-v* ]]; then
+            TAG_VER="${RAW_REF#refs/tags/mobile-v}"
+            VERSION="${TAG_VER%%-*}"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="$(PYTHONDONTWRITEBYTECODE=1 python3 ./mobile/scripts/release_meta.py read-version --root . --source android)"
+          fi
+          export VERSION_NAME="${VERSION}"
+          ./mobile/scripts/build_android.sh \
+            --skip-web-sync \
+            --output-dir "${RUNNER_TEMP}/android-build" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Upload Android build artifacts
+        if: steps.android_build.outputs.built == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-release-${{ steps.android_build.outputs.version_name }}-${{ steps.android_build.outputs.version_code }}
+          path: ${{ runner.temp }}/android-build/*
+          if-no-files-found: error
+          retention-days: 14
+
+  play-internal:
+    name: Sign & Upload to Play Internal
+    needs: [changes, build-and-test]
+    if: needs.build-and-test.outputs.has_gradlew == 'true' && (startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'workflow_dispatch' && inputs.upload_play_internal) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.android_touched == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    concurrency:
+      group: android-play-internal-release
+      cancel-in-progress: false
+    steps:
+      - name: Check Android signing & Google Play secrets
+        id: secrets_check
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PLAY_SA_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_SA_JSON_BASE64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" && ( -n "${PLAY_SA_JSON}" || -n "${PLAY_SA_JSON_BASE64}" ) ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Skipping Play Internal upload: required signing/Play secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, and GOOGLE_PLAY_SERVICE_ACCOUNT_JSON or GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64) are not configured."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned TypeScript compiler outside workspace
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+
+      - name: Build frontend & sync Zone A web assets
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          ./mobile/scripts/build_android.sh --sync-only --force-build
+
+      - name: Setup JDK 21
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
+      - name: Build signed release APK & AAB
+        id: signed_build
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IMP_ANDROID_APPLICATION_ID: ${{ vars.IMP_ANDROID_APPLICATION_ID }}
+          VERSION_NAME: ${{ needs.build-and-test.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build-and-test.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          set +x
+          ./mobile/scripts/build_android.sh \
+            --skip-web-sync \
+            --skip-tests \
+            --require-signing \
+            --output-dir "${RUNNER_TEMP}/android-signed" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Stage Google Play service-account key
+        id: play_key
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          PLAY_SA_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_SA_JSON_BASE64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          KEY_DIR="$(mktemp -d "${RUNNER_TEMP}/impromptu-play.XXXXXX")"
+          printf 'key_dir=%s\n' "${KEY_DIR}" >> "${GITHUB_OUTPUT}"
+          KEY_FILE="${KEY_DIR}/service-account.json"
+          python3 - "${KEY_FILE}" <<'PY'
+          import base64, json, os, pathlib, sys
+          b64 = "".join(os.environ.get("PLAY_SA_JSON_BASE64", "").split())
+          if b64:
+              raw = base64.b64decode(b64, validate=True).decode("utf-8")
+          else:
+              raw = os.environ.get("PLAY_SA_JSON", "")
+          doc = json.loads(raw)
+          if not isinstance(doc, dict) or not doc:
+              raise SystemExit("error: Google Play service-account JSON must be a non-empty object.")
+          pathlib.Path(sys.argv[1]).write_text(raw, encoding="utf-8")
+          PY
+          chmod 0600 "${KEY_FILE}"
+          printf 'key_file=%s\n' "${KEY_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload signed AAB to Google Play Internal testing
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        with:
+          serviceAccountJson: ${{ steps.play_key.outputs.key_file }}
+          packageName: ${{ vars.IMP_ANDROID_APPLICATION_ID || 'is.suo.impromptu' }}
+          releaseFiles: ${{ steps.signed_build.outputs.aab_path }}
+          track: internal
+          status: completed
+
+      - name: Upload signed Android release artifacts
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-signed-${{ steps.signed_build.outputs.version_name }}-${{ steps.signed_build.outputs.version_code }}
+          path: ${{ runner.temp }}/android-signed/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove staged Google Play credentials
+        if: always() && steps.play_key.outputs.key_dir != ''
+        env:
+          KEY_DIR: ${{ steps.play_key.outputs.key_dir }}
+        run: |
+          set -euo pipefail
+          rm -rf "${KEY_DIR}"

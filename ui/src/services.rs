@@ -85,7 +85,7 @@ pub(crate) struct PathMetaStamp {
 }
 
 impl PathMetaStamp {
-    fn from_metadata(m: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(m: &std::fs::Metadata) -> Self {
         let ft = m.file_type();
         let kind = if ft.is_symlink() {
             2
@@ -308,7 +308,7 @@ struct PluginRegistryKey {
 pub(crate) struct PluginRegistrySnapshot {
     pub records: Vec<VersionedRow<PluginRecord>>,
     pub disabled: BTreeSet<String>,
-    pub attachment_sources: Vec<crate::api_attachments::AttachmentSourceDescriptor>,
+    pub attachment_sources: Vec<crate::attachments::AttachmentSourceDescriptor>,
 }
 
 #[derive(Clone)]
@@ -874,6 +874,7 @@ pub(crate) struct UiReadCache {
     quota_history_refreshing: StdMutex<HashSet<UsageQueryCacheKey>>,
     quota_summary_refreshing: StdMutex<HashSet<QuotaSummaryCacheKey>>,
     state_inflight: StdMutex<HashMap<StateInflightKey, watch::Receiver<StateInflightVal>>>,
+    pub(crate) tasks: Arc<crate::tasks_cache::TasksReadCache>,
     pub catalog_ttl: Duration,
     pub observatory_ttl: Duration,
     pub state_ttl: Duration,
@@ -940,6 +941,7 @@ impl UiReadCache {
             quota_history_refreshing: StdMutex::new(HashSet::new()),
             quota_summary_refreshing: StdMutex::new(HashSet::new()),
             state_inflight: StdMutex::new(HashMap::new()),
+            tasks: Arc::new(crate::tasks_cache::TasksReadCache::new()),
             catalog_ttl: CATALOG_CACHE_TTL,
             observatory_ttl: OBSERVATORY_CACHE_TTL,
             state_ttl: STATE_CACHE_TTL,
@@ -970,6 +972,8 @@ impl UiReadCache {
     pub(crate) fn invalidate_catalog(&self) {
         rw_write(&self.catalog).clear();
         rw_write(&self.plugin_registry).clear();
+        crate::plugins::clear_manifest_enable_cache();
+        self.tasks.invalidate();
         for entry in rw_write(&self.observatory).values_mut() {
             entry.models_projection = None;
         }
@@ -1065,7 +1069,7 @@ impl UiReadCache {
             }
         }
         let attachment_sources =
-            crate::api_attachments::discover_attachment_sources_from_records(
+            crate::attachments::discover_attachment_sources_from_records(
                 &records,
                 &disabled,
                 cfg_path,
@@ -2585,7 +2589,7 @@ fn collect_plugin_registry_watch_paths(
     paths
 }
 
-fn hash_plugin_registry_paths(paths: &[PathBuf]) -> u64 {
+pub(crate) fn hash_plugin_registry_paths(paths: &[PathBuf]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for p in paths {

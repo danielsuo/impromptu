@@ -921,6 +921,30 @@ fn classify_payload_failed_targets(value: Option<&Value>) -> Option<String> {
     classify_failed_targets(&targets)
 }
 
+fn parse_positive_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Extracts the positive numeric revision from a canonical `promote-rb:rev:<u64>` or legacy
+/// persisted `promote-rb:<task>:<u64>` rollback occurrence key so deferred tail probes and
+/// `canary_failed` -> `bisect_culprit` transitions on the same culprit revision deduplicate once,
+/// without collapsing colon-containing string revisions (e.g. `abc:1` vs `def:1`) or `seq-*` keys.
+fn promote_rb_numeric_rev(occ: &ShiftLeftOccurrence) -> Option<u64> {
+    if let Some(rev) = occ.key.strip_prefix("promote-rb:rev:") {
+        return parse_positive_ascii_u64(rev);
+    }
+    let rest = occ.key.strip_prefix("promote-rb:")?;
+    let task = occ.task_id.as_deref().unwrap_or("unknown");
+    let rev = rest
+        .strip_prefix(task)
+        .and_then(|s| s.strip_prefix(':'))
+        .or_else(|| rest.split_once(':').map(|(_, r)| r))?;
+    parse_positive_ascii_u64(rev)
+}
+
 fn parse_promote_train_rollback(
     ev: &StoreEvent,
     fallback_ts_ms: i64,
@@ -964,19 +988,22 @@ fn parse_promote_train_rollback(
                 .map(str::to_string)
         })
         .or_else(|| opt_trimmed_str(Some(ev.target.as_str())).map(str::to_string));
-    let rev = p
-        .get("culprit_cl")
-        .or_else(|| p.get("target_rev"))
-        .or_else(|| p.get("rev"))
-        .and_then(Value::as_u64)
+    // Key by culprit/blocked-culprit revision before target_rev/rev so deferred tail probes behind
+    // one unfixed culprit (and canary_failed -> bisect_culprit on the same rev) count once per
+    // fingerprint instead of double-counting innocent queued tasks.
+    let resolved_rev = ["culprit_cl", "blocked_culprit_cl", "target_rev", "rev"]
+        .into_iter()
+        .find_map(|field| p.get(field).and_then(Value::as_u64).filter(|&n| n > 0))
         .map(|n| n.to_string())
-        .or_else(|| opt_trimmed_str(p.get("rev").and_then(Value::as_str)).map(str::to_string))
-        .unwrap_or_else(|| format!("seq-{}", ev.seq));
-    let key = format!(
-        "promote-rb:{}:{}",
-        task_id.as_deref().unwrap_or("unknown"),
-        rev
-    );
+        .or_else(|| opt_trimmed_str(p.get("rev").and_then(Value::as_str)).map(str::to_string));
+    let key = match resolved_rev {
+        Some(rev) => format!("promote-rb:rev:{rev}"),
+        None => format!(
+            "promote-rb:{}:seq-{}",
+            task_id.as_deref().unwrap_or("unknown"),
+            ev.seq
+        ),
+    };
     let detail = error_str.or(reason_str).map(str::to_string);
     Some(ShiftLeftSignal {
         fingerprint: format!("incident:canary_rollback:{cls}"),
@@ -1257,7 +1284,7 @@ fn build_shift_left_source_item(
     hasher.update(body.as_bytes());
     let rev_fp = format!("shift_left:{:x}", hasher.finalize());
 
-    SourceItem {
+    let mut item = SourceItem {
         source_name: SHIFT_LEFT_SOURCE_NAME.to_string(),
         source_item_id,
         dedup_key,
@@ -1292,7 +1319,9 @@ fn build_shift_left_source_item(
             "sample_review_ids": sample_reviews,
             "target_paths": ["verifiers/doctor.sh", "eval/"],
         }),
-    }
+    };
+    crate::triage_context::attach_source_item_context(&mut item, None, None);
+    item
 }
 
 fn binding_is_open(b: &FlywheelBinding) -> bool {
@@ -1612,8 +1641,10 @@ impl ShiftLeftSubscriber {
             if occ.ts_ms < cutoff_ms {
                 continue;
             }
+            let occ_rb_rev = promote_rb_numeric_rev(&occ);
             let already_recorded = entry.occurrences.iter().any(|existing| {
                 existing.key == occ.key
+                    || occ_rb_rev.is_some_and(|rev| promote_rb_numeric_rev(existing) == Some(rev))
                     || occ.review_id.as_deref().is_some_and(|rid| {
                         !rid.is_empty() && existing.review_id.as_deref() == Some(rid)
                     })

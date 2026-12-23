@@ -1584,7 +1584,10 @@ pub(crate) enum RuntimeAllowEval {
 /// Pure-read runtime grant & elevation evaluator shared by live [`rbac_runtime_allow`] /
 /// [`crate::tool_access::store_runtime_allow`] and dry-run preflight checks.
 ///
-/// When `consume_one_shot` is `false`, `allow_once` session grants are inspected without mutation.
+/// When `consume_one_shot` is `false`, `allow_once` grants are inspected without mutation.
+/// `net:<domain>` `Allow` grants authorize only `ResourceAction::Net` at `DoorClass::Read` (never
+/// `ResourceAction::Exec` or bypassing `DoorClass::OneWay` confirmation), while `net:<domain>`
+/// `Deny` grants block `ResourceAction::Net` at any `DoorClass`.
 pub(crate) fn eval_rbac_runtime_allow_at(
     store: Option<&Store>,
     session_grants: Option<&SessionGrantCache>,
@@ -1633,7 +1636,8 @@ pub(crate) fn eval_rbac_runtime_allow_at(
         };
     }
     // 4. Explicit `Deny` ToolGrant ALWAYS beats both Allow grants and active Elevations.
-    match eval_tool_grants_at(store, session_grants, principal, q, now_ms, consume_one_shot) {
+    let can_consume = consume_one_shot && !is_tier3 && !is_roster_tier3;
+    match eval_tool_grants_at(store, session_grants, principal, q, now_ms, can_consume) {
         GrantEvalVerdict::ExplicitDeny { reason } => {
             return RuntimeAllowEval::Denied {
                 kind: RuntimeAllowDenialKind::ExplicitDenyGrant,

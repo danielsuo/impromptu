@@ -60,7 +60,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == "-":
   sys.exit(0)
 
 
-_AUDITED_38 = (
+_AUDITED_42 = (
     "arc-swap",
     "async-trait",
     "axum",
@@ -84,6 +84,8 @@ _AUDITED_38 = (
     "pulldown-cmark",
     "reqwest",
     "rusqlite",
+    "rustls",
+    "rustls-platform-verifier",
     "schemars",
     "serde",
     "serde_json",
@@ -94,6 +96,8 @@ _AUDITED_38 = (
     "subtle",
     "tempfile",
     "tokio",
+    "tokio-postgres",
+    "tokio-postgres-rustls",
     "tokio-stream",
     "tokio-util",
     "toml",
@@ -187,7 +191,7 @@ class DoctorGatesTest(unittest.TestCase):
     super().tearDown()
 
   def _make_fixture(self, ws: pathlib.Path) -> None:
-    deps = "\n".join(f'{c} = "1.0"' for c in _AUDITED_38)
+    deps = "\n".join(f'{c} = "1.0"' for c in _AUDITED_42)
     _write(
         ws / "Cargo.toml",
         (
@@ -960,7 +964,7 @@ class DoctorGatesTest(unittest.TestCase):
     orig_cargo = (self.ws / "Cargo.toml").read_text(encoding="utf-8")
     _write(self.ws / "Cargo.toml", orig_cargo + 'leftpad = "0.1"\n')
     res = self._run_doctor()
-    self._assert_fail(res, "exceeds ceiling 38")
+    self._assert_fail(res, "exceeds ceiling 42")
     self._assert_fail(res, "unaudited external crate(s)")
 
     _write(
@@ -1192,7 +1196,8 @@ class DoctorGatesTest(unittest.TestCase):
         (
             '// Func::on("comment", ["store.commit.before"], h)\n'
             "pub fn reg(ctx: &mut Context) {\n"
-            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            '    ctx.func(Func::on("protected_writes", '
+            '["store.commit.before"], h));\n'
             "}\n"
             "#[cfg(test)]\n"
             "mod tests {\n"
@@ -1209,19 +1214,33 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "plugins/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
-            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            '    ctx.func(Func::on("protected_writes", '
+            '["store.commit.before"], h));\n'
             '    ctx.func(Func::on("extra", [EVENT_STORE_COMMIT_BEFORE], h));\n'
             "}\n"
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+    cb_findings, cb_count = pg.scan_commit_before_hooks_with_stats(
+        self.ws, [self.ws / "plugins"]
+    )
+    self.assertEqual(cb_count, 2)
+    self.assertEqual(
+        cb_findings, pg.scan_commit_before_hooks(self.ws, [self.ws / "plugins"])
+    )
+    self.assertEqual(
+        cb_count,
+        len(pg.collect_commit_before_hooks(self.ws, [self.ws / "plugins"])[0]),
+    )
 
     # Adding a subprocess inside a before-commit gate module fails (Axiom 2).
     _write(
         self.ws / "plugins/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
-            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            '    ctx.func(Func::on("protected_writes", '
+            '["store.commit.before"], h));\n'
             '    let _ = std::process::Command::new("git");\n'
             "}\n"
         ),
@@ -1229,7 +1248,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
     (self.ws / "plugins/store/src/policy.rs").unlink()
 
-    # Unapproved new before-commit hook (direct, const alias, or wildcard) fails.
+    # Unapproved new before-commit hook (direct, const alias, wildcard) fails.
     for body in (
         (
             "pub fn bad(ctx: &mut Context) {\n"
@@ -1249,7 +1268,8 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "pub fn bad() -> CallbackSpec {\n"
-            "    CallbackSpec { pattern: EVENT_STORE_COMMIT_BEFORE.into(), mode: Blocking }\n"
+            "    CallbackSpec { pattern: EVENT_STORE_COMMIT_BEFORE.into(), "
+            "mode: Blocking }\n"
             "}\n"
         ),
     ):
@@ -1264,7 +1284,8 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "plugins/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
-            '[[callbacks]]\npattern = "*"\nmode = "observe"\ndelivery = "reliable"\n'
+            '[[callbacks]]\npattern = "*"\nmode = "observe"\n'
+            'delivery = "reliable"\n'
         ),
     )
     self._assert_pass(self._run_doctor())
@@ -1273,7 +1294,8 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "plugins/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
-            '[[callbacks]]\npattern = "store.commit.before"\nmode = "blocking"\nstate = "read"\n'
+            '[[callbacks]]\npattern = "store.commit.before"\n'
+            'mode = "blocking"\nstate = "read"\n'
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
@@ -1288,22 +1310,31 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "plugins/store/src/lib.rs",
         (
             'const LEGACY_READ_REPLY_TO: &str = "reply_to";\n'
-            'const REPLY_READ_KINDS: &[&str] = &["", "reply_to", "replies_to"];\n'
+            "const REPLY_READ_KINDS: &[&str] = "
+            '&["", "reply_to", "replies_to"];\n'
             "pub fn is_reply(kind: &str) -> bool {\n"
-            '    matches!(kind, "" | "reply_to" | "replies_to") || kind == LEGACY_READ_REPLY_TO\n'
+            '    matches!(kind, "" | "reply_to" | "replies_to") '
+            "|| kind == LEGACY_READ_REPLY_TO\n"
             "}\n"
             "pub fn write_ok(store: &Store, c: &Caller, h: &Handle) {\n"
             "    let _ = REPLY_READ_KINDS;\n"
             '    let _ = json!({ "reply_to": "m-1" });\n'
-            '    let _ = CommitOp::DeleteEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: Some("reply_to".into()) };\n'
-            '    let _ = CommitOp::PutEdge { actor: "a".into(), src: "s,1".into(), dst: h.clone(), kind: Some("replies_to".into()) };\n'
+            '    let _ = CommitOp::DeleteEdge { actor: "a".into(), '
+            'src: "s".into(), dst: h.clone(), '
+            'kind: Some("reply_to".into()) };\n'
+            '    let _ = CommitOp::PutEdge { actor: "a".into(), '
+            'src: "s,1".into(), dst: h.clone(), '
+            'kind: Some("replies_to".into()) };\n'
             '    let _ = store.edge_put_kind(c, "s", h, "depends_on");\n'
             "}\n"
             "#[cfg(test)]\n"
             "mod tests {\n"
             "    fn legacy_fixture(store: &Store, c: &Caller, h: &Handle) {\n"
-            '        let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: None };\n'
-            '        let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: Some("reply_to".into()) };\n'
+            '        let _ = CommitOp::PutEdge { actor: "a".into(), '
+            'src: "s".into(), dst: h.clone(), kind: None };\n'
+            '        let _ = CommitOp::PutEdge { actor: "a".into(), '
+            'src: "s".into(), dst: h.clone(), '
+            'kind: Some("reply_to".into()) };\n'
             '        let _ = store.edge_put(c, "s", h);\n'
             "    }\n"
             "}\n"
@@ -1313,7 +1344,8 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws / "ui/core/edges_ok.ts",
         (
             "const READ_COMPAT = new Set(['replies_to', 'reply_to', '']);\n"
-            "export const okOp = { PutEdge: { src: 'm2', dst: 'node:m1', kind: 'replies_to' } };\n"
+            "export const okOp = { PutEdge: "
+            "{ src: 'm2', dst: 'node:m1', kind: 'replies_to' } };\n"
             "export { READ_COMPAT };\n"
         ),
     )
@@ -1324,15 +1356,47 @@ class DoctorGatesTest(unittest.TestCase):
     # Production untyped (`None` / `""`) and retired `"reply_to"` edge writes
     # across plugins/ and ui/ (Rust + TS) are all rejected.
     rs_bad_cases = (
-        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: None }; }\n',
-        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some("".into()) }; }\n',
-        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(String::new()) }; }\n',
-        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(Default::default()) }; }\n',
-        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some("reply_to".to_string()) }; }\n',
-        'const BAD_EDGE: &str = "reply_to";\npub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(BAD_EDGE.into()) }; }\n',
-        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put(c, "a", h); }\n',
-        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put_kind(c, "a", h, ""); }\n',
-        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put_kind(c, "a", h, "reply_to"); }\n',
+        (
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, kind: None }; }\n'
+        ),
+        (
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, kind: Some("".into()) }; }\n'
+        ),
+        (
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, '
+            "kind: Some(String::new()) }; }\n"
+        ),
+        (
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, '
+            "kind: Some(Default::default()) }; }\n"
+        ),
+        (
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, '
+            'kind: Some("reply_to".to_string()) }; }\n'
+        ),
+        (
+            'const BAD_EDGE: &str = "reply_to";\n'
+            "pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "
+            '"a".into(), src: "s".into(), dst: h, '
+            "kind: Some(BAD_EDGE.into()) }; }\n"
+        ),
+        (
+            "pub fn f(s: &Store, c: &Caller, h: &Handle) "
+            '{ let _ = s.edge_put(c, "a", h); }\n'
+        ),
+        (
+            "pub fn f(s: &Store, c: &Caller, h: &Handle) "
+            '{ let _ = s.edge_put_kind(c, "a", h, ""); }\n'
+        ),
+        (
+            "pub fn f(s: &Store, c: &Caller, h: &Handle) "
+            '{ let _ = s.edge_put_kind(c, "a", h, "reply_to"); }\n'
+        ),
     )
     for rel, restore in (
         ("plugins/store/src/lib.rs", orig_store_lib),
@@ -1348,31 +1412,124 @@ class DoctorGatesTest(unittest.TestCase):
         _write(p, restore)
 
     ts_bad_cases = (
-        "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind: '' } };\n",
-        "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind: 'reply_to' } };\n",
-        "const K = 'reply_to';\nexport const op = { PutEdge: { src: 'a', dst: 'node:b', kind: K } };\n",
-        "export const run = () => fetch('/api/edges', { method: 'POST', body: JSON.stringify({ src: 'a', dst: 'node:b', kind: 'reply_to' }) });\n",
-        "export const run = () => fetch('/api/edges', { method: 'POST', body: JSON.stringify({ src: 'a', dst: 'node:b', kind: '' }) });\n",
+        (
+            "export const op = { PutEdge: "
+            "{ src: 'a', dst: 'node:b', kind: '' } };\n"
+        ),
+        (
+            "export const op = { PutEdge: "
+            "{ src: 'a', dst: 'node:b', kind: 'reply_to' } };\n"
+        ),
+        (
+            "const K = 'reply_to';\n"
+            "export const op = { PutEdge: "
+            "{ src: 'a', dst: 'node:b', kind: K } };\n"
+        ),
+        (
+            "export const run = () => fetch('/api/edges', { method: 'POST', "
+            "body: JSON.stringify({ src: 'a', dst: 'node:b', "
+            "kind: 'reply_to' }) });\n"
+        ),
+        (
+            "export const run = () => fetch('/api/edges', { method: 'POST', "
+            "body: JSON.stringify({ src: 'a', dst: 'node:b', "
+            "kind: '' }) });\n"
+        ),
     )
     p_ts = self.ws / "ui/core/bad_edge.ts"
     for body in ts_bad_cases:
       _write(p_ts, body)
       self._assert_fail(self._run_doctor(), "[typed-edge-writes]")
-      self._assert_fail(self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]")
+      self._assert_fail(
+          self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]"
+      )
     p_ts.unlink()
+    # Zero grandfathered legacy `reply_to` PutEdge writes in swarm/ui/graph.ts.
+    p_swarm_ts = self.ws / "plugins/swarm/ui/graph.ts"
+    _write(
+        p_swarm_ts,
+        "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind:"
+        " EDGE_REPLY_TO } };\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]"
+    )
+    shutil.rmtree(self.ws / "plugins/swarm")
+
+    # Closed CanonicalWriteEdgeKind and Rust GraphSchemaRegistry 1:1 parity.
+    idb_p = self.ws / "ui/core/idb.ts"
+    idb_orig = (
+        "export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze(['about',"
+        " 'replies_to'] as const);\nexport type CanonicalWriteEdgeKind ="
+        " (typeof CANONICAL_WRITE_EDGE_KINDS)[number];\nexport type PutEdgeOp ="
+        " { readonly PutEdge: { readonly src: string; readonly dst: Handle;"
+        " readonly kind: CanonicalWriteEdgeKind } };\nexport type CommitOp = {"
+        " readonly DeleteNode: { readonly id: string } } | PutEdgeOp;\n"
+    )
+    rs_schema_p = self.ws / "plugins/store/src/lib.rs"
+    rs_schema_orig = orig_store_lib + (
+        "\nimpl TypedEdge for RepliesToEdge { const KIND: &'static str ="
+        ' "replies_to"; }\nimpl TypedEdge for AboutEdge { const KIND: &\'static'
+        ' str = "about"; }\n'
+    )
+    _write(idb_p, idb_orig)
+    _write(rs_schema_p, rs_schema_orig)
+    self._assert_pass(self._run_doctor())
+    # Widening PutEdgeOp.kind, adding 'reply_to', or Rust/TS schema drift must
+    # fail [typed-edge-writes].
+    for bad_idb, also_ui_only in (
+        (
+            idb_orig.replace("kind: CanonicalWriteEdgeKind", "kind?: string"),
+            True,
+        ),
+        (
+            idb_orig.replace("kind: CanonicalWriteEdgeKind", "kind: string"),
+            True,
+        ),
+        (
+            idb_orig.replace(
+                "['about', 'replies_to']", "['about', 'replies_to', 'reply_to']"
+            ),
+            True,
+        ),
+        (
+            idb_orig.replace(
+                "['about', 'replies_to']",
+                "['about', 'replies_to', 'unregistered_edge']",
+            ),
+            False,
+        ),
+        (idb_orig.replace("['about', 'replies_to']", "['about']"), False),
+    ):
+      _write(idb_p, bad_idb)
+      self._assert_fail(self._run_doctor(), "[typed-edge-writes]")
+      if also_ui_only:
+        self._assert_fail(
+            self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]"
+        )
+    idb_p.unlink()
+    _write(rs_schema_p, orig_store_lib)
 
   def test_coordination_axiom_role_prompt_budget(self) -> None:
     # Lean role prompt (<= 60 lines / <= 800 tokens) and cos overlay pass.
     _write(
         self.ws / "agents/worker/AGENT.md",
-        "---\nname: worker\ndescription: Scoped task executor.\n---\n\n# Worker\n\nExecute scoped tasks cleanly.\n",
+        (
+            "---\nname: worker\ndescription: Scoped task executor.\n---\n\n"
+            "# Worker\n\nExecute scoped tasks cleanly.\n"
+        ),
     )
-    cos_body = "---\nname: cos\ndescription: Chief of Staff.\n---\n" + ("- concise bullet\n" * 80)
+    cos_body = (
+        "---\nname: cos\ndescription: Chief of Staff.\n---\n"
+        + ("- concise bullet\n" * 80)
+    )
     _write(self.ws / "agents/cos/AGENT.md", cos_body)
     self._assert_pass(self._run_doctor())
 
     # Exceeding 60 lines fails on role prompt.
-    over_lines = "---\nname: worker\ndescription: Bloated.\n---\n" + ("- line\n" * 60)
+    over_lines = (
+        "---\nname: worker\ndescription: Bloated.\n---\n" + ("- line\n" * 60)
+    )
     _write(self.ws / "agents/worker/AGENT.md", over_lines)
     self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
 
@@ -1386,6 +1543,371 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
     (self.ws / "agents/worker/AGENT.md").unlink()
     (self.ws / "agents/cos/AGENT.md").unlink()
+
+  def test_typed_edge_writes_retired_reply_to_zero_allowlist_and_aliases(
+      self,
+  ) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+    self.assertEqual(pg.OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS, {})
+    self.assertEqual(pg.OSS_ALLOWED_LEGACY_PUT_EDGE_TS, {})
+
+    with tempfile.TemporaryDirectory(dir=_tmp_base()) as td:
+      root = pathlib.Path(td)
+      cases = (
+          (
+              "plugins/github/src/store_sync.rs",
+              'fn f() { store.edge_put_kind(c, "a", &d, "reply_to"); }\n',
+          ),
+          (
+              "plugins/swarm/ui/graph.ts",
+              (
+                  "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
+                  "kind: 'reply_to' } };\n"
+              ),
+          ),
+          (
+              "plugins/demo/src/case_ws.rs",
+              (
+                  "fn f() { CommitOp::PutEdge { actor, src, dst, "
+                  'kind: Some(" REPLY_TO ".to_string()) }; }\n'
+              ),
+          ),
+          (
+              "plugins/demo/src/json_put.rs",
+              (
+                  'fn f() { json!({ "PutEdge": { "src": "a", "dst": "node:b", '
+                  '"kind": "reply_to" } }); }\n'
+              ),
+          ),
+          (
+              "plugins/demo/src/shorthand_let.rs",
+              (
+                  'fn f() { let kind = Some("reply_to".into()); '
+                  "CommitOp::PutEdge { actor, src, dst, kind }; }\n"
+              ),
+          ),
+          (
+              "plugins/demo/src/let_and_helper.rs",
+              (
+                  'fn f() { let k = "reply_to"; '
+                  'edge_put_custom(c, "a", &d, k); }\n'
+              ),
+          ),
+          (
+              "plugins/demo/ui/writes.ts",
+              (
+                  "export const c = { writes: "
+                  "Object.freeze(['message', 'reply_to']) };\n"
+              ),
+          ),
+          (
+              "plugins/demo/ui/ternary_bad.ts",
+              (
+                  "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
+                  "kind: x ? 'reply_to' : 'about' } };\n"
+              ),
+          ),
+          (
+              "plugins/demo/ui/edge_put_obj.ts",
+              "edge_put({ src: 'a', dst: 'node:b', kind: 'reply_to' });\n",
+          ),
+          (
+              "plugins/demo/ui/cross_writer.ts",
+              (
+                  "import { OLD_TS as RT } from './cross_const.js';\n"
+                  "export const c = { writes: Object.freeze([RT]) };\n"
+              ),
+          ),
+          (
+              "mobile/src/bad.ts",
+              (
+                  "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
+                  "kind: 'reply_to' } };\n"
+              ),
+          ),
+      )
+      for rel, src in cases:
+        _write(root / rel, src)
+      _write(
+          root / "plugins/demo/ui/cross_const.ts",
+          "export const OLD_TS = 'reply_to' as const;\n",
+      )
+      _write(
+          root / "plugins/demo/src/cross_const.rs",
+          'pub const OLD_RS: &str = "reply_to";\n',
+      )
+      _write(
+          root / "plugins/demo/src/shadow_ok.rs",
+          (
+              'const OLD_RS: &str = "replies_to";\n'
+              "fn ok() { CommitOp::PutEdge { actor, src, dst, "
+              "kind: Some(OLD_RS.into()) }; }\n"
+          ),
+      )
+      _write(
+          root / "plugins/demo/ui/ok.ts",
+          (
+              "// { PutEdge: { kind: 'reply_to' } }\n"
+              "const OLD_TS = 'replies_to';\n"
+              "export const ok = (k: string) => ({\n"
+              "  body: { reply_to: 'm1' },\n"
+              "  del: { DeleteEdge: { src: 'a', dst: 'node:b', "
+              "kind: 'reply_to' } },\n"
+              "  put: { PutEdge: { src: 'a', dst: 'node:b', "
+              "kind: k === 'reply_to' ? 'replies_to' : k } },\n"
+              "  shadow: { PutEdge: { src: 'a', dst: 'node:b', "
+              "kind: OLD_TS } },\n"
+              "  writes: Object.freeze(['message', 'replies_to']),\n"
+              "});\n"
+          ),
+      )
+      _write(
+          root / "plugins/demo/tests/legacy_edge.rs",
+          'fn t() { store.edge_put_kind(c, "a", &d, "reply_to"); }\n',
+      )
+      _write(
+          root / "downstream/src/bad.rs",
+          (
+              "use demo::OLD_RS as R;\n"
+              "fn w() { CommitOp::PutEdge { actor, src, dst, "
+              "kind: Some(String::from(R)) }; }\n"
+          ),
+      )
+      hits = pg.scan_typed_edge_writes(
+          root, [root / "plugins", root / "ui", root / "mobile"]
+      )
+      hit_files = {loc.split(":", 1)[0] for _, loc, _ in hits}
+      self.assertEqual(hit_files, {rel for rel, _ in cases}, hits)
+      self.assertTrue(all(cat == "typed-edge-writes" for cat, _, _ in hits))
+      ds_hits = pg.scan_typed_edge_writes(
+          root,
+          [root / "downstream"],
+          extra_const_tops=[root / "plugins"],
+      )
+      self.assertEqual(
+          [loc for _, loc, _ in ds_hits], ["downstream/src/bad.rs:2"]
+      )
+
+    # Cross-file exported const alias hard-fails doctor.sh even with
+    # STRICT_ARCH=0, and --ui-only scans mobile/ production TS.
+    _write(
+        self.ws / "plugins/store/src/legacy_const.rs",
+        'pub(crate) const OLD_REPLY: &str = "reply_to";\n',
+    )
+    _write(
+        self.ws / "plugins/store/src/legacy_writer.rs",
+        (
+            "use crate::legacy_const::OLD_REPLY as R;\n"
+            "fn w() { CommitOp::PutEdge { actor, src, dst, "
+            "kind: Some(R.to_string()) }; }\n"
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env={"STRICT_ARCH": "0"}),
+        "[typed-edge-writes]",
+    )
+    (self.ws / "plugins/store/src/legacy_writer.rs").unlink()
+    (self.ws / "plugins/store/src/legacy_const.rs").unlink()
+
+    _write(
+        self.ws / "mobile/src/bad_edge.ts",
+        "export const c = { writes: Object.freeze(['reply_to']) };\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "[typed-edge-writes]",
+    )
+    (self.ws / "mobile/src/bad_edge.ts").unlink()
+
+  def test_mobile_version_sync_and_workflow_contract(self) -> None:
+    cargo_p = self.ws / "Cargo.toml"
+    base_cargo = cargo_p.read_text(encoding="utf-8")
+    ios_cfg = self.ws / "mobile/ios/Config/Signing.xcconfig"
+    android_props = self.ws / "mobile/android/gradle.properties"
+
+    # Mobile version file without [workspace.package].version fails closed.
+    _write(ios_cfg, "MARKETING_VERSION = 0.0.3\n")
+    self._assert_fail(self._run_doctor(), "[mobile-version-sync]")
+
+    _write(
+        cargo_p,
+        base_cargo.replace(
+            "[workspace.dependencies]",
+            '[workspace.package]\nversion = "0.0.3"\nedition = "2021"\n\n'
+            "[workspace.dependencies]",
+        ),
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Drifted iOS or Android version, and invalid semver, fail closed.
+    _write(ios_cfg, "MARKETING_VERSION = 0.1.0\n")
+    self._assert_fail(self._run_doctor(), "MARKETING_VERSION `0.1.0` drifts")
+    _write(ios_cfg, "MARKETING_VERSION = 0.0.3\n")
+
+    _write(android_props, "VERSION_NAME=0.0.2\n")
+    self._assert_fail(self._run_doctor(), "VERSION_NAME `0.0.2` drifts")
+    _write(android_props, "VERSION_NAME=0.0.3-rc.1\n")
+    self._assert_fail(self._run_doctor(), "invalid VERSION_NAME")
+    _write(android_props, "VERSION_NAME=0.0.3\n")
+    self._assert_pass(self._run_doctor())
+
+    # Workflow contract: once .github/workflows exists alongside mobile/ios,
+    # both ios.yml and android.yml are required and strictly checked.
+    _write_exec(
+        self.ws / "mobile/scripts/release_meta.py", "#!/usr/bin/env python3\n"
+    )
+    _write_exec(
+        self.ws / "mobile/ios/scripts/archive_testflight.sh", "#!/bin/sh\n"
+    )
+    _write_exec(self.ws / "mobile/scripts/build_android.sh", "#!/bin/sh\n")
+    sha = "a" * 40
+
+    def mk_wf(
+        name: str,
+        rel_job: str,
+        touched: str,
+        num_key: str,
+        ver_key: str,
+        script: str,
+        gradlew_gate: str = "",
+    ) -> str:
+      push_main = (
+          "(github.event_name == 'push' && github.ref == 'refs/heads/main'"
+          f" && needs.changes.outputs.{touched} == 'true')"
+      )
+      return (
+          f"name: {name}\non:\n  push:\n    branches: [main]\n    tags:"
+          " ['mobile-v*']\n  workflow_dispatch:\npermissions:\n  contents:"
+          f" read\nconcurrency:\n  group: {name.lower()}-${{{{"
+          " github.event_name == 'pull_request' && github.ref || github.run_id"
+          " }}\n  cancel-in-progress: ${{ github.event_name =="
+          " 'pull_request' }}\njobs:\n  changes:\n    runs-on:"
+          " ubuntu-24.04\n    permissions:\n      contents: read\n    steps:\n"
+          f"      - uses: actions/checkout@{sha}\n        with:\n         "
+          " fetch-depth: 0\n          persist-credentials: false\n      -"
+          " name: Detect\n        env:\n          BEFORE: ${{"
+          " github.event.before }}\n          AFTER: ${{ github.sha }}\n"
+          "          FORCED: ${{ github.event.forced }}\n        run: |\n "
+          "         python3 ./mobile/scripts/release_meta.py check-sync --root"
+          " .\n          python3 ./mobile/scripts/release_meta.py"
+          ' detect-changes --after "$AFTER"\n  build-and-test:\n    needs:'
+          " [changes]\n    if: github.event_name == 'workflow_dispatch' ||"
+          f" startsWith(github.ref, 'refs/tags/mobile-v') || {push_main}\n   "
+          " runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n   "
+          f" concurrency:\n      group: {name.lower()}-build\n     "
+          " cancel-in-progress: false\n    steps:\n      - uses:"
+          f" actions/checkout@{sha}\n        with:\n         "
+          f" persist-credentials: false\n  {rel_job}:\n    needs: [changes,"
+          f" build-and-test]\n    if: {gradlew_gate}(startsWith(github.ref,"
+          " 'refs/tags/mobile-v') || github.event_name == 'workflow_dispatch'"
+          f" || {push_main})\n    runs-on: ubuntu-24.04\n    permissions:\n    "
+          "  contents: read\n    concurrency:\n      group:"
+          f" {name.lower()}-release\n      cancel-in-progress: false\n   "
+          f" steps:\n      - name: Release\n        env:\n          {num_key}:"
+          f" ${{{{ github.run_number }}}}\n          {ver_key}: '0.0.3'\n      "
+          f"  run: |\n          {script}\n"
+      )
+
+    ios_wf = self.ws / ".github/workflows/ios.yml"
+    android_wf = self.ws / ".github/workflows/android.yml"
+    good_ios = mk_wf(
+        "iOS",
+        "testflight",
+        "ios_touched",
+        "CURRENT_PROJECT_VERSION",
+        "MARKETING_VERSION",
+        "./mobile/ios/scripts/archive_testflight.sh",
+    )
+    good_android = mk_wf(
+        "Android",
+        "play-internal",
+        "android_touched",
+        "VERSION_CODE",
+        "VERSION_NAME",
+        "./mobile/scripts/build_android.sh",
+        "needs.build-and-test.outputs.has_gradlew == 'true' && ",
+    )
+    _write(ios_wf, good_ios)
+    self._assert_fail(self._run_doctor(), "missing required mobile workflow")
+    _write(android_wf, good_android)
+    self._assert_pass(self._run_doctor())
+
+    for label, mutated, needle in (
+        (
+            "unpinned action",
+            good_ios.replace(f"@{sha}", "@v7", 1),
+            "40-hex commit SHA",
+        ),
+        (
+            "write perms",
+            good_ios.replace("  contents: read", "  contents: write", 1),
+            "strictly `contents: read`",
+        ),
+        (
+            "release cancel true",
+            good_ios.replace(
+                "group: ios-release\n      cancel-in-progress: false",
+                "group: ios-release\n      cancel-in-progress: true",
+            ),
+            "cancel-in-progress: false",
+        ),
+        (
+            "top cancel push",
+            good_ios.replace(
+                "cancel-in-progress: ${{ github.event_name =="
+                " 'pull_request' }}",
+                "cancel-in-progress: true",
+            ),
+            "only cancel pull_request",
+        ),
+        (
+            "push paths filter",
+            good_ios.replace(
+                "    tags: ['mobile-v*']\n",
+                "    tags: ['mobile-v*']\n    paths: ['mobile/**']\n",
+            ),
+            "omit paths/paths-ignore",
+        ),
+        (
+            "inline expr in run",
+            good_ios + "          echo ${{ github.ref }}\n",
+            "inline `${{ ... }}`",
+        ),
+        (
+            "missing script",
+            good_ios + "          ./mobile/scripts/missing.sh\n",
+            "missing local path",
+        ),
+        (
+            "missing fetch-depth",
+            good_ios.replace("          fetch-depth: 0\n", ""),
+            "fetch-depth: 0",
+        ),
+        (
+            "persist creds",
+            good_ios.replace(
+                "persist-credentials: false", "persist-credentials: true", 1
+            ),
+            "persist-credentials: false",
+        ),
+        (
+            "no run_id isolation",
+            good_ios.replace("github.run_id", "github.ref"),
+            "github.run_id",
+        ),
+    ):
+      with self.subTest(label=label):
+        _write(ios_wf, mutated)
+        self._assert_fail(self._run_doctor(), needle)
+    _write(ios_wf, good_ios)
+
+    _write(
+        android_wf,
+        good_android.replace(
+            "needs.build-and-test.outputs.has_gradlew == 'true' && ", ""
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "has_gradlew == 'true'")
 
 
 if __name__ == "__main__":

@@ -345,6 +345,55 @@ if (!chromeBin && REQUIRE_CDP) {
 
 describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotator>)', { skip: !chromeBin }, () => {
   const caps = new Map<string, PendingCap>();
+  const assetCaps = new Map<string, { readonly scope: string; readonly expiresAt: number }>();
+  const PLUGIN_SHA = '1111222233334444';
+  const USER_SHA = '5555666677778888';
+  const SCOPED_ASSETS: Record<string, { readonly mime: string; readonly body: string }> = {
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/dep.js`]: { mime: 'text/javascript; charset=utf-8', body: 'export const DEP = "plugin-dep-ok";\n' },
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/style.css`]: { mime: 'text/css; charset=utf-8', body: '#probe { color: rgb(12, 34, 56); }\n' },
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/entry.js`]: {
+      mime: 'text/javascript; charset=utf-8',
+      body: [
+        "import { DEP } from './dep.js';",
+        "import { createFrameTransport } from '@imp/core/transport';",
+        'const b = await window.impFrame.ready;',
+        "const link = document.createElement('link'); link.rel = 'stylesheet'; link.crossOrigin = 'anonymous';",
+        "link.href = new URL('./style.css', import.meta.url).href;",
+        "await new Promise((res, rej) => { link.onload = res; link.onerror = () => rej(new Error('css load failed')); document.head.append(link); });",
+        "const el = document.createElement('div'); el.id = 'probe'; el.textContent = DEP; document.body.append(el);",
+        'const tr = createFrameTransport(b);',
+        'const ac = new AbortController();',
+        "const rd = await tr.read('default', { kind: 'table', table: 'notes' }, ac.signal);",
+        'let fetchBlocked = false; try { await fetch(import.meta.url); } catch { fetchBlocked = true; }',
+        "await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => ({ origin: window.origin, dep: DEP, color: getComputedStyle(el).color, read: rd.rows, fetchBlocked, url: import.meta.url }) }]);",
+        'tr.close(); b.notifyReady();',
+      ].join('\n'),
+    },
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/entry.mjs`]: {
+      mime: 'text/javascript; charset=utf-8',
+      body: [
+        "import { DEP } from './dep.js';",
+        'const b = await window.impFrame.ready;',
+        "await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => ({ origin: window.origin, dep: DEP + ':mjs' }) }]);",
+        'b.notifyReady();',
+      ].join('\n'),
+    },
+    [`user:${USER_SHA}:widgets/dep.js`]: { mime: 'text/javascript; charset=utf-8', body: 'export const UDEP = "user-dep-ok";\n' },
+    [`user:${USER_SHA}:widgets/card.css`]: { mime: 'text/css; charset=utf-8', body: '#uprobe { color: rgb(65, 43, 21); }\n' },
+    [`user:${USER_SHA}:widgets/card.mjs`]: {
+      mime: 'text/javascript; charset=utf-8',
+      body: [
+        "import { UDEP } from './dep.js';",
+        'const b = await window.impFrame.ready;',
+        "const link = document.createElement('link'); link.rel = 'stylesheet'; link.crossOrigin = 'anonymous';",
+        "link.href = new URL('./card.css', import.meta.url).href;",
+        "await new Promise((res, rej) => { link.onload = res; link.onerror = () => rej(new Error('user css failed')); document.head.append(link); });",
+        "const el = document.createElement('div'); el.id = 'uprobe'; document.body.append(el);",
+        "await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => ({ origin: window.origin, dep: UDEP, color: getComputedStyle(el).color }) }]);",
+        'b.notifyReady();',
+      ].join('\n'),
+    },
+  };
   let lastServedCsp: Record<string, string> = {};
   let server: Server | null = null;
   let crossServer: Server | null = null;
@@ -391,11 +440,62 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
           return;
         }
       }
+      const serveCapAsset = (scope: string, cap: string, rel: string): void => {
+        if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+          res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' }); res.end('method not allowed'); return;
+        }
+        const meta = assetCaps.get(cap);
+        const item = meta && meta.scope === scope && meta.expiresAt > Date.now() ? SCOPED_ASSETS[`${scope}:${rel}`] : undefined;
+        if (!item) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end('not found'); return; }
+        const hdrs: Record<string, string> = {
+          'access-control-allow-origin': '*',
+          'cross-origin-resource-policy': 'cross-origin',
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+          'content-security-policy': "default-src 'none'; sandbox",
+        };
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, { ...hdrs, 'access-control-allow-methods': 'GET, HEAD, OPTIONS', 'access-control-allow-headers': 'If-None-Match' });
+          res.end(); return;
+        }
+        res.writeHead(200, { ...hdrs, 'content-type': item.mime, 'cache-control': 'private, max-age=31536000, immutable' });
+        res.end(req.method === 'HEAD' ? '' : item.body);
+      };
+      const rawPath = (req.url ?? '/').split('?')[0] ?? '/';
+      const pmCap = /^\/plugin-assets\/([a-z0-9_-]+)\/([0-9a-f]{16})\/([0-9a-f]{32})\/(.*)$/.exec(rawPath);
+      if (pmCap) { serveCapAsset(`plugin:${pmCap[1]}:${pmCap[2]}`, pmCap[3]!, pmCap[4]!); return; }
+      const umCap = /^\/user-assets\/([0-9a-f]{16})\/([0-9a-f]{32})\/(.*)$/.exec(rawPath);
+      if (umCap) { serveCapAsset(`user:${umCap[1]}`, umCap[2]!, umCap[3]!); return; }
+      const pmAuth = /^\/plugin-assets\/([a-z0-9_-]+)\/([0-9a-f]{16})\/(.+)$/.exec(rawPath);
+      if (pmAuth) {
+        if (req.headers['authorization'] !== 'Bearer test-auth') { res.writeHead(401); res.end('unauthorized'); return; }
+        const item = SCOPED_ASSETS[`plugin:${pmAuth[1]}:${pmAuth[2]}:${pmAuth[3]}`];
+        if (!item) { res.writeHead(404); res.end('not found'); return; }
+        res.writeHead(200, { 'content-type': item.mime, 'cross-origin-resource-policy': 'same-origin', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" });
+        res.end(item.body); return;
+      }
       if (p === '/api/frame' && req.method === 'POST') {
         try {
           const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-          const srcUrl = typeof body['srcUrl'] === 'string' && body['srcUrl'].trim() ? body['srcUrl'].trim() : undefined;
-          const protocol: 'imp' | 'mcp-apps' = body['protocol'] === 'mcp-apps' || (!body['protocol'] && srcUrl?.startsWith('ui://')) ? 'mcp-apps' : 'imp';
+          const rawSrcUrl = typeof body['srcUrl'] === 'string' && body['srcUrl'].trim() ? body['srcUrl'].trim() : undefined;
+          let srcUrl = rawSrcUrl;
+          let capPrefix: string | undefined;
+          if (rawSrcUrl) {
+            const pm = /^\/plugin-assets\/([a-z0-9_-]+)\/([0-9a-f]{16})\/(.+\.m?js)$/.exec(rawSrcUrl);
+            const um = /^\/user-assets\/([0-9a-f]{16})\/(.+\.m?js)$/.exec(rawSrcUrl);
+            if (pm && SCOPED_ASSETS[`plugin:${pm[1]}:${pm[2]}:${pm[3]}`]) {
+              const acap = randomBytes(16).toString('hex');
+              assetCaps.set(acap, { scope: `plugin:${pm[1]}:${pm[2]}`, expiresAt: Date.now() + 30_000 });
+              capPrefix = `/plugin-assets/${pm[1]}/${pm[2]}/${acap}/`;
+              srcUrl = `${baseUrl}${capPrefix}${pm[3]}`;
+            } else if (um && SCOPED_ASSETS[`user:${um[1]}:${um[2]}`]) {
+              const acap = randomBytes(16).toString('hex');
+              assetCaps.set(acap, { scope: `user:${um[1]}`, expiresAt: Date.now() + 30_000 });
+              capPrefix = `/user-assets/${um[1]}/${acap}/`;
+              srcUrl = `${baseUrl}${capPrefix}${um[2]}`;
+            }
+          }
+          const protocol: 'imp' | 'mcp-apps' = body['protocol'] === 'mcp-apps' || (!body['protocol'] && rawSrcUrl?.startsWith('ui://')) ? 'mcp-apps' : 'imp';
           const cap = randomBytes(16).toString('hex');
           const initNonce = randomBytes(16).toString('hex');
           caps.set(cap, {
@@ -406,6 +506,7 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
             srcHtml: typeof body['srcHtml'] === 'string' ? body['srcHtml'] : '',
             ...(typeof body['srcModule'] === 'string' ? { srcModule: body['srcModule'] } : {}),
             ...(srcUrl && !srcUrl.startsWith('ui://') ? { srcUrl } : {}),
+            ...(capPrefix ? { capPrefix } : {}),
             expiresAt: Date.now() + 30_000,
           });
           res.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -2168,5 +2269,297 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       iframes: 0,
       webmcpTools: 0,
     });
+  });
+
+  it('Edge Case 6 (Blocks M1b): unified createFrameTransport(window.impFrame), probeOp/sub/unsub/open/selection/params/availability, trusted chords & cap-scoped ESM/CSS', async () => {
+    const expiredCap = '0'.repeat(32);
+    const forgedCap = 'f'.repeat(32);
+    assetCaps.set(expiredCap, { scope: `plugin:demo:${PLUGIN_SHA}`, expiresAt: Date.now() - 10 });
+
+    const res = await cdp!.eval<{
+      errs: string[];
+      roundTrip: Record<string, unknown>;
+      activeAfterUnsub: number;
+      activeAfterDisconnect: number;
+      activeAfterQuarantine: number;
+      quarantineDetail: string;
+      tainted: Record<string, unknown>;
+      selections: unknown[];
+      pluginJs: Record<string, unknown>;
+      pluginMjs: Record<string, unknown>;
+      userMjs: Record<string, unknown>;
+      httpChecks: Record<string, unknown>;
+    }>(`(async () => {
+      const { createDispatcher } = window.__M.dispatchMod;
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const disp = createDispatcher();
+      const dac = new AbortController();
+      disp.registerCommand(null, { id: 'm1b.ping', title: 'Ping', description: 'Ping', door: 'read', capabilities: ['ui.read'], run: (a) => ({ pong: a.n }) }, dac.signal);
+      disp.registerCommand(null, { id: 'm1b.mut', title: 'Mut', description: 'Mut', door: 'two-way', capabilities: ['ui.navigate'], run: () => ({ ok: true }) }, dac.signal);
+
+      const listeners = new Set();
+      const transport = {
+        connect: (_cur, onEv, sig) => {
+          listeners.add(onEv);
+          sig.addEventListener('abort', () => listeners.delete(onEv), { once: true });
+        },
+        read: async (_sid, q) => ({ rows: [q.table ?? q.kind] }),
+        commit: async () => ({ ok: true, headSeq: 11 }),
+        probeOp: async (_sid, opId) => ({ status: 'committed', committed: true, headSeq: 11, code: opId }),
+      };
+      const emit = (ev) => { for (const fn of [...listeners]) fn(ev); };
+      const waitReady = (f) => new Promise((r, j) => {
+        const tm = setTimeout(() => j(new Error('ready timeout: ' + f.title + ' ' + f.faultReason)), 3000);
+        f.addEventListener('imp-ready', () => { clearTimeout(tm); r(); }, { once: true });
+      });
+
+      const errs = [];
+      const selections = [];
+      const f = document.createElement('imp-frame');
+      f.title = 'Unified';
+      f.capabilities = { capabilities: ['ui.read', 'ui.navigate', 'ui.select', 'state.read', 'state.write'], reads: ['notes'], writes: ['notes'], tainted: false };
+      f.hostBridge = {
+        dispatcher: disp,
+        transport,
+        onOpen: async (intent) => ({ accepted: intent.uri }),
+        onSelection: (sel) => selections.push(sel),
+      };
+      f.addEventListener('imp-error', (e) => errs.push(e.detail.code + ':' + e.detail.detail));
+      f.srcModule = \`
+        import { createFrameTransport } from '@imp/core/transport';
+        const b = await window.impFrame.ready;
+        const tr = createFrameTransport(b);
+        const ac = new AbortController();
+        const subAc = new AbortController();
+        const events = [], params = [], avails = [];
+        tr.onParams((p) => params.push(p));
+        tr.onAvailability((a) => avails.push(a));
+        tr.connect({ storeId: 'default', sinceSeq: 0 }, (ev) => events.push(ev), subAc.signal);
+        const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code || e.message; } };
+        const foreignProbe = await codeOf(() => tr.probeOp('default', 'op-foreign', ac.signal));
+        const commitOk = await tr.commit({ storeId: 'default', clientOpId: 'op-own', preconditions: [], ops: [{ TablePut: { table: 'notes', pk: '1', values: { v: 1 } } }] }, ac.signal);
+        const ownProbe = await tr.probeOp('default', 'op-own', ac.signal);
+        const readOk = await tr.read('default', { kind: 'table', table: 'notes' }, ac.signal);
+        const dispOk = await tr.dispatch('m1b.ping', { n: 7 });
+        const openOk = await tr.open({ uri: 'aux://kn-7' });
+        const selOk = await tr.setSelection([{ ref: 'node:1', kind: 'node', label: 'One' }]);
+        const selBig = await codeOf(() => tr.setSelection([{ ref: 'node:1', kind: 'node', label: 'x'.repeat(5000) }]));
+        const badSub = await codeOf(() => b.state('sub', { storeId: 'default', sinceSeq: 0, scopes: ['secrets'] }));
+        await b.registerTools([
+          { name: 'snap', description: 'snap', door: 'read', run: () => ({ foreignProbe, commitOk: commitOk.ok, ownProbe: ownProbe.committed, readOk: readOk.rows, dispOk, openOk, selOk, selBig, badSub, events, params, avails, bParams: b.params, bAvail: b.availability?.status }) },
+          { name: 'unsub', description: 'unsub', door: 'read', run: () => { subAc.abort(); return true; } },
+          { name: 'resub', description: 'resub', door: 'read', run: async () => { await b.state('sub', { storeId: 'default', sinceSeq: 5, subId: 's-keep' }); return true; } },
+        ]);
+        b.notifyReady();
+      \`;
+      const r = waitReady(f);
+      app.append(f);
+      await r;
+      f.sendParams({ filter: 'open' });
+      f.sendAvailability({ status: 'ready', reason: 'ok', reload_pending: false, host_message: 'Ready' });
+      emit({ kind: 'delta', storeId: 'default', txSeq: 1, lastSeq: 1, ops: [
+        { kind: 'table_put', row: { table: 'notes', pk: '1', fields: { t: 'yes' } } },
+        { kind: 'table_put', row: { table: 'secrets', pk: '2', fields: { t: 'no' } } },
+      ] });
+      emit({ kind: 'delta', storeId: 'default', txSeq: 2, lastSeq: 2, ops: [
+        { kind: 'table_put', row: { table: 'secrets', pk: '3', fields: { t: 'no' } } },
+      ] });
+      emit({ kind: 'delta', storeId: 'default', txSeq: 3, lastSeq: 3, ops: [
+        { kind: 'table_put', row: { table: 'notes', pk: '4', fields: { t: 'z'.repeat(70000) } } },
+      ] });
+      await new Promise((res) => setTimeout(res, 30));
+      const roundTrip = (await f.callTool('snap', {})).value;
+      await f.callTool('unsub', {});
+      await new Promise((res) => setTimeout(res, 30));
+      const activeAfterUnsub = listeners.size;
+      await f.callTool('resub', {});
+      if (listeners.size !== 1) throw new Error('expected 1 active sub before disconnect');
+      f.remove();
+      const activeAfterDisconnect = listeners.size;
+
+      // Quarantine via frame.confirm cleans up active subscription deterministically.
+      const qf = document.createElement('imp-frame');
+      qf.title = 'Quarantine sub';
+      qf.capabilities = { capabilities: ['state.read'], reads: ['notes'], tainted: false };
+      qf.hostBridge = { transport };
+      let quarantineDetail = '';
+      const qDone = new Promise((res) => qf.addEventListener('imp-error', (e) => { quarantineDetail = e.detail.detail; res(); }, { once: true }));
+      qf.srcModule = \`
+        const b = await window.impFrame.ready;
+        await b.state('sub', { storeId: 'default', sinceSeq: 0, subId: 's-q' });
+        b.send({ v: 1, type: 'frame.confirm', reqId: 'bad' });
+      \`;
+      app.append(qf);
+      await qDone;
+      const activeAfterQuarantine = listeners.size;
+      qf.remove();
+
+      // Tainted frame rejects commit (permission, sent:false), non-read dispatch, open, selection, and respects canProbe.
+      const tf = document.createElement('imp-frame');
+      tf.title = 'Tainted';
+      tf.capabilities = { capabilities: ['ui.read', 'ui.navigate', 'ui.select', 'state.read', 'state.write'], reads: ['notes', 'ops'], writes: ['notes'], tainted: true };
+      tf.hostBridge = { dispatcher: disp, transport, canProbe: (_s, id) => id === 'op-allow', onOpen: () => ({}) };
+      tf.srcModule = \`
+        import { createFrameTransport } from '@imp/core/transport';
+        const b = await window.impFrame.ready;
+        const tr = createFrameTransport(b);
+        const ac = new AbortController();
+        const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+        const cm = await tr.commit({ storeId: 'default', clientOpId: 'op-t', preconditions: [], ops: [{ TablePut: { table: 'notes', pk: '1', values: {} } }] }, ac.signal);
+        const out = {
+          commitKind: cm.kind, commitSent: cm.sent,
+          dispMut: await codeOf(() => tr.dispatch('m1b.mut', {})),
+          dispRead: (await tr.dispatch('m1b.ping', { n: 2 })).pong,
+          open: await codeOf(() => tr.open({ uri: 'aux://x' })),
+          sel: await codeOf(() => tr.setSelection([{ ref: 'n', kind: 'node' }])),
+          probeAllow: await codeOf(() => tr.probeOp('default', 'op-allow', ac.signal)),
+          probeDeny: await codeOf(() => tr.probeOp('default', 'op-deny', ac.signal)),
+        };
+        await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => out }]);
+        tr.close(); b.notifyReady();
+      \`;
+      const trp = waitReady(tf); app.append(tf); await trp;
+      const tainted = (await tf.callTool('out', {})).value;
+      tf.remove();
+
+      // Opaque-origin ESM + relative ./dep.js + sibling CSS over /plugin-assets/.../<cap>/... (.js & .mjs) and /user-assets/.../<cap>/...
+      const loadUrl = async (title, srcUrl) => {
+        const el = document.createElement('imp-frame');
+        el.title = title;
+        el.capabilities = { capabilities: ['state.read'], reads: ['notes'], tainted: false };
+        el.hostBridge = { transport };
+        el.addEventListener('imp-error', (e) => errs.push(title + ':' + e.detail.detail));
+        el.srcUrl = srcUrl;
+        const p = waitReady(el); app.append(el); await p;
+        const v = (await el.callTool('out', {})).value;
+        el.remove();
+        return v;
+      };
+      const pluginJs = await loadUrl('PluginJS', '/plugin-assets/demo/${PLUGIN_SHA}/ui/dist/entry.js');
+      const pluginMjs = await loadUrl('PluginMJS', '/plugin-assets/demo/${PLUGIN_SHA}/ui/dist/entry.mjs');
+      const userMjs = await loadUrl('UserMJS', '/user-assets/${USER_SHA}/widgets/card.mjs');
+
+      const unauth = await fetch('/plugin-assets/demo/${PLUGIN_SHA}/ui/dist/entry.js');
+      const authed = await fetch('/plugin-assets/demo/${PLUGIN_SHA}/ui/dist/entry.js', { headers: { authorization: 'Bearer test-auth' } });
+      const forged = await fetch('/plugin-assets/demo/${PLUGIN_SHA}/${forgedCap}/ui/dist/entry.js');
+      const expired = await fetch('/plugin-assets/demo/${PLUGIN_SHA}/${expiredCap}/ui/dist/entry.js');
+      const httpChecks = {
+        unauth: unauth.status,
+        authed: authed.status,
+        authedCorp: authed.headers.get('cross-origin-resource-policy'),
+        authedAcao: authed.headers.get('access-control-allow-origin'),
+        forged: forged.status,
+        expired: expired.status,
+      };
+      dac.abort();
+      return { errs, roundTrip, activeAfterUnsub, activeAfterDisconnect, activeAfterQuarantine, quarantineDetail, tainted, selections, pluginJs, pluginMjs, userMjs, httpChecks };
+    })()`);
+
+    assert.deepEqual(res.errs, []);
+    assert.equal(res.roundTrip['foreignProbe'], 'E_CAP_DENIED');
+    assert.equal(res.roundTrip['commitOk'], true);
+    assert.equal(res.roundTrip['ownProbe'], true);
+    assert.deepEqual(res.roundTrip['readOk'], ['notes']);
+    assert.deepEqual(res.roundTrip['dispOk'], { pong: 7 });
+    assert.deepEqual(res.roundTrip['openOk'], { accepted: 'aux://kn-7' });
+    assert.equal(res.roundTrip['selOk'], true);
+    assert.equal(res.roundTrip['selBig'], 'E_OVERSIZE');
+    assert.equal(res.roundTrip['badSub'], 'E_CAP_DENIED');
+    assert.deepEqual(res.roundTrip['params'], [{ filter: 'open' }]);
+    assert.deepEqual(res.roundTrip['bParams'], { filter: 'open' });
+    assert.equal(res.roundTrip['bAvail'], 'ready');
+    const evs = res.roundTrip['events'] as Array<Record<string, unknown>>;
+    assert.equal(evs.length, 2);
+    assert.equal(evs[0]?.['kind'], 'delta');
+    assert.equal((evs[0]?.['ops'] as unknown[]).length, 1);
+    assert.equal(evs[1]?.['kind'], 'resync');
+    assert.equal(evs[1]?.['reason'], 'gap_exceeded');
+    assert.equal(res.activeAfterUnsub, 0);
+    assert.equal(res.activeAfterDisconnect, 0);
+    assert.equal(res.activeAfterQuarantine, 0);
+    assert.equal(res.quarantineDetail, 'forbidden_confirm');
+    assert.deepEqual(res.selections, [[{ ref: 'node:1', kind: 'node', label: 'One' }]]);
+    assert.deepEqual(res.tainted, {
+      commitKind: 'permission', commitSent: false, dispMut: 'E_CAP_DENIED', dispRead: 2,
+      open: 'E_CAP_DENIED', sel: 'E_CAP_DENIED', probeAllow: 'OK', probeDeny: 'E_CAP_DENIED',
+    });
+    assert.equal(res.pluginJs['origin'], 'null');
+    assert.equal(res.pluginJs['dep'], 'plugin-dep-ok');
+    assert.equal(res.pluginJs['color'], 'rgb(12, 34, 56)');
+    assert.deepEqual(res.pluginJs['read'], ['notes']);
+    assert.equal(res.pluginJs['fetchBlocked'], true);
+    assert.deepEqual(res.pluginMjs, { origin: 'null', dep: 'plugin-dep-ok:mjs' });
+    assert.deepEqual(res.userMjs, { origin: 'null', dep: 'user-dep-ok', color: 'rgb(65, 43, 21)' });
+    assert.deepEqual(res.httpChecks, { unauth: 401, authed: 200, authedCorp: 'same-origin', authedAcao: null, forged: 404, expired: 404 });
+
+    // Trusted chord forwarding: F6, Shift+F6, Mod+Shift+p, Mod+Shift+f, unhandled Escape; ignores handled Escape, IME 229, and spoofed chords.
+    await cdp!.eval(`(async () => {
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      window.__m1bChords = [];
+      const before = document.createElement('button'); before.id = 'c-before'; before.textContent = 'Before';
+      const cf = document.createElement('imp-frame'); cf.id = 'c-frame'; cf.title = 'Chords';
+      cf.addEventListener('imp-frame-chord', (e) => window.__m1bChords.push(e.detail.chord));
+      cf.srcHtml = '<button id="gbtn" type="button">G</button>';
+      cf.srcModule = \`
+        const b = await window.impFrame.ready;
+        let swallow = true;
+        document.getElementById('gbtn').addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && e.keyCode !== 229 && swallow) { swallow = false; e.preventDefault(); }
+        });
+        await b.registerTools([{ name: 'spoof', description: 'spoof', door: 'read', run: () => {
+          b.send({ v: 1, type: 'frame.escape_focus', dir: 'prev', chord: 'Mod+Shift+p', nonce: '0'.repeat(32) });
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, bubbles: true }));
+          return true;
+        } }]);
+        b.notifyReady();
+      \`;
+      const after = document.createElement('button'); after.id = 'c-after'; after.textContent = 'After';
+      const r = new Promise((res) => cf.addEventListener('imp-ready', res, { once: true }));
+      app.append(before, cf, after);
+      await r;
+    })()`);
+    const active = (): Promise<string> =>
+      cdp!.eval(`document.activeElement?.id || document.activeElement?.dataset?.part || ''`);
+    const focusGuest = async (): Promise<void> => {
+      await cdp!.eval(`document.getElementById('c-before').focus()`);
+      await cdp!.pressKey('Tab', 'Tab', 9);
+      assert.equal(await active(), 'iframe');
+    };
+    await focusGuest();
+    await cdp!.eval(`document.getElementById('c-frame').callTool('spoof', {})`);
+    await cdp!.pressKey('Escape', 'Escape', 229); // IME keyCode 229 ignored
+    await cdp!.pressKey('P', 'KeyP', 229, 10); // IME keyCode 229 ignored
+    await cdp!.pressKey('Escape', 'Escape', 27); // first Escape handled by guest
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+    assert.equal(await active(), 'iframe');
+    assert.deepEqual(await cdp!.eval('window.__m1bChords'), []);
+
+    await cdp!.pressKey('Escape', 'Escape', 27); // second Escape unhandled
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+    assert.equal(await active(), 'c-before');
+    for (const [key, code, vk, mod] of [
+      ['F6', 'F6', 117, 0],
+      ['F6', 'F6', 117, 8],
+      ['P', 'KeyP', 80, 10],
+      ['F', 'KeyF', 70, 10],
+    ] as const) {
+      await focusGuest();
+      await cdp!.pressKey(key, code, vk, mod);
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      assert.notEqual(await active(), 'iframe', `chord ${key} mod=${mod} must escape iframe`);
+    }
+    assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f']);
+    // Host-level isComposing guard when iframe itself holds focus.
+    await cdp!.eval(`(() => {
+      const fr = document.getElementById('c-frame').iframeElement;
+      fr.focus();
+      fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+      fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, isComposing: true, bubbles: true, cancelable: true }));
+    })()`);
+    assert.equal(await active(), 'iframe');
+    assert.equal((await cdp!.eval<string[]>('window.__m1bChords')).length, 5);
+    await cdp!.eval(`document.getElementById('app').replaceChildren(); delete window.__m1bChords;`);
   });
 });

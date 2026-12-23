@@ -285,13 +285,14 @@ describe('ui/core/key.ts — presets, validator, WhenExpr, IME/intl, chords, hyd
     }
   });
 
-  it('enforces exact preset contracts: minimal 2+1, standard 0 Space leader, vim coexistence, emacs Cut guard', () => {
+  it('enforces exact preset contracts: minimal 3+1, standard 0 Space leader, vim coexistence, emacs Cut guard', () => {
     const min = getPresetBindings('minimal');
-    assert.equal(min.length, 3);
+    assert.equal(min.length, 4);
     assert.deepEqual(
       min.map((b) => [b.chord, b.command, b.when ?? '']),
       [
         ['Mod+Shift+p', 'omnibox.focus', ''],
+        ['Mod+p', 'omnibox.focus', ''],
         ['Mod+Shift+f', 'ui.report_issue', ''],
         ['Mod+Period', 'agent.stop_driving', 'agent.driving'],
       ],

@@ -1,10 +1,7 @@
 // Capability-checked contribution host, UiDocument/UiPatch & depth-3 BindingExpr (ui/SPEC.md §6.1).
 
 import { type CommandSpec, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, validateJsonSchema } from './dispatch';
-import {
-  type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass,
-  FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability,
-} from './doors';
+import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability } from './doors';
 import { type DrivableHandle, type DrivableRegistry, type DrivableSpec, type JsonObject, type JsonValue, defaultDrivableRegistry } from './drivable';
 import { type FormatKind, formatValue, isSafeUrl } from './format';
 import type { KeyBinding, KeyConflict, KeyEngine, ReadonlySignal } from './key';
@@ -12,21 +9,17 @@ import { ID_RE, dict, hasProtoKey, isPlainObject, isProtoKey, isValidDocId, isVa
 import type { ToolSource, WebMcpRegistry } from './webmcp/registry';
 
 export { ID_RE, dict, hasProtoKey, isPlainObject, isProtoKey, isValidDocId, isValidNodeId, own, validateKeys };
-export type { FormatKind, JsonObject, JsonValue, ReadonlySignal };
+export type { DoorClass, FormatKind, JsonObject, JsonValue, ReadonlySignal };
 export type JsonPrimitive = string | number | boolean | null;
 export type BindingScope = 'query' | 'node' | 'item' | 'form' | 'param' | 'local' | 'args' | 'event' | 'sync';
 export interface Signal<T> extends ReadonlySignal<T> { value: T; }
 export type MountMode = 'inline' | 'widget' | 'layout';
 export type MountErrorCode =
-  | 'E_INVALID_DOC' | 'E_PROTO_KEY' | 'E_UNKNOWN_KEY' | 'E_SIZE_LIMIT' | 'E_MAX_NODES'
-  | 'E_MAX_DEPTH' | 'E_MAX_QUERIES' | 'E_DISALLOWED_TAG' | 'E_UNSAFE_URL' | 'E_INVALID_BINDING'
-  | 'E_CYCLE' | 'E_DUPLICATE_ID' | 'E_DANGLING_CHILD' | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED'
-  | 'E_UNKNOWN_SLOT' | 'E_MOUNT_FAILED';
+  | 'E_INVALID_DOC' | 'E_PROTO_KEY' | 'E_UNKNOWN_KEY' | 'E_SIZE_LIMIT' | 'E_MAX_NODES' | 'E_MAX_DEPTH' | 'E_MAX_QUERIES'
+  | 'E_DISALLOWED_TAG' | 'E_UNSAFE_URL' | 'E_INVALID_BINDING' | 'E_CYCLE' | 'E_DUPLICATE_ID' | 'E_DANGLING_CHILD'
+  | 'E_CAPABILITY_DENIED' | 'E_TAINT_BLOCKED' | 'E_OFFLINE_ONE_WAY' | 'E_UNKNOWN_SLOT' | 'E_MOUNT_FAILED';
 
-export class MountError extends Error {
-  readonly code: MountErrorCode;
-  constructor(code: MountErrorCode, m: string = code) { super(m); this.code = code; }
-}
+export class MountError extends Error { readonly code: MountErrorCode; constructor(code: MountErrorCode, m: string = code) { super(m); this.code = code; } }
 
 export interface SyncStatus {
   readonly storeId: string;
@@ -65,9 +58,10 @@ export type BindingExpr =
   | { readonly $ref: `${BindingScope}.${string}`; readonly fallback?: JsonValue; readonly format?: FormatKind; readonly unit?: string; readonly tz?: string }
   | { readonly $fn: BindingFn; readonly args: readonly (JsonValue | BindingExpr)[] };
 export interface TwoWayBinding { readonly scope: 'form' | 'param' | 'local'; readonly key: string; readonly default?: JsonValue; readonly debounceMs?: number; }
-export interface ActionBinding { readonly command: string; readonly args?: Readonly<Record<string, JsonValue | BindingExpr>>; }
+export type ActionBinding = { readonly command: string; readonly args?: Readonly<Record<string, JsonValue | BindingExpr>>; readonly open?: never } | { readonly open: Readonly<Record<string, JsonValue | BindingExpr>>; readonly command?: never; readonly args?: never };
 export interface UiNode { readonly id: string; readonly tag: `imp-${string}`; readonly slot?: string; readonly props?: Readonly<Record<string, JsonValue | BindingExpr>>; readonly bind?: TwoWayBinding; readonly on?: Readonly<Record<`imp-${string}`, ActionBinding>>; readonly when?: BindingExpr; readonly skeleton?: boolean; readonly each?: { readonly source: BindingExpr; readonly key?: string; readonly template: UiNode }; readonly children?: readonly UiNode[]; readonly childIds?: readonly string[]; }
-export interface DeclarativeCommand { readonly id: string; readonly title: string; readonly description: string; readonly door: 'read' | 'two-way' | 'one-way'; readonly capabilities: readonly Capability[]; readonly argsSchema?: JsonSchema; readonly op: CommitOp; readonly confirm?: Pick<ConfirmIntent, 'title' | 'summary'> & Partial<Pick<ConfirmIntent, 'target' | 'actionLabel' | 'tone'>>; }
+export type DeclarativeCommandOp = CommitOp | { readonly call: { readonly method: string; readonly args?: Readonly<Record<string, JsonValue | BindingExpr>> } };
+export interface DeclarativeCommand { readonly id: string; readonly title: string; readonly description: string; readonly door: 'read' | 'two-way' | 'one-way'; readonly capabilities: readonly Capability[]; readonly argsSchema?: JsonSchema; readonly op: DeclarativeCommandOp; readonly confirm?: Pick<ConfirmIntent, 'title' | 'summary'> & Partial<Pick<ConfirmIntent, 'target' | 'actionLabel' | 'tone'>>; }
 export interface UiDocument { readonly schemaVersion: 1; readonly id: string; readonly title?: string; readonly capabilities?: CapabilityManifest; readonly queries?: Readonly<Record<string, QuerySpec>>; readonly form?: Readonly<Record<string, { readonly default: JsonValue; readonly schema?: JsonSchema }>>; readonly params?: Readonly<Record<string, { readonly default: string; readonly url?: boolean }>>; readonly commands?: readonly DeclarativeCommand[]; readonly root: UiNode | string; readonly nodes?: readonly UiNode[]; }
 export type UiPatch =
   | { readonly op: 'doc.init'; readonly id: string; readonly title?: string; readonly rootId: string; readonly capabilities?: CapabilityManifest }
@@ -77,7 +71,8 @@ export type UiPatch =
   | { readonly op: 'node.children'; readonly id: string; readonly childIds: readonly string[] } | { readonly op: 'node.remove'; readonly id: string }
   | { readonly op: 'doc.commit' } | { readonly op: 'doc.error'; readonly code: string; readonly message: string; readonly nodeId?: string };
 export interface VerifyDiagnostic { readonly code: MountErrorCode; readonly message: string; readonly nodeId?: string; }
-export interface MountDocumentContext { readonly state: UiState; readonly manifest: CapabilityManifest; readonly scopeId: string; readonly mode: MountMode; readonly signal: AbortSignal; readonly dispatcher?: Dispatcher; readonly webmcp?: WebMcpRegistry; readonly allowedTags?: ReadonlySet<string>; }
+export interface CallActionRequest { readonly clientOpId: string; readonly commandId: string; readonly method: string; readonly args: JsonObject; readonly door: DoorClass; readonly signal?: AbortSignal; }
+export interface MountDocumentContext { readonly state: UiState; readonly manifest: CapabilityManifest; readonly scopeId: string; readonly mode: MountMode; readonly signal: AbortSignal; readonly dispatcher?: Dispatcher; readonly webmcp?: WebMcpRegistry; readonly allowedTags?: ReadonlySet<string>; readonly callAction?: (req: CallActionRequest) => unknown | Promise<unknown>; readonly open?: (intent: JsonObject) => unknown | Promise<unknown>; }
 export type MountDocumentResult = { readonly ok: true; readonly root: HTMLElement; applyPatch(p: UiPatch | readonly UiPatch[]): readonly VerifyDiagnostic[]; snapshot(): UiDocument } | { readonly ok: false; readonly diagnostics: readonly VerifyDiagnostic[] };
 export interface ContributionContext {
   readonly id: string; readonly manifest: CapabilityManifest; readonly signal: AbortSignal; readonly state?: UiState;
@@ -109,12 +104,7 @@ export const isValidManifest = (v: unknown): v is CapabilityManifest =>
   (v['reads'] === undefined || isScopes(v['reads'])) && (v['writes'] === undefined || isScopes(v['writes'])) && (v['tainted'] === undefined || typeof v['tainted'] === 'boolean');
 export const freezeManifest = (m: CapabilityManifest): CapabilityManifest => {
   const c = m.tainted ? clampTaintedManifest(m) : m;
-  return Object.freeze<CapabilityManifest>({
-    capabilities: Object.freeze([...c.capabilities]),
-    ...(c.reads !== undefined ? { reads: Object.freeze([...c.reads]) } : {}),
-    ...(c.writes !== undefined ? { writes: Object.freeze([...c.writes]) } : {}),
-    ...(c.tainted !== undefined ? { tainted: c.tainted } : {}),
-  });
+  return Object.freeze<CapabilityManifest>({ capabilities: Object.freeze([...c.capabilities]), ...(c.reads !== undefined ? { reads: Object.freeze([...c.reads]) } : {}), ...(c.writes !== undefined ? { writes: Object.freeze([...c.writes]) } : {}), ...(c.tainted !== undefined ? { tainted: c.tainted } : {}) });
 };
 const matchScope = (p: string, s: string): boolean => p === '*' || p === s || (p.endsWith(':*') && s.startsWith(p.slice(0, -1)));
 export const checkManifestCeiling = (ceil: CapabilityManifest, sub: CapabilityManifest): 'E_TAINT_BLOCKED' | 'E_CAPABILITY_DENIED' | null => {
@@ -126,21 +116,16 @@ export const checkManifestCeiling = (ceil: CapabilityManifest, sub: CapabilityMa
   return null;
 };
 const isPrim = (v: unknown): v is JsonPrimitive => v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
-const scrub = (v: unknown, d: number): unknown => {
+const scrub = (v: unknown, d: number, plain?: 1): unknown => {
   if (isPrim(v)) return v;
   if (d > 16) return undefined;
-  if (Array.isArray(v)) { const a = v.map((x) => scrub(x, d + 1)); return a.includes(undefined) ? undefined : a; }
+  if (Array.isArray(v)) { const a = v.map((x) => scrub(x, d + 1, plain)); return a.includes(undefined) ? undefined : a; }
   if (!isPlainObject(v)) return undefined;
-  const o = dict();
-  for (const k of Object.getOwnPropertyNames(v)) {
-    if (isProtoKey(k)) return undefined;
-    const x = v[k];
-    if (x !== undefined && (o[k] = scrub(x, d + 1)) === undefined) return undefined;
-  }
+  const o = plain ? {} as Record<string, unknown> : dict();
+  for (const k of Object.getOwnPropertyNames(v)) { if (isProtoKey(k) || (v[k] !== undefined && (o[k] = scrub(v[k], d + 1, plain)) === undefined)) return undefined; }
   return o;
 };
-export const sanitizeRecord = (v: unknown): Record<string, unknown> | null =>
-  v === undefined ? dict() : isPlainObject(v) ? (scrub(v, 0) as Record<string, unknown> | undefined) ?? null : null;
+export const sanitizeRecord = (v: unknown): Record<string, unknown> | null => v === undefined ? dict() : isPlainObject(v) ? (scrub(v, 0) as Record<string, unknown> | undefined) ?? null : null;
 
 const opScopes = (op: unknown): readonly string[] => {
   if (!isPlainObject(op) || hasProtoKey(op, 12)) return ['*'];
@@ -174,7 +159,7 @@ const subSc = (hi?: readonly string[], lo?: readonly string[]): readonly string[
 
 export function intersectManifests(hi: CapabilityManifest, lo?: CapabilityManifest): CapabilityManifest {
   const t = Boolean(hi.tainted || lo?.tainted);
-  if (!lo) return freezeManifest(t ? { ...hi, tainted: true } : hi);
+  if (!lo || (hi === FIRST_PARTY_MANIFEST && lo === FIRST_PARTY_MANIFEST)) return hi === FIRST_PARTY_MANIFEST && !t ? hi : freezeManifest(t ? { ...hi, tainted: true } : hi);
   const [reads, writes] = [subSc(hi.reads, lo.reads), subSc(hi.writes, lo.writes)];
   return freezeManifest({ capabilities: lo.capabilities.filter((c) => isValidCapability(c) && can(c, hi)), ...(reads !== undefined ? { reads } : {}), ...(writes !== undefined ? { writes } : {}), ...(t ? { tainted: true } : {}) });
 }
@@ -212,16 +197,16 @@ export function guardState(raw: UiState, caps: () => CapabilityManifest, ns: str
 }
 
 const isEx = (v: unknown): v is BindingExpr => isPlainObject(v) && (own(v, '$ref') || own(v, '$fn'));
+const CALL_KEYS = new Set(['method', 'args']), CMD_ACT_KEYS = new Set(['command', 'args']), OPEN_ACT_KEYS = new Set(['open']);
+const isMethod = (v: unknown): v is string => typeof v === 'string' && v.length <= 128 && /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)+$/.test(v) && v.split('.').every((s) => !isProtoKey(s));
+const hasAct = (m: CapabilityManifest, c: Capability): boolean => m === FIRST_PARTY_MANIFEST || m.capabilities.includes(c);
 const dig = (r: unknown, ps: string[]): unknown => ps.reduce<unknown>((o, k) => Array.isArray(o) && /^\d+$/.test(k) ? o[+k] : isPlainObject(o) && own(o, k) && !isProtoKey(k) ? o[k] : undefined, r);
 const putPath = (r: Record<string, unknown>, ps: string[], v: unknown): void => {
   let o = r;
   for (let i = 0; i < ps.length - 1; i++) { const k = ps[i]!; if (!isPlainObject(o[k])) o[k] = dict(); o = o[k] as Record<string, unknown>; }
   o[ps[ps.length - 1]!] = v;
 };
-const okP = (s: unknown, mx: number, rt?: 1): s is string => {
-  const p = typeof s === 'string' ? s.split('.') : [];
-  return p.length >= (rt ? 2 : 1) && p.length <= mx && (!rt || /^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0]!)) && p.every((x) => Boolean(x) && !isProtoKey(x));
-};
+const okP = (s: unknown, mx: number, rt?: 1): s is string => { const p = typeof s === 'string' ? s.split('.') : []; return p.length >= (rt ? 2 : 1) && p.length <= mx && (!rt || /^(?:query|node|item|form|param|local|args|event|sync)$/.test(p[0]!)) && p.every((x) => Boolean(x) && !isProtoKey(x)); };
 const cmp = (f: (a: number, b: number) => boolean) => ([a, b]: unknown[]): boolean => typeof a === 'number' && typeof b === 'number' && f(a, b);
 const FNS: Record<BindingFn, (a: unknown[]) => unknown> = {
   eq: ([a, b]) => a === b, ne: ([a, b]) => a !== b, gt: cmp((a, b) => a > b), gte: cmp((a, b) => a >= b),
@@ -236,13 +221,12 @@ const okEx = (v: unknown, d = 0): boolean => {
   if (!isEx(v)) return scrub(v, 8) !== undefined;
   const r = v as Record<string, unknown>;
   if (own(r, '$ref') && own(r, '$fn')) return false;
-  if (own(r, '$ref')) {
-    return d <= 3 && okP(r['$ref'], 8, 1) && (r['fallback'] === undefined || scrub(r['fallback'], 8) !== undefined) &&
-      (r['format'] === undefined || typeof r['format'] === 'string') && (r['unit'] === undefined || typeof r['unit'] === 'string') && (r['tz'] === undefined || typeof r['tz'] === 'string');
-  }
+  if (own(r, '$ref')) return d <= 3 && okP(r['$ref'], 8, 1) && (r['fallback'] === undefined || scrub(r['fallback'], 8) !== undefined) && (r['format'] === undefined || typeof r['format'] === 'string') && (r['unit'] === undefined || typeof r['unit'] === 'string') && (r['tz'] === undefined || typeof r['tz'] === 'string');
   const fn = r['$fn'], args = r['args'];
   return d < 3 && typeof fn === 'string' && own(FNS, fn) && Array.isArray(args) && args.length <= 16 && args.every((x) => okEx(x, d + 1));
 };
+const okVal = (v: unknown, d = 0): boolean => isEx(v) ? okEx(v) : isPrim(v) || (d <= 8 && (Array.isArray(v) ? v.every((x) => okVal(x, d + 1)) : isPlainObject(v) && Object.getOwnPropertyNames(v).every((k) => !isProtoKey(k) && (v[k] === undefined || okVal(v[k], d + 1)))));
+const okMap = (v: unknown): v is Record<string, unknown> => isPlainObject(v) && !isEx(v) && okVal(v);
 
 export function evalBinding(e: BindingExpr, sc: Readonly<Record<string, unknown>>, d = 0): unknown {
   if (!isEx(e)) return null;
@@ -291,42 +275,42 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
   const putC = (c: DeclarativeCommand): MountErrorCode | null => {
     if (!isPlainObject(c) || typeof c.id !== 'string' || !c.id || typeof c.title !== 'string' || typeof c.description !== 'string' ||
         (c.door !== 'read' && c.door !== 'two-way' && c.door !== 'one-way') || !Array.isArray(c.capabilities) || !isPlainObject(c.op)) return 'E_INVALID_DOC';
-    if (isProtoKey(c.id)) return 'E_PROTO_KEY';
+    if (isProtoKey(c.id) || hasProtoKey(c.op, 48)) return 'E_PROTO_KEY';
     const [id, title, description, door, cc, op0, cfm, argsSchema] = [c.id, c.title, c.description, c.door, [...c.capabilities], sanitizeRecord(c.op), c.confirm !== undefined ? sanitizeRecord(c.confirm) as unknown as ConfirmIntent | null : undefined, c.argsSchema];
     if (!op0 || cfm === null) return 'E_INVALID_DOC';
+    const call = own(c.op, 'call') ? op0['call'] : undefined;
+    if (own(c.op, 'call') && (Object.getOwnPropertyNames(c.op).length !== 1 || !isPlainObject(call) || validateKeys(call, CALL_KEYS) || !isMethod(call['method']) || (call['args'] !== undefined && (!isPlainObject(call['args']) || isEx(call['args']))))) return 'E_INVALID_DOC';
+    const [method, callArgs] = isPlainObject(call) ? [call['method'] as string, call['args'] ?? {}] : ['', undefined];
+    if (callArgs !== undefined && !okMap(callArgs)) return 'E_INVALID_BINDING';
+    const actCap: Capability | '' = method ? `plugin.action:${method}` : '';
     const cmdMf = (): CapabilityManifest => ({ capabilities: cc, ...(eff.writes !== undefined ? { writes: eff.writes } : {}), ...(eff.tainted ? { tainted: true } : {}) });
-    const chkWrite = (op: unknown, caller?: CapabilityManifest): MountErrorCode | null => {
-      const ss = opScopes(op);
-      return eff.tainted || caller?.tainted ? 'E_TAINT_BLOCKED'
-        : ss.some((s) => !canWrite(s, eff) || !canWrite(s, cmdMf()) || (caller !== undefined && !canWrite(s, caller))) ? 'E_CAPABILITY_DENIED' : null;
-    };
-    const e = cc.some((k) => !isValidCapability(k) || /^(?:ui\.(?:layout|clipboard)|plugin\.action|agent\.spawn|shell)/.test(k) || (door === 'read' && !isReadOnlyCapability(k))) ? 'E_CAPABILITY_DENIED'
-      : checkCapabilities(eff, cc, door) ?? (door !== 'read' ? chkWrite(op0) : null);
+    const chkRun = (op: unknown, caller?: CapabilityManifest): MountErrorCode | null => actCap
+      ? ((eff.tainted || caller?.tainted) ? 'E_TAINT_BLOCKED' : (!cc.includes(actCap) || !hasAct(ctx.manifest, actCap) || !hasAct(eff, actCap) || (caller !== undefined && !hasAct(caller, actCap))) ? 'E_CAPABILITY_DENIED' : null)
+      : (eff.tainted || caller?.tainted ? 'E_TAINT_BLOCKED' : opScopes(op).some((s) => !canWrite(s, eff) || !canWrite(s, cmdMf()) || (caller !== undefined && !canWrite(s, caller))) ? 'E_CAPABILITY_DENIED' : null);
+    const badCap = (k: Capability): boolean => !isValidCapability(k) || /^(?:ui\.(?:layout|clipboard)|agent\.spawn|shell)/.test(k) || (k.startsWith('plugin.action') && k !== actCap) || (door === 'read' && k !== actCap && !isReadOnlyCapability(k));
+    const e = cc.some(badCap) ? 'E_CAPABILITY_DENIED' : checkCapabilities(eff, cc, door) ?? (actCap || door !== 'read' ? chkRun(op0) : null) ?? (actCap && typeof ctx.callAction !== 'function' ? 'E_MOUNT_FAILED' : null);
     if (e) return e;
-    const regCaps = door !== 'read'
-      ? [...new Set([...cc, ...opScopes(op0).filter((s) => s !== '*' && isValidCapability(`state.write:${s}`)).map((s): Capability => `state.write:${s}`)])]
-      : cc;
+    const chkOff = (): void => { if (actCap && door === 'one-way' && ctx.state.sync?.value?.phase === 'offline') throw new MountError('E_OFFLINE_ONE_WAY'); };
+    const regCaps = !actCap && door !== 'read' ? [...new Set([...cc, ...opScopes(op0).filter((s) => s !== '*' && isValidCapability(`state.write:${s}`)).map((s): Capability => `state.write:${s}`)])] : cc;
     const sp: CommandSpec = {
-      id, title, description, door, capabilities: regCaps,
-      ...(argsSchema ? { argsSchema } : {}),
-      ...(door === 'one-way' ? { confirm: () => cfm ?? { title, summary: description } } : {}),
+      id, title, description, door, capabilities: regCaps, ...(argsSchema ? { argsSchema } : {}),
+      ...(door === 'one-way' ? { confirm: (_a, r) => { const ce = actCap ? chkRun(op0, r.manifest) : null; if (ce) throw new MountError(ce); chkOff(); return cfm ?? { title, summary: description }; } } : {}),
       run: (args, r) => {
+        if (actCap) {
+          const ce = chkRun(op0, r.manifest); if (ce) throw new MountError(ce); chkOff();
+          const raw = ev(callArgs, sc({ args })), ca = scrub(raw, 0, 1) as JsonObject | undefined;
+          if (!ca) throw new MountError(hasProtoKey(raw, 48) ? 'E_PROTO_KEY' : 'E_INVALID_BINDING');
+          return ctx.callAction!({ clientOpId: r.clientOpId, commandId: id, method, args: ca, door, signal: r.signal });
+        }
         const resolved = ev(op0, sc({ args }));
         if (door === 'read') return resolved;
-        const we = chkWrite(resolved, r.manifest);
-        if (we) throw new MountError(we, id);
+        const we = chkRun(resolved, r.manifest); if (we) throw new MountError(we, id);
         return gState.mutate({ clientOpId: r.clientOpId, door: door === 'one-way' ? 'one-way' : 'two-way', ops: [resolved as CommitOp] });
       },
     };
-    const prev = own(cmdAc, id) ? cmdAc[id] : undefined;
-    const cac = new AbortController();
-    prev?.ac.abort();
+    const prev = own(cmdAc, id) ? cmdAc[id] : undefined, cac = new AbortController(); prev?.ac.abort();
     try { reg(sp, cac.signal); cmdAc[id] = { ac: cac, sp }; return null; }
-    catch {
-      cac.abort();
-      if (prev) { const rac = new AbortController(); reg(prev.sp, rac.signal); cmdAc[id] = { ac: rac, sp: prev.sp }; } else delete cmdAc[id];
-      return 'E_INVALID_DOC';
-    }
+    catch { cac.abort(); if (prev) { const rac = new AbortController(); reg(prev.sp, rac.signal); cmdAc[id] = { ac: rac, sp: prev.sp }; } else delete cmdAc[id]; return 'E_INVALID_DOC'; }
   };
   const okN = (n: UiNode): VerifyDiagnostic | null => {
     if (!isPlainObject(n) || !isValidNodeId(n.id) || (n.children !== undefined && n.childIds !== undefined) ||
@@ -338,11 +322,19 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
       if (isEx(v)) { if (!okEx(v)) return dg('E_INVALID_BINDING', n.id); }
       else if (URL_RE.test(k) && v !== null && (typeof v !== 'string' || !isSafeUrl(v))) return dg('E_UNSAFE_URL', n.id);
     }
-    return (n.when !== undefined && !okEx(n.when)) ||
-      (n.bind !== undefined && (!isPlainObject(n.bind) || (n.bind.scope !== 'form' && n.bind.scope !== 'param' && n.bind.scope !== 'local') || !okP(n.bind.key, 4) || (n.bind.debounceMs !== undefined && (typeof n.bind.debounceMs !== 'number' || !Number.isFinite(n.bind.debounceMs) || n.bind.debounceMs < 0)))) ||
-      (n.each !== undefined && (!isPlainObject(n.each) || !okEx(n.each.source) || Boolean(okN(n.each.template)))) ||
-      (n.on !== undefined && (!isPlainObject(n.on) || Object.entries(n.on).some(([e, a]) => !e.startsWith('imp-') || !isPlainObject(a) || typeof a.command !== 'string' || !a.command || isProtoKey(a.command) || (a.args !== undefined && (!isPlainObject(a.args) || Object.values(a.args).some((x) => isEx(x) && !okEx(x)))))))
-      ? dg('E_INVALID_BINDING', n.id) : null;
+    if ((n.when !== undefined && !okEx(n.when)) ||
+        (n.bind !== undefined && (!isPlainObject(n.bind) || (n.bind.scope !== 'form' && n.bind.scope !== 'param' && n.bind.scope !== 'local') || !okP(n.bind.key, 4) || (n.bind.debounceMs !== undefined && (typeof n.bind.debounceMs !== 'number' || !Number.isFinite(n.bind.debounceMs) || n.bind.debounceMs < 0)))) ||
+        (n.each !== undefined && (!isPlainObject(n.each) || !okEx(n.each.source))) || (n.on !== undefined && !isPlainObject(n.on))) return dg('E_INVALID_BINDING', n.id);
+    if (n.each) { const te = okN(n.each.template); if (te) return te; }
+    for (const [e, a] of Object.entries(n.on ?? {})) {
+      if (!e.startsWith('imp-') || !isPlainObject(a)) return dg('E_INVALID_BINDING', n.id);
+      if (own(a, 'open')) {
+        if (validateKeys(a, OPEN_ACT_KEYS) || !okMap(a.open)) return dg(isPlainObject(a.open) && hasProtoKey(a.open, 48) ? 'E_PROTO_KEY' : 'E_INVALID_BINDING', n.id);
+        const oe = checkCapabilities(eff, ['ui.navigate']) ?? (typeof ctx.open !== 'function' ? 'E_MOUNT_FAILED' : null);
+        if (oe) return dg(oe, n.id);
+      } else if (validateKeys(a, CMD_ACT_KEYS) || typeof a.command !== 'string' || !a.command || isProtoKey(a.command) || (a.args !== undefined && !okMap(a.args))) return dg('E_INVALID_BINDING', n.id);
+    }
+    return null;
   };
   const putN = (n: UiNode, up?: 1): VerifyDiagnostic | null => {
     const e = okN(n); if (e) return e;
@@ -363,12 +355,8 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
       if (d > maxD) return dg('E_MAX_DEPTH', u);
       if ((depth[u] ?? 0) >= d) return null;
       depth[u] = d; act.add(u);
-      for (const c of nodes[u]?.childIds ?? []) {
-        const e = own(nodes, c) ? step(c, d + 1) : must ? dg('E_DANGLING_CHILD', c) : null;
-        if (e) return e;
-      }
-      act.delete(u);
-      return null;
+      for (const c of nodes[u]?.childIds ?? []) { const e = own(nodes, c) ? step(c, d + 1) : must ? dg('E_DANGLING_CHILD', c) : null; if (e) return e; }
+      act.delete(u); return null;
     };
     return step(id, 1);
   };
@@ -418,7 +406,11 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
       }, { signal: rac.signal });
     }
     for (const [en, a] of Object.entries(n.on ?? {})) el.addEventListener(en, (e) => {
-      void disp.dispatch(a.command, ev(a.args ?? {}, { ...s, event: sanitizeRecord((e as CustomEvent).detail) }) as Record<string, unknown>, { source: 'mount', target: el, manifest: eff, signal: ac.signal });
+      const es = { ...s, event: sanitizeRecord((e as CustomEvent).detail) };
+      if (a.open) {
+        const it = !ac.signal.aborted && typeof ctx.open === 'function' && !checkCapabilities(eff, ['ui.navigate']) ? scrub(ev(a.open, es), 0, 1) as JsonObject | undefined : undefined;
+        if (it) { try { void Promise.resolve(ctx.open!(it)).catch(() => {}); } catch { /* ignore host open throw */ } }
+      } else if (a.command) void disp.dispatch(a.command, ev(a.args ?? {}, es) as Record<string, unknown>, { source: 'mount', target: el, manifest: eff, signal: ac.signal });
     }, { signal: rac.signal });
     if (d < maxD && domN < maxDom) {
       if (n.each) { const xs = evalBinding(n.each.source, s); if (Array.isArray(xs)) for (const it of xs.slice(0, Math.min(200, maxN))) { if (domN >= maxDom) break; el.appendChild(mk(n.each.template, { ...s, item: it }, d + 1)); } }

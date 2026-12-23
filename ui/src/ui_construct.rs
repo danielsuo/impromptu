@@ -6,15 +6,20 @@
 //! reload) and emits a `kind = "ui.construct"` Store event that `ui/src/sse.rs` pushes with
 //! zero debounce over `/api/events` as `event: ui_construct`.
 
-use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
-use crate::surface_verify::verify_view_spec_json;
-use impromptu_core::stack::canonical_root_check;
+use crate::surface_verify::{door_class_to_ts, verify_view_spec_json, VerifiedViewSpec};
+use crate::view_compiler::{
+    compile_view_spec_with_options, sanitize_doc_id, sanitize_node_id, transition_document_patches,
+    validate_ui_document, MountMode, UiDocument, UiNode, UiPatch, UiRoot, ViewCompileOptions,
+    UI_DOCUMENT_SCHEMA_VERSION,
+};
 use impromptu_core::plugin::is_valid_plugin_ident;
+use impromptu_core::stack::canonical_root_check;
 use impromptu_core::{Context, Func, Output};
-use impromptu_turn::DoorClass;
-use impromptu_store::{Caller, NodePutReq, Store};
+use impromptu_store::{Caller, NodePutReq, RowData, SqlVal, Store, StoreReadResult};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,15 +82,6 @@ pub enum UiConstructRegionKind {
     Detail,
 }
 
-/// Safety door class displayed on toolbar controls during `stage = "controls"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UiConstructDoor {
-    #[default]
-    TwoWay,
-    OneWay,
-}
-
 /// Single structural region preview card for `stage = "skeleton"`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -103,7 +99,7 @@ pub struct UiConstructControl {
     pub id: String,
     pub label: String,
     #[serde(default)]
-    pub door: UiConstructDoor,
+    pub door: DoorClass,
 }
 
 /// Strongly typed arguments for the `ui_construct` tool and `POST /api/ui/construct`.
@@ -156,15 +152,358 @@ fn validate_session_id(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn sanitize_inline_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_len {
+            break;
+        }
+    }
+    out.trim().chars().take(max_len).collect()
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
 fn sanitize_opt_text(raw: Option<String>, max_len: usize) -> Option<String> {
     raw.and_then(|s| {
-        let t = s.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.chars().take(max_len).collect())
-        }
+        let cleaned = sanitize_inline_text(&s, max_len);
+        (!cleaned.is_empty()).then_some(cleaned)
     })
+}
+
+fn row_data_to_json(row: RowData) -> Value {
+    let mut fields = Map::new();
+    for (col, val) in row.columns {
+        let jv = match val {
+            SqlVal::Null => Value::Null,
+            SqlVal::Text(s) => Value::String(s),
+            SqlVal::Int(i) => json!(i),
+            SqlVal::Real(f) if f.is_finite() => json!(f),
+            SqlVal::Real(_) => Value::Null,
+            SqlVal::Bool(b) => Value::Bool(b),
+            SqlVal::Json(v) => v,
+            SqlVal::Blob(_) => Value::Null,
+        };
+        fields.insert(col, jv);
+    }
+    let mut obj = fields.clone();
+    obj.insert("fields".to_string(), Value::Object(fields));
+    if let Some(v) = row.version {
+        obj.insert("version".to_string(), json!(v));
+    }
+    if let Some(ts) = row.updated_at {
+        obj.insert("updated_at".to_string(), json!(ts));
+    }
+    Value::Object(obj)
+}
+
+fn snapshot_store_sources(store: &Store, verified: &VerifiedViewSpec) -> BTreeMap<String, Vec<Value>> {
+    let mut out = BTreeMap::new();
+    for (name, src) in &verified.spec.sources {
+        let Some(ref read) = src.read else {
+            continue;
+        };
+        let Ok(res) = store.read(read.clone()) else {
+            continue;
+        };
+        let rows: Vec<Value> = match res {
+            StoreReadResult::Node(opt) => {
+                opt.into_iter().filter_map(|n| serde_json::to_value(n).ok()).collect()
+            }
+            StoreReadResult::Nodes(ns) => {
+                ns.into_iter().filter_map(|n| serde_json::to_value(n).ok()).collect()
+            }
+            StoreReadResult::TagCounts(ts) => {
+                ts.into_iter().filter_map(|t| serde_json::to_value(t).ok()).collect()
+            }
+            StoreReadResult::NodeTagEntries(es) => {
+                es.into_iter().filter_map(|e| serde_json::to_value(e).ok()).collect()
+            }
+            StoreReadResult::Edges(es) => {
+                es.into_iter().filter_map(|e| serde_json::to_value(e).ok()).collect()
+            }
+            StoreReadResult::Events(evs) => {
+                evs.into_iter().filter_map(|e| serde_json::to_value(e).ok()).collect()
+            }
+            StoreReadResult::TableRow(opt) => opt.into_iter().map(row_data_to_json).collect(),
+            StoreReadResult::TableRows(rs) => rs.into_iter().map(row_data_to_json).collect(),
+            StoreReadResult::HeadSeq(_)
+            | StoreReadResult::AfterCursor(_)
+            | StoreReadResult::SyncMeta(_)
+            | StoreReadResult::Snapshot(_) => continue,
+        };
+        out.insert(name.clone(), rows);
+    }
+    out
+}
+
+fn alloc_stage_id(used: &mut BTreeSet<String>, raw: &str, fallback: &str) -> String {
+    let base = sanitize_node_id(raw, fallback);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!("-{n}");
+        let keep = crate::view_compiler::MAX_NODE_ID_LEN.saturating_sub(suffix.len());
+        let cand = format!("{}{suffix}", &base[..base.len().min(keep)]);
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn build_region_skeleton_nodes(
+    regions: &[UiConstructRegion],
+    used: &mut BTreeSet<String>,
+) -> Vec<UiNode> {
+    if regions.is_empty() {
+        let sid = alloc_stage_id(used, "stage-skeleton", "stage-skeleton");
+        let mut sk = UiNode::new(sid, "imp-skeleton");
+        sk.skeleton = Some(true);
+        sk.props.insert("variant".to_string(), json!("rect"));
+        sk.props.insert("lines".to_string(), json!(3));
+        return vec![sk];
+    }
+    regions
+        .iter()
+        .enumerate()
+        .map(|(idx, region)| {
+            let sec_id = alloc_stage_id(
+                used,
+                &format!("stage-region-{}", region.id),
+                &format!("stage-region-{idx}"),
+            );
+            let sk_id = alloc_stage_id(
+                used,
+                &format!("stage-skel-{}", region.id),
+                &format!("stage-skel-{idx}"),
+            );
+            let (variant, lines, default_label) = match region.kind {
+                UiConstructRegionKind::Kpi => ("rect", 1, "Metric"),
+                UiConstructRegionKind::List => ("text", 3, "List"),
+                UiConstructRegionKind::Table => ("text", 4, "Table"),
+                UiConstructRegionKind::Board => ("rect", 3, "Board"),
+                UiConstructRegionKind::Chart => ("rect", 2, "Chart"),
+                UiConstructRegionKind::Detail => ("text", 3, "Detail"),
+            };
+            let mut sk = UiNode::new(sk_id, "imp-skeleton");
+            sk.skeleton = Some(true);
+            sk.props.insert("variant".to_string(), json!(variant));
+            sk.props.insert("lines".to_string(), json!(lines));
+
+            let label = region
+                .label
+                .as_deref()
+                .map(|s| sanitize_inline_text(s, MAX_TITLE_LEN))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_label.to_string());
+            let mut sec = UiNode::new(sec_id, "imp-section");
+            sec.skeleton = Some(true);
+            sec.props.insert("title".to_string(), json!(label));
+            sec.props.insert("open".to_string(), json!(true));
+            sec.children = Some(vec![sk]);
+            sec
+        })
+        .collect()
+}
+
+fn build_controls_toolbar_node(
+    controls: &[UiConstructControl],
+    used: &mut BTreeSet<String>,
+) -> Option<UiNode> {
+    if controls.is_empty() {
+        return None;
+    }
+    let tid = alloc_stage_id(used, "stage-controls", "stage-controls");
+    let buttons: Vec<UiNode> = controls
+        .iter()
+        .enumerate()
+        .map(|(idx, ctrl)| {
+            let bid = alloc_stage_id(
+                used,
+                &format!("stage-ctrl-{}", ctrl.id),
+                &format!("stage-ctrl-{idx}"),
+            );
+            let label = {
+                let cleaned = sanitize_inline_text(&ctrl.label, MAX_TITLE_LEN);
+                if cleaned.is_empty() { format!("Action {}", idx + 1) } else { cleaned }
+            };
+            let mut btn = UiNode::new(bid, "imp-button");
+            btn.props.insert("label".to_string(), json!(label));
+            btn.props.insert("aria-label".to_string(), json!(label));
+            btn.props.insert("door".to_string(), json!(door_class_to_ts(ctrl.door)));
+            btn.props.insert(
+                "variant".to_string(),
+                json!(match ctrl.door {
+                    DoorClass::OneWay => "danger",
+                    DoorClass::TwoWay => "secondary",
+                    DoorClass::Read => "ghost",
+                }),
+            );
+            btn.props.insert("disabled".to_string(), json!(true));
+            btn
+        })
+        .collect();
+    let mut toolbar = UiNode::new(tid, "imp-toolbar");
+    toolbar.props.insert("gap".to_string(), json!("xs"));
+    toolbar.props.insert("label".to_string(), json!("Controls"));
+    toolbar.children = Some(buttons);
+    Some(toolbar)
+}
+
+struct StageCompileInput<'a> {
+    store: &'a Store,
+    session_id: &'a str,
+    stage: UiConstructStage,
+    title: &'a str,
+    status_text: &'a str,
+    regions: &'a [UiConstructRegion],
+    controls: &'a [UiConstructControl],
+    live_verified: Option<&'a VerifiedViewSpec>,
+    prev_doc: Option<&'a UiDocument>,
+}
+
+fn compile_stage_document_and_patches(
+    inp: StageCompileInput<'_>,
+) -> Result<(UiDocument, Vec<UiPatch>), String> {
+    let StageCompileInput {
+        store,
+        session_id,
+        stage,
+        title,
+        status_text,
+        regions,
+        controls,
+        live_verified,
+        prev_doc,
+    } = inp;
+    let doc_id = sanitize_doc_id(session_id, "ui-build");
+    let effective_prev = match stage {
+        UiConstructStage::Shell => None,
+        _ => prev_doc,
+    };
+
+    if stage == UiConstructStage::Live {
+        let verified = live_verified
+            .ok_or_else(|| "stage='live' requires a verified `view_spec`".to_string())?;
+        let opts = ViewCompileOptions {
+            source_snapshots: snapshot_store_sources(store, verified),
+            rpc_payloads: BTreeMap::new(),
+            doc_id_override: Some(doc_id),
+            root_id_override: Some("root".to_string()),
+        };
+        let doc = compile_view_spec_with_options(verified, MountMode::Widget, &opts)
+            .map_err(|e| format!("view_spec compilation failed: {e}"))?;
+        let patches = transition_document_patches(effective_prev, &doc);
+        return Ok((doc, patches));
+    }
+
+    let mut used = BTreeSet::from(["root".to_string()]);
+    let mut root = UiNode::new("root", "imp-stack");
+    root.props.insert("direction".to_string(), json!("column"));
+    root.props.insert("gap".to_string(), json!("sm"));
+
+    if stage == UiConstructStage::Error {
+        let safe_msg = {
+            let s = sanitize_inline_text(status_text, MAX_STATUS_LEN);
+            if s.is_empty() { "Unable to build requested view".to_string() } else { s }
+        };
+        let err_id = alloc_stage_id(&mut used, "stage-error", "stage-error");
+        let mut card = UiNode::new(err_id, "imp-state-card");
+        card.props.insert("kind".to_string(), json!("error"));
+        card.props.insert("title".to_string(), json!(title));
+        card.props.insert("description".to_string(), json!(safe_msg));
+        root.children = Some(vec![card]);
+
+        let doc = UiDocument {
+            schema_version: UI_DOCUMENT_SCHEMA_VERSION,
+            id: doc_id,
+            title: Some(title.to_string()),
+            capabilities: None,
+            queries: BTreeMap::new(),
+            form: BTreeMap::new(),
+            params: BTreeMap::new(),
+            commands: Vec::new(),
+            root: UiRoot::Node(Box::new(root)),
+            nodes: Vec::new(),
+        };
+        validate_ui_document(&doc, MountMode::Widget)
+            .map_err(|e| format!("error stage compilation failed: {e}"))?;
+        let mut patches = transition_document_patches(effective_prev, &doc);
+        if matches!(patches.last(), Some(UiPatch::DocCommit)) {
+            patches.pop();
+        }
+        patches.push(UiPatch::DocError {
+            code: "E_CONSTRUCT_ERROR".to_string(),
+            message: safe_msg,
+            node_id: None,
+        });
+        return Ok((doc, patches));
+    }
+
+    root.skeleton = Some(true);
+    let status_id = alloc_stage_id(&mut used, "stage-status", "stage-status");
+    let mut callout = UiNode::new(status_id, "imp-callout");
+    callout.skeleton = Some(true);
+    callout.props.insert("tone".to_string(), json!("info"));
+    callout.props.insert("title".to_string(), json!(title));
+    callout.props.insert("text".to_string(), json!(status_text));
+    callout.props.insert("stage".to_string(), json!(stage.as_str()));
+
+    let mut children = vec![callout];
+    match stage {
+        UiConstructStage::Shell => {}
+        UiConstructStage::Skeleton => {
+            children.extend(build_region_skeleton_nodes(regions, &mut used));
+        }
+        UiConstructStage::Controls => {
+            if let Some(tb) = build_controls_toolbar_node(controls, &mut used) {
+                children.push(tb);
+            }
+            if !regions.is_empty() {
+                children.extend(build_region_skeleton_nodes(regions, &mut used));
+            }
+        }
+        UiConstructStage::Live | UiConstructStage::Error => unreachable!(),
+    }
+    root.children = Some(children);
+
+    let doc = UiDocument {
+        schema_version: UI_DOCUMENT_SCHEMA_VERSION,
+        id: doc_id,
+        title: Some(title.to_string()),
+        capabilities: None,
+        queries: BTreeMap::new(),
+        form: BTreeMap::new(),
+        params: BTreeMap::new(),
+        commands: Vec::new(),
+        root: UiRoot::Node(Box::new(root)),
+        nodes: Vec::new(),
+    };
+    validate_ui_document(&doc, MountMode::Widget)
+        .map_err(|e| format!("{} stage compilation failed: {e}", stage.as_str()))?;
+    let patches = transition_document_patches(effective_prev, &doc);
+    Ok((doc, patches))
 }
 
 /// Resolves the user UI asset root (`<config_dir>/ui`) alongside `config_path`.
@@ -327,7 +666,7 @@ pub fn apply_ui_construct_with_ui_dir(
     }
 
     // Validate Tier-2 declarative ViewSpec strictly via surface_verify before transitioning to live.
-    let validated_view_spec = match (&args.stage, &args.view_spec) {
+    let (live_verified, validated_view_spec) = match (&args.stage, &args.view_spec) {
         (UiConstructStage::Live, None) => {
             return Err("stage='live' requires a declarative `view_spec` object".into());
         }
@@ -343,12 +682,11 @@ pub fn apply_ui_construct_with_ui_dir(
                     .join("; ");
                 format!("view_spec verification failed: {summary}")
             })?;
-            Some(
-                serde_json::to_value(&verified.spec)
-                    .map_err(|e| format!("failed to encode verified view_spec: {e}"))?,
-            )
+            let encoded = serde_json::to_value(&verified.spec)
+                .map_err(|e| format!("failed to encode verified view_spec: {e}"))?;
+            (Some(verified), Some(encoded))
         }
-        (_, None) => None,
+        (_, None) => (None, None),
     };
 
     // Preserve previous fields on incremental transitions for the same session_id.
@@ -396,21 +734,43 @@ pub fn apply_ui_construct_with_ui_dir(
                 .map(str::to_string)
         });
 
-    let regions_val = match args.regions {
-        Some(r) => serde_json::to_value(r).unwrap_or_else(|_| json!([])),
+    let regions: Vec<UiConstructRegion> = match args.regions {
+        Some(r) => r,
         None => prev_obj
             .and_then(|o| o.get("regions"))
-            .cloned()
-            .unwrap_or_else(|| json!([])),
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
     };
+    let regions_val = serde_json::to_value(&regions).unwrap_or_else(|_| json!([]));
 
-    let controls_val = match args.controls {
-        Some(c) => serde_json::to_value(c).unwrap_or_else(|_| json!([])),
+    let controls: Vec<UiConstructControl> = match args.controls {
+        Some(c) => c,
         None => prev_obj
             .and_then(|o| o.get("controls"))
-            .cloned()
-            .unwrap_or_else(|| json!([])),
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
     };
+    let controls_val = serde_json::to_value(&controls).unwrap_or_else(|_| json!([]));
+
+    let prev_ui_doc: Option<UiDocument> = prev_obj
+        .and_then(|o| o.get("ui_document"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let (ui_document, ui_patches) = compile_stage_document_and_patches(StageCompileInput {
+        store,
+        session_id: &session_id,
+        stage: args.stage,
+        title: &title,
+        status_text: &status_text,
+        regions: &regions,
+        controls: &controls,
+        live_verified: live_verified.as_ref(),
+        prev_doc: prev_ui_doc.as_ref(),
+    })?;
+    let ui_document_val = serde_json::to_value(&ui_document)
+        .map_err(|e| format!("failed to encode ui_document: {e}"))?;
+    let ui_patches_val = serde_json::to_value(&ui_patches)
+        .map_err(|e| format!("failed to encode ui_patches: {e}"))?;
 
     let view_spec_val = validated_view_spec.or_else(|| {
         prev_obj
@@ -454,6 +814,8 @@ pub fn apply_ui_construct_with_ui_dir(
     body.insert("agent".into(), json!(caller.principal));
     body.insert("regions".into(), regions_val);
     body.insert("controls".into(), controls_val);
+    body.insert("ui_document".into(), ui_document_val.clone());
+    body.insert("ui_patches".into(), ui_patches_val.clone());
     body.insert("updated_at".into(), json!(now));
     if let Some(src) = source_message_id {
         body.insert("source_message_id".into(), json!(src));
@@ -492,6 +854,8 @@ pub fn apply_ui_construct_with_ui_dir(
     resp.insert("stage".into(), json!(args.stage.as_str()));
     resp.insert("version".into(), json!(node.version));
     resp.insert("event_seq".into(), json!(event.seq));
+    resp.insert("ui_document".into(), ui_document_val);
+    resp.insert("ui_patches".into(), ui_patches_val);
     resp.insert("snapshot".into(), payload);
     if let Some(sp) = saved_path {
         resp.insert("saved_path".into(), json!(sp));
@@ -556,7 +920,7 @@ pub fn ui_construct_tool_spec() -> Value {
                         "properties": {
                             "id": { "type": "string" },
                             "label": { "type": "string" },
-                            "door": { "type": "string", "enum": ["two_way", "one_way"] }
+                            "door": { "type": "string", "enum": ["read", "two_way", "one_way"] }
                         }
                     }
                 },
@@ -690,14 +1054,19 @@ mod tests {
                 regions: None,
                 controls: Some(vec![
                     UiConstructControl {
+                        id: "c-inspect".into(),
+                        label: "Inspect".into(),
+                        door: DoorClass::Read,
+                    },
+                    UiConstructControl {
                         id: "c-refresh".into(),
                         label: "Refresh".into(),
-                        door: UiConstructDoor::TwoWay,
+                        door: DoorClass::TwoWay,
                     },
                     UiConstructControl {
                         id: "c-clear".into(),
                         label: "Clear All".into(),
-                        door: UiConstructDoor::OneWay,
+                        door: DoorClass::OneWay,
                     },
                 ]),
                 view_spec: None,
@@ -706,7 +1075,22 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(s3["snapshot"]["controls"].as_array().unwrap().len(), 2);
+        assert_eq!(s3["snapshot"]["controls"].as_array().unwrap().len(), 3);
+        assert_eq!(s3["snapshot"]["controls"][0]["door"], "read");
+        assert_eq!(s3["snapshot"]["controls"][1]["door"], "two_way");
+        assert_eq!(s3["snapshot"]["controls"][2]["door"], "one_way");
+        let default_ctrl: UiConstructControl =
+            serde_json::from_value(json!({ "id": "c-def", "label": "Default" })).unwrap();
+        assert_eq!(default_ctrl.door, DoorClass::TwoWay);
+        for bad_door in ["two-way", "one-way", "invalid"] {
+            assert!(
+                serde_json::from_value::<UiConstructControl>(
+                    json!({ "id": "c-bad", "label": "Bad", "door": bad_door })
+                )
+                .is_err(),
+                "UiConstructControl must reject non-canonical door '{bad_door}'"
+            );
+        }
 
         // Live without view_spec must fail loudly.
         let bad_live = apply_ui_construct(

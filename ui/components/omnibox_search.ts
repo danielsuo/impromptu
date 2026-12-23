@@ -1,9 +1,10 @@
 /**
  * Domain-free `#` tag/facet parsing, sanitization, completion synthesis,
- * inline token splicing, and CSS Custom Highlight styling for `<imp-omnibox mode="search">`.
+ * inline token splicing, and CSS Custom Highlight styling for `<imp-omnibox>`.
  *
- * Intentionally separate from dock/modal/composer `OmniboxTrigger` (`?` / `/` / `@`)
- * so `#` remains inert outside `mode="search"`.
+ * Shared by page-scoped search (`mode="search"` / docked `?`) and the
+ * provider-activated leading `#` `OmniboxTrigger` (`?` / `>` / `#` / `/` / `@`);
+ * `#` stays inert when no `#` provider is registered and in inline-slash composers.
  */
 import type { ReadonlySignal } from '../core/reactive';
 
@@ -128,6 +129,10 @@ export interface PageSearchFilterHooks {
 export const isSearchTagBody = (body: string): boolean =>
   body.length > 0 && body.length <= MAX_TAG_LEN && SEARCH_TAG_BODY_RE.test(body);
 
+/** Returns true for a single-line leading `#` or `#<prefix>` query (rejects `# Heading`, `##`+, spaces, and newlines). */
+export const isLeadingTagQuery = (text: string): boolean =>
+  text.length > 0 && text[0] === '#' && text.length - 1 <= MAX_TAG_LEN && SEARCH_TAG_PREFIX_RE.test(text.slice(1));
+
 /** Normalizes a raw node tag for `#` search, returning `null` for invalid, secret, or internal tags. */
 export function sanitizeNodeSearchTag(raw: string, exclude?: SearchTagExclude): string | null {
   const t = raw.trim().replace(/^#/, '').toLowerCase();
@@ -208,6 +213,15 @@ export function normalizeApplicableSearchQuery(raw: string): string {
   return [...p.tags.map((t) => `#${t}`), p.text].filter(Boolean).join(' ');
 }
 
+/** Toggles a canonical `#<tag>` token inside a committed filter query, preserving other tags and plain text. */
+export function toggleSearchTagQuery(raw: string, tag: string): string {
+  const clean = tag.trim().replace(/^#+/, '').toLowerCase();
+  if (!isSearchTagBody(clean)) return normalizeApplicableSearchQuery(raw);
+  const p = parsePageSearchQuery(raw.trim().replace(/\s+/g, ' '), -1);
+  const next = p.tags.includes(clean) ? p.tags.filter((t) => t !== clean) : [...p.tags, clean];
+  return [...next.map((t) => `#${t}`), p.text].filter(Boolean).join(' ');
+}
+
 /** Returns true when `itemTags` satisfies every committed tag (`AND`) and optional in-progress `activePrefix`. */
 export function matchesSearchTags(
   itemTags: readonly string[] | undefined,
@@ -260,14 +274,19 @@ export function buildPageSearchTagItems<T extends PageSearchTaggedEntry>(
   opts: {
     readonly declared?: readonly PageSearchTag[];
     readonly matchesText?: (item: T, text: string) => boolean;
+    readonly rangeOffset?: number;
+    readonly activeTags?: ReadonlySet<string>;
+    readonly exclude?: SearchTagExclude;
+    readonly preferDeclared?: boolean;
   } = {},
 ): readonly PageSearchTagOption[] {
   const isHash = parsed.activeTag !== null;
   const plain = !isHash;
+  const off = opts.rangeOffset ?? 0;
   const q = isHash ? parsed.activeTag!.query : (parsed.plainToken?.text ?? '');
   const range: readonly [number, number] | null = isHash
-    ? [parsed.activeTag!.start, parsed.activeTag!.end]
-    : (parsed.plainToken ? [parsed.plainToken.start, parsed.plainToken.end] : null);
+    ? [parsed.activeTag!.start + off, parsed.activeTag!.end + off]
+    : (parsed.plainToken ? [parsed.plainToken.start + off, parsed.plainToken.end + off] : null);
   if (!range || (plain && !q)) return [];
 
   const meta = new Map<string, { readonly desc: PageSearchTag; readonly order: number }>();
@@ -294,15 +313,20 @@ export function buildPageSearchTagItems<T extends PageSearchTaggedEntry>(
   }
 
   const committed = new Set(parsed.tags);
+  const activeSet = opts.activeTags;
+  const ex = opts.exclude;
   const pool = new Set<string>(counts.keys());
   for (const [k, m] of meta) if (m.desc.alwaysShow) pool.add(k);
+  if (activeSet) for (const t of activeSet) if (isSearchTagBody(t)) pool.add(t);
 
-  const hits: Array<{ tag: string; count: number; rank: number; order: number; desc?: PageSearchTag }> = [];
+  const hits: Array<{ tag: string; count: number; rank: number; order: number; active: boolean; desc?: PageSearchTag }> = [];
   for (const tag of pool) {
     if (committed.has(tag)) continue;
+    if (ex?.tags?.has(tag) || ex?.prefixes?.some((p) => tag.startsWith(p))) continue;
     const count = counts.get(tag) ?? 0;
     const m = meta.get(tag);
-    if (count === 0 && !m?.desc.alwaysShow) continue;
+    const active = Boolean(activeSet?.has(tag));
+    if (count === 0 && !active && !m?.desc.alwaysShow) continue;
     const rank = matchTagRank(tag, q, plain);
     if (rank === null) continue;
     hits.push({
@@ -310,18 +334,31 @@ export function buildPageSearchTagItems<T extends PageSearchTaggedEntry>(
       count,
       rank,
       order: m ? m.order : 10_000,
+      active,
       ...(m ? { desc: m.desc } : {}),
     });
   }
   if (hits.length === 0) return [];
 
-  hits.sort((a, b) =>
-    (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0)
-    || b.rank - a.rank
-    || a.order - b.order
-    || b.count - a.count
-    || a.tag.localeCompare(b.tag),
-  );
+  if (opts.preferDeclared) {
+    hits.sort((a, b) =>
+      b.rank - a.rank
+      || (b.active ? 1 : 0) - (a.active ? 1 : 0)
+      || (b.order < 10_000 ? 1 : 0) - (a.order < 10_000 ? 1 : 0)
+      || (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0)
+      || a.order - b.order
+      || b.count - a.count
+      || a.tag.localeCompare(b.tag),
+    );
+  } else {
+    hits.sort((a, b) =>
+      (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0)
+      || b.rank - a.rank
+      || a.order - b.order
+      || b.count - a.count
+      || a.tag.localeCompare(b.tag),
+    );
+  }
 
   const cap = plain ? MAX_PLAIN_COMPLETIONS : MAX_HASH_COMPLETIONS;
   const out: PageSearchTagOption[] = [];
@@ -392,8 +429,8 @@ function collectTextNodes(node: Node, out: Text[]): void {
   }
 }
 
-/** Styles inline `#<tag>` tokens inside a `mode="search"` input via CSS Custom Highlight API (zero DOM/caret churn). */
-export function syncSearchTagHighlights(inp: HTMLElement | null, value: string): void {
+/** Styles inline `#<tag>` tokens inside a search input via CSS Custom Highlight API (zero DOM/caret churn). */
+export function syncSearchTagHighlights(inp: HTMLElement | null, value: string, offset = 0): void {
   if (!inp) return;
   const doc = inp.ownerDocument;
   const win = (doc?.defaultView ?? globalThis) as unknown as {
@@ -402,7 +439,8 @@ export function syncSearchTagHighlights(inp: HTMLElement | null, value: string):
   };
   const reg = win.CSS?.highlights;
   const Hl = win.Highlight;
-  const hasHash = value.includes('#');
+  const sub = offset > 0 ? value.slice(offset) : value;
+  const hasHash = sub.includes('#');
   if (!hasHash || !inp.isConnected) {
     if (inp.dataset['hasTagTokens']) delete inp.dataset['hasTagTokens'];
     if (!activeHighlightRanges.delete(inp) || !reg || !Hl) return;
@@ -422,11 +460,12 @@ export function syncSearchTagHighlights(inp: HTMLElement | null, value: string):
           flat += ch;
         }
       }
+      const flatSub = offset > 0 ? flat.slice(offset) : flat;
       INLINE_TAG_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
-      while ((m = INLINE_TAG_RE.exec(flat)) !== null) {
+      while ((m = INLINE_TAG_RE.exec(flatSub)) !== null) {
         const tok = m[1]!;
-        const end = m.index + m[0].length;
+        const end = offset + m.index + m[0].length;
         const start = end - tok.length;
         const sPt = map[start], ePt = map[end - 1];
         if (!sPt || !ePt) continue;
@@ -437,7 +476,7 @@ export function syncSearchTagHighlights(inp: HTMLElement | null, value: string):
       }
     }
     INLINE_TAG_RE.lastIndex = 0;
-    if (ranges.length > 0 || INLINE_TAG_RE.test(value)) inp.dataset['hasTagTokens'] = 'true';
+    if (ranges.length > 0 || INLINE_TAG_RE.test(sub)) inp.dataset['hasTagTokens'] = 'true';
     else if (inp.dataset['hasTagTokens']) delete inp.dataset['hasTagTokens'];
     if (!reg || !Hl) return;
     if (ranges.length > 0) activeHighlightRanges.set(inp, ranges);
@@ -450,4 +489,215 @@ export function syncSearchTagHighlights(inp: HTMLElement | null, value: string):
   }
   if (all.length === 0) reg.delete(SEARCH_TAG_HIGHLIGHT);
   else reg.set(SEARCH_TAG_HIGHLIGHT, new Hl(...all));
+}
+
+type SearchTrigger = '?' | '>' | '#' | '/' | '@';
+
+/** Returns true when `s` is a transient single-line leading omnibox command/query for `allowed`. */
+export const isOmniboxCommandText = (s: string, allowed: ReadonlySet<SearchTrigger>): boolean =>
+  !s.includes('\n') && (
+    s.startsWith('?')
+    || s.startsWith('/')
+    || (s.startsWith('>') && allowed.has('>'))
+    || (isLeadingTagQuery(s) && allowed.has('#'))
+  );
+
+/** Keeps sticky `Escape` dismissal for `>` / `#` prose while the matching leading sigil stays present. */
+export const keepStickyDismiss = (d: string | null, v: string): string | null =>
+  (d === '>' || d === '#') && v.startsWith(d) ? d : null;
+
+export function omniboxDedupKey(
+  it: { readonly label: string; readonly insertText?: string; readonly tagToken?: string; readonly commandId?: string; readonly onSelect?: unknown },
+  trigger: SearchTrigger,
+  search: boolean,
+): string {
+  if (search) return '';
+  if (it.label.startsWith('/')) return `slash:${it.label.toLowerCase()}`;
+  if (trigger === '#') {
+    const tok = (it.tagToken ?? (it.label.startsWith('#') ? it.label.slice(1) : '')).trim().toLowerCase();
+    if (tok) return `tag:${tok}`;
+  }
+  if (trigger === '@' && !it.commandId && !it.onSelect) {
+    const tok = (it.insertText ?? it.label).trim().replace(/^@+/, '').toLowerCase();
+    if (tok) return `at:${tok}`;
+  }
+  return '';
+}
+
+export function mergeOmniboxMention<T extends { readonly description?: string; readonly category?: string; readonly icon?: string; readonly badge?: string }>(
+  win: T,
+  lose: T,
+  trigger: SearchTrigger,
+): T {
+  if (trigger !== '@') return win;
+  const desc = win.description ?? lose.description, cat = win.category ?? lose.category;
+  const icon = win.icon ?? lose.icon, badge = win.badge ?? lose.badge;
+  return desc === win.description && cat === win.category && icon === win.icon && badge === win.badge
+    ? win
+    : { ...win, ...(desc !== undefined ? { description: desc } : {}), ...(cat !== undefined ? { category: cat } : {}), ...(icon !== undefined ? { icon } : {}), ...(badge !== undefined ? { badge } : {}) };
+}
+
+export function syncOmniboxModeChrome(
+  frame: HTMLElement | null,
+  inp: HTMLElement | null,
+  list: HTMLElement | null,
+  empty: HTMLElement | null,
+  search: boolean,
+  label: string | null,
+): void {
+  if (search) {
+    frame?.setAttribute('role', 'dialog');
+    frame?.setAttribute('aria-label', label ?? 'Search this page');
+    empty?.setAttribute('role', 'status');
+  } else {
+    frame?.removeAttribute('role');
+    frame?.removeAttribute('aria-label');
+    empty?.removeAttribute('role');
+  }
+  inp?.setAttribute('aria-multiline', search ? 'false' : 'true');
+  if (!search) syncSearchTagHighlights(inp, '');
+  list?.setAttribute('aria-label', search ? 'Page search results' : 'Suggestions');
+}
+
+export function resolveOmniboxEmptyText(
+  pending: number,
+  search: boolean,
+  hasQuery: boolean,
+  custom?: string | null,
+  trigger?: SearchTrigger,
+): string {
+  if (pending > 0) return 'Searching…';
+  if (search) return custom?.trim() || (hasQuery ? 'No matches on this page' : 'Nothing to search on this page');
+  if (trigger === '>') return 'No matching destinations — Esc to quote';
+  if (trigger === '#') return hasQuery ? 'No matching tags — Esc to keep text' : 'No tags for this view — Esc to keep text';
+  return 'No matches — try ?, >, #, /, or @';
+}
+
+/** Resolves the next omnibox value when clicking a visible `[data-trig]` filter pill. */
+export function resolveOmniboxFilterSwitch(target: EventTarget | null, curQ: string): string | null {
+  const btn = (target as Element | null)?.closest<HTMLButtonElement>('[data-trig]');
+  if (!btn || btn.hidden) return null;
+  const trig = btn.dataset['trig'] as SearchTrigger | undefined;
+  if (trig !== '?' && trig !== '>' && trig !== '#' && trig !== '/' && trig !== '@') return null;
+  if (trig === '#') {
+    const cand = `#${(curQ.trim().split(/\s+/)[0] ?? '').replace(/^#+/, '')}`;
+    return isLeadingTagQuery(cand) ? cand : '#';
+  }
+  return `${trig}${trig === '@' ? curQ.trim().replace(/\s+/g, '') : curQ}`;
+}
+
+/** Resolves a Tab completion fill for `/` commands and inline `@` mentions (returns `null` to activate directly). */
+export function resolveOmniboxTabFill(
+  value: string,
+  m: { readonly trigger: SearchTrigger; readonly start: number; readonly end: number } | null,
+  it: { readonly label: string; readonly insertText?: string },
+): { readonly next: string; readonly pos: number; readonly inline: boolean } | null {
+  const rawFill = it.insertText ?? (it.label.startsWith('/') ? it.label : undefined);
+  const cleanFill = rawFill?.trimEnd();
+  const curSlice = m ? value.slice(m.start, m.end).trimEnd() : value.trimEnd();
+  if (!cleanFill || curSlice === cleanFill) return null;
+  const inline = Boolean(m && m.trigger === '@');
+  const tok = inline || Boolean(rawFill && /\s$/.test(rawFill)) ? `${cleanFill} ` : cleanFill;
+  const next = inline && m ? `${value.slice(0, m.start)}${tok}${value.slice(m.end)}` : tok;
+  return { next, pos: inline && m ? m.start + tok.length : next.length, inline };
+}
+
+/** Single entry surfaced by a view-scoped {@link PageSearchSource} inside omnibox page search. */
+export interface PageSearchItem extends PageSearchTaggedEntry {
+  readonly icon?: string;
+  readonly disabled?: boolean;
+  readonly onSelect?: () => void | Promise<void>;
+  /** Optional lazy target resolver (e.g. expand/scroll a virtualized row) revealed by the enclosing search host. */
+  readonly resolveTarget?: () => HTMLElement | null | Promise<HTMLElement | null>;
+}
+
+/** Domain-free, view-owned provider contract for page-scoped search (no cross-plugin imports or untyped events). */
+export interface PageSearchSource extends PageSearchFilterHooks {
+  readonly id: string;
+  readonly label?: string;
+  readonly placeholder?: string;
+  readonly emptyText?: string;
+  readonly version?: ReadonlySignal<number | string>;
+  readonly getItems: () => readonly PageSearchItem[];
+}
+
+/** Request from a scoped pane/view trigger to toggle the enclosing host's page-scoped omnibox search. */
+export interface PageSearchOpenRequest {
+  readonly scopeRoot: HTMLElement;
+  readonly trigger?: HTMLElement | null;
+  readonly anchor?: HTMLElement | null;
+  readonly actionId?: string;
+}
+
+export type PageSearchHostHandler = (req: PageSearchOpenRequest) => void;
+
+export const PAGE_SEARCH_HOST_ATTR = 'data-imp-page-search' as const;
+const pageSearchSources = new WeakMap<Element, PageSearchSource>();
+const pageSearchHosts = new WeakMap<Element, PageSearchHostHandler>();
+
+/** Registers a {@link PageSearchSource} on a mounted view element until disposed or `signal` aborts. */
+export function registerPageSearch(host: Element, source: PageSearchSource, signal?: AbortSignal): () => void {
+  if (signal?.aborted) return () => {};
+  pageSearchSources.set(host, source);
+  host.setAttribute?.(PAGE_SEARCH_HOST_ATTR, '');
+  const dispose = (): void => {
+    if (pageSearchSources.get(host) !== source) return;
+    pageSearchSources.delete(host);
+    host.removeAttribute?.(PAGE_SEARCH_HOST_ATTR);
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+/** Resolves the first non-hidden {@link PageSearchSource} registered on or inside `root`. */
+export function findPageSearch(root: Element | null | undefined): PageSearchSource | null {
+  if (!root) return null;
+  const direct = pageSearchSources.get(root);
+  if (direct) return direct;
+  for (const el of root.querySelectorAll?.(`[${PAGE_SEARCH_HOST_ATTR}]`) ?? []) {
+    const src = pageSearchSources.get(el);
+    if (!src) continue;
+    let hidden = false;
+    for (let cur: Element | null = el; cur && cur !== root; cur = cur.parentElement) {
+      if ((cur as HTMLElement).hidden || cur.hasAttribute('hidden')) { hidden = true; break; }
+    }
+    if (!hidden) return src;
+  }
+  return null;
+}
+
+/** Registers a container handler that toggles page-scoped omnibox search for descendant scoped panes. */
+export function registerPageSearchHost(
+  container: Element,
+  handler: PageSearchHostHandler,
+  signal?: AbortSignal,
+): () => void {
+  if (signal?.aborted) return () => {};
+  pageSearchHosts.set(container, handler);
+  const dispose = (): void => {
+    if (pageSearchHosts.get(container) === handler) pageSearchHosts.delete(container);
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+function findPageSearchHost(from: Element | null | undefined): PageSearchHostHandler | null {
+  for (let cur: Element | null | undefined = from; cur; cur = cur.parentElement) {
+    const handler = pageSearchHosts.get(cur);
+    if (handler) return handler;
+  }
+  return null;
+}
+
+/** Returns true when `from` sits inside a container with a registered page-search host handler. */
+export function hasPageSearchHost(from: Element | null | undefined): boolean {
+  return findPageSearchHost(from) !== null;
+}
+
+/** Asks the nearest enclosing page-search host to toggle scoped search for `req.scopeRoot`. */
+export function requestPageSearch(req: PageSearchOpenRequest): boolean {
+  const handler = findPageSearchHost(req.scopeRoot) ?? findPageSearchHost(req.trigger);
+  if (!handler) return false;
+  handler(req);
+  return true;
 }

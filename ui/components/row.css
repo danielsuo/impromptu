@@ -133,10 +133,458 @@
       cursor: not-allowed;
     }
 
+    /* Incremental-disclosure row contract (`ui/components/row_helpers.ts`):
+       non-interactive <imp-row data-disclosure> host with sibling toggle, open link, and presence() panel. */
+    :scope[data-disclosure] {
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+      grid-template-rows: minmax(var(--imp-touch-min), auto) auto;
+      align-items: center;
+      column-gap: 0;
+      row-gap: 0;
+      padding-block: 0;
+      padding-inline: 0;
+      container-type: inline-size;
+    }
+
+    :scope[data-disclosure][hidden] {
+      display: none;
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-toggle'] {
+      grid-column: 1;
+      grid-row: 1;
+      align-self: stretch;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-sizing: border-box;
+      min-inline-size: var(--imp-control-sm);
+      min-block-size: var(--imp-control-md);
+      margin: 0;
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-xs);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font: inherit;
+      cursor: pointer;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-toggle'] [data-part='disclosure-chevron'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+      transform: rotate(0deg);
+      transition-property: transform;
+      transition-duration: var(--imp-duration-normal);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[data-disclosure][data-expanded] > [data-part='disclosure-toggle'] {
+      color: var(--imp-fg);
+    }
+
+    :scope[data-disclosure][data-expanded] > [data-part='disclosure-toggle'] [data-part='disclosure-chevron'] {
+      transform: rotate(90deg);
+    }
+
+    :scope[data-disclosure][data-expanded]:dir(rtl) > [data-part='disclosure-toggle'] [data-part='disclosure-chevron'] {
+      transform: rotate(-90deg);
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-open'] {
+      grid-column: 2 / -1;
+      grid-row: 1;
+      align-self: stretch;
+      justify-self: stretch;
+      position: relative;
+      z-index: 0;
+      display: block;
+      box-sizing: border-box;
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-md);
+      border-radius: var(--imp-radius-xs);
+      background-color: transparent;
+      color: inherit;
+      text-decoration: none;
+      cursor: pointer;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    :scope[data-disclosure] > :where([data-slot='leading'], [slot='leading']) {
+      grid-column: 2;
+      grid-row: 1;
+      position: relative;
+      z-index: 1;
+      margin-inline-start: var(--imp-space-1);
+      margin-inline-end: var(--imp-space-2);
+      pointer-events: none;
+    }
+
+    :scope[data-disclosure]:not([data-expandable]) > :where([data-slot='leading'], [slot='leading']) {
+      margin-inline-start: var(--imp-space-3);
+    }
+
+    :scope[data-disclosure] > [data-part='body'] {
+      grid-column: 3;
+      grid-row: 1;
+      position: relative;
+      z-index: 1;
+      gap: var(--imp-space-0h);
+      padding-block: var(--imp-space-2);
+      padding-inline-end: var(--imp-space-2);
+      user-select: text;
+    }
+
+    :scope[data-disclosure]:not(:has(> :where([data-slot='leading'], [slot='leading']))) > [data-part='body'] {
+      padding-inline-start: var(--imp-space-1);
+    }
+
+    :scope[data-disclosure]:not([data-expandable]):not(:has(> :where([data-slot='leading'], [slot='leading']))) > [data-part='body'] {
+      padding-inline-start: var(--imp-space-3);
+    }
+
+    :scope[data-disclosure] > :where([data-slot='trailing'], [slot='trailing']) {
+      grid-column: 4;
+      grid-row: 1;
+      position: relative;
+      z-index: 1;
+      margin-inline-start: 0;
+      max-inline-size: min(42cqi, 16rem);
+      padding-inline-end: var(--imp-space-2);
+    }
+
+    :scope[data-disclosure]:not([data-navigable]) > :where([data-slot='trailing'], [slot='trailing']) {
+      padding-inline-end: var(--imp-space-3);
+    }
+
+    :scope[data-disclosure][data-navigable] > :is([data-part='body'], [data-slot='trailing'], [slot='trailing']) {
+      cursor: pointer;
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-cue'] {
+      grid-column: 5;
+      grid-row: 1;
+      position: relative;
+      z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding-inline-end: var(--imp-space-3);
+      color: var(--imp-fg-subtle);
+      pointer-events: none;
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-toggle']:active {
+      background-color: var(--imp-state-press);
+    }
+
+    :scope[data-disclosure][data-navigable]:active:not(:has(> [data-part='disclosure-toggle']:active, > [data-part='disclosure-panel']:active)) > [data-part='disclosure-open'] {
+      background-color: var(--imp-state-press);
+    }
+
+    :scope[data-disclosure] > :is([data-part='disclosure-toggle'], [data-part='disclosure-open']):focus-visible,
+    :scope[data-disclosure] [data-part='disclosure-body'] :is(a, button):focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope[data-disclosure] > [data-part='disclosure-toggle']:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+      :scope[data-disclosure][data-navigable]:hover:not(:has(> [data-part='disclosure-toggle']:hover, > [data-part='disclosure-panel']:hover)) > [data-part='disclosure-open'] {
+        background-color: var(--imp-state-hover);
+      }
+      :scope[data-disclosure][data-navigable]:hover:not(:has(> [data-part='disclosure-toggle']:hover, > [data-part='disclosure-panel']:hover)) > [data-part='disclosure-cue'] {
+        color: var(--imp-fg);
+      }
+      :scope[data-disclosure] [data-part='disclosure-link']:hover {
+        background-color: var(--imp-state-hover);
+        border-color: var(--imp-border);
+      }
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-panel'] {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      display: grid;
+      grid-template-rows: 0fr;
+      min-inline-size: 0;
+      opacity: 0;
+      transform: translate3d(0, calc(-1 * var(--imp-space-1)), 0);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast), var(--imp-duration-normal);
+      transition-timing-function: var(--imp-ease-standard), var(--imp-ease-spring);
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-panel']:is([data-state='entering'], [data-state='open']) {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-panel'][data-state='exiting'] {
+      grid-template-rows: 1fr;
+      opacity: 0;
+      transform: translate3d(0, calc(-1 * var(--imp-space-1)), 0);
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    :scope[data-disclosure] > [data-part='disclosure-panel'] > [data-part='disclosure-body'] {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      min-block-size: 0;
+      min-inline-size: 0;
+      overflow: hidden;
+      padding-block: var(--imp-space-2) var(--imp-space-3);
+      padding-inline-start: calc(var(--imp-control-sm) + var(--imp-space-1));
+      padding-inline-end: var(--imp-space-3);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      background-color: var(--imp-bg);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-prose);
+      user-select: text;
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-banner'] {
+      margin: 0;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg);
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-banner'][data-tone='warn'] {
+      background-color: var(--imp-warn-soft);
+      color: var(--imp-on-warn-soft);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-banner'][data-tone='danger'] {
+      background-color: var(--imp-danger-soft);
+      color: var(--imp-on-danger-soft);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-banner'][data-tone='info'] {
+      background-color: var(--imp-info-soft);
+      color: var(--imp-on-info-soft);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-prose'] {
+      margin: 0;
+      min-inline-size: 0;
+      max-block-size: 16rem;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: var(--imp-fg);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-body'] code {
+      padding-inline: var(--imp-space-1);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-body'] a:not([data-part='disclosure-link']) {
+      border-radius: var(--imp-radius-xs);
+      color: var(--imp-accent-text);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-kv'] {
+      display: grid;
+      grid-template-columns: minmax(5rem, max-content) minmax(0, 1fr);
+      align-items: baseline;
+      column-gap: var(--imp-space-3);
+      row-gap: var(--imp-space-1);
+      margin: 0;
+      min-inline-size: 0;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-kv'] > dt {
+      margin: 0;
+      color: var(--imp-fg-subtle);
+      font-weight: var(--imp-fw-medium);
+      white-space: nowrap;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-kv'] > dd {
+      margin: 0;
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-variant-numeric: tabular-nums lining-nums;
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-kv'] > dd[data-mono] {
+      font-family: var(--imp-font-mono);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-group'] {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-label'] {
+      margin: 0;
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-control);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-list'] {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      min-inline-size: 0;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-list'] > li {
+      display: flex;
+      align-items: baseline;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      overflow-wrap: anywhere;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-marker'] {
+      flex: 0 0 auto;
+      color: var(--imp-fg-subtle);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-list'] > li[data-state='done'] > [data-part='disclosure-marker'] {
+      color: var(--imp-ok);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-list'] > li[data-state='active'] > [data-part='disclosure-marker'] {
+      color: var(--imp-accent-text);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-list'] > li[data-state='done'] {
+      color: var(--imp-fg-muted);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-item-meta'] {
+      flex: 0 0 auto;
+      margin-inline-start: auto;
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      white-space: nowrap;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-actions'] {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      padding-block-start: var(--imp-space-0h);
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-link'] {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      box-sizing: border-box;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-accent-text);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      text-decoration: none;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    :scope[data-disclosure] [data-part='disclosure-link'] > span {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    :scope[data-disclosure] > :is([data-part='disclosure-toggle'], [data-part='disclosure-open'], [data-part='disclosure-cue'], [data-part='disclosure-panel'])[hidden],
+    :scope[data-disclosure] [data-part='disclosure-body'] > [hidden] {
+      display: none;
+    }
+
+    @container (max-inline-size: 28rem) {
+      :scope[data-disclosure][data-expandable] > :where([data-slot='leading'], [slot='leading']) {
+        margin-inline-start: 0;
+      }
+      :scope[data-disclosure] > :where([data-slot='trailing'], [slot='trailing']) {
+        max-inline-size: min(38cqi, 12rem);
+      }
+      :scope[data-disclosure] > [data-part='disclosure-cue'] {
+        padding-inline-end: var(--imp-space-2);
+      }
+      :scope[data-disclosure] > [data-part='disclosure-panel'] > [data-part='disclosure-body'] {
+        padding-inline: var(--imp-space-3);
+      }
+      :scope[data-disclosure] [data-part='disclosure-kv'] {
+        grid-template-columns: minmax(4.5rem, 6.5rem) minmax(0, 1fr);
+        column-gap: var(--imp-space-2);
+      }
+      :scope[data-disclosure] [data-part='disclosure-kv'] > dt {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+    }
+
     @media (any-pointer: coarse) {
       :scope {
         min-inline-size: var(--imp-touch-min);
         min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+      :scope[data-disclosure] {
+        grid-template-rows: minmax(max(var(--imp-control-md), var(--imp-touch-min)), auto) auto;
+      }
+      :scope[data-disclosure] > :is([data-part='disclosure-toggle'], [data-part='disclosure-open']),
+      :scope[data-disclosure] [data-part='disclosure-link'] {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+      :scope[data-disclosure] [data-part='disclosure-item-link'] {
+        display: inline-flex;
+        align-items: center;
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
       }
     }
 
@@ -146,11 +594,27 @@
         transition-duration: var(--imp-duration-instant);
         transform: none;
       }
+      :scope[data-disclosure] > [data-part='disclosure-toggle'] [data-part='disclosure-chevron'],
+      :scope[data-disclosure] > [data-part='disclosure-panel'] {
+        transition-duration: var(--imp-duration-instant);
+      }
+      :scope[data-disclosure] > [data-part='disclosure-panel'] {
+        transform: none;
+      }
     }
 
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope,
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[interactive][data-pressed]:not([disabled]) {
       transition-duration: var(--imp-duration-instant);
+      transform: none;
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[data-disclosure] > [data-part='disclosure-toggle'] [data-part='disclosure-chevron'],
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[data-disclosure] > [data-part='disclosure-panel'] {
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[data-disclosure] > [data-part='disclosure-panel'] {
       transform: none;
     }
 
@@ -171,6 +635,23 @@
       :scope > :where([data-slot='trailing'], [slot='trailing']) {
         color: inherit;
       }
+      :scope[data-disclosure] > [data-part='disclosure-toggle'] {
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+      :scope[data-disclosure] > [data-part='disclosure-panel'] > [data-part='disclosure-body'],
+      :scope[data-disclosure] [data-part='disclosure-banner'] {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+      }
+      :scope[data-disclosure] [data-part='disclosure-body'] a {
+        color: LinkText;
+      }
+      :scope[data-disclosure] [data-part='disclosure-link'] {
+        background-color: Canvas;
+        border-color: ButtonBorder;
+      }
       :scope:where([selected], [data-selected]) {
         background-color: Highlight;
         color: HighlightText;
@@ -179,6 +660,11 @@
       :scope:focus-visible {
         outline: 2px solid Highlight;
         outline-offset: 2px;
+      }
+      :scope[data-disclosure] > :is([data-part='disclosure-toggle'], [data-part='disclosure-open']):focus-visible,
+      :scope[data-disclosure] [data-part='disclosure-body'] :is(a, button):focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
       }
       :scope[disabled] {
         opacity: 1;

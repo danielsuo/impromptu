@@ -31,16 +31,22 @@ path = "tests/rpc_contract_test.rs"
 name = "process_extra_test"
 path = "tests/process_extra_test.rs"
 
+[[test]]
+name = "net_grants_test"
+path = "tests/net_grants_test.rs"
+
 [dependencies]
 impromptu_turn.workspace = true
 async-trait.workspace = true
 impromptu_core.workspace = true
+impromptu_store.workspace = true
 nix.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+url = "2"
 
 [dev-dependencies]
 impromptu_services.workspace = true

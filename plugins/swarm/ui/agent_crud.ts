@@ -154,7 +154,7 @@ export interface AgentDeletePayload {
 /** Discriminated HTTP result returned by `AgentsApiClient` methods. */
 export type AgentsApiResult<T> =
   | { readonly ok: true; readonly status: number; readonly data: T }
-  | { readonly ok: false; readonly status: number; readonly error: string };
+  | { readonly ok: false; readonly status: number; readonly error: string; readonly code?: string };
 
 /** Transport interface for Agents CRUD, role-pool state, and plugin model-catalog queries. */
 export interface AgentsApiClient {
@@ -431,13 +431,14 @@ export function createInlineModelSelect(
   getCurrentModel: () => string,
   onSaved: (payload: AgentMutationPayload) => void,
   onPoolSaved?: (payload: RolePoolMutationPayload) => void,
+  offline = false,
 ): ImpSelect {
   const built = buildModelSelectEntries(cat.models, row.model, '', true);
   const externalNoModel = Boolean(row.isPool && row.poolCommand && !row.model);
   const poolReadOnly = Boolean(
     row.isPool && (row.poolModelEditable === false || row.poolWritable === false || externalNoModel || !api.setRolePoolModel),
   );
-  const isDisabled = built.emptyCatalog || poolReadOnly;
+  const isDisabled = built.emptyCatalog || poolReadOnly || offline;
   const sel = doc.createElement('imp-select') as ImpSelect;
   sel.size = 'sm';
   sel.dataset['action'] = 'change-agent-model';
@@ -456,8 +457,10 @@ export function createInlineModelSelect(
   sel.disabled = isDisabled;
   const readonlyReason = row.poolReadonlyReason
     || (externalNoModel ? 'External command pool has no configured model' : 'Config file is read-only');
-  sel.title = externalNoModel
-    ? readonlyReason
+  sel.title = offline
+    ? 'Unavailable offline'
+    : externalNoModel
+      ? readonlyReason
     : (built.emptyCatalog
       ? (row.model ? `${row.model} — no enabled plugin registers models` : 'No enabled plugin registers models')
       : (poolReadOnly
@@ -585,6 +588,7 @@ export function createHttpAgentsApi(opts: {
   readonly client?: ImpClient;
   readonly fetch?: typeof globalThis.fetch;
   readonly getStoreId?: () => string;
+  readonly isOffline?: () => boolean;
 } = {}): AgentsApiClient {
   const client = opts.client ?? (opts.fetch ? createImpClient({ fetch: opts.fetch }) : null);
   const withStore = (path: string, extra?: Record<string, string>): string => {
@@ -601,6 +605,9 @@ export function createHttpAgentsApi(opts: {
     signal: AbortSignal | undefined,
     map: (v: unknown) => T,
   ): Promise<AgentsApiResult<T>> => {
+    if (method !== 'GET' && opts.isOffline?.()) {
+      return { ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' };
+    }
     const activeClient = client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
     if (!activeClient) return { ok: false, status: 0, error: 'HTTP transport unavailable.' };
     const doFetch = activeClient.fetch.bind(activeClient);
@@ -728,6 +735,7 @@ export interface AgentCrudDeps {
   readonly refreshCatalog: () => Promise<ModelCatalogSnapshot>;
   readonly getExistingIds: () => readonly string[];
   readonly getStoreId?: () => string;
+  readonly isOffline?: () => boolean;
   readonly onUpserted: (payload: AgentMutationPayload, mode: 'create' | 'edit' | 'model') => void;
   readonly onPoolUpdated?: (payload: RolePoolMutationPayload) => void;
   readonly onDeleted: (agentId: string, prevVersion: number, result: AgentDeletePayload) => void;
@@ -746,6 +754,7 @@ export interface AgentCrudController {
   openDelete(agent: ClassifiedAgent, rawNode: NodeRecord | null): void;
   openRowMenu(anchor: HTMLElement, agent: ClassifiedAgent, rawNode: NodeRecord | null): void;
   syncCatalog(catalog: ModelCatalogSnapshot): void;
+  syncOffline(): void;
 }
 
 type FormMode = 'create' | 'edit' | 'model';
@@ -925,18 +934,24 @@ export function createAgentCrudController(
         ? `Current model is no longer registered. ${srcNote}`.trim()
         : srcNote;
     }
-    if (mode === 'model') submitBtn.disabled = busy || built.emptyCatalog;
+    if (mode === 'model') submitBtn.disabled = busy || built.emptyCatalog || Boolean(deps.isOffline?.());
   };
 
   const setBusy = (next: boolean): void => {
     busy = next;
+    const off = Boolean(deps.isOffline?.());
     formDlg.loading = next;
     submitBtn.loading = next;
-    submitBtn.disabled = next || (mode === 'model' && modelSelect.dataset['emptyCatalog'] === 'true');
+    submitBtn.disabled = next || off || (mode === 'model' && modelSelect.dataset['emptyCatalog'] === 'true');
+    submitBtn.title = off ? 'Unavailable offline' : '';
     cancelBtn.disabled = next;
   };
 
   const openForm = (nextMode: FormMode, initial: AgentEditableFields | null, poolRole: string | null = null): void => {
+    if (deps.isOffline?.()) {
+      showToast({ document: doc, tone: 'warn', message: 'Unavailable offline' });
+      return;
+    }
     mode = nextMode;
     editing = initial;
     editingPoolRole = nextMode === 'model' && poolRole ? poolRole : null;
@@ -1028,6 +1043,7 @@ export function createAgentCrudController(
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     if (busy) return;
+    if (deps.isOffline?.()) { setFormError('Unavailable offline'); return; }
     setFormError('');
     idField.error = '';
     tagsField.error = '';
@@ -1139,10 +1155,17 @@ export function createAgentCrudController(
 
   const delCtl = createAgentDeleteDialog(doc, sig, {
     isActive: isAgentActive,
+    ...(deps.isOffline ? { isOffline: deps.isOffline } : {}),
     deleteAgent: (id, delOpts, s) => deps.api.deleteAgent(id, delOpts, s),
     onDeleted: deps.onDeleted,
   });
-  const openDelete = delCtl.open;
+  const openDelete = (agent: ClassifiedAgent, rawNode: NodeRecord | null): void => {
+    if (deps.isOffline?.()) {
+      showToast({ document: doc, tone: 'warn', message: 'Unavailable offline' });
+      return;
+    }
+    delCtl.open(agent, rawNode);
+  };
 
   // --- Shared Row Overflow Menu ---
   const rowMenu = doc.createElement('imp-menu') as ImpMenu;
@@ -1163,6 +1186,8 @@ export function createAgentCrudController(
         rowMenu.hide();
         return;
       }
+      const off = Boolean(deps.isOffline?.());
+      const offLbl = (s: string): string => off ? `${s} (Unavailable offline)` : s;
       if (agent.isPool) {
         const poolItems: MenuItem[] = [
           { id: 'inspect', label: `Inspect @${agent.id}`, onSelect: () => deps.onInspect(agent.nodeId) },
@@ -1171,8 +1196,8 @@ export function createAgentCrudController(
         if (agent.poolModelEditable !== false && agent.poolWritable !== false && deps.api.setRolePoolModel) {
           poolItems.push({
             id: 'model',
-            label: 'Change model…',
-            onSelect: () => openForm('model', readAgentEditableFields(agent, null), agent.role),
+            label: offLbl('Change model…'),
+            ...(off ? { disabled: true } : { onSelect: () => openForm('model', readAgentEditableFields(agent, null), agent.role) }),
           });
         }
         if (agent.model) {
@@ -1182,9 +1207,9 @@ export function createAgentCrudController(
           { kind: 'separator' },
           {
             id: 'delete',
-            label: 'Delete pool…',
+            label: offLbl('Delete pool…'),
             tone: 'danger',
-            ...(agent.poolWritable === false ? { disabled: true } : { onSelect: () => openDelete(agent, null) }),
+            ...(off || agent.poolWritable === false ? { disabled: true } : { onSelect: () => openDelete(agent, null) }),
           },
         );
         rowMenu.items = poolItems;
@@ -1199,8 +1224,8 @@ export function createAgentCrudController(
       ];
       if (canMutate) {
         items.push(
-          { id: 'model', label: 'Change model…', onSelect: () => openForm('model', readAgentEditableFields(agent, rawNode)) },
-          { id: 'edit', label: 'Edit agent…', onSelect: () => openForm('edit', readAgentEditableFields(agent, rawNode)) },
+          { id: 'model', label: offLbl('Change model…'), ...(off ? { disabled: true } : { onSelect: () => openForm('model', readAgentEditableFields(agent, rawNode)) }) },
+          { id: 'edit', label: offLbl('Edit agent…'), ...(off ? { disabled: true } : { onSelect: () => openForm('edit', readAgentEditableFields(agent, rawNode)) }) },
         );
       }
       if (agent.model) {
@@ -1209,7 +1234,7 @@ export function createAgentCrudController(
       if (canMutate) {
         items.push(
           { kind: 'separator' },
-          { id: 'delete', label: 'Delete agent…', tone: 'danger', onSelect: () => openDelete(agent, rawNode) },
+          { id: 'delete', label: offLbl('Delete agent…'), tone: 'danger', ...(off ? { disabled: true } : { onSelect: () => openDelete(agent, rawNode) }) },
         );
       }
       rowMenu.items = items;
@@ -1217,6 +1242,10 @@ export function createAgentCrudController(
     },
     syncCatalog: (catalog) => {
       if (formDlg.open) applyModelOptions(catalog, modelSelect.value);
+    },
+    syncOffline: () => {
+      if (formDlg.open) setBusy(busy);
+      delCtl.sync();
     },
   };
 }

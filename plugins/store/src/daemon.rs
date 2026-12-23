@@ -130,6 +130,10 @@ fn store_daemon_command_slot() -> &'static Mutex<Option<DaemonCommand>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+pub(crate) fn registered_store_daemon_command() -> Option<DaemonCommand> {
+    store_daemon_command_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Registers the host executable and subcommand prefix (e.g. `(<current_exe>, ["store"])`) used
 /// by [`ensure_store_daemon`] when no explicit `store_bin`, `IMP_STORE_BIN`, or `[plugins.store]`
 /// external command override is configured.
@@ -151,7 +155,7 @@ fn resolve_store_listen_cmd(
     let registered = if opener.has_explicit_plugin_cmd(&StoreBackendKind::Sqlite) {
         None
     } else {
-        store_daemon_command_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+        registered_store_daemon_command()
     };
     let (program, mut args) = match registered {
         Some(cmd) => cmd,

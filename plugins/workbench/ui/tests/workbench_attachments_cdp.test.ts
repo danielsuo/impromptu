@@ -5,12 +5,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {deflateSync} from 'node:zlib';
 
 import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
 
@@ -130,6 +132,61 @@ const NOTES_SOURCE: SourceDescriptor = {
 
 const LONG_FILENAME = 'very_long_architecture_design_specification_document_for_foldable_viewport_overflow_check.md';
 
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const t = Buffer.from(type, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+
+function makeSolidPng(r: number, g: number, b: number, size = 16): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rows: Buffer[] = [];
+  for (let y = 0; y < size; y++) {
+    const row = Buffer.alloc(1 + size * 3);
+    for (let x = 0; x < size; x++) {
+      const shade = ((x + y) / (2 * size)) * 40;
+      row[1 + x * 3] = Math.min(255, Math.round(r + shade));
+      row[2 + x * 3] = Math.min(255, Math.round(g + shade));
+      row[3 + x * 3] = Math.min(255, Math.round(b + shade));
+    }
+    rows.push(row);
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(Buffer.concat(rows))),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+interface StoredMockBlob {
+  id: string;
+  filename: string;
+  mime: string;
+  data: Buffer;
+  createdMs: number;
+}
+
 function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((res, rej) => {
     const chunks: Buffer[] = [];
@@ -191,8 +248,45 @@ ${wbCss}
 <body>
   <div id="app"></div>
   <script type="module">
-    import { mountWorkbench, createMemoryUrlDriver } from '/repo/plugins/workbench/ui/dist/index.js';
+    import * as wbMod from '/repo/plugins/workbench/ui/dist/index.js';
     import { mountSpeech2Text } from '/repo/plugins/speech2text/ui/dist/index.js';
+    const { mountWorkbench, createMemoryUrlDriver } = wbMod;
+
+    // Track object URLs to assert zero leaked blob: previews on close/cancel/remove/send/dispose.
+    const liveObjectUrls = new Set();
+    let createdObjectUrls = 0;
+    const origCreate = URL.createObjectURL.bind(URL);
+    const origRevoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (obj) => {
+      const u = origCreate(obj);
+      liveObjectUrls.add(u);
+      createdObjectUrls += 1;
+      return u;
+    };
+    URL.revokeObjectURL = (u) => {
+      liveObjectUrls.delete(u);
+      return origRevoke(u);
+    };
+    window.__objUrls = () => ({ live: liveObjectUrls.size, created: createdObjectUrls });
+
+    // Track client-side in-flight POST /api/blobs calls (immune to TCP FIN vs new-SYN ordering on abort).
+    let activeBlobFetches = 0;
+    let peakBlobFetches = 0;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const urlStr = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url);
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method === 'POST' && new URL(urlStr, location.href).pathname === '/api/blobs') {
+        activeBlobFetches += 1;
+        peakBlobFetches = Math.max(peakBlobFetches, activeBlobFetches);
+        return origFetch(input, init).finally(() => {
+          activeBlobFetches = Math.max(0, activeBlobFetches - 1);
+        });
+      }
+      return origFetch(input, init);
+    };
+    window.__blobFetches = () => ({ active: activeBlobFetches, peak: peakBlobFetches });
+    window.__resetBlobFetchPeak = () => { peakBlobFetches = activeBlobFetches; };
 
     // Provide a stub SpeechRecognition constructor so the real speech2text plugin renders its mic button.
     class FakeSpeechRecognition {
@@ -210,6 +304,7 @@ ${wbCss}
     });
     const s2t = mountSpeech2Text(wb);
     window.__wb = wb;
+    window.__wbMod = wbMod;
     window.__s2t = s2t;
     window.__ready = true;
   </script>
@@ -228,9 +323,31 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
   let failNextReply = false;
   let blobSeq = 0;
   let sseSeq = 0;
+  let holdBlobUploads = false;
+  let holdRecents = false;
+  let activeBlobUploads = 0;
+  let peakBlobUploads = 0;
+  let remoteAttachmentCalls = 0;
+  let recentRequests = 0;
+  const failBlobOnce = new Set<string>();
+  const abortedBlobUploads: string[] = [];
+  const uploadedBlobNames: string[] = [];
+  const heldUploads: Array<{ filename: string; release: () => void }> = [];
+  const heldRecents: Array<() => void> = [];
+  const mockBlobs = new Map<string, StoredMockBlob>();
+  let mockRecentIds: string[] = [];
+  let extraRecentPayloads: Array<Record<string, unknown>> = [];
   const replies: Array<Record<string, unknown>> = [];
   const sseClients = new Set<ServerResponse>();
   const pageErrors: string[] = [];
+
+  const seedBlob = (filename: string, mime: string, data: Buffer, createdMs: number): StoredMockBlob => {
+    const id = sha256Hex(data);
+    const rec: StoredMockBlob = { id, filename, mime, data, createdMs };
+    mockBlobs.set(id, rec);
+    if (!mockRecentIds.includes(id)) mockRecentIds.push(id);
+    return rec;
+  };
 
   const emitStoreEvent = async (kind: string, payload: Record<string, unknown>): Promise<void> => {
     const deadline = Date.now() + 5000;
@@ -282,14 +399,16 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       deviceScaleFactor: dpr,
       mobile,
     });
-    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, maxTouchPoints: mobile ? 5 : 0 });
+    await cdp.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
     await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
   }
 
   async function pressKey(key: string): Promise<void> {
     const vkMap: Record<string, number> = {
-      ArrowDown: 40,
+      ArrowLeft: 37,
       ArrowUp: 38,
+      ArrowRight: 39,
+      ArrowDown: 40,
       Home: 36,
       End: 35,
       Enter: 13,
@@ -399,11 +518,119 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
         });
         return;
       }
+      if (p === '/api/attachments/recent' && req.method === 'GET') {
+        recentRequests += 1;
+        remoteAttachmentCalls += 1;
+        if (holdRecents) {
+          await new Promise<void>((resolve) => heldRecents.push(resolve));
+        }
+        const limit = Math.max(1, Math.min(40, Number(url.searchParams.get('limit') ?? 16) || 16));
+        const items = mockRecentIds
+          .map((id) => mockBlobs.get(id))
+          .filter((b): b is StoredMockBlob => Boolean(b))
+          .sort((a, b) => b.createdMs - a.createdMs || a.id.localeCompare(b.id))
+          .slice(0, limit)
+          .map((b) => ({
+            id: b.id,
+            blobId: b.id,
+            url: `/api/blobs/${b.id}`,
+            filename: b.filename,
+            mime_type: b.mime,
+            size_bytes: b.data.length,
+            created_ms: b.createdMs,
+            is_image: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(b.mime),
+            is_video: ['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg'].includes(b.mime),
+          }));
+        sendJson(res, 200, { ok: true, store_id: 'default', items: [...extraRecentPayloads, ...items] });
+        return;
+      }
+      if (p === '/api/blobs' && req.method === 'POST') {
+        remoteAttachmentCalls += 1;
+        const filename = url.searchParams.get('filename') ?? 'attachment';
+        const mime = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0]!.trim().toLowerCase();
+        const raw = await readBody(req);
+        activeBlobUploads += 1;
+        peakBlobUploads = Math.max(peakBlobUploads, activeBlobUploads);
+        let closedEarly = false;
+        let done = false;
+        const finishCount = (): void => {
+          if (done) return;
+          done = true;
+          activeBlobUploads = Math.max(0, activeBlobUploads - 1);
+        };
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            closedEarly = true;
+            abortedBlobUploads.push(filename);
+            finishCount();
+          }
+        });
+        if (holdBlobUploads) {
+          await new Promise<void>((resolve) => {
+            heldUploads.push({ filename, release: resolve });
+            res.once('close', resolve);
+          });
+        }
+        finishCount();
+        if (closedEarly || res.destroyed) return;
+        if (failBlobOnce.delete(filename)) {
+          sendJson(res, 422, { ok: false, error: `Simulated upload rejection for ${filename}` });
+          return;
+        }
+        if (raw.length > 8 * 1024 * 1024) {
+          sendJson(res, 413, { ok: false, error: 'attachment exceeds 8 MiB limit' });
+          return;
+        }
+        const rec = seedBlob(filename, mime, raw, Date.now());
+        uploadedBlobNames.push(filename);
+        sendJson(res, 201, {
+          ok: true,
+          store_id: 'default',
+          id: rec.id,
+          url: `/api/blobs/${rec.id}`,
+          filename: rec.filename,
+          mime_type: rec.mime,
+          size_bytes: rec.data.length,
+          created_ms: rec.createdMs,
+          is_image: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(rec.mime),
+          is_video: ['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg'].includes(rec.mime),
+        });
+        return;
+      }
+      if (p.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        remoteAttachmentCalls += 1;
+        const id = p.slice('/api/blobs/'.length);
+        const rec = mockBlobs.get(id);
+        if (!rec) {
+          if (req.method === 'HEAD') {
+            res.writeHead(404, { 'cache-control': 'no-store' });
+            res.end();
+          } else {
+            sendJson(res, 404, { error: `blob '${id}' not found` });
+          }
+          return;
+        }
+        const safeImg = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(rec.mime);
+        const headers: Record<string, string> = {
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'private, max-age=31536000, immutable',
+          'content-length': String(rec.data.length),
+          'content-type': safeImg ? rec.mime : 'application/octet-stream',
+          ...(safeImg ? {} : {
+            'content-disposition': 'attachment; filename="download"',
+            'content-security-policy': 'sandbox',
+          }),
+        };
+        res.writeHead(200, headers);
+        res.end(req.method === 'HEAD' ? undefined : rec.data);
+        return;
+      }
       if (p === '/api/attachments/sources') {
         sendJson(res, 200, { ok: true, sources: activeSources });
         return;
       }
       if (p === '/api/attachments/sources/fs/files/items' && req.method === 'GET') {
+        remoteAttachmentCalls += 1;
         if (!activeSources.some((s) => s.key === 'fs:files')) {
           sendJson(res, 404, { ok: false, code: 'not_found', reason: 'source_unavailable', error: 'Disabled' });
           return;
@@ -591,7 +818,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       const entry = params['entry'] as { level?: string; source?: string; text?: string; url?: string } | undefined;
       if (entry?.level === 'error') {
         const u = entry.url ?? '';
-        if (entry.source === 'network' && (u.includes('/api/attachments/') || u.includes('/api/reply'))) return;
+        if (entry.source === 'network' && (u.includes('/api/attachments/') || u.includes('/api/blobs') || u.includes('/api/reply'))) return;
         pageErrors.push(`log:${entry.text ?? ''} (${u})`);
       }
     });
@@ -610,6 +837,8 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
   });
 
   after(async () => {
+    while (heldUploads.length > 0) heldUploads.shift()!.release();
+    while (heldRecents.length > 0) heldRecents.shift()!.call(undefined);
     for (const c of sseClients) c.end();
     sseClients.clear();
     cdp?.close();
@@ -621,7 +850,62 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  async function setInputFiles(selector: string, files: string[]): Promise<void> {
+    const docNode = (await cdp.send('DOM.getDocument')) as { root: { nodeId: number } };
+    const inputNode = (await cdp.send('DOM.querySelector', {
+      nodeId: docNode.root.nodeId,
+      selector,
+    })) as { nodeId: number };
+    assert.ok(inputNode.nodeId > 0, `missing file input ${selector}`);
+    await cdp.send('DOM.setFileInputFiles', { nodeId: inputNode.nodeId, files });
+  }
+
+  async function openTrayAndSources(): Promise<void> {
+    if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
+      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'tray open');
+    }
+    if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"')) as boolean) {
+      await evalJs('document.querySelector(\'[data-part="attach-action-sources"]\').click()');
+    }
+  }
+
+  async function openFsSource(): Promise<void> {
+    await openTrayAndSources();
+    await waitFor('document.querySelector(\'[data-source-key="fs:files"]\') !== null', 'fs:files in source menu');
+    await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
+  }
+
+  async function clickSelector(selector: string): Promise<void> {
+    const pt = (await evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+    })()`)) as { x: number; y: number; w: number; h: number } | null;
+    assert.ok(pt && pt.w > 0 && pt.h > 0, `cannot click invisible/missing ${selector}`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+  }
+
+  async function clearAllChips(): Promise<void> {
+    await evalJs(`(() => {
+      for (const btn of Array.from(document.querySelectorAll('[data-part="attachment-remove"]'))) btn.click();
+    })()`);
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0', 'chips cleared');
+  }
+
+  async function waitUntil(fn: () => boolean, label: string, timeoutMs = 8000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  }
+
   it('1. hides paperclip with 0 sources and enforces [leading] [paperclip] [mic] [send] ordering', async () => {
+    assert.equal(recentRequests, 0, 'mount hydration must not trigger network fetch for recents');
     const hiddenWithZero = (await evalJs(`(() => {
       const btn = document.querySelector('[data-part="attach"]');
       return { hidden: btn.hidden, width: btn.getBoundingClientRect().width };
@@ -696,20 +980,104 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await maybeShot('attach_851x785_closed.png');
   });
 
-  it('2. single source opens directly, supports browse/search/keyboard/inline-error/upload, and preserves chips on failed send', async () => {
-    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+  it('2. opens 0ms 3-button empty tray for single upload source, browses fs:files when a 2nd source is registered, and preserves chips on failed send', async () => {
+    const emptyTray = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      const p = document.querySelector('[data-part="attach-picker"]');
+      const tray = document.querySelector('[data-part="attach-tray"]');
+      const rec = document.querySelector('[data-part="attach-recents"]');
+      const div = document.querySelector('.imp-wb-attach-divider');
+      const acts = Array.from(document.querySelectorAll('[data-part="attach-actions"] > button:not([hidden])'));
+      const srcBtn = document.querySelector('[data-part="attach-action-sources"]');
+      const tr = tray.getBoundingClientRect();
+      const ar = document.querySelector('[data-part="attach-actions"]').getBoundingClientRect();
+      return {
+        hidden: p.hidden,
+        view: p.dataset.view,
+        hasRecents: p.dataset.hasRecents,
+        recHidden: rec.hidden,
+        divHidden: div.hidden,
+        sourcesHidden: srcBtn.hidden,
+        hasLoadingText: p.textContent.includes('Loading'),
+        parts: acts.map((b) => b.dataset.part),
+        icons: acts.map((b) => b.querySelector('imp-icon')?.getAttribute('name')),
+        missingIcons: acts.some((b) => b.querySelector('imp-icon')?.hasAttribute('data-missing')),
+        leadingGap: Math.abs(ar.left - tr.left),
+        trailingGap: Math.abs(tr.right - ar.right),
+      };
+    })()`)) as {
+      hidden: boolean;
+      view: string;
+      hasRecents: string;
+      recHidden: boolean;
+      divHidden: boolean;
+      sourcesHidden: boolean;
+      hasLoadingText: boolean;
+      parts: string[];
+      icons: string[];
+      missingIcons: boolean;
+      leadingGap: number;
+      trailingGap: number;
+    };
+    assert.equal(emptyTray.hidden, false, 'tray opens synchronously at 0ms');
+    assert.equal(emptyTray.view, 'tray');
+    assert.equal(emptyTray.hasRecents, 'false');
+    assert.equal(emptyTray.recHidden, true);
+    assert.equal(emptyTray.divHidden, true);
+    assert.equal(emptyTray.sourcesHidden, true, 'single upload-capable source hides redundant sources button');
+    assert.equal(emptyTray.hasLoadingText, false, 'no Loading flash on tray open');
+    assert.deepEqual(emptyTray.parts, [
+      'attach-action-file',
+      'attach-action-camera',
+      'attach-action-video',
+    ]);
+    assert.deepEqual(emptyTray.icons, ['folder', 'camera', 'video']);
+    assert.equal(emptyTray.missingIcons, false);
+    assert.ok(emptyTray.leadingGap <= 1 && emptyTray.trailingGap <= 1, `unexpected empty-tray spacer: ${JSON.stringify(emptyTray)}`);
+
+    // Initial focus & roving focus skip the hidden sources button.
+    await waitFor('document.activeElement?.dataset?.part === "attach-action-file"', 'initial focus on folder file button');
+    await pressKey('ArrowLeft');
+    assert.equal(await evalJs('document.activeElement?.dataset?.part'), 'attach-action-video');
+    await pressKey('ArrowRight');
+    assert.equal(await evalJs('document.activeElement?.dataset?.part'), 'attach-action-file');
+
+    // Register a 2nd plugin source -> sources action appears with `more-horizontal` (no blank-page `file` icon).
+    await evalJs(`(() => {
+      window.__unregT2 = window.__wb.registerPlugin({
+        plugin: 'extra',
+        attachmentSources: [{ id: 'pick', label: 'Extra', icon: 'plus', order: 50, pick: async () => [] }],
+      });
+    })()`);
+    await waitFor('!document.querySelector(\'[data-part="attach-action-sources"]\').hidden', 'sources button shown for 2 sources');
+    assert.deepEqual(
+      await evalJs(`Array.from(document.querySelectorAll('[data-part="attach-actions"] > button:not([hidden])')).map((b) => b.querySelector('imp-icon')?.getAttribute('name'))`),
+      ['more-horizontal', 'folder', 'camera', 'video'],
+    );
+
+    // Drill into fs:files via the sources menu; Back returns to menu then tray.
+    await openFsSource();
     await waitFor(
       'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "source" && document.querySelectorAll(\'[data-part="attach-item"]\').length === 4',
-      'single-source direct open with 4 items',
+      'fs:files open with 4 items',
     );
     const header = (await evalJs(`(() => ({
       title: document.querySelector('[data-part="attach-title"]').textContent.trim(),
       backHidden: document.querySelector('[data-part="attach-back"]').hidden,
+      backLabel: document.querySelector('[data-part="attach-back"]').getAttribute('aria-label'),
       focusedSearch: document.activeElement === document.querySelector('[data-part="attach-search"]'),
-    }))()`)) as { title: string; backHidden: boolean; focusedSearch: boolean };
+    }))()`)) as { title: string; backHidden: boolean; backLabel: string | null; focusedSearch: boolean };
     assert.equal(header.title, 'Files');
-    assert.equal(header.backHidden, true);
+    assert.equal(header.backHidden, false);
+    assert.equal(header.backLabel, 'Back to attachment sources');
     assert.equal(header.focusedSearch, true);
+
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "sources"', 'Back returns to sources');
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'Back returns to tray');
+    await openFsSource();
+    await waitFor('document.querySelectorAll(\'[data-part="attach-item"]\').length === 4', 're-open Files source');
 
     // Keyboard navigation: ArrowDown -> src dir, Enter drills in, Up returns.
     await pressKey('ArrowDown');
@@ -771,37 +1139,26 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await evalJs('document.querySelector(\'[data-item-id="README.md"]\').click()');
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 1', 'README chip');
 
-    // Re-open if attach closed picker, then attach long file & test local upload.
-    if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
-      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
-      await waitFor(`document.querySelector('[data-item-id="${LONG_FILENAME}"]') !== null`, 'reopen picker');
-    }
+    // Re-open source browser, then attach long file & test source-validated upload.
+    await openFsSource();
+    await waitFor(`document.querySelector('[data-item-id="${LONG_FILENAME}"]') !== null`, 'reopen picker');
     await evalJs(`document.querySelector('[data-item-id="${LONG_FILENAME}"]').click()`);
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 2', 'long file chip');
 
-    // Local device upload via hidden <input type="file"> (one valid file + one blocked .env).
-    if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
-      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
-      await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'reopen for upload');
-    }
+    // Source-view device upload via hidden <input type="file"> (one valid file + one blocked .env).
+    await openFsSource();
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "source"', 'reopen source for upload');
     const localFile = join(tmpDir, 'device_note.txt');
     writeFileSync(localFile, 'uploaded from device');
-    const docNode = (await cdp.send('DOM.getDocument')) as { root: { nodeId: number } };
-    const inputNode = (await cdp.send('DOM.querySelector', {
-      nodeId: docNode.root.nodeId,
-      selector: '[data-part="attach-file-input"]',
-    })) as { nodeId: number };
-    await cdp.send('DOM.setFileInputFiles', { nodeId: inputNode.nodeId, files: [localFile] });
+    await setInputFiles('[data-part="attach-file-input"]', [localFile]);
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 3', 'uploaded chip');
 
-    // Blocked .env upload surfaces inline error.
-    if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
-      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
-      await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'reopen for .env upload');
-    }
+    // Blocked .env upload inside fs source browser surfaces inline error.
+    await openFsSource();
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "source"', 'reopen source for .env upload');
     const envFile = join(tmpDir, '.env');
     writeFileSync(envFile, 'SECRET=1');
-    await cdp.send('DOM.setFileInputFiles', { nodeId: inputNode.nodeId, files: [envFile] });
+    await setInputFiles('[data-part="attach-file-input"]', [envFile]);
     await waitFor(
       'document.querySelector(\'[data-part="attach-error"]\')?.dataset.errorReason === "sensitive_file"',
       '.env upload inline error',
@@ -869,6 +1226,17 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     assert.match(sentBody, /\[README\.md\]\(\/api\/blobs\/blob-\d+\)/);
     assert.ok(sentBody.includes(LONG_FILENAME), `missing long filename in payload: ${sentBody}`);
     assert.equal((await evalJs('document.querySelector(\'[data-part="send"]\').disabled')) as boolean, true);
+
+    // Unregistering the 2nd source while viewing the source menu returns cleanly to the 3-button tray.
+    await openTrayAndSources();
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "sources"', 'source menu open before unreg');
+    await evalJs('window.__unregT2(); delete window.__unregT2;');
+    await waitFor(
+      'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray" && document.querySelector(\'[data-part="attach-action-sources"]\').hidden',
+      'returns to 3-button tray when only fs:files remains',
+    );
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close tray after unreg');
   });
 
   it('3. multi-source menu, UI registerPlugin contribution, and live disable/re-enable lifecycle', async () => {
@@ -895,7 +1263,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     })()`);
     await waitFor('window.__wb.attachmentSources.value.length === 3', '3 total sources');
 
-    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await openTrayAndSources();
     await waitFor(
       'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "sources" && document.querySelectorAll(\'[data-part="attach-source"]\').length === 3',
       'multi-source menu with 3 sources',
@@ -917,7 +1285,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await evalJs('window.__unregUi()');
     await waitFor('document.querySelectorAll(\'[data-part="attach-source"]\').length === 2', '2 sources after unreg');
 
-    // Open Files, confirm Back button works, then re-enter Files.
+    // Open Files, confirm Back button returns to source menu and then tray, then re-enter Files.
     await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
     await waitFor(
       'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.source === "fs:files" && !document.querySelector(\'[data-part="attach-back"]\').hidden',
@@ -928,6 +1296,13 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "sources"',
       'Back returns to source menu',
     );
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await waitFor(
+      'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"',
+      'Back from source menu returns to tray',
+    );
+    await evalJs('document.querySelector(\'[data-part="attach-action-sources"]\').click()');
+    await waitFor('document.querySelector(\'[data-source-key="fs:files"]\') !== null', 're-open source menu');
     await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
     await waitFor(
       'document.querySelector(\'[data-part="attach-picker"]\')?.dataset.source === "fs:files"',
@@ -947,11 +1322,21 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await evalJs('document.querySelector(\'[data-item-id="hello"]\').click()');
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 1', 'snippet attached');
 
-    // Re-open, then disable notes too -> picker closes and paperclip hides cleanly.
+    // Re-open: single browse-only source keeps its distinct `code` icon and drills straight in;
+    // then disable notes too -> picker closes and paperclip hides cleanly.
     if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
       await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
-      await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'reopen Snippets');
+      await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'reopen tray');
     }
+    assert.deepEqual(
+      await evalJs(`Array.from(document.querySelectorAll('[data-part="attach-actions"] > button:not([hidden])')).map((b) => b.querySelector('imp-icon')?.getAttribute('name'))`),
+      ['code', 'folder', 'camera', 'video'],
+    );
+    await evalJs('document.querySelector(\'[data-part="attach-action-sources"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.source === "notes:snippets"', 'single browse-only direct open');
+    assert.equal(await evalJs('document.querySelector(\'[data-part="attach-back"]\').getAttribute("aria-label")'), 'Back to attachment tray');
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'back to tray from single browse-only');
     activeSources = [];
     disabledPlugins = ['fs', 'notes'];
     await emitStoreEvent('plugin.group_toggled', { group: 'notes', enabled: false });
@@ -967,22 +1352,113 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await waitFor('!document.querySelector(\'[data-part="attach"]\').hidden', 'paperclip restored');
   });
 
-  it('4. enforces >=44px coarse-pointer hit targets and zero overflow on 375x812 and 851x785', async () => {
-    // Attach the long-named file too so chips are stress-tested on both viewports.
+  it('4. enforces >=44px touch targets and zero overflow across 375x812, 443x862, 851x785, and 1440x900 (empty + 12 recents)', async () => {
+    // Capture compact 0-recents tray at 375x812 first.
+    await setViewport(375, 812, 2, true);
     await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', '375 empty tray');
+    await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    await maybeShot('attach_375x812_tray_empty.png');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close empty tray');
+
+    // Attach the long-named file too so chips are stress-tested on all viewports.
+    await openTrayAndSources();
     await waitFor('document.querySelector(\'[data-source-key="fs:files"]\') !== null', 'menu open');
     await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
     await waitFor(`document.querySelector('[data-item-id="${LONG_FILENAME}"]') !== null`, 'files loaded');
     await evalJs(`document.querySelector('[data-item-id="${LONG_FILENAME}"]').click()`);
     await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 2', '2 chips for layout test');
 
-    for (const vp of [
-      { width: 375, height: 812, dpr: 2, tag: '375x812' },
-      { width: 851, height: 785, dpr: 2.44, tag: '851x785' },
-    ]) {
-      await setViewport(vp.width, vp.height, vp.dpr, true);
+    // Seed 12 recent files (images, video, code, shell, XSS-named file, docs) + 1 secret payload to filter out.
+    const baseTs = 1_700_000_000_000;
+    const img1 = seedBlob('sunset.png', 'image/png', makeSolidPng(210, 95, 55, 24), baseTs + 1200);
+    seedBlob('diagram.png', 'image/png', makeSolidPng(45, 130, 195, 24), baseTs + 1100);
+    seedBlob('clip.mp4', 'video/mp4', Buffer.from('not-a-real-mp4-fallback-check'), baseTs + 1000);
+    seedBlob('main.rs', 'text/x-rust', Buffer.from('fn main() {}\n'), baseTs + 900);
+    seedBlob('deploy.sh', 'text/plain', Buffer.from('#!/bin/sh\necho ok\n'), baseTs + 800);
+    const xssName = '<img src=x onerror=window.__xss=1>.txt';
+    const xssBlob = seedBlob(xssName, 'text/plain', Buffer.from('safe text'), baseTs + 700);
+    seedBlob('forest.png', 'image/png', makeSolidPng(55, 155, 95, 24), baseTs + 600);
+    seedBlob('spec.pdf', 'application/pdf', Buffer.from('%PDF-1.4\n'), baseTs + 500);
+    seedBlob('memo.m4a', 'audio/mp4', Buffer.from('audio-bytes'), baseTs + 400);
+    seedBlob('config.json', 'application/json', Buffer.from('{"ok":true}'), baseTs + 300);
+    seedBlob('notes.md', 'text/markdown', Buffer.from('# Notes\n'), baseTs + 200);
+    seedBlob('archive.txt', 'text/plain', Buffer.from('older archive'), baseTs + 100);
+    extraRecentPayloads = [
+      { id: 'f'.repeat(64), filename: '.env.local', mime_type: 'text/plain', size_bytes: 16, created_ms: baseTs + 9999 },
+      { id: 'not-a-sha', filename: 'bad.txt', mime_type: 'text/plain', size_bytes: 16, created_ms: baseTs + 9998 },
+    ];
 
-      // Closed state.
+    // Verify 0ms open with held SWR fetch produces zero height jump and zero trailing-action shift when 12 recents arrive.
+    await setViewport(1440, 900, 1, false);
+    holdRecents = true;
+    const beforeSwr = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      const p = document.querySelector('[data-part="attach-picker"]').getBoundingClientRect();
+      const v = document.querySelector('[data-part="attach-action-video"]').getBoundingClientRect();
+      return { h: p.height, top: p.top, right: p.right, vidLeft: v.left, vidRight: v.right, tiles: document.querySelectorAll('[data-part="attach-recent"]').length };
+    })()`)) as { h: number; top: number; right: number; vidLeft: number; vidRight: number; tiles: number };
+    assert.equal(beforeSwr.tiles, 0);
+    await waitUntil(() => heldRecents.length > 0, 'held recents request');
+    holdRecents = false;
+    while (heldRecents.length > 0) heldRecents.shift()!();
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"]\').length === 12', '12 filtered recents rendered');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${img1.id}"]')?.dataset.hasMedia === 'true'`,
+      'sunset.png blob: thumbnail loaded',
+    );
+    const afterSwr = (await evalJs(`(() => {
+      const p = document.querySelector('[data-part="attach-picker"]').getBoundingClientRect();
+      const v = document.querySelector('[data-part="attach-action-video"]').getBoundingClientRect();
+      const img = document.querySelector('[data-part="attach-recent"][data-blob-id="${img1.id}"] img');
+      const xssTile = document.querySelector('[data-part="attach-recent"][data-blob-id="${xssBlob.id}"]');
+      return {
+        h: p.height,
+        top: p.top,
+        right: p.right,
+        vidLeft: v.left,
+        vidRight: v.right,
+        imgSrc: img?.getAttribute('src') ?? '',
+        xssText: xssTile?.querySelector('.imp-wb-attach-tile-name')?.textContent ?? '',
+        xssImgs: xssTile?.querySelectorAll('img').length ?? -1,
+        xssFired: Boolean(window.__xss),
+      };
+    })()`)) as {
+      h: number; top: number; right: number; vidLeft: number; vidRight: number;
+      imgSrc: string; xssText: string; xssImgs: number; xssFired: boolean;
+    };
+    assert.ok(Math.abs(afterSwr.h - beforeSwr.h) <= 0.5, `tray height shifted: ${beforeSwr.h} -> ${afterSwr.h}`);
+    assert.ok(Math.abs(afterSwr.top - beforeSwr.top) <= 0.5, `tray top shifted: ${beforeSwr.top} -> ${afterSwr.top}`);
+    assert.ok(Math.abs(afterSwr.vidRight - beforeSwr.vidRight) <= 0.5, `trailing action shifted: ${beforeSwr.vidRight} -> ${afterSwr.vidRight}`);
+    assert.ok(afterSwr.imgSrc.startsWith('blob:'), `expected blob: preview URL, got ${afterSwr.imgSrc}`);
+    assert.equal(afterSwr.xssText, xssName);
+    assert.equal(afterSwr.xssImgs, 0);
+    assert.equal(afterSwr.xssFired, false);
+    extraRecentPayloads = [];
+
+    // Re-open with held fetch: cached SWR recents appear synchronously at 0ms.
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close after SWR');
+    holdRecents = true;
+    const warmCount = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      return document.querySelectorAll('[data-part="attach-recent"]').length;
+    })()`)) as number;
+    assert.equal(warmCount, 12, 'warm SWR recents render synchronously on open');
+    holdRecents = false;
+    while (heldRecents.length > 0) heldRecents.shift()!();
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close warm tray');
+
+    for (const vp of [
+      { width: 375, height: 812, dpr: 2, mobile: true, tag: '375x812' },
+      { width: 443, height: 862, dpr: 2, mobile: true, tag: '443x862' },
+      { width: 851, height: 785, dpr: 2.44, mobile: true, tag: '851x785' },
+      { width: 1440, height: 900, dpr: 1, mobile: false, tag: '1440x900' },
+    ]) {
+      await setViewport(vp.width, vp.height, vp.dpr, vp.mobile);
+
       if (!((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean)) {
         await pressKey('Escape');
         await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', `${vp.tag} close`);
@@ -993,6 +1469,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
           return { w: r.width, h: r.height, l: r.left, r: r.right };
         };
         const chips = Array.from(document.querySelectorAll('[data-part="attachment-chip"]'));
+        const files = document.querySelector('.imp-wb-omnibox-files');
         return {
           scrollW: document.documentElement.scrollWidth,
           innerW: window.innerWidth,
@@ -1001,6 +1478,8 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
           send: box(document.querySelector('[data-part="send"]')),
           input: box(document.querySelector('imp-omnibox [data-part="input"]')),
           chipMaxRight: Math.max(0, ...chips.map((c) => c.getBoundingClientRect().right)),
+          filesScrollH: files ? files.scrollHeight : 0,
+          filesClientH: files ? files.clientHeight : 0,
         };
       })()`)) as {
         scrollW: number;
@@ -1010,22 +1489,80 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
         send: { w: number; h: number; l: number; r: number };
         input: { w: number; r: number };
         chipMaxRight: number;
+        filesScrollH: number;
+        filesClientH: number;
       };
 
       assert.ok(closed.scrollW <= closed.innerW, `${vp.tag} closed overflow: ${closed.scrollW} > ${closed.innerW}`);
-      assert.ok(closed.attach.w >= 44 && closed.attach.h >= 44, `${vp.tag} attach <44px: ${JSON.stringify(closed.attach)}`);
-      assert.ok(closed.mic.w >= 44 && closed.mic.h >= 44, `${vp.tag} mic <44px: ${JSON.stringify(closed.mic)}`);
-      assert.ok(closed.send.w >= 44 && closed.send.h >= 44, `${vp.tag} send <44px: ${JSON.stringify(closed.send)}`);
+      if (vp.mobile) {
+        assert.ok(closed.attach.w >= 44 && closed.attach.h >= 44, `${vp.tag} attach <44px: ${JSON.stringify(closed.attach)}`);
+        assert.ok(closed.mic.w >= 44 && closed.mic.h >= 44, `${vp.tag} mic <44px: ${JSON.stringify(closed.mic)}`);
+        assert.ok(closed.send.w >= 44 && closed.send.h >= 44, `${vp.tag} send <44px: ${JSON.stringify(closed.send)}`);
+      }
       assert.ok(closed.attach.r <= closed.mic.l + 0.5, `${vp.tag} attach overlaps mic`);
       assert.ok(closed.mic.r <= closed.send.l + 0.5, `${vp.tag} mic overlaps send`);
       assert.ok(closed.input.w >= 100 && closed.input.r <= closed.attach.l + 0.5, `${vp.tag} input clipped: ${JSON.stringify(closed)}`);
       assert.ok(closed.chipMaxRight <= closed.innerW + 0.5, `${vp.tag} chip overflows: ${closed.chipMaxRight} > ${closed.innerW}`);
+      assert.ok(
+        closed.filesScrollH <= closed.filesClientH,
+        `${vp.tag} spurious chip-strip vertical scrollbar: ${closed.filesScrollH} > ${closed.filesClientH}`,
+      );
 
-      // Open 2-source menu, then 1-source browser.
+      // Open tray (12 recents), then 2-source menu, then 1-source browser.
       await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
-      await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', `${vp.tag} open menu`);
-      for (const state of ['menu', 'files'] as const) {
-        if (state === 'files') {
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', `${vp.tag} open tray`);
+      await waitFor(
+        `document.querySelector('[data-part="attach-recent"][data-blob-id="${img1.id}"]')?.dataset.hasMedia === 'true'`,
+        `${vp.tag} thumb ready`,
+      );
+      await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      const trayGeom = (await evalJs(`(() => {
+        const p = document.querySelector('[data-part="attach-picker"]').getBoundingClientRect();
+        const rec = document.querySelector('[data-part="attach-recents"]');
+        const rr = rec.getBoundingClientRect();
+        const tile = document.querySelector('[data-part="attach-recent"]').getBoundingClientRect();
+        const acts = Array.from(document.querySelectorAll('[data-part="attach-actions"] > button:not([hidden])')).map((b) => {
+          const r = b.getBoundingClientRect();
+          return { part: b.dataset.part, w: r.width, h: r.height, l: r.left, r: r.right };
+        });
+        return {
+          pickerRight: p.right,
+          recW: rr.width,
+          recRight: rr.right,
+          recScrollW: rec.scrollWidth,
+          recClientW: rec.clientWidth,
+          tileW: tile.width,
+          tileH: tile.height,
+          acts,
+          camCapture: document.querySelector('[data-part="attach-camera-input"]').getAttribute('capture'),
+          vidCapture: document.querySelector('[data-part="attach-video-input"]').getAttribute('capture'),
+          camAccept: document.querySelector('[data-part="attach-camera-input"]').getAttribute('accept'),
+          vidAccept: document.querySelector('[data-part="attach-video-input"]').getAttribute('accept'),
+        };
+      })()`)) as {
+        pickerRight: number; recW: number; recRight: number; recScrollW: number; recClientW: number;
+        tileW: number; tileH: number;
+        acts: Array<{ part: string; w: number; h: number; l: number; r: number }>;
+        camCapture: string | null; vidCapture: string | null; camAccept: string | null; vidAccept: string | null;
+      };
+      assert.ok(trayGeom.recW >= 100, `${vp.tag} recents strip too narrow: ${trayGeom.recW}`);
+      assert.ok(trayGeom.recScrollW > trayGeom.recClientW, `${vp.tag} 12 recents should scroll horizontally inside strip`);
+      assert.ok(Math.abs(trayGeom.tileW - trayGeom.tileH) <= 0.5 && trayGeom.tileW >= 44, `${vp.tag} tile not >=44px square`);
+      assert.ok(trayGeom.recRight <= trayGeom.acts[0]!.l + 0.5, `${vp.tag} recents overlap trailing actions`);
+      for (const a of trayGeom.acts) {
+        assert.ok(a.w >= 44 && a.h >= 44, `${vp.tag} ${a.part} <44px: ${JSON.stringify(a)}`);
+        assert.ok(a.r <= trayGeom.pickerRight + 0.5, `${vp.tag} ${a.part} clipped past picker right`);
+      }
+      assert.equal(trayGeom.camAccept, 'image/*');
+      assert.equal(trayGeom.vidAccept, 'video/*');
+      assert.equal(trayGeom.camCapture, vp.mobile ? 'environment' : null, `${vp.tag} camera capture`);
+      assert.equal(trayGeom.vidCapture, vp.mobile ? 'environment' : null, `${vp.tag} video capture`);
+
+      for (const state of ['tray', 'menu', 'files'] as const) {
+        if (state === 'menu') {
+          await evalJs('document.querySelector(\'[data-part="attach-action-sources"]\').click()');
+          await waitFor('document.querySelector(\'[data-source-key="fs:files"]\') !== null', `${vp.tag} open menu`);
+        } else if (state === 'files') {
           await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
           await waitFor('document.querySelector(\'[data-item-id="README.md"]\') !== null', `${vp.tag} open files`);
         }
@@ -1057,9 +1594,699 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
           open.rect.bottom <= open.barTop + 0.5,
           `${vp.tag} ${state} picker overlaps omnibox bar: ${JSON.stringify(open)}`,
         );
-        await maybeShot(`attach_${vp.tag}_${state}.png`);
+        if (state === 'tray' || vp.tag === '375x812') {
+          await maybeShot(`attach_${vp.tag}_${state}.png`);
+        }
+        if (state === 'tray' && vp.tag === '443x862' && process.env['IMP_SHOT_DIR']) {
+          const prevScheme = await evalJs(`(() => {
+            const r = document.documentElement;
+            const prev = r.getAttribute('data-scheme');
+            r.setAttribute('data-scheme', 'dark');
+            return prev;
+          })()`);
+          await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+          await maybeShot('attach_443x862_tray_dark.png');
+          await evalJs(`((prev) => {
+            const r = document.documentElement;
+            if (prev === null) r.removeAttribute('data-scheme');
+            else r.setAttribute('data-scheme', prev);
+          })(${JSON.stringify(prevScheme)})`);
+        }
       }
     }
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close after vp sweep');
+
+    // Also verify default single-source (fs:files) 3-button tray [folder, camera, video] across 375/443/1440.
+    activeSources = [FS_SOURCE];
+    disabledPlugins = ['notes'];
+    await emitStoreEvent('plugin.group_toggled', { group: 'notes', enabled: false });
+    await waitFor('window.__wb.attachmentSources.value.length === 1', 'single fs:files source for 3-button sweep');
+    for (const vp of [
+      { w: 375, h: 812, dpr: 2, mobile: true, tag: '375x812' },
+      { w: 443, h: 862, dpr: 2.44, mobile: true, tag: '443x862' },
+      { w: 1440, h: 900, dpr: 1, mobile: false, tag: '1440x900' },
+    ] as const) {
+      await setViewport(vp.w, vp.h, vp.dpr, vp.mobile);
+      if ((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean) {
+        await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+        await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', `${vp.tag} single tray open`);
+      }
+      await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      const single = (await evalJs(`(() => {
+        const p = document.querySelector('[data-part="attach-picker"]').getBoundingClientRect();
+        const rr = document.querySelector('[data-part="attach-recents"]').getBoundingClientRect();
+        const acts = Array.from(document.querySelectorAll('[data-part="attach-actions"] > button:not([hidden])')).map((b) => {
+          const r = b.getBoundingClientRect();
+          return { icon: b.querySelector('imp-icon')?.getAttribute('name'), w: r.width, h: r.height, l: r.left, r: r.right };
+        });
+        return { scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth, pLeft: p.left, pRight: p.right, recRight: rr.right, acts };
+      })()`)) as {
+        scrollW: number; innerW: number; pLeft: number; pRight: number; recRight: number;
+        acts: Array<{ icon: string | null; w: number; h: number; l: number; r: number }>;
+      };
+      assert.deepEqual(single.acts.map((a) => a.icon), ['folder', 'camera', 'video'], `${vp.tag} single-source icons`);
+      assert.ok(single.scrollW <= single.innerW, `${vp.tag} single-source overflow`);
+      assert.ok(single.pLeft >= -0.5 && single.pRight <= single.innerW + 0.5, `${vp.tag} single-source bounds`);
+      assert.ok(single.recRight <= single.acts[0]!.l + 0.5, `${vp.tag} single-source recents overlap`);
+      for (const a of single.acts) {
+        assert.ok(a.w >= 44 && a.h >= 44 && a.r <= single.pRight + 0.5, `${vp.tag} action bounds: ${JSON.stringify(a)}`);
+      }
+      await maybeShot(`attach_${vp.tag}_tray_single.png`);
+      await pressKey('Escape');
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', `${vp.tag} single tray close`);
+    }
+    activeSources = [FS_SOURCE, NOTES_SOURCE];
+    disabledPlugins = [];
+    await emitStoreEvent('config.updated', { changed_paths: ['plugins.notes.enabled'] });
+    await waitFor('window.__wb.attachmentSources.value.length === 2', 'restore 2 sources after sweep');
+    await clearAllChips();
+  });
+
+  it('5. supports recent 1-tap attach/toggle/dedup, stale-blob prune, roving keyboard, dismiss, cancel, and <250ms/reduced motion', async () => {
+    // Keep each test isolated if a prior assertion fails.
+    holdBlobUploads = false;
+    while (heldUploads.length > 0) heldUploads.shift()!.release();
+    if (!((await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden')) as boolean)) {
+      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'reset picker closed');
+    }
+    await clearAllChips();
+    await setViewport(1440, 900, 1, false);
+    const firstId = [...mockBlobs.values()].sort((a, b) => b.createdMs - a.createdMs)[0]!.id;
+    const stale = seedBlob('ephemeral.txt', 'text/plain', Buffer.from('gone-soon'), 1_700_000_005_000);
+
+    // Type draft text and verify it survives picker open, cancel, Escape, outside tap, and view switch.
+    await evalJs(`(() => {
+      const box = document.querySelector('#workbench-omnibox');
+      box.value = 'Keep this draft';
+      box.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+
+    // Full-motion check: compositor-only opacity/transform, <250ms, entering -> open -> exiting -> closed.
+    await evalJs('document.documentElement.dataset.motion = "full"');
+    const motionOpen = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      const p = document.querySelector('[data-part="attach-picker"]');
+      const cs = getComputedStyle(p);
+      return {
+        state: p.dataset.state,
+        prop: cs.transitionProperty,
+        dur: cs.transitionDuration,
+      };
+    })()`)) as { state: string; prop: string; dur: string };
+    assert.ok(motionOpen.state === 'entering' || motionOpen.state === 'open', `state=${motionOpen.state}`);
+    assert.equal(motionOpen.prop, 'opacity, transform');
+    const enterMs = parseFloat(motionOpen.dur) * (motionOpen.dur.endsWith('ms') ? 1 : 1000);
+    assert.ok(enterMs > 0 && enterMs < 250, `expected 0 < enterMs < 250, got ${motionOpen.dur}`);
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.state === "open"', 'motion settled open');
+
+    const motionExit = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      const p = document.querySelector('[data-part="attach-picker"]');
+      const cs = getComputedStyle(p);
+      return { state: p.dataset.state, dur: cs.transitionDuration, expanded: document.querySelector('[data-part="attach"]').getAttribute('aria-expanded') };
+    })()`)) as { state: string; dur: string; expanded: string | null };
+    assert.equal(motionExit.state, 'exiting');
+    assert.equal(motionExit.expanded, 'false');
+    const exitMs = parseFloat(motionExit.dur) * (motionExit.dur.endsWith('ms') ? 1 : 1000);
+    assert.ok(exitMs > 0 && exitMs < 250, `expected 0 < exitMs < 250, got ${motionExit.dur}`);
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'motion exit complete');
+
+    // Reduced-motion check: instant 0s transition & immediate close.
+    await evalJs('document.documentElement.dataset.motion = "reduce"');
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    const reduced = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach"]').click();
+      const p = document.querySelector('[data-part="attach-picker"]');
+      const cs = getComputedStyle(p);
+      return { state: p.dataset.state, dur: cs.transitionDuration, transform: cs.transform };
+    })()`)) as { state: string; dur: string; transform: string };
+    assert.equal(reduced.state, 'open');
+    assert.equal(parseFloat(reduced.dur), 0);
+    assert.equal(reduced.transform, 'none');
+
+    // Wait for stale tile, then test roving keyboard navigation (Home/End/ArrowLeft/ArrowRight).
+    await waitFor(`document.querySelector('[data-part="attach-recent"][data-blob-id="${stale.id}"]') !== null`, 'stale tile visible');
+    await evalJs('document.querySelector(\'[data-part="attach-recent"]\').focus()');
+    await pressKey('End');
+    assert.equal(await evalJs('document.activeElement?.dataset?.part'), 'attach-action-video');
+    await pressKey('ArrowLeft');
+    assert.equal(await evalJs('document.activeElement?.dataset?.part'), 'attach-action-camera');
+    await pressKey('ArrowLeft');
+    assert.equal(await evalJs('document.activeElement?.dataset?.part'), 'attach-action-file');
+    await pressKey('Home');
+    assert.equal(await evalJs('document.activeElement?.dataset?.blobId'), stale.id);
+    await pressKey('ArrowRight');
+    assert.equal(await evalJs('document.activeElement?.dataset?.blobId'), firstId);
+
+    // 1-tap recent attach closes tray at 0ms and stages chip; re-open shows selected state; tap again toggles off.
+    const tapped = (await evalJs(`(() => {
+      document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').click();
+      return {
+        expanded: document.querySelector('[data-part="attach"]').getAttribute('aria-expanded'),
+        chips: document.querySelectorAll('[data-part="attachment-chip"]').length,
+      };
+    })()`)) as { expanded: string | null; chips: number };
+    assert.equal(tapped.expanded, 'false', 'recent tap closes tray at 0ms');
+    assert.equal(tapped.chips, 1, 'recent tap mounts optimistic chip at 0ms');
+    await waitFor(
+      `document.querySelector('[data-part="attachment-chip"][data-blob-id="${firstId}"]')?.dataset.state === 'ready'`,
+      'recent chip verified ready',
+    );
+
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'reopen tray for toggle');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]')?.dataset.hasMedia === 'true'`,
+      'selected thumb ready',
+    );
+    const selState = (await evalJs(`(() => {
+      const t = document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]');
+      return { selected: t.dataset.selected, pressed: t.getAttribute('aria-pressed') };
+    })()`)) as { selected: string; pressed: string | null };
+    assert.deepEqual(selState, { selected: 'true', pressed: 'true' });
+    await maybeShot('attach_1440x900_tray_selected.png');
+
+    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').click()`);
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0', 'toggle removes chip');
+    assert.equal(
+      await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${firstId}"]').getAttribute('aria-pressed')`),
+      'false',
+    );
+
+    // Canceling native File/Camera/Video pickers leaves draft and tray intact.
+    await evalJs(`(() => {
+      for (const part of ['attach-file-input', 'attach-camera-input', 'attach-video-input']) {
+        document.querySelector('[data-part="' + part + '"]').dispatchEvent(new Event('cancel'));
+      }
+    })()`);
+    assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+
+    // Verify File/Camera/Video buttons: direct showOpenFilePicker (cancel, re-entrancy, draft pinning,
+    // partial getFile() error, policy-block fallback + sticky bypass) and synchronous <input type="file"> fallback.
+    assert.equal(await evalJs('typeof window.showOpenFilePicker'), 'function', 'Chromium exposes showOpenFilePicker in secure context');
+    await evalJs(`(() => {
+      window.__origShowOpenFilePicker = Object.getOwnPropertyDescriptor(window, 'showOpenFilePicker');
+      window.__origUserActivation = Object.getOwnPropertyDescriptor(navigator, 'userActivation');
+      window.__fileInputClicks = 0;
+      window.__onFileInputClick = (e) => { e.preventDefault(); window.__fileInputClicks += 1; };
+      document.querySelector('[data-part="attach-file-input"]').addEventListener('click', window.__onFileInputClick);
+    })()`);
+    try {
+      // (a) Unavailable showOpenFilePicker -> synchronous <input type="file"> fallback for File, plus Camera/Video.
+      const clickedInputs = (await evalJs(`(() => {
+        Object.defineProperty(window, 'showOpenFilePicker', { value: undefined, configurable: true, writable: true });
+        const seen = [];
+        for (const [btnPart, inpPart] of [
+          ['attach-action-file', 'attach-file-input'],
+          ['attach-action-camera', 'attach-camera-input'],
+          ['attach-action-video', 'attach-video-input'],
+        ]) {
+          const inp = document.querySelector('[data-part="' + inpPart + '"]');
+          const onClick = (e) => { e.preventDefault(); seen.push(inpPart); };
+          inp.addEventListener('click', onClick, { once: true });
+          document.querySelector('[data-part="' + btnPart + '"]').click();
+        }
+        return seen;
+      })()`)) as string[];
+      assert.deepEqual(clickedInputs, ['attach-file-input', 'attach-camera-input', 'attach-video-input']);
+
+      // (b) Direct showOpenFilePicker cancel (AbortError) keeps tray open + draft intact and never clicks fallback input.
+      await evalJs(`(() => {
+        window.__fileInputClicks = 0;
+        window.__pickerCalls = [];
+        Object.defineProperty(window, 'showOpenFilePicker', {
+          configurable: true,
+          writable: true,
+          value: async (opts) => {
+            window.__pickerCalls.push(opts);
+            throw new DOMException('The user aborted a request.', 'AbortError');
+          },
+        });
+      })()`);
+      await clickSelector('[data-part="attach-action-file"]');
+      await waitFor('window.__pickerCalls.length === 1', 'showOpenFilePicker invoked on cancel test');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(await evalJs('window.__pickerCalls'), [{ multiple: true }]);
+      assert.equal(await evalJs('window.__fileInputClicks'), 0, 'AbortError must not trigger fallback input');
+      assert.equal(await evalJs('document.querySelector(\'[data-part="attach-picker"]\').dataset.view'), 'tray');
+      assert.equal(await evalJs('document.querySelector(\'[data-part="attach-picker"]\').hidden'), false);
+      assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+
+      // (c) Source-view unfiltered "Upload from device" also routes through showOpenFilePicker.
+      await openFsSource();
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "source"', 'fs source open for uploadBtn');
+      await clickSelector('[data-part="attach-upload"]');
+      await waitFor('window.__pickerCalls.length === 2', 'uploadBtn calls showOpenFilePicker');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(await evalJs('window.__fileInputClicks'), 0, 'uploadBtn AbortError must not trigger fallback input');
+      await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+      await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'back to tray after uploadBtn');
+
+      // (d) Double-tap re-entrancy guard, click-time draft pinning, and partial handle.getFile() failure.
+      await evalJs(`(() => {
+        window.__pickerCalls = [];
+        window.__resolvePicker = null;
+        Object.defineProperty(window, 'showOpenFilePicker', {
+          configurable: true,
+          writable: true,
+          value: (opts) => {
+            window.__pickerCalls.push(opts);
+            return new Promise((r) => { window.__resolvePicker = r; });
+          },
+        });
+        window.__wb.setParams({ thread: 'msg-pick' });
+      })()`);
+      await clickSelector('[data-part="attach-action-file"]');
+      await clickSelector('[data-part="attach-action-file"]');
+      await waitFor('typeof window.__resolvePicker === "function"', 'pending showOpenFilePicker');
+      assert.equal(await evalJs('window.__pickerCalls.length'), 1, 'concurrent tap ignored while picker is open');
+      await evalJs(`(() => {
+        window.__wb.setParams({ thread: '' });
+        window.__resolvePicker([
+          { name: 'picked_direct.txt', getFile: async () => new File(['direct'], 'picked_direct.txt', { type: 'text/plain' }) },
+          { name: 'missing.pdf', getFile: async () => { throw new DOMException('File missing', 'NotFoundError'); } },
+        ]);
+      })()`);
+      await waitUntil(() => uploadedBlobNames.includes('picked_direct.txt'), 'picked_direct.txt uploaded');
+      await waitFor('document.body.textContent.includes("missing.pdf")', 'partial getFile failure toast shown');
+      assert.equal(await evalJs('window.__fileInputClicks'), 0, 'partial getFile failure must not reopen fallback input');
+      assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attachment-chip"]\').length'), 0, 'did not leak into omni draft');
+      await evalJs('window.__wb.setParams({ thread: "msg-pick" })');
+      await waitFor(
+        'document.querySelector(\'[data-part="attachment-chip"] .imp-wb-attach-chip-label\')?.textContent === "picked_direct.txt"',
+        'picked_direct.txt pinned to msg-pick draft',
+      );
+      await clearAllChips();
+      await evalJs('window.__wb.setParams({ thread: "" })');
+      assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+
+      // (e) Policy block (NotAllowedError) with expired activation shows inline retry message and sticks to fallback on next tap.
+      await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+      await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'reopen tray for policy block');
+      await evalJs(`(() => {
+        window.__pickerCalls = [];
+        window.__fileInputClicks = 0;
+        window.__fakeActivation = { isActive: true, hasBeenActive: true };
+        Object.defineProperty(navigator, 'userActivation', { get: () => window.__fakeActivation, configurable: true });
+        Object.defineProperty(window, 'showOpenFilePicker', {
+          configurable: true,
+          writable: true,
+          value: async (opts) => {
+            window.__pickerCalls.push(opts);
+            window.__fakeActivation.isActive = false;
+            throw new DOMException('Blocked by policy', 'NotAllowedError');
+          },
+        });
+      })()`);
+      await clickSelector('[data-part="attach-action-file"]');
+      await waitFor(
+        'document.querySelector(\'[data-part="attach-error"]\')?.dataset.errorReason === "activation_expired"',
+        'inline retry error shown when activation expired after policy block',
+      );
+      assert.equal(await evalJs('window.__fileInputClicks'), 0);
+      await evalJs('window.__fakeActivation.isActive = true');
+      await clickSelector('[data-part="attach-action-file"]');
+      await waitFor('window.__fileInputClicks === 1', 'next tap uses fallback input directly');
+      assert.equal(await evalJs('window.__pickerCalls.length'), 1, 'sticky bypass skips blocked showOpenFilePicker');
+      assert.equal(await evalJs('document.querySelector(\'[data-part="attach-error"]\').hidden'), true, 'retry clears error');
+    } finally {
+      await evalJs(`(() => {
+        document.querySelector('[data-part="attach-file-input"]')?.removeEventListener('click', window.__onFileInputClick);
+        if (window.__origShowOpenFilePicker) Object.defineProperty(window, 'showOpenFilePicker', window.__origShowOpenFilePicker);
+        else delete window.showOpenFilePicker;
+        if (window.__origUserActivation) Object.defineProperty(navigator, 'userActivation', window.__origUserActivation);
+        else delete navigator.userActivation;
+        delete window.__origShowOpenFilePicker;
+        delete window.__origUserActivation;
+        delete window.__fakeActivation;
+        delete window.__fileInputClicks;
+        delete window.__onFileInputClick;
+        delete window.__pickerCalls;
+        delete window.__resolvePicker;
+      })()`);
+    }
+
+    // Delete stale blob from server while tray is open -> tapping removes chip, shows error hint, and prunes tile.
+    mockBlobs.delete(stale.id);
+    mockRecentIds = mockRecentIds.filter((id) => id !== stale.id);
+    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${stale.id}"]').click()`);
+    await waitFor(
+      'document.querySelector(\'[data-part="command-hint"]\')?.textContent?.includes("no longer available")',
+      'stale blob error hint',
+    );
+    assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attachment-chip"]\').length'), 0);
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'reopen after prune');
+    assert.equal(
+      await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${stale.id}"]') === null`),
+      true,
+      'stale recent pruned immediately',
+    );
+
+    // Outside tap dismisses without clearing draft.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 100, y: 100, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 100, y: 100, button: 'left', clickCount: 1 });
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'outside tap closes tray');
+    assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+
+    // View switch dismisses without clearing draft.
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'open before view switch');
+    await evalJs('window.__wb.navigateView("agents")');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'view switch closes tray');
+    await evalJs('window.__wb.navigateView("quota")');
+    assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    // Clearing emulated prefers-reduced-motion triggers theme.ts to reset data-motion when motionScale='system'.
+    await evalJs('new Promise((r) => requestAnimationFrame(() => { document.documentElement.dataset.motion = "reduce"; r(); }))');
+  });
+
+  it('6. stages files/camera/video/paste/drop at 0ms with concurrency=3, keyed DOM, abort, retry, send-when-ready, and draft pinning', async () => {
+    await setViewport(1440, 900, 1, false);
+    await evalJs('document.documentElement.dataset.motion = "reduce"; window.__resetBlobFetchPeak();');
+    const f1 = join(tmpDir, 'c1.png');
+    const f2 = join(tmpDir, 'c2.txt');
+    const f3 = join(tmpDir, 'c3.txt');
+    const f4 = join(tmpDir, 'c4.txt');
+    writeFileSync(f1, makeSolidPng(180, 60, 140, 16));
+    writeFileSync(f2, 'cancel-me');
+    writeFileSync(f3, 'fail-once-then-retry');
+    writeFileSync(f4, 'fourth-queued');
+
+    holdBlobUploads = true;
+    peakBlobUploads = 0;
+    abortedBlobUploads.length = 0;
+    heldUploads.length = 0;
+    failBlobOnce.add('c3.txt');
+
+    // Open tray, pick 4 files -> tray closes at 0ms, all 4 chips appear immediately while uploads are held.
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'open tray for batch');
+    await setInputFiles('[data-part="attach-file-input"]', [f1, f2, f3, f4]);
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 4', '4 optimistic chips');
+    const optState = (await evalJs(`(() => {
+      const chips = Array.from(document.querySelectorAll('[data-part="attachment-chip"]'));
+      window.__chip1 = chips[0];
+      window.__chip1Img = chips[0].querySelector('img');
+      window.__chip1Src = window.__chip1Img?.getAttribute('src') ?? '';
+      return {
+        pickerHidden: document.querySelector('[data-part="attach-picker"]').hidden,
+        pickerState: document.querySelector('[data-part="attach-picker"]').dataset.state,
+        expanded: document.querySelector('[data-part="attach"]').getAttribute('aria-expanded'),
+        states: chips.map((c) => c.dataset.state),
+        names: chips.map((c) => c.querySelector('.imp-wb-attach-chip-label').textContent),
+        imgSrc: window.__chip1Src,
+      };
+    })()`)) as {
+      pickerHidden: boolean; pickerState: string | undefined; expanded: string | null;
+      states: string[]; names: string[]; imgSrc: string;
+    };
+    assert.equal(optState.expanded, 'false', JSON.stringify(optState));
+    assert.equal(optState.pickerHidden, true, JSON.stringify(optState));
+    assert.deepEqual(optState.states, ['uploading', 'uploading', 'uploading', 'uploading']);
+    assert.deepEqual(optState.names, ['c1.png', 'c2.txt', 'c3.txt', 'c4.txt']);
+    assert.ok(optState.imgSrc.startsWith('blob:'), 'instant local objectURL thumbnail on c1.png');
+
+    // Bounded concurrency: exactly 3 in flight, 4th waits.
+    await waitUntil(() => heldUploads.length === 3, '3 concurrent uploads started');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(heldUploads.length, 3, '4th upload must wait behind concurrency cap 3');
+    assert.equal(peakBlobUploads, 3);
+    assert.deepEqual(await evalJs('window.__blobFetches()'), { active: 3, peak: 3 });
+
+    // Abort c2.txt mid-upload -> chip disappears, request aborts, c4.txt starts immediately, c1 DOM untouched.
+    await evalJs('document.querySelector(\'[aria-label="Cancel c2.txt"]\').click()');
+    assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attachment-chip"]\').length'), 3);
+    await waitUntil(() => abortedBlobUploads.includes('c2.txt'), 'c2.txt aborted on server');
+    await waitUntil(() => heldUploads.some((u) => u.filename === 'c4.txt'), 'c4.txt started after abort');
+    assert.equal(activeBlobUploads, 3);
+    assert.deepEqual(await evalJs('window.__blobFetches()'), { active: 3, peak: 3 });
+
+    // Release c4 before c1 (out of order) + c3 (fails 422 once) -> insertion order & c1 chip/img identity preserved.
+    heldUploads.find((u) => u.filename === 'c4.txt')!.release();
+    heldUploads.find((u) => u.filename === 'c3.txt')!.release();
+    heldUploads.find((u) => u.filename === 'c1.png')!.release();
+    await waitFor(
+      'document.querySelectorAll(\'[data-part="attachment-chip"][data-state="ready"]\').length === 2 && document.querySelectorAll(\'[data-part="attachment-chip"][data-state="failed"]\').length === 1',
+      'c1/c4 ready and c3 failed',
+    );
+    const preserved = (await evalJs(`(() => {
+      const chips = Array.from(document.querySelectorAll('[data-part="attachment-chip"]'));
+      return {
+        names: chips.map((c) => c.querySelector('.imp-wb-attach-chip-label').textContent),
+        sameChip: chips[0] === window.__chip1,
+        sameImg: chips[0].querySelector('img') === window.__chip1Img,
+        sameSrc: chips[0].querySelector('img')?.getAttribute('src') === window.__chip1Src,
+        retryVisible: !document.querySelector('[aria-label="Retry c3.txt"]')?.hidden,
+      };
+    })()`)) as { names: string[]; sameChip: boolean; sameImg: boolean; sameSrc: boolean; retryVisible: boolean };
+    assert.deepEqual(preserved.names, ['c1.png', 'c3.txt', 'c4.txt']);
+    assert.equal(preserved.sameChip, true, 'chip DOM node preserved across uploading -> ready');
+    assert.equal(preserved.sameImg, true, 'img DOM node preserved with zero re-decode');
+    assert.equal(preserved.sameSrc, true, 'local blob: URL preserved across uploading -> ready');
+    assert.equal(preserved.retryVisible, true);
+
+    // 1-tap retry on c3.txt retains File; test send-when-ready cancel and then auto-flush.
+    heldUploads.length = 0;
+    await evalJs('document.querySelector(\'[aria-label="Retry c3.txt"]\').click()');
+    await waitUntil(() => heldUploads.some((u) => u.filename === 'c3.txt'), 'c3.txt retry started');
+    const repliesBefore = replies.length;
+    await evalJs('document.querySelector(\'[data-part="send"]\').click()');
+    await waitFor('!document.querySelector(\'[data-part="send-pending"]\').hidden', 'send-pending banner visible');
+    assert.equal(replies.length, repliesBefore, 'does not send prematurely while uploading');
+    await evalJs('document.querySelector(\'[data-part="send-pending-cancel"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="send-pending"]\').hidden', 'send-pending canceled');
+    assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
+
+    // Re-arm send-when-ready and release c3.txt -> auto-sends with all 3 attachments and clears draft.
+    await evalJs('document.querySelector(\'[data-part="send"]\').click()');
+    await waitFor('!document.querySelector(\'[data-part="send-pending"]\').hidden', 'send-pending re-armed');
+    holdBlobUploads = false;
+    while (heldUploads.length > 0) heldUploads.shift()!.release();
+    await waitUntil(() => replies.length === repliesBefore + 1, 'auto-sent after c3.txt completed');
+    const autoBody = String(replies[replies.length - 1]!['body'] ?? '');
+    assert.ok(autoBody.includes('Keep this draft') && autoBody.includes('c1.png') && autoBody.includes('c3.txt') && autoBody.includes('c4.txt'), autoBody);
+    assert.ok(!autoBody.includes('c2.txt'), 'canceled file must not be sent');
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0', 'chips cleared after auto-send');
+    assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), '');
+
+    // Camera & video inputs + synchronous paste/drop + >2 MiB photo upload.
+    const camFile = join(tmpDir, 'cam_big.jpg');
+    writeFileSync(camFile, Buffer.alloc(2 * 1024 * 1024 + 4096, 0x42));
+    const vidFile = join(tmpDir, 'rec.mp4');
+    writeFileSync(vidFile, Buffer.from('video-capture-bytes'));
+    await setInputFiles('[data-part="attach-camera-input"]', [camFile]);
+    await setInputFiles('[data-part="attach-video-input"]', [vidFile]);
+    const syncPasteDrop = (await evalJs(`(() => {
+      const inp = document.querySelector('#workbench-omnibox').inputElement;
+      const dt1 = new DataTransfer();
+      dt1.items.add(new File(['pasted'], 'pasted.txt', { type: 'text/plain' }));
+      inp.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt1 }));
+      const afterPaste = document.querySelectorAll('[data-part="attachment-chip"]').length;
+      const dt2 = new DataTransfer();
+      dt2.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+      document.querySelector('.imp-wb-omnibox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt2 }));
+      const afterDrop = document.querySelectorAll('[data-part="attachment-chip"]').length;
+      return { afterPaste, afterDrop };
+    })()`)) as { afterPaste: number; afterDrop: number };
+    assert.equal(syncPasteDrop.afterPaste, 3);
+    assert.equal(syncPasteDrop.afterDrop, 4);
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"][data-state="ready"]\').length === 4', 'camera/video/paste/drop ready');
+    assert.ok(uploadedBlobNames.includes('cam_big.jpg') && uploadedBlobNames.includes('rec.mp4'));
+    await clearAllChips();
+
+    // Draft-switch pinning: start upload on thread t-1, switch to omni before it completes.
+    holdBlobUploads = true;
+    heldUploads.length = 0;
+    await evalJs('window.__wb.setParams({ thread: "msg-t1" })');
+    const pinFile = join(tmpDir, 'pinned_t1.txt');
+    writeFileSync(pinFile, 'belongs-to-t1');
+    await setInputFiles('[data-part="attach-file-input"]', [pinFile]);
+    await waitUntil(() => heldUploads.some((u) => u.filename === 'pinned_t1.txt'), 'pinned_t1 upload started');
+    await evalJs('window.__wb.setParams({ thread: "" })');
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"]\').length === 0', 'omni has 0 chips');
+    holdBlobUploads = false;
+    while (heldUploads.length > 0) heldUploads.shift()!.release();
+    await waitUntil(() => uploadedBlobNames.includes('pinned_t1.txt'), 'pinned_t1 finished');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attachment-chip"]\').length'), 0, 'did not leak into omni');
+    await evalJs('window.__wb.setParams({ thread: "msg-t1" })');
+    await waitFor(
+      'document.querySelector(\'[data-part="attachment-chip"] .imp-wb-attach-chip-label\')?.textContent === "pinned_t1.txt"',
+      'pinned_t1 landed on thread draft',
+    );
+    await clearAllChips();
+    await evalJs('window.__wb.setParams({ thread: "" })');
+    await evalJs('delete window.__chip1; delete window.__chip1Img; delete window.__chip1Src;');
+  });
+
+  it('7. keeps local File/Camera/Video staging working offline, gates remote sources/recents, enforces max-16, wipes on signOut, and leaks 0 objectURLs', async () => {
+    holdBlobUploads = false;
+    while (heldUploads.length > 0) heldUploads.shift()!.release();
+    failBlobOnce.clear();
+    await evalJs('window.__wb.setParams({ thread: "" })');
+    await clearAllChips();
+    await setViewport(443, 862, 2, true);
+    const uncached = seedBlob('remote_only.txt', 'text/plain', Buffer.from('never-cached-locally'), Date.now() + 5000);
+    // Refresh tray once online so remote_only.txt enters snap:recent_attachments without caching its blob.
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor(`document.querySelector('[data-part="attach-recent"][data-blob-id="${uncached.id}"]') !== null`, 'uncached recent listed');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before offline');
+
+    // Enforce MAX_DRAFT_ATTACHMENTS = 16 and non-overlapping >=44px coarse-pointer chip remove targets.
+    await evalJs(`(() => {
+      const dt = new DataTransfer();
+      for (let i = 0; i < 2; i++) {
+        dt.items.add(new File(['long-' + i], 'very_long_architecture_design_spec_' + i + '.txt', { type: 'text/plain' }));
+      }
+      for (let i = 2; i < 18; i++) dt.items.add(new File(['n' + i], 'cap_' + i + '.txt', { type: 'text/plain' }));
+      document.querySelector('.imp-wb-omnibox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await waitFor('document.querySelectorAll(\'[data-part="attachment-chip"][data-state="ready"]\').length === 16', 'capped at 16 chips');
+    assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attachment-chip"]\').length'), 16);
+    const chipHits = (await evalJs(`(() => {
+      const files = document.querySelector('.imp-wb-omnibox-files');
+      const fr = files.getBoundingClientRect();
+      const rms = Array.from(document.querySelectorAll('[data-part="attachment-remove"]'));
+      const rects = rms.map((b) => ({ b, label: b.getAttribute('aria-label'), r: b.getBoundingClientRect() }));
+      const overlaps = [];
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i].r, c = rects[j].r;
+          if (a.left < c.right - 0.5 && a.right > c.left + 0.5 && a.top < c.bottom - 0.5 && a.bottom > c.top + 0.5) {
+            overlaps.push([rects[i].label, rects[j].label]);
+          }
+        }
+      }
+      const hits = rects
+        .filter(({ r }) => r.top >= fr.top - 1 && r.bottom <= fr.bottom + 1)
+        .map(({ b, label, r }) => {
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { label, w: r.width, h: r.height, hitSelf: hit === b, hitLabel: hit?.getAttribute('aria-label') ?? null };
+        });
+      const r0 = rects[0].r;
+      const hit0 = document.elementFromPoint(r0.left + r0.width / 2, r0.top + r0.height / 2);
+      const barHits = ['attach', 'mic', 'send'].map((part) => {
+        const el = document.querySelector('[data-part="' + part + '"]');
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.bottom - 4);
+        return { part, ok: hit?.closest('[data-part="' + part + '"]') === el };
+      });
+      return {
+        filesH: fr.height,
+        overlaps,
+        hits,
+        hit0Label: hit0?.getAttribute('aria-label') ?? null,
+        barHits,
+        scrollW: document.documentElement.scrollWidth,
+        innerW: window.innerWidth,
+      };
+    })()`)) as {
+      filesH: number;
+      overlaps: Array<[string | null, string | null]>;
+      hits: Array<{ label: string | null; w: number; h: number; hitSelf: boolean; hitLabel: string | null }>;
+      hit0Label: string | null;
+      barHits: Array<{ part: string; ok: boolean }>;
+      scrollW: number;
+      innerW: number;
+    };
+    assert.equal(chipHits.hit0Label, 'Remove very_long_architecture_design_spec_0.txt', JSON.stringify(chipHits));
+    assert.deepEqual(chipHits.overlaps, [], `overlapping chip remove hit targets: ${JSON.stringify(chipHits.overlaps)}`);
+    assert.ok(chipHits.hits.length >= 2, `expected >=2 visible chip remove targets: ${JSON.stringify(chipHits)}`);
+    for (const h of chipHits.hits) {
+      assert.ok(h.w >= 44 && h.h >= 44, `chip remove <44px: ${JSON.stringify(h)}`);
+      assert.equal(h.hitSelf, true, `chip remove occluded: ${JSON.stringify(h)}`);
+    }
+    for (const bh of chipHits.barHits) {
+      assert.equal(bh.ok, true, `omnibox ${bh.part} occluded by chip hit target`);
+    }
+    assert.ok(chipHits.filesH <= 144, `16-chip strip too tall on mobile: ${chipHits.filesH}`);
+    assert.ok(chipHits.scrollW <= chipHits.innerW, `16-chip overflow: ${chipHits.scrollW} > ${chipHits.innerW}`);
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor(`document.querySelector('[data-part="attach-recent"][data-blob-id="${uncached.id}"]') !== null`, 'tray open at cap');
+    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${uncached.id}"]').click()`);
+    await waitFor('document.querySelector(\'[data-part="attach-error"]\')?.dataset.errorReason === "max_attachments"', 'max_attachments inline error');
+    await pressKey('Escape');
+    await clearAllChips();
+
+    // Go offline: paperclip stays enabled, uncached recent & browse-only source are gated, zero remote calls.
+    await evalJs('window.__wb.setOnline(false)');
+    await new Promise((r) => setTimeout(r, 80));
+    const callsBefore = remoteAttachmentCalls;
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'offline tray open');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${uncached.id}"]')?.disabled === true`,
+      'uncached recent disabled offline',
+    );
+    const offTray = (await evalJs(`(() => ({
+      attachDisabled: document.querySelector('[data-part="attach"]').disabled,
+      uncachedTitle: document.querySelector('[data-part="attach-recent"][data-blob-id="${uncached.id}"]').title,
+      fileDisabled: document.querySelector('[data-part="attach-action-file"]').disabled,
+      camDisabled: document.querySelector('[data-part="attach-action-camera"]').disabled,
+      vidDisabled: document.querySelector('[data-part="attach-action-video"]').disabled,
+    }))()`)) as {
+      attachDisabled: boolean; uncachedTitle: string;
+      fileDisabled: boolean; camDisabled: boolean; vidDisabled: boolean;
+    };
+    assert.equal(offTray.attachDisabled, false);
+    assert.equal(offTray.uncachedTitle, 'Unavailable offline');
+    assert.equal(offTray.fileDisabled, false);
+    assert.equal(offTray.camDisabled, false);
+    assert.equal(offTray.vidDisabled, false);
+
+    // Source menu gates browse-only notes:snippets; fs:files shows Unavailable offline without hitting network.
+    await evalJs('document.querySelector(\'[data-part="attach-action-sources"]\').click()');
+    await waitFor('document.querySelector(\'[data-source-key="notes:snippets"]\') !== null', 'offline source menu');
+    const notesOff = (await evalJs(`(() => {
+      const n = document.querySelector('[data-source-key="notes:snippets"]');
+      return { disabled: n.disabled, title: n.title };
+    })()`)) as { disabled: boolean; title: string };
+    assert.deepEqual(notesOff, { disabled: true, title: 'Unavailable offline' });
+    await evalJs('document.querySelector(\'[data-source-key="fs:files"]\').click()');
+    await waitFor(
+      'document.querySelector(\'[data-part="attach-empty"]\')?.textContent === "Unavailable offline"',
+      'fs browse gated offline',
+    );
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await evalJs('document.querySelector(\'[data-part="attach-back"]\').click()');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.view === "tray"', 'back to offline tray');
+
+    // Local camera file stages offline into IDB + blob.upload outbox with 0 network calls.
+    const offFile = join(tmpDir, 'offline_shot.png');
+    const offBytes = makeSolidPng(90, 90, 210, 16);
+    writeFileSync(offFile, offBytes);
+    await setInputFiles('[data-part="attach-camera-input"]', [offFile]);
+    await waitFor(
+      `document.querySelector('[data-part="attachment-chip"][data-blob-id="${sha256Hex(offBytes)}"]')?.dataset.state === 'ready'`,
+      'offline camera photo staged',
+    );
+    assert.equal(remoteAttachmentCalls, callsBefore, 'zero remote attachment/blob calls while offline');
+
+    // Also verify snap:recent_attachments is populated, then wiped on signOut (purgeInstance), with 0 leaked objectURLs.
+    const snapBefore = await evalJs('window.__wb.offlineCache.getPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY).then(Boolean)');
+    assert.equal(snapBefore, true);
+    await clearAllChips();
+    const urlsBeforeSignOut = (await evalJs('window.__objUrls()')) as { live: number; created: number };
+    assert.ok(urlsBeforeSignOut.created > 0, 'expected objectURLs to have been exercised');
+    assert.equal(urlsBeforeSignOut.live, 0, `leaked objectURLs after close/clear: ${JSON.stringify(urlsBeforeSignOut)}`);
+
+    await evalJs('window.__wb.signOut({ navigate: false })');
+    const afterSignOut = (await evalJs(`(async () => {
+      const dbs = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
+      return {
+        impDbs: dbs.map((d) => d.name || '').filter((n) => n.startsWith('imp-ui-v2:default:')),
+        urls: window.__objUrls(),
+      };
+    })()`)) as { impDbs: string[]; urls: { live: number; created: number } };
+    assert.deepEqual(afterSignOut.impDbs, [], 'purgeInstance wiped default instance IDB including cached recents');
+    assert.equal(afterSignOut.urls.live, 0, 'zero leaked objectURLs after signOut');
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   });
 });

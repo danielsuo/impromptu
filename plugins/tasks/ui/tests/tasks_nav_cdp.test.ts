@@ -43,6 +43,9 @@ function resolveAssetPath(urlPath: string): string | null {
   if (clean.startsWith('/core/transports/')) {
     return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
   }
+  if (clean.startsWith('/core/webmcp/')) {
+    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+  }
   if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice('/core/'.length).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/components/')) {
     const rest = clean.slice('/components/'.length);
@@ -655,14 +658,14 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
           }
           if (counts.expectBadge && counts.expectBlocked) {
             assert.ok(audit.dualGapPx !== null && audit.dualGapPx >= 1, `${tag} dual badges must not overlap (gap=${audit.dualGapPx})`);
-            assert.equal(audit.tasksAria, 'Tasks · 120 in progress, 108 blocked');
+            assert.equal(audit.tasksAria, 'Tasks · 120 in progress, 108 tasks blocked');
             if (SHOTS_DIR && sevenSlots && (vp.w === 375 || vp.w === 443 || vp.w === 1440)) {
               mkdirSync(SHOTS_DIR, { recursive: true });
               const { data } = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
               writeFileSync(resolve(SHOTS_DIR, `tasks_dual_99_${vp.w}x${vp.h}.png`), Buffer.from(data, 'base64'));
             }
           } else if (counts.expectBlocked) {
-            assert.equal(audit.tasksAria, 'Tasks · 4 blocked');
+            assert.equal(audit.tasksAria, 'Tasks · 4 tasks blocked');
             if (SHOTS_DIR && sevenSlots && vp.w === 443) {
               mkdirSync(SHOTS_DIR, { recursive: true });
               const { data } = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });

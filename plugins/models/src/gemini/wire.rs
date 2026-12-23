@@ -7,6 +7,7 @@ use super::{
 use impromptu_turn::{ChunkSink, Message, ModelReply, Part, StreamChunk, ToolCall, ToolResult};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::time::Instant;
 
 fn encode_gemini_part(part: &Part) -> Value {
@@ -94,55 +95,814 @@ fn encode_gemini_turn(msg: &Message, split_tool_error: bool) -> Value {
     json!({ "role": role, "parts": parts })
 }
 
-pub fn sanitize_gemini_schema(val: &mut Value) {
-    if *val == Value::Bool(true) {
+/// Field names shared by Gemini Developer API (`v1beta`) and Vertex AI `Schema` protos.
+const GEMINI_SCHEMA_ALLOWED_KEYS: &[&str] = &[
+    "type",
+    "format",
+    "title",
+    "description",
+    "nullable",
+    "default",
+    "items",
+    "minItems",
+    "maxItems",
+    "enum",
+    "properties",
+    "propertyOrdering",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "example",
+    "anyOf",
+];
+
+/// Fields permitted alongside `anyOf` by Gemini/Vertex function-schema validation.
+const GEMINI_ANY_OF_SIBLING_KEYS: &[&str] =
+    &["anyOf", "title", "description", "default", "nullable"];
+
+/// Fields permitted when `type` is omitted on a schema node.
+const GEMINI_UNTYPED_ALLOWED_KEYS: &[&str] = &["anyOf", "title", "description", "default"];
+
+const GEMINI_VALID_TYPES: &[&str] =
+    &["string", "number", "integer", "boolean", "array", "object", "null"];
+
+const MAX_SCHEMA_SANITIZE_DEPTH: usize = 64;
+const MAX_SCHEMA_NOTE_VALUE_LEN: usize = 120;
+
+fn is_valid_gemini_type(s: &str) -> bool {
+    GEMINI_VALID_TYPES.iter().any(|t| s.eq_ignore_ascii_case(t))
+}
+
+fn schema_type_is(obj: &Map<String, Value>, expected: &str) -> bool {
+    obj.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case(expected))
+}
+
+fn is_null_schema_branch(v: &Value) -> bool {
+    let Some(o) = v.as_object() else {
+        return false;
+    };
+    if schema_type_is(o, "null") {
+        return true;
+    }
+    if o.get("type").is_none() && o.get("const").is_some_and(Value::is_null) {
+        return true;
+    }
+    o.get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.len() == 1 && a[0].as_str().is_some_and(|t| t.eq_ignore_ascii_case("null")))
+}
+
+fn append_schema_note(obj: &mut Map<String, Value>, note: String) {
+    match obj.get_mut("description") {
+        Some(Value::String(existing)) if !existing.trim().is_empty() => {
+            if !existing.contains(&note) {
+                let trimmed = existing.trim_end();
+                let merged = format!("{trimmed} ({note})");
+                *existing = merged;
+            }
+        }
+        _ => {
+            obj.insert("description".into(), Value::String(note));
+        }
+    }
+}
+
+fn infer_scalar_value_type(v: &Value) -> Option<&'static str> {
+    match v {
+        Value::String(_) => Some("string"),
+        Value::Bool(_) => Some("boolean"),
+        Value::Number(n) if n.is_i64() || n.is_u64() => Some("integer"),
+        Value::Number(_) => Some("number"),
+        Value::Array(_) => Some("array"),
+        Value::Object(_) => Some("object"),
+        Value::Null => None,
+    }
+}
+
+fn push_unique_string(arr: &mut Vec<Value>, s: String) {
+    if !arr.iter().any(|v| v.as_str() == Some(s.as_str())) {
+        arr.push(Value::String(s));
+    }
+}
+
+fn merge_schema_object_into(dst: &mut Map<String, Value>, src: Map<String, Value>) {
+    for (k, v) in src {
+        match k.as_str() {
+            "properties" => {
+                if let Value::Object(src_props) = v {
+                    if let Some(Value::Object(dst_props)) = dst.get_mut("properties") {
+                        for (pk, pv) in src_props {
+                            dst_props.entry(pk).or_insert(pv);
+                        }
+                    } else {
+                        dst.insert("properties".into(), Value::Object(src_props));
+                    }
+                }
+            }
+            "required" => {
+                if let Value::Array(src_req) = v {
+                    let entry = dst
+                        .entry("required")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(dst_req) = entry {
+                        for item in src_req {
+                            if let Value::String(s) = item {
+                                push_unique_string(dst_req, s);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                dst.entry(k).or_insert(v);
+            }
+        }
+    }
+}
+
+fn resolve_local_ref<'a>(raw_ref: &str, defs: &'a Map<String, Value>) -> Option<(String, &'a Value)> {
+    let raw_key = raw_ref
+        .strip_prefix("#/$defs/")
+        .or_else(|| raw_ref.strip_prefix("#/definitions/"))?;
+    if raw_key.contains('/') {
+        return None;
+    }
+    let key = raw_key.replace("~1", "/").replace("~0", "~");
+    let target = defs.get(&key)?;
+    Some((key, target))
+}
+
+fn sanitize_combinator_branches(
+    variants: Vec<Value>,
+    defs: &Map<String, Value>,
+    active_refs: &mut Vec<String>,
+    depth: usize,
+) -> (Vec<Value>, bool) {
+    let mut had_null = false;
+    let mut out = Vec::new();
+    for v in variants {
+        if v == Value::Bool(false) {
+            continue;
+        }
+        if is_null_schema_branch(&v) {
+            had_null = true;
+            continue;
+        }
+        let mut branch = v;
+        sanitize_gemini_schema_inner(&mut branch, defs, active_refs, depth + 1);
+        if branch.as_object().is_some_and(|o| schema_type_is(o, "null")) {
+            had_null = true;
+            continue;
+        }
+        // Flatten pure nested `{"anyOf": [...]}` wrappers to avoid redundant nesting.
+        let nested = branch.as_object().and_then(|o| {
+            (o.len() == 1)
+                .then(|| o.get("anyOf").and_then(Value::as_array).cloned())
+                .flatten()
+        });
+        if let Some(inner) = nested {
+            out.extend(inner);
+        } else {
+            out.push(branch);
+        }
+    }
+    (out, had_null)
+}
+
+fn is_object_branch(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        schema_type_is(o, "object") || (o.get("type").is_none() && o.contains_key("properties"))
+    })
+}
+
+fn distribute_shared_object_fields_into_any_of(obj: &mut Map<String, Value>) {
+    let shared_props = match obj.remove("properties") {
+        Some(Value::Object(m)) if !m.is_empty() => Some(m),
+        _ => None,
+    };
+    let shared_req: Vec<String> = match obj.remove("required") {
+        Some(Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if shared_props.is_none() && shared_req.is_empty() {
+        return;
+    }
+    let Some(Value::Array(branches)) = obj.get_mut("anyOf") else {
+        return;
+    };
+    if branches.is_empty() || !branches.iter().all(is_object_branch) {
+        return;
+    }
+    for branch in branches.iter_mut() {
+        let Some(b_obj) = branch.as_object_mut() else {
+            continue;
+        };
+        b_obj.entry("type").or_insert_with(|| json!("object"));
+        if !b_obj.get("properties").is_some_and(Value::is_object) {
+            b_obj.insert("properties".into(), Value::Object(Map::new()));
+        }
+        let Some(Value::Object(b_props)) = b_obj.get_mut("properties") else {
+            continue;
+        };
+        if let Some(sp) = &shared_props {
+            for (pk, pv) in sp {
+                b_props.entry(pk.clone()).or_insert_with(|| pv.clone());
+            }
+        }
+        let valid_reqs: Vec<String> = shared_req
+            .iter()
+            .filter(|r| b_props.contains_key(r.as_str()))
+            .cloned()
+            .collect();
+        if !valid_reqs.is_empty() {
+            let entry = b_obj
+                .entry("required")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(b_req) = entry {
+                for r in valid_reqs {
+                    push_unique_string(b_req, r);
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_const_and_enum(obj: &mut Map<String, Value>) {
+    if let Some(const_val) = obj.remove("const") {
+        obj.remove("enum");
+        match const_val {
+            Value::String(s) if !s.is_empty() => {
+                let explicit_non_string = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.eq_ignore_ascii_case("string"));
+                if explicit_non_string {
+                    if obj.get("format").and_then(Value::as_str) == Some("enum") {
+                        obj.remove("format");
+                    }
+                    if s.len() <= MAX_SCHEMA_NOTE_VALUE_LEN {
+                        append_schema_note(obj, format!("Must be {s:?}."));
+                    }
+                } else {
+                    obj.entry("type").or_insert_with(|| json!("string"));
+                    obj.insert("enum".into(), json!([s]));
+                }
+            }
+            Value::String(_) => {
+                if obj.get("format").and_then(Value::as_str) == Some("enum") {
+                    obj.remove("format");
+                }
+                if obj.get("type").is_none() {
+                    obj.insert("type".into(), json!("string"));
+                }
+                if schema_type_is(obj, "string") {
+                    obj.entry("maxLength").or_insert_with(|| json!(0));
+                }
+                append_schema_note(obj, "Must be \"\".".into());
+            }
+            Value::Null => {
+                if obj.contains_key("type") || obj.contains_key("anyOf") {
+                    obj.entry("nullable").or_insert_with(|| json!(true));
+                } else {
+                    obj.insert("type".into(), json!("null"));
+                }
+            }
+            other => {
+                if let Some(inferred) = infer_scalar_value_type(&other) {
+                    obj.entry("type").or_insert_with(|| json!(inferred));
+                }
+                if let Ok(rendered) = serde_json::to_string(&other) {
+                    if rendered.len() <= MAX_SCHEMA_NOTE_VALUE_LEN {
+                        append_schema_note(obj, format!("Must be {rendered}."));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(enum_val) = obj.remove("enum") else {
+        return;
+    };
+    let Value::Array(items) = enum_val else {
+        return;
+    };
+    let non_null: Vec<Value> = items.into_iter().filter(|v| !v.is_null()).collect();
+    if non_null.is_empty() {
+        if obj.get("format").and_then(Value::as_str) == Some("enum") {
+            obj.remove("format");
+        }
+        return;
+    }
+    let explicit_non_string = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.eq_ignore_ascii_case("string"));
+    let all_non_empty_strings = non_null
+        .iter()
+        .all(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    if !explicit_non_string && all_non_empty_strings {
+        obj.entry("type").or_insert_with(|| json!("string"));
+        obj.insert("enum".into(), Value::Array(non_null));
+        return;
+    }
+    if obj.get("format").and_then(Value::as_str) == Some("enum") {
+        obj.remove("format");
+    }
+    if obj.get("type").is_none() {
+        let mut inferred: Option<&'static str> = None;
+        let mut uniform = true;
+        for v in &non_null {
+            let cur = infer_scalar_value_type(v);
+            match (inferred, cur) {
+                (None, Some(t)) => inferred = Some(t),
+                (Some(a), Some(b)) if a == b => {}
+                (Some("integer"), Some("number")) | (Some("number"), Some("integer")) => {
+                    inferred = Some("number");
+                }
+                _ => {
+                    uniform = false;
+                    break;
+                }
+            }
+        }
+        if uniform {
+            if let Some(t) = inferred {
+                obj.insert("type".into(), json!(t));
+            }
+        }
+    }
+    if let Ok(rendered) = serde_json::to_string(&non_null) {
+        if rendered.len() <= MAX_SCHEMA_NOTE_VALUE_LEN {
+            append_schema_note(obj, format!("Allowed values: {rendered}."));
+        }
+    }
+}
+
+fn sanitize_gemini_schema_inner(
+    val: &mut Value,
+    defs: &Map<String, Value>,
+    active_refs: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_SANITIZE_DEPTH || val.is_boolean() {
         *val = json!({});
         return;
     }
     if let Some(arr) = val.as_array_mut() {
         for item in arr {
-            sanitize_gemini_schema(item);
+            sanitize_gemini_schema_inner(item, defs, active_refs, depth + 1);
         }
         return;
     }
     let Some(obj) = val.as_object_mut() else {
         return;
     };
-    obj.remove("$schema");
-    obj.remove("$id");
-    obj.remove("additionalProperties");
-    for k in ["anyOf", "oneOf", "allOf"] {
-        if let Some(variants) = obj.get(k).and_then(Value::as_array) {
-            let non_null: Vec<_> = variants
-                .iter()
-                .filter(|v| v["type"].as_str() != Some("null"))
-                .collect();
-            if variants.len() > 1
-                && non_null.len() == 1
-                && (k == "anyOf" || obj.get("type").is_none())
-            {
-                if let Some(inner) = non_null[0].as_object().cloned() {
-                    obj.remove(k);
-                    for (ik, iv) in inner {
-                        obj.entry(ik).or_insert(iv);
-                    }
+
+    // Capture any local `definitions` / `$defs` before stripping so `$ref` targets inline cleanly.
+    let mut scoped_defs: Cow<'_, Map<String, Value>> = Cow::Borrowed(defs);
+    for defs_key in ["definitions", "$defs"] {
+        if let Some(Value::Object(local)) = obj.remove(defs_key) {
+            scoped_defs.to_mut().extend(local);
+        }
+    }
+
+    let mut pushed_ref: Option<String> = None;
+    if let Some(ref_val) = obj.remove("$ref") {
+        let resolved = ref_val
+            .as_str()
+            .and_then(|r| resolve_local_ref(r, &scoped_defs))
+            .map(|(k, target)| (k, target.clone()));
+        match resolved {
+            Some((key, Value::Object(target_obj))) if !active_refs.contains(&key) => {
+                active_refs.push(key.clone());
+                pushed_ref = Some(key);
+                merge_schema_object_into(obj, target_obj);
+            }
+            Some((_, Value::Bool(_))) => {}
+            _ => {
+                if !obj.contains_key("type")
+                    && !obj.contains_key("anyOf")
+                    && !obj.contains_key("oneOf")
+                    && !obj.contains_key("allOf")
+                {
+                    obj.insert("type".into(), json!("object"));
                 }
             }
         }
     }
-    if let Some(Value::Array(ts)) = obj.get_mut("type") {
-        ts.retain(|t| t != "null");
-        if ts.len() == 1 {
-            let single = ts.remove(0);
-            obj.insert("type".into(), single);
+
+    obj.remove("$schema");
+    obj.remove("$id");
+    obj.remove("additionalProperties");
+
+    // Merge `allOf` subschemas (absent from public Gemini/Vertex `Schema`).
+    if let Some(Value::Array(subs)) = obj.remove("allOf") {
+        for mut sub in subs {
+            sanitize_gemini_schema_inner(&mut sub, &scoped_defs, active_refs, depth + 1);
+            if let Value::Object(sub_obj) = sub {
+                merge_schema_object_into(obj, sub_obj);
+            }
         }
     }
-    if let Some(Value::Array(es)) = obj.get_mut("enum") {
-        es.retain(|v| !v.is_null());
+
+    // Collapse nullable/singleton `anyOf`/`oneOf` and normalize multi-variant unions to `anyOf`
+    // (the sole union keyword in public Gemini/Vertex `Schema`).
+    let mut normalized_any_of: Option<Vec<Value>> = None;
+    for comb in ["anyOf", "oneOf"] {
+        let Some(Value::Array(variants)) = obj.remove(comb) else {
+            continue;
+        };
+        let (mut branches, had_null) =
+            sanitize_combinator_branches(variants, &scoped_defs, active_refs, depth);
+        match branches.len() {
+            0 => {
+                if had_null && !obj.contains_key("type") && normalized_any_of.is_none() {
+                    obj.insert("type".into(), json!("null"));
+                }
+            }
+            1 => {
+                if let Value::Object(inner) = branches.remove(0) {
+                    merge_schema_object_into(obj, inner);
+                }
+            }
+            _ => {
+                if had_null {
+                    obj.entry("nullable").or_insert_with(|| json!(true));
+                }
+                normalized_any_of.get_or_insert(branches);
+            }
+        }
     }
-    for v in obj.values_mut() {
-        sanitize_gemini_schema(v);
+    if let Some(branches) = normalized_any_of {
+        obj.insert("anyOf".into(), Value::Array(branches));
     }
+
+    // Normalize `type` (single string or JSON Schema union array `["string", "null"]`).
+    if let Some(type_val) = obj.remove("type") {
+        match type_val {
+            Value::String(s) if is_valid_gemini_type(&s) => {
+                obj.insert("type".into(), Value::String(s));
+            }
+            Value::Array(ts) => {
+                let mut had_null = false;
+                let mut non_null: Vec<String> = Vec::new();
+                for t in ts {
+                    let Some(s) = t.as_str() else {
+                        continue;
+                    };
+                    if s.eq_ignore_ascii_case("null") {
+                        had_null = true;
+                    } else if is_valid_gemini_type(s)
+                        && !non_null.iter().any(|e| e.eq_ignore_ascii_case(s))
+                    {
+                        non_null.push(s.to_owned());
+                    }
+                }
+                match non_null.len() {
+                    0 if had_null && !obj.contains_key("anyOf") => {
+                        obj.insert("type".into(), json!("null"));
+                    }
+                    1 => {
+                        obj.insert("type".into(), Value::String(non_null.remove(0)));
+                    }
+                    n if n > 1 && !obj.contains_key("anyOf") => {
+                        if had_null {
+                            obj.entry("nullable").or_insert_with(|| json!(true));
+                        }
+                        let branches = non_null.into_iter().map(|t| json!({ "type": t })).collect();
+                        obj.insert("anyOf".into(), Value::Array(branches));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    sanitize_const_and_enum(obj);
+
+    // Map numeric draft-07 `exclusiveMinimum`/`exclusiveMaximum` onto `minimum`/`maximum`.
+    let is_int = schema_type_is(obj, "integer");
+    if let Some(ex_min) = obj.remove("exclusiveMinimum") {
+        if ex_min.is_number() && !obj.contains_key("minimum") {
+            let bound = match ex_min.as_i64() {
+                Some(i) if is_int => i.checked_add(1).map_or(ex_min, |n| json!(n)),
+                _ => ex_min,
+            };
+            obj.insert("minimum".into(), bound);
+        }
+    }
+    if let Some(ex_max) = obj.remove("exclusiveMaximum") {
+        if ex_max.is_number() && !obj.contains_key("maximum") {
+            let bound = match ex_max.as_i64() {
+                Some(i) if is_int => i.checked_sub(1).map_or(ex_max, |n| json!(n)),
+                _ => ex_max,
+            };
+            obj.insert("maximum".into(), bound);
+        }
+    }
+
+    // Normalize draft 2020-12 `prefixItems` and draft-07 tuple `items: [...]` into a single Schema.
+    if let Some(prefix) = obj.remove("prefixItems") {
+        let replace_items =
+            !obj.contains_key("items") || obj.get("items").is_some_and(Value::is_boolean);
+        if replace_items && prefix.is_array() {
+            obj.insert("items".into(), prefix);
+        }
+    }
+    if let Some(items_val) = obj.remove("items") {
+        match items_val {
+            Value::Bool(false) => {
+                obj.entry("maxItems").or_insert_with(|| json!(0));
+            }
+            Value::Bool(true) => {
+                obj.insert("items".into(), json!({}));
+            }
+            Value::Object(_) => {
+                let mut sub = items_val;
+                sanitize_gemini_schema_inner(&mut sub, &scoped_defs, active_refs, depth + 1);
+                obj.insert("items".into(), sub);
+            }
+            Value::Array(arr) => {
+                let (mut branches, had_null) =
+                    sanitize_combinator_branches(arr, &scoped_defs, active_refs, depth);
+                let collapsed = match branches.len() {
+                    0 => json!({}),
+                    1 => {
+                        let mut single = branches.remove(0);
+                        if had_null {
+                            if let Some(so) = single.as_object_mut() {
+                                if so.contains_key("type") || so.contains_key("anyOf") {
+                                    so.entry("nullable").or_insert_with(|| json!(true));
+                                }
+                            }
+                        }
+                        single
+                    }
+                    _ => {
+                        let mut m = Map::new();
+                        m.insert("anyOf".into(), Value::Array(branches));
+                        if had_null {
+                            m.insert("nullable".into(), json!(true));
+                        }
+                        Value::Object(m)
+                    }
+                };
+                obj.insert("items".into(), collapsed);
+            }
+            _ => {}
+        }
+    }
+
+    // Recurse into each property's schema without mutating user property keys (e.g. `const`, `$id`).
+    if let Some(Value::Object(mut props)) = obj.remove("properties") {
+        props.retain(|k, _| !k.is_empty());
+        for prop_schema in props.values_mut() {
+            sanitize_gemini_schema_inner(prop_schema, &scoped_defs, active_refs, depth + 1);
+        }
+        obj.insert("properties".into(), Value::Object(props));
+    }
+
+    if obj.contains_key("anyOf") {
+        // Handle `#[serde(flatten)]` tagged enums that emit sibling `properties`/`required` next to
+        // `oneOf`/`anyOf`: Gemini/Vertex reject non-metadata fields alongside `anyOf`.
+        distribute_shared_object_fields_into_any_of(obj);
+        obj.retain(|k, v| {
+            GEMINI_ANY_OF_SIBLING_KEYS.contains(&k.as_str())
+                && match k.as_str() {
+                    "title" | "description" => v.is_string(),
+                    "nullable" => v.is_boolean(),
+                    _ => true,
+                }
+        });
+        if pushed_ref.is_some() {
+            active_refs.pop();
+        }
+        return;
+    }
+
+    // Fail-closed allowlist & scalar type check against the Gemini/Vertex `Schema` proto
+    // (leaves `default` and `example` literal JSON payloads untouched).
+    obj.retain(|k, v| {
+        if !GEMINI_SCHEMA_ALLOWED_KEYS.contains(&k.as_str()) {
+            return false;
+        }
+        match k.as_str() {
+            "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minLength"
+            | "maxLength" => v.as_i64().is_some(),
+            "minimum" | "maximum" => v.is_number(),
+            "format" | "title" | "description" | "pattern" => v.is_string(),
+            "nullable" => v.is_boolean(),
+            "required" | "propertyOrdering" => v.is_array(),
+            _ => true,
+        }
+    });
+
+    // Ensure `type` is populated whenever type-specific constraints are present.
+    if !obj.contains_key("type") {
+        let inferred = if obj.contains_key("properties")
+            || obj.contains_key("minProperties")
+            || obj.contains_key("maxProperties")
+        {
+            Some("object")
+        } else if obj.contains_key("items")
+            || obj.contains_key("minItems")
+            || obj.contains_key("maxItems")
+        {
+            Some("array")
+        } else if obj.contains_key("enum")
+            || obj.contains_key("minLength")
+            || obj.contains_key("maxLength")
+            || obj.contains_key("pattern")
+            || obj.contains_key("format")
+        {
+            Some("string")
+        } else if obj.contains_key("minimum") || obj.contains_key("maximum") {
+            Some("number")
+        } else {
+            None
+        };
+        if let Some(ty) = inferred {
+            obj.insert("type".into(), json!(ty));
+        } else {
+            obj.retain(|k, _| GEMINI_UNTYPED_ALLOWED_KEYS.contains(&k.as_str()));
+        }
+    }
+
+    if !schema_type_is(obj, "array") {
+        obj.remove("items");
+    }
+    if !schema_type_is(obj, "object") {
+        obj.remove("properties");
+    }
+
+    // `required` and `propertyOrdering` are only valid when `properties` is non-empty, and every
+    // `required` entry must exist in `properties`.
+    let prop_keys: Vec<String> = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    if prop_keys.is_empty() {
+        obj.remove("required");
+        obj.remove("propertyOrdering");
+    } else {
+        if let Some(Value::Array(req)) = obj.remove("required") {
+            let mut clean = Vec::new();
+            for r in req {
+                if let Value::String(s) = r {
+                    if prop_keys.iter().any(|k| k == &s) {
+                        push_unique_string(&mut clean, s);
+                    }
+                }
+            }
+            if !clean.is_empty() {
+                obj.insert("required".into(), Value::Array(clean));
+            }
+        }
+        if let Some(Value::Array(ord)) = obj.remove("propertyOrdering") {
+            let mut clean = Vec::new();
+            for o in ord {
+                if let Value::String(s) = o {
+                    if prop_keys.iter().any(|k| k == &s) {
+                        push_unique_string(&mut clean, s);
+                    }
+                }
+            }
+            if !clean.is_empty() {
+                obj.insert("propertyOrdering".into(), Value::Array(clean));
+            }
+        }
+    }
+
+    if pushed_ref.is_some() {
+        active_refs.pop();
+    }
+}
+
+/// Sanitizes an arbitrary JSON Schema node into the subset accepted by Gemini Developer API and
+/// Vertex AI `Schema` protos (rewriting string `"const"` to `"enum"`, dropping
+/// non-string `"const"`/`"enum"`, resolving non-cyclic local `$ref`/`$defs`, normalizing
+/// `oneOf`/`allOf`/tuple `items`, and stripping unsupported JSON Schema draft keywords).
+pub fn sanitize_gemini_schema(val: &mut Value) {
+    let empty = Map::new();
+    let mut active_refs = Vec::new();
+    sanitize_gemini_schema_inner(val, &empty, &mut active_refs, 0);
+}
+
+/// Sanitizes a root `FunctionDeclaration.parameters` schema, ensuring top-level `type: "object"`
+/// as required by Gemini/Vertex `ValidateFunctionDeclaration` (flattening top-level `anyOf`
+/// object unions when present).
+pub fn sanitize_gemini_parameters_schema(val: &mut Value) {
+    sanitize_gemini_schema(val);
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(branches)) = obj.remove("anyOf") {
+        obj.remove("nullable");
+        if !branches.is_empty() && branches.iter().all(is_object_branch) {
+            let mut merged_props = Map::new();
+            let mut common_req: Option<Vec<String>> = None;
+            for branch in branches {
+                let Some(mut b_obj) = branch.as_object().cloned() else {
+                    continue;
+                };
+                let b_req: Vec<String> = match b_obj.remove("required") {
+                    Some(Value::Array(a)) => a
+                        .into_iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                common_req = Some(match common_req {
+                    None => b_req,
+                    Some(mut prev) => {
+                        prev.retain(|k| b_req.iter().any(|r| r == k));
+                        prev
+                    }
+                });
+                if let Some(Value::Object(b_props)) = b_obj.remove("properties") {
+                    for (pk, pv) in b_props {
+                        match merged_props.get_mut(&pk) {
+                            None => {
+                                merged_props.insert(pk, pv);
+                            }
+                            Some(existing) if *existing == pv => {}
+                            Some(existing) => merge_union_property_schema(existing, pv),
+                        }
+                    }
+                }
+            }
+            obj.insert("type".into(), json!("object"));
+            if !merged_props.is_empty() {
+                let req: Vec<Value> = common_req
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|k| merged_props.contains_key(k.as_str()))
+                    .map(Value::String)
+                    .collect();
+                obj.insert("properties".into(), Value::Object(merged_props));
+                if !req.is_empty() {
+                    obj.insert("required".into(), Value::Array(req));
+                }
+            }
+            return;
+        }
+        obj.insert("type".into(), json!("object"));
+        return;
+    }
+    if !schema_type_is(obj, "object") {
+        obj.retain(|k, _| matches!(k.as_str(), "title" | "description"));
+        obj.insert("type".into(), json!("object"));
+    }
+}
+
+fn merge_union_property_schema(existing: &mut Value, incoming: Value) {
+    // Merge string enum discriminators (e.g. `{"type":"string","enum":["a"]}` U `["b"]`).
+    let enum_merge = existing.as_object().zip(incoming.as_object()).and_then(|(a, b)| {
+        if !schema_type_is(a, "string") || !schema_type_is(b, "string") {
+            return None;
+        }
+        let ea = a.get("enum")?.as_array()?;
+        let eb = b.get("enum")?.as_array()?;
+        let mut combined = ea.clone();
+        for item in eb {
+            if let Some(s) = item.as_str() {
+                push_unique_string(&mut combined, s.to_owned());
+            }
+        }
+        Some(combined)
+    });
+    if let Some(combined) = enum_merge {
+        if let Some(a) = existing.as_object_mut() {
+            a.insert("enum".into(), Value::Array(combined));
+        }
+        return;
+    }
+    if let Some(arr) = existing
+        .as_object_mut()
+        .and_then(|o| o.get_mut("anyOf"))
+        .and_then(Value::as_array_mut)
+    {
+        if !arr.contains(&incoming) {
+            arr.push(incoming);
+        }
+        return;
+    }
+    let prev = existing.take();
+    *existing = json!({ "anyOf": [prev, incoming] });
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,7 +934,7 @@ fn build_gemini_tools_array(tools: &[Value], google_search: bool, url_context: b
                 });
                 if t["parameters"].is_object() {
                     let mut params = t["parameters"].clone();
-                    sanitize_gemini_schema(&mut params);
+                    sanitize_gemini_parameters_schema(&mut params);
                     decl["parameters"] = params;
                 }
                 decl

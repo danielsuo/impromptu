@@ -1910,3 +1910,432 @@ async fn gemini_effort_maps_model_family_thinking_config_inproc_and_oop() {
     drop(peer);
     let _ = io_task.await.unwrap();
 }
+
+const STRICT_GEMINI_SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "format",
+    "title",
+    "description",
+    "nullable",
+    "default",
+    "items",
+    "minItems",
+    "maxItems",
+    "enum",
+    "properties",
+    "propertyOrdering",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "example",
+    "anyOf",
+];
+
+const STRICT_GEMINI_TYPES: &[&str] =
+    &["string", "number", "integer", "boolean", "array", "object", "null"];
+
+fn assert_strict_gemini_schema(schema: &Value, path: &str, is_root_params: bool) {
+    let obj = schema
+        .as_object()
+        .unwrap_or_else(|| panic!("{path}: expected Schema object, got {schema}"));
+    for (k, v) in obj {
+        assert!(
+            STRICT_GEMINI_SCHEMA_KEYS.contains(&k.as_str()),
+            "{path}: rejected Gemini Schema keyword `{k}` (value={v})"
+        );
+    }
+    if is_root_params {
+        assert!(
+            obj.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("object")),
+            "{path}: root FunctionDeclaration.parameters.type must be object, got {schema}"
+        );
+    }
+    if let Some(any_of) = obj.get("anyOf") {
+        let arr = any_of
+            .as_array()
+            .unwrap_or_else(|| panic!("{path}.anyOf must be array: {any_of}"));
+        assert!(!arr.is_empty(), "{path}.anyOf must be non-empty");
+        for k in obj.keys() {
+            assert!(
+                matches!(
+                    k.as_str(),
+                    "anyOf" | "title" | "description" | "default" | "nullable"
+                ),
+                "{path}: forbidden sibling `{k}` alongside anyOf: {schema}"
+            );
+        }
+        for (i, sub) in arr.iter().enumerate() {
+            assert_strict_gemini_schema(sub, &format!("{path}.anyOf[{i}]"), false);
+        }
+        return;
+    }
+    let ty_lower = obj.get("type").map(|v| {
+        let s = v
+            .as_str()
+            .unwrap_or_else(|| panic!("{path}.type must be string, got {v}"));
+        let low = s.to_ascii_lowercase();
+        assert!(
+            STRICT_GEMINI_TYPES.contains(&low.as_str()),
+            "{path}.type `{s}` is not a valid Gemini Schema Type"
+        );
+        low
+    });
+    if ty_lower.is_none() {
+        for k in obj.keys() {
+            assert!(
+                matches!(k.as_str(), "title" | "description" | "default"),
+                "{path}: field `{k}` requires `type` to be set: {schema}"
+            );
+        }
+    }
+    if let Some(es) = obj.get("enum") {
+        let arr = es
+            .as_array()
+            .unwrap_or_else(|| panic!("{path}.enum must be array: {es}"));
+        assert!(!arr.is_empty(), "{path}.enum must be non-empty");
+        assert_eq!(
+            ty_lower.as_deref(),
+            Some("string"),
+            "{path}.enum requires type=string, got {schema}"
+        );
+        for (i, item) in arr.iter().enumerate() {
+            assert!(
+                item.as_str().is_some_and(|s| !s.is_empty()),
+                "{path}.enum[{i}] must be non-empty string, got {item}"
+            );
+        }
+    }
+    if obj.get("format").and_then(Value::as_str) == Some("enum")
+        && ty_lower.as_deref() == Some("string")
+    {
+        assert!(
+            obj.get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+            "{path}: format=enum requires non-empty enum: {schema}"
+        );
+    }
+    if let Some(items) = obj.get("items") {
+        assert_eq!(
+            ty_lower.as_deref(),
+            Some("array"),
+            "{path}.items requires type=array, got {schema}"
+        );
+        assert_strict_gemini_schema(items, &format!("{path}.items"), false);
+    }
+    let props = obj.get("properties").map(|v| {
+        assert_eq!(
+            ty_lower.as_deref(),
+            Some("object"),
+            "{path}.properties requires type=object, got {schema}"
+        );
+        let map = v
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}.properties must be object: {v}"));
+        for (pk, pv) in map {
+            assert!(!pk.is_empty(), "{path}.properties has empty key");
+            assert_strict_gemini_schema(pv, &format!("{path}.properties.{pk}"), false);
+        }
+        map
+    });
+    let has_props = props.is_some_and(|m| !m.is_empty());
+    for list_key in ["required", "propertyOrdering"] {
+        if let Some(lv) = obj.get(list_key) {
+            assert!(
+                has_props,
+                "{path}.{list_key} is invalid when properties is empty/absent: {schema}"
+            );
+            let arr = lv
+                .as_array()
+                .unwrap_or_else(|| panic!("{path}.{list_key} must be array: {lv}"));
+            let map = props.unwrap();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{path}.{list_key} entry must be string: {item}"));
+                assert!(
+                    map.contains_key(s),
+                    "{path}.{list_key} entry `{s}` missing from properties"
+                );
+            }
+        }
+    }
+}
+
+#[test] // allow_core_test
+fn sanitize_gemini_schema_handles_const_combinators_refs_and_draft_keywords() {
+    use impromptu_models::gemini::wire::{
+        build_gemini_request_body, sanitize_gemini_parameters_schema, sanitize_gemini_schema,
+        GeminiRequestOpts,
+    };
+
+    // Reproduces the exact `diff_ingest_review` flattened internally-tagged enum shape that
+    // triggered `Gemini HTTP 400: Unknown name "const"` plus non-string `const`/`enum`, `$ref`
+    // cycles, tuple `items`/`prefixItems`, `oneOf`/`allOf`/`not`, user property names colliding
+    // with stripped keywords, and literal `default`/`example` objects.
+    let tool: Value = serde_json::from_str(r##"{
+        "name": "complex_schema_tool",
+        "description": "Exercises JSON Schema draft-07/2020-12 normalization for Gemini.",
+        "parameters": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/complex.json",
+            "$comment": "strip me",
+            "type": "object",
+            "additionalProperties": false,
+            "unevaluatedProperties": false,
+            "examples": [{"anchor": {"kind": "change"}}],
+            "default": {"const": 1, "additionalProperties": true, "flag": true},
+            "example": true,
+            "required": ["anchor", "ghost_missing_prop"],
+            "propertyOrdering": ["anchor", "const", "ghost_missing_prop"],
+            "$defs": {
+                "SharedTag": {
+                    "const": "pinned"
+                },
+                "TreeNode": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "label": {"type": "string", "minLength": 1},
+                        "next": {"$ref": "#/$defs/TreeNode"}
+                    },
+                    "required": ["label"]
+                }
+            },
+            "properties": {
+                "anchor": {
+                    "type": "object",
+                    "required": ["rev_id", "snapshot_hash"],
+                    "properties": {
+                        "rev_id": {"type": "string"},
+                        "snapshot_hash": {"type": "string"}
+                    },
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["kind", "path", "line"],
+                            "properties": {
+                                "kind": {"type": "string", "const": "line"},
+                                "path": {"type": "string"},
+                                "line": {"type": "integer", "format": "uint32", "minimum": 0}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["kind"],
+                            "properties": {
+                                "kind": {"const": "change"}
+                            }
+                        }
+                    ]
+                },
+                "str_const_untyped": {"const": "exact_v1"},
+                "str_const_upper": {"type": "STRING", "const": "EXACT_V2"},
+                "str_const_empty": {"format": "enum", "const": ""},
+                "str_const_wrong_type": {"type": "integer", "format": "enum", "const": "42"},
+                "bool_const": {"description": "Confirm flag.", "const": true},
+                "int_const": {"const": 7},
+                "float_const": {"const": 2.5},
+                "num_const_explicit": {"type": "number", "const": 1},
+                "null_const": {"const": null},
+                "arr_const": {"const": [1, 2]},
+                "obj_const": {"const": {"k": "v"}},
+                "nullable_const": {"anyOf": [{"const": "only"}, {"type": "null"}]},
+                "nullable_bool_const": {"oneOf": [{"const": false}, {"type": "null"}]},
+                "int_enum": {"enum": [1, 2, 3]},
+                "bool_enum": {"type": "boolean", "enum": [true, false]},
+                "mixed_enum": {"enum": ["fast", 2, null]},
+                "empty_str_enum": {"type": "string", "format": "enum", "enum": ["a", ""]},
+                "null_only_enum": {"type": "string", "format": "enum", "enum": [null]},
+                "ref_tag": {"description": "Pinned tag.", "allOf": [{"$ref": "#/$defs/SharedTag"}]},
+                "tree": {"$ref": "#/$defs/TreeNode"},
+                "merged_all_of": {
+                    "allOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                        {"type": "object", "properties": {"b": {"const": 9}}, "required": ["b"]}
+                    ]
+                },
+                "tuple_items": {
+                    "type": "array",
+                    "items": [{"const": "head"}, {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 10}],
+                    "additionalItems": false,
+                    "uniqueItems": true
+                },
+                "prefix_tuple": {
+                    "type": "array",
+                    "prefixItems": [{"type": "number", "exclusiveMinimum": 0.5, "multipleOf": 0.5}, {"const": true}],
+                    "items": false
+                },
+                "multi_type": {"type": ["string", "integer", "null"]},
+                "map_with_const": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string", "const": "val"},
+                    "patternProperties": {"^x-": {"const": 1}},
+                    "propertyNames": {"pattern": "^[a-z]+$"},
+                    "dependentRequired": {"a": ["b"]}
+                },
+                "negated": {"type": "string", "not": {"const": "forbidden"}, "readOnly": true, "deprecated": true, "contentMediaType": "text/plain"},
+                "false_schema": false,
+                "empty_obj_with_req": {"type": "object", "properties": {}, "required": ["orphan"]},
+                "const": {"type": "string", "description": "User param literally named const"},
+                "$id": {"type": "string", "description": "User param literally named $id"},
+                "additionalProperties": {"type": "boolean"}
+            }
+        }
+    }"##)
+    .expect("valid test schema JSON");
+
+    let body = build_gemini_request_body(
+        &[Message::user("go")],
+        &[tool],
+        &GeminiRequestOpts::default(),
+    );
+    let params = &body["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert_strict_gemini_schema(params, "complex_schema_tool.parameters", true);
+
+    // Idempotence across both entry points.
+    let mut again = params.clone();
+    sanitize_gemini_schema(&mut again);
+    assert_eq!(&again, params);
+    let mut again_root = params.clone();
+    sanitize_gemini_parameters_schema(&mut again_root);
+    assert_eq!(&again_root, params);
+
+    // Literal `default` and `example` values survive untouched; invalid required/ordering pruned.
+    assert_eq!(
+        params["default"],
+        json!({"const": 1, "additionalProperties": true, "flag": true})
+    );
+    assert_eq!(params["example"], json!(true));
+    assert_eq!(params["required"], json!(["anchor"]));
+    assert_eq!(params["propertyOrdering"], json!(["anchor", "const"]));
+
+    let props = params["properties"].as_object().unwrap();
+    // Flattened tagged enum distributes parent `rev_id`/`snapshot_hash` into `anyOf` branches.
+    let anchor_branches = props["anchor"]["anyOf"].as_array().unwrap();
+    assert_eq!(anchor_branches.len(), 2);
+    assert!(props["anchor"].get("properties").is_none());
+    assert!(props["anchor"].get("type").is_none());
+    assert_eq!(
+        anchor_branches[0]["properties"]["kind"],
+        json!({"type": "string", "enum": ["line"]})
+    );
+    assert_eq!(
+        anchor_branches[0]["required"],
+        json!(["kind", "path", "line", "rev_id", "snapshot_hash"])
+    );
+    assert_eq!(
+        anchor_branches[1]["properties"]["kind"],
+        json!({"type": "string", "enum": ["change"]})
+    );
+    assert_eq!(
+        anchor_branches[1]["required"],
+        json!(["kind", "rev_id", "snapshot_hash"])
+    );
+
+    // String vs non-string `const` rules.
+    assert_eq!(props["str_const_untyped"], json!({"type": "string", "enum": ["exact_v1"]}));
+    assert_eq!(props["str_const_upper"], json!({"type": "STRING", "enum": ["EXACT_V2"]}));
+    assert_eq!(props["str_const_empty"]["type"], "string");
+    assert_eq!(props["str_const_empty"]["maxLength"], 0);
+    assert!(props["str_const_empty"].get("enum").is_none());
+    assert!(props["str_const_empty"].get("const").is_none());
+    assert_eq!(props["str_const_wrong_type"]["type"], "integer");
+    assert!(props["str_const_wrong_type"].get("enum").is_none());
+
+    assert_eq!(
+        props["bool_const"],
+        json!({"type": "boolean", "description": "Confirm flag. (Must be true.)"})
+    );
+    assert_eq!(props["int_const"], json!({"type": "integer", "description": "Must be 7."}));
+    assert_eq!(props["float_const"], json!({"type": "number", "description": "Must be 2.5."}));
+    assert_eq!(
+        props["num_const_explicit"],
+        json!({"type": "number", "description": "Must be 1."})
+    );
+    assert_eq!(props["null_const"], json!({"type": "null"}));
+    assert_eq!(props["arr_const"]["type"], "array");
+    assert!(props["arr_const"].get("enum").is_none());
+    assert_eq!(props["obj_const"]["type"], "object");
+    assert!(props["obj_const"].get("enum").is_none());
+    assert_eq!(props["nullable_const"], json!({"type": "string", "enum": ["only"]}));
+    assert_eq!(
+        props["nullable_bool_const"],
+        json!({"type": "boolean", "description": "Must be false."})
+    );
+
+    // Non-string/empty `enum` dropped cleanly without leaking invalid `enum`.
+    assert_eq!(props["int_enum"]["type"], "integer");
+    assert!(props["int_enum"].get("enum").is_none());
+    assert_eq!(props["bool_enum"]["type"], "boolean");
+    assert!(props["bool_enum"].get("enum").is_none());
+    assert!(props["mixed_enum"].get("enum").is_none());
+    assert!(props["empty_str_enum"].get("enum").is_none());
+    assert!(props["empty_str_enum"].get("format").is_none());
+    assert_eq!(props["null_only_enum"], json!({"type": "string"}));
+
+    // `$ref` + `$defs` (including recursive cycle), `allOf`, tuples, `exclusiveMin`/`Max`, user keys.
+    assert_eq!(
+        props["ref_tag"],
+        json!({"description": "Pinned tag.", "type": "string", "enum": ["pinned"]})
+    );
+    assert_eq!(props["tree"]["properties"]["next"], json!({"type": "object"}));
+    assert_eq!(props["merged_all_of"]["required"], json!(["a", "b"]));
+    assert_eq!(
+        props["merged_all_of"]["properties"]["b"],
+        json!({"type": "integer", "description": "Must be 9."})
+    );
+    assert_eq!(
+        props["tuple_items"]["items"]["anyOf"][0],
+        json!({"type": "string", "enum": ["head"]})
+    );
+    assert_eq!(
+        props["tuple_items"]["items"]["anyOf"][1],
+        json!({"type": "integer", "minimum": 1, "maximum": 9})
+    );
+    assert_eq!(props["prefix_tuple"]["items"]["anyOf"][0], json!({"type": "number", "minimum": 0.5}));
+    assert_eq!(
+        props["multi_type"],
+        json!({"nullable": true, "anyOf": [{"type": "string"}, {"type": "integer"}]})
+    );
+    assert_eq!(props["false_schema"], json!({}));
+    assert_eq!(props["empty_obj_with_req"], json!({"type": "object", "properties": {}}));
+    assert_eq!(props["const"]["type"], "string");
+    assert_eq!(props["$id"]["type"], "string");
+    assert_eq!(props["additionalProperties"], json!({"type": "boolean"}));
+
+    // Root `parameters` with a top-level tagged `oneOf` flattens into a valid `type: "object"`.
+    let mut root_union = json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["op", "id", "path"],
+                "properties": {
+                    "op": {"const": "add"},
+                    "id": {"type": "string"},
+                    "path": {"type": "string"}
+                }
+            },
+            {
+                "type": "object",
+                "required": ["op", "id"],
+                "properties": {
+                    "op": {"const": "remove"},
+                    "id": {"type": "string"},
+                    "force": {"const": true}
+                }
+            }
+        ]
+    });
+    sanitize_gemini_parameters_schema(&mut root_union);
+    assert_strict_gemini_schema(&root_union, "root_union", true);
+    assert_eq!(root_union["properties"]["op"], json!({"type": "string", "enum": ["add", "remove"]}));
+    assert_eq!(root_union["required"], json!(["op", "id"]));
+}

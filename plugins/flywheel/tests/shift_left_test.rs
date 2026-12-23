@@ -1139,6 +1139,7 @@ async fn promote_train_rollbacks_emit_trace_events_consumed_by_shift_left() {
 
 struct ScriptedCanaryRunner {
     canary_errors: std::collections::BTreeMap<u64, String>,
+    by_rev: bool,
 }
 
 impl PromoteRunner for ScriptedCanaryRunner {
@@ -1184,9 +1185,15 @@ impl PromoteRunner for ScriptedCanaryRunner {
         _cfg: &'a FlywheelConfig,
     ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<Value, PromoteCmdError>> {
         Box::pin(async move {
-            for cl in batch_cls {
-                if let Some(err) = self.canary_errors.get(cl) {
+            if self.by_rev {
+                if let Some(err) = self.canary_errors.get(&rev) {
                     return Err(PromoteCmdError::Fatal(err.clone()));
+                }
+            } else {
+                for cl in batch_cls {
+                    if let Some(err) = self.canary_errors.get(cl) {
+                        return Err(PromoteCmdError::Fatal(err.clone()));
+                    }
                 }
             }
             Ok(json!({ "canary": rev }))
@@ -1293,6 +1300,7 @@ async fn promote_train_distinct_binary_test_failures_do_not_collide_until_same_t
             ]
             .into_iter()
             .collect(),
+            by_rev: false,
         }),
     );
 
@@ -1795,9 +1803,7 @@ fn find_doctor_sh_for_probe_guard() -> Option<std::path::PathBuf> {
     None
 }
 
-#[test]
-fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
-    use std::fs;
+fn resolve_doctor_python_bin(label: &str) -> Option<String> {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -1832,9 +1838,613 @@ fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
             explicit_py.is_none(),
             "explicit PYTHON3_BIN={py_bin} failed to execute `PYTHON3_BIN -`"
         );
-        eprintln!("skipping doctor.sh #11r subprocess check: {py_bin} unavailable in sandbox");
-        return;
+        eprintln!("skipping doctor.sh {label} subprocess check: {py_bin} unavailable in sandbox");
+        return None;
     }
+    Some(py_bin)
+}
+
+fn write_doctor_fixture_file(root: &std::path::Path, rel: &str, body: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+fn write_doctor_fixture_exec(root: &std::path::Path, rel: &str, body: &str) {
+    let dst = root.join(rel);
+    let tmp_rel = format!("{rel}.tmp");
+    let tmp = root.join(&tmp_rel);
+    write_doctor_fixture_file(root, &tmp_rel, body);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(&tmp, &dst).unwrap();
+}
+
+fn run_doctor_cmd(
+    doctor_sh: &std::path::Path,
+    ws: &std::path::Path,
+    py_bin: &str,
+    path_env: &str,
+    ui_only: bool,
+    strict: bool,
+) -> (bool, String) {
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(doctor_sh)
+        .arg("--root")
+        .arg(ws)
+        .arg("--skip-build-fe")
+        .arg("--verbose");
+    if ui_only {
+        cmd.arg("--ui-only");
+    }
+    if strict {
+        cmd.arg("--strict");
+    } else {
+        cmd.env("STRICT_ARCH", "0");
+    }
+    cmd.env("PATH", path_env)
+        .env("PYTHON3_BIN", py_bin)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("IMP_CHANGED_FILES")
+        .env_remove("IMPROMPTU_OWNER_APPROVED_CORE")
+        .env_remove("IMPROMPTU_UI_INVARIANT_CHANGE")
+        .env_remove("IMPROMPTU_UI_INVARIANT_REASON")
+        .env_remove("NODE_BIN")
+        .env_remove("TSC_BIN");
+    let out = cmd.output().expect("run doctor.sh");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+#[test]
+fn doctor_ts_predicate_mutation_guard_rejects_captured_updates() {
+    let Some(py_bin) = resolve_doctor_python_bin("#14a") else {
+        return;
+    };
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #14a self-test");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let path_env = std::env::var("PATH").unwrap_or_default();
+
+    write_doctor_fixture_file(
+        &ws,
+        "ui/tests/common.rs",
+        "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "# UI Architecture\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/ plugins/demo/ui/\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/ui/tests/demo_cdp.test.ts",
+        "let st = 1; const xs = [1, 2].filter((_, i) => !(i % ++st));\n",
+    );
+    // Clean baseline covering allowed patterns, comments/strings/CSS/regex, and excluded paths.
+    write_doctor_fixture_file(
+        &ws,
+        "ui/components/clean.ts",
+        r#"
+export function okCases(xt: number[], lines: string[], makePred: (n: number) => (v: number) => boolean): number {
+  let st = 1, conv = true, ctx = 0;
+  let xf = xt;
+  while (xf.some((k, i) => i > 0 && k === xf[i - 1])) { ++st; xf = xt.filter((_, i) => !(i % st)); }
+  const once = xt.filter(makePred(++st), ++ctx);
+  const localFor = xt.filter((x) => {
+    let sum = 0;
+    for (let k = 0; k < x; k++) sum += k;
+    for (let j = 0; j < 2; j++) { j++; }
+    if (x > 0) { var hoisted = 0; }
+    const box = { n: 0 }, arr = [0];
+    box.n++;
+    arr[0] += 1;
+    let { a, b: renamed } = { a: 0, b: 1 }, [first] = [2];
+    a++; renamed += 1; first--;
+    return sum + ++hoisted + box.n + arr[0]! + a + renamed + first > 0;
+  });
+  const paramRebind = xt.filter((x) => ++x > 2 && !++x);
+  const nestedMapParam = xt.filter((x) => [x].map((y) => ++y)[0]! > 0);
+  const nestedMapLocal = xt.filter((x) => [x].map((y) => { let k = y; return ++k; })[0]! > 0);
+  const idempotent = xt.every((x) => x > 0 || ((conv = !1), x === 0));
+  const literals = lines.filter((l) =>
+    // xt.filter((_, i) => !(i % ++st))
+    /* st += 1 */
+    l !== '++st' && l !== "var(--imp-fg)" && l !== `--imp-bg` && /^api_key\s*=/.test(l.trim())
+  );
+  const mapped = xt.map((_, i) => { let c = i; for (let k = 0; k < 4; k++) c += 1; return c + ++st; });
+  xt.forEach(() => { st++; });
+  return once.length + localFor.length + paramRebind.length + nestedMapParam.length
+    + nestedMapLocal.length + (idempotent && conv ? 1 : 0) + literals.length + mapped.length;
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/components/clean.d.ts",
+        "declare const x: number; // [1].filter(() => ++x)\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/components/clean.test.ts",
+        "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/components/dist/ignored.ts",
+        "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "not_a_stack/ui/ignored.ts",
+        "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+    );
+    #[cfg(unix)]
+    {
+        let ext = tmp.path().join("ext");
+        write_doctor_fixture_file(
+            &ext,
+            "bad.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+        );
+        write_doctor_fixture_file(
+            &ext,
+            "stack/plugins/p/ui/bad.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+        );
+        std::os::unix::fs::symlink(ext.join("bad.ts"), ws.join("ui/components/sym.ts")).unwrap();
+        std::os::unix::fs::symlink(ext.join("stack"), ws.join("sym_stack")).unwrap();
+    }
+
+    let (ok, out) = run_doctor_cmd(&doctor_sh, &ws, &py_bin, &path_env, true, true);
+    assert!(ok, "clean #14a baseline must pass:\n{out}");
+
+    // Seed every forbidden form across distinct files so each finding is verified independently.
+    let bad_cases: &[(&str, &str)] = &[
+        (
+            "ui/components/b_prefix.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+        ),
+        (
+            "ui/components/b_postfix.ts",
+            "let st = 2; export const r = [1, 2].some((x) => x > st--);\n",
+        ),
+        (
+            "ui/components/b_compound.ts",
+            "let acc = 0; export const r = [1, 2].every((x) => (acc += x) < 10);\n",
+        ),
+        (
+            "ui/components/b_opt_generic.ts",
+            "let st = 1; const xs: unknown[] | null = []; export const r = xs?.filter<number>((x): x is number => typeof x === 'number' && ++st > 0);\n",
+        ),
+        (
+            "ui/components/b_single_param.ts",
+            "let n = 0; export const r = [1, 2].find(x => x === ++n);\n",
+        ),
+        (
+            "ui/components/b_async_arrow.ts",
+            "let n = 0; export const r = [1, 2].findIndex(async (x: number) => (n *= 2) === x);\n",
+        ),
+        (
+            "ui/components/b_fn_expr.ts",
+            "let n = 0; export const r = [1, 2].sort(function cmp(a: number, b: number): number { n++; return a - b; });\n",
+        ),
+        (
+            "ui/components/b_template.ts",
+            "let n = 0; export const r = ['a'].findLast((s) => `${++n}` === s);\n",
+        ),
+        (
+            "ui/components/b_nested_tpl.ts",
+            "let n = 0; export const r = ['a'].filter((s) => `${`${++n}`}` === s);\n",
+        ),
+        (
+            "ui/components/b_after_regex.ts",
+            "let n = 0; export const r = ['a'].filter((s) => /^a/.test(s) && ++n > 0);\n",
+        ),
+        (
+            "ui/components/b_nonnull_div.ts",
+            "let st = 1; export const r = [1, 2].filter((x) => x! / ++st > 0);\n",
+        ),
+        (
+            "ui/components/b_after_div.ts",
+            "let st = 1; export const r = [1, 2].filter((x) => x / ++st / 2 > 0);\n",
+        ),
+        (
+            "ui/components/b_inner_param_shadow.ts",
+            "export const r = [[{ n: 0 }]].filter((items) => { const box = { n: 0 }; return box.n === 0 && items.map((box) => ++box.n).length > 0; });\n",
+        ),
+        (
+            "ui/components/b_member.ts",
+            "const state = { n: 0 }; export const r = [1, 2].findLastIndex((x) => ++state.n === x);\n",
+        ),
+        (
+            "ui/components/b_index.ts",
+            "const counts = [0]; export const r = [1, 2].toSorted((a, b) => { counts[0] += 1; return a - b; });\n",
+        ),
+        (
+            "ui/components/b_param_prop.ts",
+            "export const r = [{ n: 0 }].filter((item) => ++item.n > 0);\n",
+        ),
+        (
+            "ui/components/b_nested.ts",
+            "export const r = [[1, 2]].filter((row) => { let st = 1; return row.filter((_, i) => !(i % ++st)).length > 0; });\n",
+        ),
+        (
+            "ui/components/b_sibling_block.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => { { let st = 0; st++; } return !(i % ++st); });\n",
+        ),
+        (
+            "ui/components/b_for_shadow.ts",
+            "let k = 0; export const r = [1, 2].filter((x) => { for (let k = 0; k < x; k++) k += 1; return ++k > 0; });\n",
+        ),
+        (
+            "ui/components/b_comment_gap.ts",
+            "let st = 1; export const r = [1, 2]/*c*/.filter/*d*/((_, i) => !(i % ++st));\n",
+        ),
+        (
+            "ui/components/b_param_default.ts",
+            "let st = 0; export const r = [1, 2].filter((x, i = ++st) => x > i);\n",
+        ),
+        (
+            "plugins/demo/ui/b_plugin.tsx",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % (st <<= 1)));\n",
+        ),
+        (
+            "mobile/src/b_mobile.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+        ),
+        (
+            "acme/plugins/widget/ui/b_stack.ts",
+            "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+        ),
+    ];
+    for (rel, body) in bad_cases {
+        write_doctor_fixture_file(&ws, rel, body);
+    }
+
+    for strict in [true, false] {
+        let (ok, out) = run_doctor_cmd(&doctor_sh, &ws, &py_bin, &path_env, true, strict);
+        assert!(
+            !ok && out.contains("[ts-predicate-mutation]"),
+            "seeded TS predicate mutations must fail (strict={strict}):\n{out}"
+        );
+        for (rel, _) in bad_cases {
+            assert!(
+                out.contains(rel),
+                "expected [ts-predicate-mutation] finding for {rel} (strict={strict}):\n{out}"
+            );
+        }
+        for excluded in ["clean.ts", "clean.test.ts", "ignored.ts", "sym.ts", "sym_stack", "demo_cdp.test.ts"] {
+            assert!(
+                !out.contains(excluded),
+                "unexpected finding for excluded/clean {excluded} (strict={strict}):\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
+    let Some(py_bin) = resolve_doctor_python_bin("#14b") else {
+        return;
+    };
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #14b self-test");
+    let src_vdir = doctor_sh.parent().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vdir = tmp.path().join("verifiers");
+    let bin = tmp.path().join("bin");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&vdir).unwrap();
+    for helper in ["doctor.sh", "_js_minify.py", "_path_guards.py"] {
+        std::fs::copy(src_vdir.join(helper), vdir.join(helper)).unwrap();
+    }
+    for stub in ["README.md", "compile.sh", "test.sh", "mutants.sh"] {
+        write_doctor_fixture_file(&vdir, stub, "# stub\n");
+    }
+    write_doctor_fixture_exec(&bin, "cargo", "#!/usr/bin/env bash\nexit 0\n");
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let staged_doctor = vdir.join("doctor.sh");
+
+    // Minimal full-mode OSS workspace fixture (mirrors verifiers/doctor_gates_test.py).
+    write_doctor_fixture_file(
+        &ws,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"plugins/*\"]\n\n\
+         [workspace.dependencies]\nimpromptu_core = { path = \"core\" }\nserde = \"1.0\"\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "core/Cargo.toml",
+        "[package]\nname = \"impromptu_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_doctor_fixture_file(&ws, "core/src/lib.rs", "pub fn ok() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "core/src/plugin/protocol.rs",
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "core/README.md",
+        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "imp/Cargo.toml",
+        "[package]\nname = \"impromptu\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_doctor_fixture_file(&ws, "imp/src/lib.rs", "pub fn run() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "imp/README.md",
+        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/store/Cargo.toml",
+        "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\ndefault = []\n\n[dependencies]\nserde = { workspace = true }\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/store/tests/smoke_test.rs",
+        "#[test]\nfn ok() { let cursor = Some(\"bad\"); let _ = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0); }\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/store/README.md", "# store\n");
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/Cargo.toml",
+        "[package]\nname = \"impromptu_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/demo/src/lib.rs", "pub fn demo_lib() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/tests/demo_test.rs",
+        "#[test]\nfn demo_ok() {}\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/demo/README.md", "# demo\n");
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/README.md",
+        "# plugins\n\nContext Event Func Source emit Plugin core::child\n\
+         Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker \
+         Skills Console Telemetry Tracing Tape\n\n\
+         ## 4. Current Plugin Catalog\n\n\
+         -   **`demo`** (`plugins/demo/`): Fixture demo plugin.\n\
+         -   **`store`** (`plugins/store/`): Fixture store plugin.\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ARCHITECTURE.md",
+        "# Architecture\n\n### Crate Inventory & Direct Workspace Dependencies\n\n\
+         -   `core/` (`impromptu_core`): Kernel.\n\
+         -   `imp/` (`impromptu`): CLI.\n\
+         -   `plugins/demo/` (`impromptu_demo`): Demo.\n\
+         -   `plugins/store/` (`impromptu_store`): Store.\n",
+    );
+    write_doctor_fixture_file(&ws, "README.md", "# Fixture\nSee `specs/README.md`.\n");
+    write_doctor_fixture_file(
+        &ws,
+        "AGENTS.md",
+        "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
+         `core/` `imp/` `plugins/store/` `verifiers/`\n\
+         IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
+         plugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/SKILL.md",
+        "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
+         Context Event Func Source emit Plugin Node Edge StoreEvent\n\
+         `core/` `imp/` `plugins/store/` `verifiers/`\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "# UI Architecture\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "specs/sample.md",
+        "---\ntitle: Sample\nstatus: draft\nsummary: Minimal fixture spec.\nupdated: 2026-12-22\n---\n\n# Sample\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "specs/README.md",
+        "# Specs\n\n## Index\n\n### `draft`\n\n| Spec | Summary | Updated |\n|---|---|---|\n\
+         | [`sample.md`](sample.md) | Minimal fixture spec. | 2026-12-22 |\n\n\
+         ### `review`\n\n*None.*\n\n### `active`\n\n*None.*\n\n### `landed`\n\n*None.*\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/tests/common.rs",
+        "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
+    );
+    write_doctor_fixture_file(&ws, "verifiers/README.md", "# Verifiers\n");
+
+    // Clean baseline: fail-closed parsing, bare Option, non-cursor receivers, comments, cfg(test), exclusions.
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/clean_cursor.rs",
+        r#"
+pub fn safe_parsers(cursor: Option<&str>, raw: Option<&str>) -> Result<usize, String> {
+    let a = cursor.map(|c| c.parse::<usize>()).transpose().map_err(|e| e.to_string())?.unwrap_or(0);
+    let b = cursor.map(|c| c.parse::<usize>()).unwrap_or(Ok(0)).map_err(|e| e.to_string())?;
+    let c = cursor.and_then(|s| s.parse::<usize>().ok()).ok_or("bad")?;
+    let d: Option<usize> = cursor.and_then(|s| s.parse::<usize>().ok());
+    let e = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.parse::<usize>().map_err(|_| "invalid cursor".to_string())?,
+        None => 0,
+    };
+    let f = cursor.unwrap_or("0").parse::<usize>().map_err(|e| e.to_string())?;
+    let g = cursor.filter(|s| !s.is_empty()).unwrap_or("0");
+    let h = raw.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+    let after_cursor = raw.unwrap_or("0").parse::<usize>().unwrap_or(0);
+    let _seen = cursor.is_some();
+    let i = if cursor.is_some() { "1".parse::<usize>().unwrap_or(0) } else { 0 };
+    // cursor.parse::<usize>().unwrap_or(0)
+    let _lit = "cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0)";
+    Ok(a + b + c + d.unwrap_or(0) + e + f + g.len() + h + after_cursor + i)
+}
+
+#[cfg(test)]
+mod tests {
+    fn t(cursor: &str) -> usize {
+        cursor.parse::<usize>().unwrap_or(0)
+    }
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "acme/plugins/review/src/review_test.rs",
+        "fn t(cursor: &str) -> usize { cursor.parse::<usize>().unwrap_or(0) }\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "not_a_stack/src/ignored.rs",
+        "fn t(cursor: &str) -> usize { cursor.parse::<usize>().unwrap_or(0) }\n",
+    );
+    #[cfg(unix)]
+    {
+        let ext = tmp.path().join("ext");
+        write_doctor_fixture_file(
+            &ext,
+            "bad.rs",
+            "fn t(cursor: &str) -> usize { cursor.parse::<usize>().unwrap_or(0) }\n",
+        );
+        write_doctor_fixture_file(
+            &ext,
+            "stack/plugins/review/src/bad.rs",
+            "fn t(cursor: &str) -> usize { cursor.parse::<usize>().unwrap_or(0) }\n",
+        );
+        std::os::unix::fs::symlink(
+            ext.join("bad.rs"),
+            ws.join("acme/plugins/review/src/sym.rs"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(ext.join("stack"), ws.join("sym_stack")).unwrap();
+    }
+
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, true);
+    assert!(ok, "clean #14b full-mode baseline must pass:\n{out}");
+
+    let bad_rs: &[(&str, &str)] = &[
+        (
+            "plugins/demo/src/b_direct.rs",
+            "pub fn f(cursor: &str) -> usize { cursor.trim().parse::<usize>().unwrap_or(0) }\n",
+        ),
+        (
+            "plugins/demo/src/b_default.rs",
+            "pub fn f(page_cursor: &str) -> usize { page_cursor.parse::<usize>().unwrap_or_default() }\n",
+        ),
+        (
+            "plugins/demo/src/b_map_inner.rs",
+            "pub fn f(cursor: Option<&str>) -> Option<usize> { cursor.map(|c| c.parse::<usize>().unwrap_or(0)) }\n",
+        ),
+        (
+            "plugins/demo/src/b_flatten_filter.rs",
+            "pub fn f(next_cursor: Option<&str>) -> usize { next_cursor.map(|c| c.parse::<usize>().ok()).flatten().filter(|&n| n > 0).unwrap_or_else(|| 0) }\n",
+        ),
+        (
+            "plugins/demo/src/b_result_ok.rs",
+            "pub fn f(sync_cursor: Option<&str>) -> usize { sync_cursor.map(str::parse::<usize>).and_then(Result::ok).unwrap_or(0) }\n",
+        ),
+        (
+            "plugins/demo/src/b_ok_try.rs",
+            "pub fn f(cursor: Option<&str>) -> usize { cursor.and_then(|c| { let n = c.parse::<usize>().ok()?; Some(n) }).unwrap_or(0) }\n",
+        ),
+        (
+            "ui/src/b_ui_cursor.rs",
+            "pub fn f(before_cursor: Option<&str>) -> usize { before_cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0) }\n",
+        ),
+        (
+            "acme/plugins/review/src/b_stack_page.rs",
+            "pub fn f(cursor: Option<&str>) -> usize {\n    cursor\n        .and_then(|c| c.trim().strip_prefix(\"page:\"))\n        .and_then(|n| n.parse::<usize>().ok())\n        .unwrap_or(0)\n}\n",
+        ),
+    ];
+    for (rel, body) in bad_rs {
+        write_doctor_fixture_file(&ws, rel, body);
+    }
+
+    // --ui-only skips Rust #14b.
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, true, true);
+    assert!(ok, "--ui-only must skip Rust #14b:\n{out}");
+
+    // #14b alone must hard-fail under STRICT_ARCH=0 (independent of #14a).
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, false);
+    assert!(
+        !ok && out.contains("[cursor-parse-fail-open]") && !out.contains("[ts-predicate-mutation]"),
+        "#14b alone must hard-fail under STRICT_ARCH=0:\n{out}"
+    );
+
+    // Also confirm #14a runs in full mode alongside #14b, under both --strict and STRICT_ARCH=0.
+    write_doctor_fixture_file(
+        &ws,
+        "ui/components/b_full.ts",
+        "let st = 1; export const r = [1, 2].filter((_, i) => !(i % ++st));\n",
+    );
+    for strict in [true, false] {
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, strict);
+        assert!(
+            !ok && out.contains("[cursor-parse-fail-open]") && out.contains("[ts-predicate-mutation]"),
+            "full mode must fail on #14a and #14b (strict={strict}):\n{out}"
+        );
+        for (rel, _) in bad_rs {
+            assert!(
+                out.contains(rel),
+                "expected [cursor-parse-fail-open] finding for {rel} (strict={strict}):\n{out}"
+            );
+        }
+        assert!(
+            out.contains("ui/components/b_full.ts"),
+            "expected [ts-predicate-mutation] in full mode (strict={strict}):\n{out}"
+        );
+        for excluded in ["clean_cursor.rs", "smoke_test.rs", "review_test.rs", "ignored.rs", "sym.rs", "sym_stack"] {
+            assert!(
+                !out.contains(excluded),
+                "unexpected finding for excluded/clean {excluded} (strict={strict}):\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_probe_route_compat_guard_enforces_parity_and_expand_contract() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    let Some(py_bin) = resolve_doctor_python_bin("#11r") else {
+        return;
+    };
     let doctor_sh = find_doctor_sh_for_probe_guard()
         .expect("could not locate verifiers/doctor.sh for #11r self-test");
 
@@ -2230,4 +2840,775 @@ fn classify_promote_failure_attributes_coordination_axiom_doctor_gates() {
             "gate line: {gate}"
         );
     }
+}
+
+#[tokio::test]
+async fn promote_train_deferred_culprit_tail_probes_dedup_until_new_culprit() {
+    let mut cfg = FlywheelConfig {
+        scope_channels: vec!["imp::flywheel".into()],
+        shift_left: ShiftLeftConfig {
+            enabled: true,
+            min_occurrences: 2,
+            window_ms: 86_400_000,
+            cooldown_ms: 86_400_000,
+            triage: TriageModeKind::Manual,
+        },
+        ..Default::default()
+    };
+    cfg.landing.submit_cmd = Some(vec!["mock-submit".into()]);
+    cfg.promotion.dev_url = Some("http://127.0.0.1:7701".into());
+    cfg.promotion.main_url = Some("http://127.0.0.1:7700".into());
+    cfg.promotion.stage_dev_cmd = Some(vec!["mock-stage-dev".into()]);
+    cfg.promotion.promote_main_cmd = Some(vec!["mock-promote-main".into()]);
+    cfg.promotion.auto_bisect = true;
+    cfg.promotion.max_canary_failures = 1;
+
+    let store = hooked_store(cfg.clone());
+    let owner = human_caller();
+    let put_approved = |id: &str, rev: u64| {
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:approved".into(),
+                        "channel:imp::flywheel".into(),
+                    ],
+                    body: json!({
+                        "title": format!("Rev {rev}"),
+                        "status": "approved",
+                        "submitted_cl": rev,
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    let host_err =
+        "stage_dev exited 1: Error: \"//org/impromptu/acme/core:store_plugins_test FAILED in 1.2s\"";
+    let other_err =
+        "stage_dev exited 1: Error: \"//org/impromptu/plugins/other:smoke_test FAILED in 0.8s\"";
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        owner.clone(),
+        Arc::new(RwLock::new(cfg.clone())),
+        Arc::new(NoopSubmit),
+        Arc::new(ScriptedCanaryRunner {
+            canary_errors: [
+                (401, host_err.to_string()),
+                (402, host_err.to_string()),
+                (403, host_err.to_string()),
+                (404, host_err.to_string()),
+                (405, other_err.to_string()),
+                // 406 is the forward-fix; 407 is a fresh post-fix regression of the same target.
+                (407, host_err.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            by_rev: true,
+        }),
+    );
+
+    put_approved("t-400", 400);
+    put_approved("t-401", 401);
+    put_approved("t-402", 402);
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Bisected {
+            promoted_rev: Some(400),
+            culprit_cl: 401,
+            ..
+        }
+    ));
+
+    for rev in [403u64, 404, 405] {
+        put_approved(&format!("t-{rev}"), rev);
+        assert_eq!(
+            train.run_promote_once().await.unwrap(),
+            PromoteStepOutcome::DeferredBehindCulprit {
+                culprit_cl: 401,
+                blocked_batch_tip: rev,
+            }
+        );
+    }
+
+    put_approved("t-406", 406);
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted {
+            target_rev: 406,
+            ..
+        }
+    ));
+
+    put_approved("t-407", 407);
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Failed { .. }
+    ));
+
+    let trace_evs: Vec<StoreEvent> = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_TRACE_FLYWHEEL_PROMOTE_TRAIN)
+        .collect();
+    assert_eq!(trace_evs.len(), 6, "trace_evs={trace_evs:?}");
+    assert_eq!(trace_evs[1].payload["blocked_culprit_cl"], json!(401));
+    assert_eq!(trace_evs[2].payload["blocked_culprit_cl"], json!(401));
+    assert_eq!(trace_evs[3].payload["blocked_culprit_cl"], json!(401));
+
+    let sub = ShiftLeftSubscriber::new(cfg.clone());
+    let store_caller = Caller::store();
+    let now = impromptu_store::epoch_now_ms();
+    for (idx, ev) in trace_evs[..5].iter().enumerate() {
+        let prop = sub
+            .process_store_event(&store, &store_caller, ev, now + (idx as i64) * 10)
+            .await
+            .unwrap();
+        assert!(
+            prop.is_none(),
+            "deferred tail probe / fast-forward idx={idx} must not double-count culprit 401: {prop:?}"
+        );
+    }
+
+    let mid = query_shift_left_status(&store, &cfg, now + 100).unwrap();
+    let host_fp = "incident:canary_rollback:test_acme_core_store_plugins_test";
+    let other_fp = "incident:canary_rollback:test_plugins_other_smoke_test";
+    let host_entry = mid.entries.iter().find(|e| e.fingerprint == host_fp).unwrap();
+    assert_eq!(host_entry.occurrences.len(), 1, "host_entry={host_entry:?}");
+    assert_eq!(host_entry.occurrences[0].task_id.as_deref(), Some("t-401"));
+    let other_entry = mid.entries.iter().find(|e| e.fingerprint == other_fp).unwrap();
+    assert_eq!(other_entry.occurrences.len(), 1, "other_entry={other_entry:?}");
+
+    // Post-fix regression at rev 407 is a distinct second occurrence and proposes at 2x.
+    let prop = sub
+        .process_store_event(&store, &store_caller, &trace_evs[5], now + 200)
+        .await
+        .unwrap()
+        .expect("distinct post-fix culprit 407 must propose CanaryRollback");
+    assert_eq!(prop.fingerprint, host_fp);
+    assert_eq!(prop.sample_task_ids, vec!["t-407", "t-401"]);
+
+    // Edge cases: canary_failed -> bisect_culprit on same rev, explicit null/0 culprit_cl
+    // falling through to blocked_culprit_cl, legacy `promote-rb:<task>:<u64>` ledger key,
+    // colon-containing string revs, and missing/0 numeric revs falling back to seq.
+    let edge_store = hooked_store(cfg.clone());
+    edge_store
+        .node_put(
+            &store_caller,
+            NodePutReq {
+                id: Some(SHIFT_LEFT_STATE_NODE_ID.into()),
+                tags: vec!["state".into(), "shift_left_state".into()],
+                body: json!({
+                    "entries": {
+                        "incident:canary_rollback:legacy_gate": {
+                            "fingerprint": "incident:canary_rollback:legacy_gate",
+                            "defect_class": "canary_rollback_legacy_gate",
+                            "source_kind": "canary_rollback",
+                            "occurrences": [{
+                                "key": "promote-rb:t-501:501",
+                                "task_id": "t-501",
+                                "actor": "human:owner",
+                                "ts_ms": now
+                            }],
+                            "proposals_emitted": 0
+                        }
+                    }
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let feed = |seq: u64, payload: Value| {
+        make_event(
+            seq,
+            EVENT_TRACE_FLYWHEEL_PROMOTE_TRAIN,
+            "human:owner",
+            &format!("batch:{seq}"),
+            payload,
+            now + (seq as i64) * 10,
+        )
+    };
+    let legacy_dup = feed(
+        1,
+        json!({
+            "outcome": "canary_failed",
+            "culprit_class": "legacy_gate",
+            "culprit_cl": null,
+            "blocked_culprit_cl": 501,
+            "target_rev": 503,
+            "task_id": "t-503"
+        }),
+    );
+    assert!(sub
+        .process_store_event(&edge_store, &store_caller, &legacy_dup, legacy_dup.created_at)
+        .await
+        .unwrap()
+        .is_none());
+
+    let same_rev_a = feed(
+        2,
+        json!({
+            "outcome": "canary_failed",
+            "culprit_class": "same_rev_gate",
+            "culprit_cl": 0,
+            "target_rev": 601,
+            "task_id": "t-batch-head"
+        }),
+    );
+    let same_rev_b = feed(
+        3,
+        json!({
+            "outcome": "bisect_culprit",
+            "culprit_class": "same_rev_gate",
+            "culprit_cl": 601,
+            "task_id": "t-601"
+        }),
+    );
+    let same_rev_c = feed(
+        4,
+        json!({
+            "outcome": "canary_failed",
+            "culprit_class": "same_rev_gate",
+            "culprit_cl": null,
+            "blocked_culprit_cl": 601,
+            "target_rev": 602,
+            "task_id": "t-602"
+        }),
+    );
+    for ev in [&same_rev_a, &same_rev_b, &same_rev_c] {
+        assert!(sub
+            .process_store_event(&edge_store, &store_caller, ev, ev.created_at)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    let str_a = feed(
+        5,
+        json!({ "outcome": "rollback", "culprit_class": "str_rev_gate", "rev": "abc:1", "task_id": "t-s1" }),
+    );
+    let str_b = feed(
+        6,
+        json!({ "outcome": "rollback", "culprit_class": "str_rev_gate", "rev": "def:1", "task_id": "t-s2" }),
+    );
+    assert!(sub
+        .process_store_event(&edge_store, &store_caller, &str_a, str_a.created_at)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        sub.process_store_event(&edge_store, &store_caller, &str_b, str_b.created_at)
+            .await
+            .unwrap()
+            .is_some(),
+        "colon-containing string revs abc:1 and def:1 must stay distinct"
+    );
+
+    let zero_a = feed(
+        7,
+        json!({ "outcome": "rollback", "culprit_class": "zero_rev_gate", "culprit_cl": 0, "target_rev": 0, "task_id": "t-z1" }),
+    );
+    let zero_b = feed(
+        8,
+        json!({ "outcome": "rollback", "culprit_class": "zero_rev_gate", "task_id": "t-z1" }),
+    );
+    assert!(sub
+        .process_store_event(&edge_store, &store_caller, &zero_a, zero_a.created_at)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        sub.process_store_event(&edge_store, &store_caller, &zero_b, zero_b.created_at)
+            .await
+            .unwrap()
+            .is_some(),
+        "missing and zero numeric revs must fall back to distinct seq keys"
+    );
+
+    let edge_status = query_shift_left_status(&edge_store, &cfg, now + 200).unwrap();
+    let leg = edge_status
+        .entries
+        .iter()
+        .find(|e| e.fingerprint == "incident:canary_rollback:legacy_gate")
+        .unwrap();
+    assert_eq!(leg.occurrences.len(), 1);
+    assert_eq!(leg.occurrences[0].task_id.as_deref(), Some("t-501"));
+    let sr = edge_status
+        .entries
+        .iter()
+        .find(|e| e.fingerprint == "incident:canary_rollback:same_rev_gate")
+        .unwrap();
+    assert_eq!(sr.occurrences.len(), 1);
+}
+
+#[test]
+fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let explicit_py = std::env::var("PYTHON3_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let py_bin = match explicit_py.as_deref() {
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.is_relative() && p.components().count() > 1 {
+                // Keep symlink path (avoid canonicalize) so single-file launchers retain runfiles.
+                std::env::current_dir()
+                    .unwrap()
+                    .join(p)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                raw.to_string()
+            }
+        }
+        None => "python3".to_string(),
+    };
+    let py_ok = Command::new(&py_bin)
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !py_ok {
+        assert!(
+            explicit_py.is_none(),
+            "explicit PYTHON3_BIN={py_bin} failed to execute `PYTHON3_BIN -`"
+        );
+        eprintln!("skipping doctor.sh #11s subprocess check: {py_bin} unavailable in sandbox");
+        return;
+    }
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #11s self-test");
+    let src_vdir = doctor_sh.parent().expect("doctor.sh parent dir");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let vdir = tmp.path().join("verifiers");
+    let bin = tmp.path().join("bin");
+    let write = |root: &Path, rel: &str, body: &str| {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    };
+
+    // Stage minimal verifier dir (all 5 required stage files + shared Python helpers) and stub cargo.
+    fs::create_dir_all(&vdir).unwrap();
+    for fname in ["doctor.sh", "_js_minify.py", "_path_guards.py"] {
+        fs::copy(src_vdir.join(fname), vdir.join(fname)).unwrap();
+    }
+    for stub in ["README.md", "compile.sh", "test.sh", "mutants.sh"] {
+        write(&vdir, stub, "# stub\n");
+    }
+    write(&bin, "cargo.tmp", "#!/usr/bin/env bash\nexit 0\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(vdir.join("doctor.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(bin.join("cargo.tmp"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::rename(bin.join("cargo.tmp"), bin.join("cargo")).unwrap();
+
+    // Minimal full-mode fixture (mirrors verifiers/doctor_gates_test.py) + downstream `acme/` stack.
+    write(
+        &ws,
+        "Cargo.toml",
+        concat!(
+            "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"plugins/*\"]\n\n",
+            "[workspace.dependencies]\n",
+            "impromptu_core = { path = \"core\" }\n",
+            "impromptu_store = { path = \"plugins/store\" }\n",
+            "serde = \"1.0\"\n",
+        ),
+    );
+    write(
+        &ws,
+        "core/Cargo.toml",
+        "[package]\nname = \"impromptu_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws, "core/src/lib.rs", "pub fn ok() {}\n");
+    write(
+        &ws,
+        "core/src/plugin/protocol.rs",
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    );
+    write(
+        &ws,
+        "core/README.md",
+        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+    );
+    write(
+        &ws,
+        "imp/Cargo.toml",
+        "[package]\nname = \"impromptu\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws, "imp/src/lib.rs", "pub fn run() {}\n");
+    write(
+        &ws,
+        "imp/README.md",
+        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+    );
+    write(
+        &ws,
+        "plugins/store/Cargo.toml",
+        "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\n\n[dependencies]\nserde = { workspace = true }\n",
+    );
+    write(&ws, "plugins/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write(&ws, "plugins/store/tests/smoke_test.rs", "#[test]\nfn store_smoke() {}\n");
+    write(&ws, "plugins/store/README.md", "# store\n");
+    write(
+        &ws,
+        "plugins/swarm/Cargo.toml",
+        "[package]\nname = \"impromptu_swarm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nstore = [\"dep:impromptu_store\"]\n\n[dependencies]\nimpromptu_store = { workspace = true, optional = true }\n",
+    );
+    write(&ws, "plugins/swarm/src/lib.rs", "pub mod review_gate;\n");
+    write(&ws, "plugins/swarm/tests/smoke_test.rs", "#[test]\nfn swarm_smoke() {}\n");
+    write(&ws, "plugins/swarm/README.md", "# swarm\n");
+    write(
+        &ws,
+        "plugins/tasks/Cargo.toml",
+        "[package]\nname = \"impromptu_tasks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws, "plugins/tasks/src/lib.rs", "pub mod review;\n");
+    write(&ws, "plugins/tasks/tests/smoke_test.rs", "#[test]\nfn tasks_smoke() {}\n");
+    write(&ws, "plugins/tasks/README.md", "# tasks\n");
+    write(
+        &ws,
+        "plugins/README.md",
+        concat!(
+            "# plugins\n\n",
+            "Context Event Func Source emit Plugin core::child\n",
+            "Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker ",
+            "Skills Console Telemetry Tracing Tape\n\n",
+            "## 4. Current Plugin Catalog\n\n",
+            "-   **`store`** (`plugins/store/`): Fixture store plugin.\n",
+            "-   **`swarm`** (`plugins/swarm/`): Fixture swarm plugin.\n",
+            "-   **`tasks`** (`plugins/tasks/`): Fixture tasks plugin.\n",
+        ),
+    );
+    write(
+        &ws,
+        "ARCHITECTURE.md",
+        concat!(
+            "# Architecture\n\n",
+            "### Crate Inventory & Direct Workspace Dependencies\n\n",
+            "-   `core/` (`impromptu_core`): Kernel.\n",
+            "-   `imp/` (`impromptu`): CLI.\n",
+            "-   `plugins/store/` (`impromptu_store`): Store.\n",
+            "-   `plugins/swarm/` (`impromptu_swarm`): Swarm.\n",
+            "-   `plugins/tasks/` (`impromptu_tasks`): Tasks.\n",
+        ),
+    );
+    write(&ws, "README.md", "# Fixture\nSee `specs/README.md`.\n");
+    write(
+        &ws,
+        "AGENTS.md",
+        concat!(
+            "# AGENTS\n",
+            "Context Event Func Source emit Plugin Node Edge StoreEvent\n",
+            "`core/` `imp/` `plugins/store/` `verifiers/`\n",
+            "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n",
+            "plugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+        ),
+    );
+    write(
+        &ws,
+        "plugins/flywheel/skills/flywheel/SKILL.md",
+        "---\nname: flywheel\ndescription: Fixture skill.\n---\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `plugins/store/` `verifiers/`\n",
+    );
+    write(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "# UI Architecture\n",
+    );
+    write(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+    );
+    write(
+        &ws,
+        "specs/sample.md",
+        "---\ntitle: Sample\nstatus: draft\nsummary: Minimal fixture spec.\nupdated: 2026-12-22\n---\n\n# Sample\n",
+    );
+    write(
+        &ws,
+        "specs/README.md",
+        "# Specs\n\n## Index\n\n### `draft`\n\n| Spec | Summary | Updated |\n|---|---|---|\n| [`sample.md`](sample.md) | Minimal fixture spec. | 2026-12-22 |\n\n### `review`\n\n*None.*\n\n### `active`\n\n*None.*\n\n### `landed`\n\n*None.*\n",
+    );
+    write(
+        &ws,
+        "ui/tests/common.rs",
+        "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
+    );
+    write(&ws, "verifiers/README.md", "# Verifiers\n");
+    fs::create_dir_all(ws.join("acme/plugins")).unwrap();
+
+    let set_defaults = |rg: usize, manifest: &str, tasks: usize| {
+        write(
+            &ws,
+            "plugins/swarm/src/review_gate.rs",
+            &format!("pub const DEFAULT_REQUIRED_APPROVALS: usize = {rg};\n"),
+        );
+        write(
+            &ws,
+            "plugins/swarm/plugin.toml",
+            &format!(
+                concat!(
+                    "name = \"swarm\"\nscope = \"store\"\n\n",
+                    "[[groups]]\nname = \"review_gate\"\nscope = \"store\"\nkind = \"policy\"\n\n",
+                    "[groups.config_schema]\ntype = \"object\"\nadditionalProperties = false\n\n",
+                    "[groups.config_schema.properties]\n",
+                    "default_required_approvals = {{ type = \"integer\", minimum = 0, default = {manifest} }}\n",
+                ),
+                manifest = manifest
+            ),
+        );
+        write(
+            &ws,
+            "plugins/tasks/src/review.rs",
+            &format!("pub const DEFAULT_REQUIRED_APPROVALS: u32 = {tasks};\n"),
+        );
+    };
+
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let staged_doctor = vdir.join("doctor.sh");
+    let run_doctor = |strict: bool| -> (bool, String) {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&staged_doctor)
+            .arg("--root")
+            .arg(&ws)
+            .arg("--skip-build-fe")
+            .arg("--verbose");
+        if strict {
+            cmd.arg("--strict");
+        } else {
+            cmd.env("STRICT_ARCH", "0");
+        }
+        cmd.env("PATH", &path_env)
+            .env("PYTHON3_BIN", &py_bin)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("IMP_CHANGED_FILES")
+            .env_remove("NODE_BIN")
+            .env_remove("TSC_BIN");
+        let out = cmd.output().expect("run doctor.sh");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+
+    let bad_oop_snippet = r#"
+async fn bad_oop() {
+    let _cfg = "[plugins.swarm]\nenabled = true\n";
+    let _ = client.call(METHOD_STORE_OPEN).await.unwrap();
+    commit("agent:w1", vec![put_op("dep-ignored", &["task", STATUS_DONE], json!({}), "agent:w1")]).await.unwrap();
+}
+"#;
+    // Ignored locations: non-stack dir, symlinked stack dir, and `<stack>/eval/tasks`.
+    write(&ws, "not_a_stack/core/tests/ignored_test.rs", bad_oop_snippet);
+    write(&ws, "acme/eval/tasks/t1/tests/ignored_test.rs", bad_oop_snippet);
+    #[cfg(unix)]
+    {
+        let ext_stack = tmp.path().join("ext_stack");
+        fs::create_dir_all(ext_stack.join("plugins")).unwrap();
+        write(&ext_stack, "core/tests/ignored_test.rs", bad_oop_snippet);
+        std::os::unix::fs::symlink(&ext_stack, ws.join("sym_stack")).unwrap();
+    }
+
+    // 1. Clean baseline with all valid exemptions passes --strict.
+    set_defaults(1, "1", 1);
+    write(
+        &ws,
+        "acme/core/tests/valid_test.rs",
+        r##"
+fn make_gated_store() -> Store {
+    let st = in_memory_store();
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    st
+}
+
+fn approve_task(st: &Store, rev: &Caller, tid: &str) {
+    st.edge_put_kind(rev, "agent:rev", &Handle::Node(tid.into()), EDGE_APPROVES).unwrap();
+}
+
+async fn oop_valid() {
+    let _cfg = r#"[plugins.swarm]
+enabled = true
+grant_manifest = true
+"#;
+    let _ = client.call(METHOD_STORE_OPEN).await.unwrap();
+    // Explicit 0 at creation and completion.
+    commit("agent:w1", vec![put_op("dep-ok", &["task", STATUS_TODO], json!({"required_approvals": 0}), "agent:w1")]).await.unwrap();
+    commit("agent:w1", vec![put_op("dep-ok", &["task", STATUS_DONE], json!({"required_approvals": 0, "submitted_cl": 10}), "agent:w1")]).await.unwrap();
+    // Negative assertions (including inner .unwrap() and deferred let r = ...; assert!(r.is_err())).
+    assert!(commit("agent:w1", vec![put_op("neg-1", &["task", STATUS_DONE], json!({"v": get().unwrap()}), "agent:w1")]).await.is_err());
+    let neg_res = commit("agent:w1", vec![put_op("neg-2", &["task", STATUS_DONE], json!({"v": get().unwrap()}), "agent:w1")]).await;
+    assert!(neg_res.is_err());
+    // Store principal caller and human-caller downgrade to 0.
+    commit("store", vec![put_op("store-ok", &["task", STATUS_DONE], json!({}), "agent:w1")]).await.unwrap();
+    commit(STORE_PRINCIPAL, vec![put_op("store-ok-2", &["task", STATUS_DONE], json!({}), "agent:w1")]).await.unwrap();
+    commit("agent:w1", vec![put_op("hum-ok", &["task", STATUS_TODO], json!({}), "agent:w1")]).await.unwrap();
+    commit("human:alice", vec![put_op("hum-ok", &["task", STATUS_DONE], json!({"required_approvals": 0}), "agent:w1")]).await.unwrap();
+    // Unhooked sibling store inside an OOP test.
+    let plain = in_memory_store();
+    plain.node_put(&w1, NodePutReq { id: Some("plain-ok".into()), tags: vec!["task".into(), "status:done".into()], body: json!({}), expected_version: None }).unwrap();
+}
+
+async fn oop_disabled_and_zero() {
+    let _cfg = "[plugins.swarm]\nenabled = true\n[plugins.review_gate]\ndefault_required_approvals = 0\n";
+    let _ = client.call(METHOD_STORE_OPEN).await.unwrap();
+    commit("agent:w1", vec![put_op("zero-cfg", &["task", STATUS_DONE], json!({}), "agent:w1")]).await.unwrap();
+}
+
+fn inproc_valid() {
+    let unhooked = in_memory_store();
+    put_node(&unhooked, &w1, "u-ok", &["task", STATUS_DONE], json!({})).unwrap();
+    let st = make_gated_store();
+    let sc = Caller::store();
+    let owner = human("owner");
+    put_node(&st, &sc, "sc-ok", &["task", STATUS_DONE], json!({})).unwrap();
+    st.backend().commit(&[], &[CommitOp::PutNode { id: Some("be-ok".into()), tags: vec!["task".into(), "status:done".into()], owner: "agent:w1".into(), body: json!({}) }]).unwrap();
+    st.node_put(&w1, NodePutReq { id: Some("ft-ok".into()), tags: vec!["task".into(), "status:approved".into()], body: json!({ BODY_FAST_TRACK_APPROVAL: receipt }), expected_version: None }).unwrap();
+    st.node_put(&w1, NodePutReq { id: Some("ft-qual-ok".into()), tags: vec!["task".into(), "status:approved".into()], body: json!({ impromptu_swarm::BODY_FAST_TRACK_APPROVAL: receipt }), expected_version: None }).unwrap();
+    // Container `dst` of subtask_of is exempt.
+    put_node(&st, &w1, "parent-ok", &["task", STATUS_TODO], json!({})).unwrap();
+    st.commit_as(&w1, &[], &[CommitOp::PutEdge { src: "child-x".into(), dst: Handle::Node("parent-ok".into()), kind: Some(EDGE_SUBTASK_OF.into()), actor: "agent:w1".into() }]).unwrap();
+    st.commit_as(&w1, &[], &[CommitOp::AddTags { id: "parent-ok".into(), tags: vec![STATUS_DONE.into()], actor: "agent:w1".into() }]).unwrap();
+    // Approved via local helper.
+    put_node(&st, &w1, "helper-ok", &["task", STATUS_TODO], json!({})).unwrap();
+    approve_task(&st, &rev, "helper-ok");
+    put_node(&st, &w1, "helper-ok", &["task", STATUS_DONE], json!({})).unwrap();
+    // Human PatchNode downgrade to 0.
+    put_node(&st, &w1, "patch-hum", &["task", STATUS_TODO], json!({})).unwrap();
+    st.commit_as(&owner, &[], &[CommitOp::PatchNode { id: "patch-hum".into(), patch: json!({"status": "done", "required_approvals": 0}), actor: "human:owner".into() }]).unwrap();
+    // Explicit 0-quorum store.
+    let st0 = in_memory_store();
+    st0.install_hook_plugin(&ReviewGate::with_required_approvals(0)).unwrap();
+    put_node(&st0, &w1, "st0-ok", &["task", STATUS_DONE], json!({})).unwrap();
+    // Raw-string literal inside a test must never trigger.
+    let _raw = r#"commit("agent:w1", vec![put_op("raw-ok", &["task", STATUS_DONE], json!({}), "agent:w1")]).await.unwrap();"#;
+}
+"##,
+    );
+    let (ok, out) = run_doctor(true);
+    assert!(ok, "clean baseline must pass --strict:\n{out}");
+
+    // 2. Default-quorum parity drift fails under --strict and STRICT_ARCH=0.
+    set_defaults(1, "0", 2);
+    for strict in [true, false] {
+        let (ok, out) = run_doctor(strict);
+        assert!(!ok, "default-quorum drift must fail (strict={strict}):\n{out}");
+        assert!(out.contains("[review-gate-quorum-compat]"), "out={out}");
+        assert!(out.contains("plugins/swarm/plugin.toml"), "out={out}");
+        assert!(out.contains("plugins/tasks/src/review.rs"), "out={out}");
+    }
+    set_defaults(1, "1", 1);
+
+    // 3. Stale OOP + in-proc fixtures fail under --strict and STRICT_ARCH=0 (including tricky traps).
+    write(
+        &ws,
+        "acme/core/tests/stale_test.rs",
+        r#"
+fn make_gated() -> Store {
+    let st = in_memory_store();
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    st
+}
+
+async fn oop_stale() {
+    let _cfg = "[plugins.swarm]\nenabled = true\n";
+    let _ = client.call(METHOD_STORE_OPEN).await.unwrap();
+    // Preceding `if` block with `.unwrap_err()` must not mask `dep-omit`, and `"store"` in json! must not exempt it.
+    if flag {
+        other().unwrap_err();
+    }
+    commit("agent:w1", vec![put_op("dep-omit", &["task", STATUS_TODO], json!({}), "agent:w1")]).await.unwrap();
+    commit("agent:w1", vec![put_op("dep-omit", &["task", STATUS_DONE], json!({"title": "store", "submitted_cl": 1001}), "agent:w1")]).await.unwrap();
+    // Partial fix A: omitted on creation, `0` on completion by non-human (even with `human:alice` owner/json!).
+    commit("agent:w1", vec![put_op("dep-strip", &["task", STATUS_TODO], json!({}), "human:alice")]).await.unwrap();
+    commit("agent:w1", vec![put_op("dep-strip", &["task", STATUS_DONE], json!({"required_approvals": 0, "note": "human:alice"}), "human:alice")]).await.unwrap();
+    // Partial fix B: `0` on creation, omitted on replacement PutNode.
+    commit("agent:w1", vec![put_op("dep-replace", &["task", STATUS_TODO], json!({"required_approvals": 0}), "agent:w1")]).await.unwrap();
+    commit("agent:w1", vec![put_op("dep-replace", &["task", STATUS_DONE], json!({"submitted_cl": 1002}), "agent:w1")]).await.unwrap();
+}
+
+fn inproc_stale() {
+    let st = make_gated();
+    // Child `src` of subtask_of is NOT a container; rejected self-approval, DeleteEdge, and Changes do not count.
+    put_node(&st, &w1, "child-bad", &["task", STATUS_TODO], json!({})).unwrap();
+    st.commit_as(&w1, &[], &[CommitOp::PutEdge { src: "child-bad".into(), dst: Handle::Node("p".into()), kind: Some(EDGE_SUBTASK_OF.into()), actor: "agent:w1".into() }]).unwrap();
+    let self_app = st.edge_put_kind(&w1, "agent:w1", &Handle::Node("child-bad".into()), EDGE_APPROVES);
+    assert!(self_app.is_err());
+    st.commit_as(&w1, &[], &[CommitOp::DeleteEdge { src: "agent:r1".into(), dst: Handle::Node("child-bad".into()), kind: Some(EDGE_APPROVES.into()), actor: "agent:w1".into() }]).unwrap();
+    task_review(&st, &rev, TaskReviewReq { task_id: "child-bad".into(), verdict: ReviewVerdict::Changes, ..Default::default() }).unwrap();
+    st.commit_as(&w1, &[], &[CommitOp::AddTags { id: "child-bad".into(), tags: vec![STATUS_DONE.into()], actor: "agent:w1".into() }]).unwrap();
+    // PatchNode omission after backend-seeded task.
+    st.backend().commit(&[], &[CommitOp::PutNode { id: Some("patch-bad".into()), tags: vec!["task".into()], owner: "agent:w1".into(), body: json!({"status": "todo"}) }]).unwrap();
+    st.commit_as(&w1, &[], &[CommitOp::PatchNode { id: "patch-bad".into(), patch: json!({"status": "done"}), actor: "agent:w1".into() }]).unwrap();
+}
+"#,
+    );
+    for strict in [true, false] {
+        let (ok, out) = run_doctor(strict);
+        assert!(!ok, "stale fixtures must fail (strict={strict}):\n{out}");
+        assert!(out.contains("[review-gate-quorum-compat]"), "out={out}");
+        for expected in ["dep-omit", "dep-strip", "dep-replace", "child-bad", "patch-bad"] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+        assert!(!out.contains("dep-ignored"), "ignored path flagged:\n{out}");
+    }
+
+    // 4. default_q = 0 permits unreviewed fixtures cleanly.
+    set_defaults(0, "0", 0);
+    let (ok, out) = run_doctor(true);
+    assert!(ok, "default_q = 0 must pass:\n{out}");
+
+    // 5. default_q = 2 flags 1/2 approval while allowing a 2-element approval loop and explicit 1.
+    fs::remove_file(ws.join("acme/core/tests/stale_test.rs")).unwrap();
+    fs::remove_file(ws.join("acme/core/tests/valid_test.rs")).unwrap();
+    set_defaults(2, "2", 2);
+    write(
+        &ws,
+        "acme/core/tests/quorum2_test.rs",
+        r#"
+fn quorum_two() {
+    let st = in_memory_store();
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    put_node(&st, &w1, "q2-short", &["task", STATUS_TODO], json!({})).unwrap();
+    st.edge_put_kind(&r1, "agent:r1", &Handle::Node("q2-short".into()), EDGE_APPROVES).unwrap();
+    put_node(&st, &w1, "q2-short", &["task", STATUS_DONE], json!({})).unwrap();
+
+    put_node(&st, &w1, "q2-loop-ok", &["task", STATUS_TODO], json!({})).unwrap();
+    for r in ["agent:r1", "agent:r2"] {
+        st.edge_put_kind(&rev, r, &Handle::Node("q2-loop-ok".into()), EDGE_APPROVES).unwrap();
+    }
+    put_node(&st, &w1, "q2-loop-ok", &["task", STATUS_DONE], json!({})).unwrap();
+
+    put_node(&st, &w1, "q2-exp-ok", &["task", STATUS_TODO], json!({"required_approvals": 1})).unwrap();
+    st.edge_put_kind(&r1, "agent:r1", &Handle::Node("q2-exp-ok".into()), EDGE_APPROVES).unwrap();
+    put_node(&st, &w1, "q2-exp-ok", &["task", STATUS_DONE], json!({"required_approvals": 1})).unwrap();
+}
+"#,
+    );
+    let (ok, out) = run_doctor(false);
+    assert!(!ok, "default_q = 2 with 1 approval must fail under STRICT_ARCH=0:\n{out}");
+    assert!(out.contains("q2-short"), "out={out}");
+    assert!(!out.contains("q2-loop-ok"), "loop approval falsely flagged:\n{out}");
+    assert!(!out.contains("q2-exp-ok"), "explicit required_approvals: 1 falsely flagged:\n{out}");
 }

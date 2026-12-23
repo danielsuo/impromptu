@@ -6,9 +6,9 @@ use crate::contract::{
     SHELL_TOOL_NAMES, SHELL_TOOL_TIMEOUT_MS, TOOL_RUN_SHELL_COMMAND,
 };
 use crate::{
-    exec_tool_in, load_dropin_tools, pump_lines, LoopBreaker, LoopBreakerState, SafeShell,
-    SandboxConfig, Shell, SourceSpec, ToolConfig, ToolsCfg, LOOP_BREAKER_NAME, SAFE_SHELL_NAME,
-    STATE_SHELL_LOOP_BREAKER,
+    exec_tool_in, load_dropin_tools, pump_lines, LoopBreaker, LoopBreakerState, NetGrantResolver,
+    SafeShell, SandboxConfig, Shell, SourceSpec, ToolConfig, ToolsCfg, LOOP_BREAKER_NAME,
+    SAFE_SHELL_NAME, STATE_SHELL_LOOP_BREAKER,
 };
 use impromptu_core::config::{parse_toml_str, resolve_config_path, try_load_config};
 use impromptu_core::plugin::{
@@ -295,11 +295,17 @@ impl ShellRuntime {
         }
         let is_subagent = hello.host.is_subagent || env_bool_in(env, "IMP_SHELL_SUBAGENT", false);
         let eff_cfg = cfg_path.or(hello.host.config_path.as_deref());
+        let net_grants = NetGrantResolver::from_host_and_env(
+            hello.host.principal.as_deref(),
+            hello.host.store_target.as_deref(),
+            env,
+        );
         let mut rt = Self::from_env_map_config_and_groups(
             eff_cfg,
             is_subagent,
             &hello.group_configs,
             env,
+            Some(net_grants),
         )?;
         if let Some(allow_bg) = cfg.allow_bg {
             rt.allow_bg = allow_bg;
@@ -317,7 +323,7 @@ impl ShellRuntime {
         is_subagent: bool,
         groups: &BTreeMap<String, GroupConfigEntry>,
     ) -> Result<Self, String> {
-        Self::from_env_map_config_and_groups(cfg_path, is_subagent, groups, &BTreeMap::new())
+        Self::from_env_map_config_and_groups(cfg_path, is_subagent, groups, &BTreeMap::new(), None)
     }
 
     fn from_env_map_config_and_groups(
@@ -325,6 +331,7 @@ impl ShellRuntime {
         is_subagent: bool,
         groups: &BTreeMap<String, GroupConfigEntry>,
         env: &BTreeMap<String, String>,
+        net_grants: Option<NetGrantResolver>,
     ) -> Result<Self, String> {
         use impromptu_core::plugin::env_or_process;
         if let Some(rc) = env_or_process(env, "IMP_BASHRC") {
@@ -334,6 +341,9 @@ impl ShellRuntime {
             }
         }
         let mut shell_tools = Shell::from_env_map(env);
+        if let Some(resolver) = net_grants {
+            shell_tools.net_grants = resolver;
+        }
         let resolved_cfg = cfg_path
             .map(Path::to_path_buf)
             .or_else(|| {

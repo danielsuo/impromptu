@@ -12,6 +12,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub const NO_TTY: &str = "get_input requires a terminal or host InputHandler";
 
@@ -203,11 +204,19 @@ pub async fn run_get_input(
 
 /// Interactive/host input tool configuration (`get_input`).
 #[derive(Clone, Default)]
-pub struct GetInput(pub Option<InputHandler>);
+pub struct GetInput {
+    handler: Option<InputHandler>,
+    store_backed: bool,
+    cancel: Option<CancellationToken>,
+    aod_wait_timeout: Option<Duration>,
+}
 
 impl GetInput {
     pub fn new(handler: InputHandler) -> Self {
-        Self(Some(handler))
+        Self {
+            handler: Some(handler),
+            ..Self::default()
+        }
     }
     pub fn terminal() -> Self {
         Self::default()
@@ -217,7 +226,7 @@ impl GetInput {
         F: Fn(InputRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<InputResponse, String>> + Send + 'static,
     {
-        Self(Some(Arc::new(move |req| Box::pin(f(req)))))
+        Self::new(Arc::new(move |req| Box::pin(f(req))))
     }
     pub fn reject_headless() -> Self {
         Self::handler(|_| async { Err(NO_TTY.into()) })
@@ -232,11 +241,32 @@ impl GetInput {
             Self::default()
         }
     }
+    pub(crate) fn with_store_backed(mut self, cancel: Option<CancellationToken>) -> Self {
+        self.store_backed = true;
+        self.cancel = cancel;
+        self
+    }
+    /// Returns `true` when this [`GetInput`] is backed by a `Store` inbox bridge.
+    pub fn is_store_backed(&self) -> bool {
+        self.store_backed
+    }
+    pub(crate) fn cancel_token(&self) -> Option<&CancellationToken> {
+        self.cancel.as_ref()
+    }
+    /// Overrides the bounded in-turn wait timeout used by Store-backed `request_tool_access`.
+    pub fn with_aod_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.aod_wait_timeout = Some(timeout);
+        self
+    }
+    /// Returns the configured Store-backed `request_tool_access` wait timeout override, if any.
+    pub fn aod_wait_timeout(&self) -> Option<Duration> {
+        self.aod_wait_timeout
+    }
     pub fn input_handler(&self) -> Option<InputHandler> {
-        self.0.clone()
+        self.handler.clone()
     }
     pub fn tool(&self) -> Func {
-        let h = self.0.clone();
+        let h = self.handler.clone();
         Func::tool_typed_with_door(
             "get_input",
             "Request human input.",
@@ -247,7 +277,7 @@ impl GetInput {
     /// Builds a [`DoorConfirmFn`] that prompts the human via this [`GetInput`] handler
     /// before executing a [`DoorClass::OneWay`] tool.
     pub fn into_door_confirm(&self) -> DoorConfirmFn {
-        let h = self.0.clone();
+        let h = self.handler.clone();
         Arc::new(move |tc, door| {
             let h = h.clone();
             let tool = tc.name.clone();

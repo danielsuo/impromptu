@@ -11,13 +11,16 @@ use crate::actor_bridge::watchdog::{
     EVENT_AGENT_PAGE_IN_FAILED, EVENT_AGENT_RETIRED,
 };
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN};
-use crate::conversation::{BRANCH_TAG, MESSAGE_TAG};
+use crate::conversation::{
+    is_diff_review_entity_node, is_reply_edge_kind, BODY_FIELD_REPLY_TO, BODY_PARENT_REF_KEYS,
+    BRANCH_TAG, DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, MESSAGE_TAG,
+};
 use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE};
 use crate::goal_pm::{
     body_to_targets_other_owner, is_lead_target_state, is_pm_shepherd_actor_state, is_same_actor,
     is_scoped_pm_shepherd_node, resolve_active_pm_for_node_state, resolve_active_pm_for_task_state,
     resolve_event_goal_shepherd, GoalShepherd, ShepherdCandidateView, ShepherdRouteCtx,
-    ShepherdTargetCache, ShepherdWakeAction, EVENT_GOAL_PM_RECEIPT, PM_PEEL_OFF_MARKER, ROLE_PM,
+    ShepherdTargetCache, ShepherdWakeAction, EVENT_GOAL_PM_RECEIPT, ROLE_PM,
 };
 use crate::review_gate::{
     EDGE_ASSIGNED_TO, EDGE_REVIEW_BY, EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED,
@@ -31,9 +34,12 @@ use crate::edges::EVENT_TASK_UNBLOCKED;
 use crate::task_dispatch::{
     TaskDispatchConfig, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED, TAG_PARKED,
 };
+use crate::tool_access_wait::{
+    append_waiting_reconcile_events, extract_tool_access_resolved_wake,
+    is_tool_access_request_node, EVENT_TOOL_ACCESS_RESOLVED, STATE_WAITING_AOD_GLOB,
+};
 use crate::waiting::{
-    node_wait_requester, reconcile_waiting_after_commit, WaitTarget, WaitTargetKind,
-    EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+    node_wait_requester, WaitTarget, WaitTargetKind, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
 };
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
@@ -60,6 +66,7 @@ pub const EVENT_WAKE_DISPATCH: &str = "wake.dispatch";
 pub const EVENT_WAKE_PREVIEW: &str = "wake.preview";
 pub const EVENT_TRACE_FEEDBACK_PROMOTED: &str = "trace.feedback_promoted";
 pub const WAKE_REASON_FEEDBACK_PROMOTED: &str = "feedback_promoted";
+pub const WAKE_REASON_TOOL_ACCESS_RESOLVED: &str = "tool_access_resolved";
 pub const EDGE_SUBSCRIBES: &str = "subscribes";
 pub const EDGE_LEADS: &str = "leads";
 pub const PREVIEW_TARGET_PREFIX: &str = "preview:";
@@ -74,15 +81,16 @@ const FLYWHEEL_BINDING_PREFIX: &str = "flywheel_binding:";
 const TAG_SOURCE_HUMAN_FEEDBACK: &str = "source:human_feedback";
 const SOURCE_AUTO_AUDIT: &str = "auto_audit";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
-const NON_HUMAN_POST_TAGS: &[&str] = &["channel", "task", "goal", "idea", "review", BRANCH_TAG];
-
-const ESCALATION_MARKERS: &[&str] =
-    &["[blocker]", "[escalation]", "[security]", "[needs-signoff]", "[scope-change]", "[time-box]"];
-
-const LEAD_ESCALATION_PREFIX_MARKERS: &[&str] =
-    &["[needs-decision]", "[blocked-on:", PM_PEEL_OFF_MARKER];
-
-const LEAD_ESCALATION_PHRASES: &[&str] = &["blocker", "ruling", "sign-off", "scope change"];
+const NON_HUMAN_POST_TAGS: &[&str] = &[
+    "channel",
+    "task",
+    "goal",
+    "idea",
+    "review",
+    BRANCH_TAG,
+    DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG,
+];
 
 fn default_true() -> bool {
     true
@@ -168,6 +176,7 @@ struct WakeCandidate {
     actor: String,
     source_seq: u64,
     summary: String,
+    tool_access: Option<Value>,
 }
 
 struct CandidateCtx<'a> {
@@ -200,6 +209,7 @@ impl CandidateCtx<'_> {
             actor: self.actor.to_string(),
             source_seq: self.source_seq,
             summary: self.summary.to_string(),
+            tool_access: None,
         }
     }
 
@@ -219,7 +229,6 @@ struct MentionSources {
     explicit_roles: BTreeSet<String>,
     prose_direct: BTreeSet<String>,
     prose_roles: BTreeSet<String>,
-    prose: String,
 }
 
 #[derive(Debug)]
@@ -342,11 +351,8 @@ impl Plugin for WakeRouter {
                         };
                         let mut out = cfg.finalize_candidates(cands, &sf).await?;
                         if inp.event.kind == EVENT_STORE_COMMIT_AFTER {
-                            if let Some(wait_ev) =
-                                reconcile_waiting_after_commit(&inp.event.payload, &sf).await?
-                            {
-                                out = out.with_emit(wait_ev);
-                            }
+                            out = append_waiting_reconcile_events(&inp.event.payload, &sf, out)
+                                .await?;
                         }
                         Ok(out)
                     }
@@ -354,8 +360,15 @@ impl Plugin for WakeRouter {
             ),
             "Route mentions, role broadcasts, assignments, reviews, subscriptions, waits, and DAG unblocks to wake.dispatch for humans and agents.",
             &[EVENT_WAKE_DISPATCH],
-            &["node:*", "nodes?*", "edges?*", "tag_entries:*", "swarm.wake.cursor.*"],
-            &["swarm.wake.cursor.*"],
+            &[
+                "node:*",
+                "nodes?*",
+                "edges?*",
+                "tag_entries:*",
+                "swarm.wake.cursor.*",
+                STATE_WAITING_AOD_GLOB,
+            ],
+            &["swarm.wake.cursor.*", STATE_WAITING_AOD_GLOB],
             &["store"],
         ));
         Ok(())
@@ -371,6 +384,11 @@ impl WakeRouter {
         let Some(ev) = parse_after_event(payload) else {
             return Ok(Vec::new());
         };
+        if (is_store_principal(&ev.actor) || is_human_principal(&ev.actor))
+            && crate::migrate::is_migration_client_op_id(ev.client_op_id.as_deref())
+        {
+            return Ok(Vec::new());
+        }
         match ev.kind.as_str() {
             "node.put" => self.collect_node_put(&ev, sf).await,
             "node.tags_added" => self.collect_tags_added(&ev, sf).await,
@@ -378,6 +396,9 @@ impl WakeRouter {
             EVENT_TRACE_FEEDBACK_PROMOTED => self.collect_feedback_promoted(&ev, sf).await,
             EVENT_WAIT_OPENED => self.collect_wait_opened(&ev, sf).await,
             EVENT_WAIT_RESOLVED => self.collect_wait_resolved(&ev, sf).await,
+            k if k.eq_ignore_ascii_case(EVENT_TOOL_ACCESS_RESOLVED) => {
+                self.collect_tool_access_resolved(&ev, sf).await
+            }
             _ => self.collect_custom_event(&ev, sf).await,
         }
     }
@@ -407,7 +428,7 @@ impl WakeRouter {
         let scopes = resolve_node_scopes(&node, sf).await?;
         let text = extract_text(&node.body);
         let mentions = extract_mention_sources(&text, &node.body);
-        let urgent = is_urgent_prose(&node.tags, &node.body, &mentions.prose);
+        let urgent = is_urgent_signal(&node.tags, &node.body);
         let summary = summarize_text(&text, &node.id);
         let is_human_author = is_human_principal(&ev.actor);
         let shepherd = if is_isolated_branch(&node) {
@@ -466,8 +487,9 @@ impl WakeRouter {
                     continue;
                 }
                 let (delivery, escalated) = if role == ROLE_LEAD && !redirect_lead_to_pm {
-                    let escalated =
-                        urgent || is_pm_author || has_lead_escalation(&node.body, &mentions.prose);
+                    let escalated = urgent
+                        || is_pm_author
+                        || node.tags.iter().any(|t| crate::waiting::is_waiting_tag(t));
                     let preview_only = !is_human_author
                         && !escalated
                         && is_task_thread_reply(&node, &scopes, sf).await?;
@@ -632,7 +654,7 @@ impl WakeRouter {
             actor: &ev.actor,
             source_seq: ev.seq,
             summary: &summary,
-            urgent: is_urgent_prose(&node.tags, &node.body, ""),
+            urgent: is_urgent_signal(&node.tags, &node.body),
         };
         let mut out = Vec::new();
         for target in collect_reviewers(&node.id, sf).await? {
@@ -677,7 +699,7 @@ impl WakeRouter {
         let task_id = raw_tid.strip_prefix("node:").unwrap_or(raw_tid);
         let node = read_node(sf, task_id).await?;
         let scopes = node.as_ref().map(node_scopes).unwrap_or_else(|| vec![task_id.to_string()]);
-        let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
+        let urgent = node.as_ref().is_some_and(|n| is_urgent_signal(&n.tags, &n.body));
         let summary = format!("{reason}: {task_id}");
         let ctx = CandidateCtx {
             scopes: &scopes,
@@ -949,6 +971,16 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let node = read_node(sf, node_id).await?.filter(|n| !n.deleted);
+        if node.as_ref().is_some_and(is_diff_review_entity_node)
+            && ev
+                .payload
+                .get("wait_target")
+                .and_then(Value::as_str)
+                .and_then(|raw| WaitTarget::parse(raw).ok())
+                .is_some_and(|t| !t.wakes_on_open())
+        {
+            return Ok(Vec::new());
+        }
         let requester = ev
             .payload
             .get("requester")
@@ -1003,6 +1035,34 @@ impl WakeRouter {
         Ok(out)
     }
 
+    async fn collect_tool_access_resolved(
+        &self,
+        ev: &StoreEvent,
+        sf: &StateFn,
+    ) -> Result<Vec<WakeCandidate>, String> {
+        let Some(wake) = extract_tool_access_resolved_wake(ev, sf).await? else {
+            return Ok(Vec::new());
+        };
+        let scopes = node_scopes(&wake.node);
+        // Keep `urgent: false`: `AttentionCap` delivers human-authored wakes immediately without
+        // preempting or cancelling an active agent turn.
+        let ctx = CandidateCtx {
+            scopes: &scopes,
+            node_id: &wake.inbox_id,
+            actor: &wake.actor,
+            source_seq: ev.seq,
+            summary: &wake.summary,
+            urgent: false,
+        };
+        let mut cand = ctx.wake(
+            wake.agent_target,
+            WAKE_REASON_TOOL_ACCESS_RESOLVED,
+            CandidateOrigin::Direct,
+        );
+        cand.tool_access = Some(wake.detail);
+        Ok(vec![cand])
+    }
+
     async fn collect_custom_event(
         &self,
         ev: &StoreEvent,
@@ -1038,6 +1098,7 @@ impl WakeRouter {
             || k.starts_with("table.")
             || k.starts_with("trace.")
             || k.starts_with("wake.")
+            || k.starts_with("diff.")
             || matches!(
                 k,
                 EVENT_TASK_UNBLOCKED
@@ -1054,8 +1115,7 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let text = extract_text(&ev.payload);
-        let prose = strip_markdown_code(&text);
-        let urgent = is_urgent_prose(&[], &ev.payload, &prose);
+        let urgent = is_urgent_signal(&[], &ev.payload);
         let summary = summarize_text(&text, &ev.kind);
         let ref_node_id = ["node_id", "task_id", "goal_id", "scope_id", "thread_id", "message_id"]
             .into_iter()
@@ -1257,7 +1317,7 @@ impl WakeRouter {
             .to_string();
         let node = read_node(sf, task_id).await?;
         let scopes = node.as_ref().map(node_scopes).unwrap_or_else(|| vec![task_id.to_string()]);
-        let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
+        let urgent = node.as_ref().is_some_and(|n| is_urgent_signal(&n.tags, &n.body));
 
         let mut raw_targets = BTreeSet::new();
         for e in
@@ -1407,7 +1467,12 @@ impl WakeRouter {
             let ckey = Self::cursor_key(&target);
             let mut cur: WakeCursorState = read_state_typed(sf, &ckey).await?.unwrap_or_default();
             let dedup_id = match cand.delivery {
-                WakeDelivery::Wake if cand.reason == WAKE_REASON_FEEDBACK_PROMOTED => {
+                WakeDelivery::Wake
+                    if matches!(
+                        cand.reason.as_str(),
+                        WAKE_REASON_FEEDBACK_PROMOTED | WAKE_REASON_TOOL_ACCESS_RESOLVED
+                    ) =>
+                {
                     format!("{}:{}", cand.reason, cand.node_id)
                 }
                 WakeDelivery::Wake => {
@@ -1453,9 +1518,12 @@ impl WakeRouter {
                 "source_seq": cand.source_seq,
                 "summary": cand.summary,
             });
-            if let Some(tid) = thread_id {
-                if let Some(obj) = payload.as_object_mut() {
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(tid) = thread_id {
                     obj.insert("thread_id".into(), json!(tid));
+                }
+                if let Some(detail) = cand.tool_access {
+                    obj.insert("tool_access".into(), detail);
                 }
             }
             out = out.with_state_put(ckey, json!(cur));
@@ -1522,8 +1590,9 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
         let body_thread = body_str(&cur.body, "thread_id")
             .or_else(|| body_str(&cur.body, "threadId"))
             .and_then(crate::activity::normalize_node_ref);
-        let body_parent = ["reply_to", "replyTo", "parent_id", "parentId"]
-            .into_iter()
+        let body_parent = BODY_PARENT_REF_KEYS
+            .iter()
+            .copied()
             .find_map(|k| body_str(&cur.body, k).and_then(crate::activity::normalize_node_ref))
             .filter(|id| id != &cur.id);
         let mut next_id = body_parent.or_else(|| body_thread.clone().filter(|id| id != &cur.id));
@@ -1534,9 +1603,7 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
         }
         if next_id.is_none() {
             for e in read_edges(sf, &format!("edges?src={}", cur.id)).await? {
-                if matches!(e.kind.trim(), "replies_to" | "reply_to" | "parent")
-                    && e.dst.starts_with("node:")
-                {
+                if is_reply_edge_kind(&e.kind) && e.dst.starts_with("node:") {
                     if let Some(dst) =
                         crate::activity::normalize_node_ref(&e.dst).filter(|id| id != &cur.id)
                     {
@@ -1565,7 +1632,7 @@ async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<St
 fn node_scopes(node: &Node) -> Vec<String> {
     let mut out = vec![node.id.clone()];
     let mut has_thread_ref = false;
-    for key in ["thread_id", "parent_id", "reply_to"] {
+    for key in ["thread_id", "parent_id", BODY_FIELD_REPLY_TO] {
         if let Some(s) = body_str(&node.body, key).and_then(normalize_scope) {
             has_thread_ref = true;
             push_unique(&mut out, s);
@@ -1601,9 +1668,12 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
 
     let has_thread_ref = body_str(&node.body, "thread_id").is_some()
         || body_str(&node.body, "parent_id").is_some()
-        || body_str(&node.body, "reply_to").is_some();
-    let anchor_keys: &[&str] =
-        if has_thread_ref { &["thread_id", "parent_id", "reply_to"] } else { &["node_id"] };
+        || body_str(&node.body, BODY_FIELD_REPLY_TO).is_some();
+    let anchor_keys: &[&str] = if has_thread_ref {
+        &["thread_id", "parent_id", BODY_FIELD_REPLY_TO]
+    } else {
+        &["node_id"]
+    };
     for key in anchor_keys {
         let Some(ref_id) = body_str(&node.body, key).and_then(normalize_scope) else {
             continue;
@@ -1669,6 +1739,7 @@ fn is_isolated_branch(node: &Node) -> bool {
 
 fn is_human_post_node(node: &Node, text: &str, event_version: u64) -> bool {
     if is_non_post_node(node)
+        || is_tool_access_request_node(node)
         || node.id.starts_with("channel:")
         || NON_HUMAN_POST_TAGS.iter().any(|t| has_tag(&node.tags, t))
     {
@@ -1724,6 +1795,8 @@ pub(crate) fn is_auto_audit_feedback(node: &Node) -> bool {
 
 fn suppresses_prose_mentions(node: &Node, actor: &str) -> bool {
     has_tag(&node.tags, TAG_FEEDBACK)
+        || is_tool_access_request_node(node)
+        || is_diff_review_entity_node(node)
         || node.id.starts_with("channel:")
         || has_tag(&node.tags, "channel")
         || is_human_feedback_task(node)
@@ -1993,50 +2066,14 @@ fn has_needs_decision(body: &Value) -> bool {
     body.get("needs_decision").is_some_and(is_truthy_decision)
 }
 
-fn has_escalation_marker(lower_prose: &str) -> bool {
-    ESCALATION_MARKERS.iter().any(|m| lower_prose.contains(m))
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn contains_word_phrase(lower_prose: &str, phrase: &str) -> bool {
-    let bytes = lower_prose.as_bytes();
-    lower_prose.match_indices(phrase).any(|(idx, _)| {
-        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
-        let end = idx + phrase.len();
-        let right_ok = end == bytes.len()
-            || !is_word_byte(bytes[end])
-            || (bytes[end] == b's' && (end + 1 == bytes.len() || !is_word_byte(bytes[end + 1])));
-        left_ok && right_ok
-    })
-}
-
-fn has_lead_escalation(body: &Value, prose: &str) -> bool {
-    if has_needs_decision(body) {
-        return true;
-    }
-    if prose.trim().is_empty() {
-        return false;
-    }
-    let normalized = prose.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    has_escalation_marker(&normalized)
-        || LEAD_ESCALATION_PREFIX_MARKERS.iter().any(|m| normalized.contains(m))
-        || LEAD_ESCALATION_PHRASES.iter().any(|p| contains_word_phrase(&normalized, p))
-}
-
-fn is_urgent_prose(tags: &[String], body: &Value, prose: &str) -> bool {
-    if has_tag(tags, "priority:0") || has_tag(tags, "p0") || has_tag(tags, "urgent") {
-        return true;
-    }
-    if body.get("priority").and_then(Value::as_u64) == Some(0)
+fn is_urgent_signal(tags: &[String], body: &Value) -> bool {
+    has_tag(tags, "priority:0")
+        || has_tag(tags, "p0")
+        || has_tag(tags, "urgent")
+        || body.get("priority").and_then(Value::as_u64) == Some(0)
         || body.get("urgent").and_then(Value::as_bool) == Some(true)
+        || body.get("escalation").and_then(Value::as_bool) == Some(true)
         || has_needs_decision(body)
-    {
-        return true;
-    }
-    !prose.is_empty() && has_escalation_marker(&prose.to_ascii_lowercase())
 }
 
 fn is_inline_code_tag(html: &str) -> Option<bool> {
@@ -2053,7 +2090,7 @@ fn is_inline_code_tag(html: &str) -> Option<bool> {
 /// Strips CommonMark inline code spans, fenced/indented code blocks (including indented, tilde,
 /// blockquoted, list-nested, and unclosed fences), autolinks, and HTML `<code>`/`<pre>` blocks via
 /// `pulldown-cmark` before scanning for `@mention` and `@role:*` tokens.
-fn strip_markdown_code(text: &str) -> String {
+pub(crate) fn strip_markdown_code(text: &str) -> String {
     use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
     let mut out = String::with_capacity(text.len());
     let (mut code_depth, mut autolink_depth, mut html_code_depth) = (0usize, 0usize, 0usize);
@@ -2116,7 +2153,8 @@ fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'@' {
-            let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+            let boundary_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if boundary_ok {
                 let start = i + 1;
                 let mut end = start;
@@ -2140,7 +2178,6 @@ fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
         }
         i += 1;
     }
-    src.prose = prose;
     src
 }
 

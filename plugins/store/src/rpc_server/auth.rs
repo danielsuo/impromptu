@@ -35,6 +35,11 @@ pub const DEFAULT_ALLOWED_SIBLING_DB: &str = "telemetry.db";
 /// zero writes; stores with no `"cron.tick"` subscribers spawn no background task.
 pub const DEFAULT_STORE_CRON_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Host-supplied initializer run on each authoritative hooked [`Store`] opened by the RPC server
+/// (e.g. registering first-party [`crate::GraphSchemaProvider`]s and enabling strict enforcement)
+/// while keeping `plugins/store` 100% domain-free.
+pub type StoreInitFn = Arc<dyn Fn(&Store, Option<&Path>) -> Result<(), String> + Send + Sync>;
+
 /// Server-side HMAC-SHA256 authentication & OOP store-plugin hosting configuration shared by
 /// `impromptu-store` (SQLite/memory) and external store servers.
 #[derive(Clone, Default)]
@@ -44,6 +49,7 @@ pub struct StoreServerAuth {
     config_path: Option<PathBuf>,
     plugin_roots: Vec<PathBuf>,
     preinstalled_hooks: Option<Arc<StoreHooks>>,
+    store_initializer: Option<StoreInitFn>,
     cron_tick_interval: Option<Duration>,
     shutdown: Option<CancellationToken>,
     allowed_siblings: Option<BTreeSet<String>>,
@@ -141,6 +147,7 @@ impl StoreServerAuth {
             config_path,
             plugin_roots,
             preinstalled_hooks: None,
+            store_initializer: None,
             cron_tick_interval: None,
             shutdown: None,
             allowed_siblings,
@@ -302,6 +309,17 @@ impl StoreServerAuth {
 
     pub fn primary_scope(&self) -> Option<&str> {
         self.primary_scope.as_deref()
+    }
+
+    /// Attaches a host-supplied [`StoreInitFn`] invoked on each newly constructed authoritative
+    /// hooked [`Store`] (whenever `ProtectedWrites` is active).
+    pub fn with_store_initializer(mut self, init: StoreInitFn) -> Self {
+        self.store_initializer = Some(init);
+        self
+    }
+
+    pub fn store_initializer(&self) -> Option<&StoreInitFn> {
+        self.store_initializer.as_ref()
     }
 }
 
@@ -1026,6 +1044,50 @@ impl SessionReadPolicy {
         self.filter_read_result(backend, &req, res, &mut cache)
     }
 
+    pub(crate) fn execute_active_nodes_page(
+        &self,
+        backend: &dyn StoreBackend,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, RpcError> {
+        match self {
+            Self::AllowAll => backend
+                .active_nodes_page(after_id, limit)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e)),
+            Self::DenyAll => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                "permission denied: unauthenticated store client cannot read nodes",
+            )),
+            Self::Principal { .. } => {
+                let cap = limit.clamp(1, 5000);
+                let mut cursor = after_id.map(str::to_string);
+                let mut out = Vec::new();
+                while out.len() < cap {
+                    let batch = backend
+                        .active_nodes_page(cursor.as_deref(), cap)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let done = batch.len() < cap;
+                    cursor = batch.last().map(|n| n.id.clone());
+                    for n in batch {
+                        if self.is_node_visible(&n) {
+                            out.push(n);
+                            if out.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     pub(crate) fn execute_tagged_page(
         &self,
         backend: &dyn StoreBackend,
@@ -1323,6 +1385,15 @@ impl StoreBackend for SessionScopedBackend {
     ) -> Result<Option<StoreReadResult>, String> {
         self.policy
             .execute_try_read_table(self.inner.as_ref(), spec, req)
+            .map_err(|e| e.message)
+    }
+    fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        self.policy
+            .execute_active_nodes_page(self.inner.as_ref(), after_id, limit)
             .map_err(|e| e.message)
     }
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {

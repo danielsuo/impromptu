@@ -87,8 +87,10 @@ Backlog items inside roadmap specs use the following priority markers:
 | Spec | Summary | Updated |
 |---|---|---|
 | [`blocks.md`](blocks.md) | Peer-actor blocks, negotiated UI paradigms, widgets, and UX backlog. | 2026-12-22 |
+| [`keyboard-shortcuts.md`](keyboard-shortcuts.md) | Keyboard-first Workbench, base/plugin shortcuts, and modular overrides. | 2026-12-23 |
 | [`tailscale.md`](tailscale.md) | Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding. | 2026-12-22 |
-| [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-22 |
+| [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-23 |
+| [`views.md`](views.md) | Views plugin architecture, dashboard grammar, data modeling, and class/instance lifecycle. | 2026-12-23 |
 
 <!-- mdformat on -->
 
@@ -102,13 +104,16 @@ Backlog items inside roadmap specs use the following priority markers:
 
 | Spec | Summary | Updated |
 |---|---|---|
+| [`agent-runtimes.md`](agent-runtimes.md) | Peer agent runtimes, agent_runtime = 1 wire seam, plugin-vs-agent composition, and unified usage/quota. | 2026-12-23 |
 | [`agent-types.md`](agent-types.md) | Open-ended agent types, deployment bindings, and Chief of Staff RFC. | 2026-12-22 |
 | [`architecture-roadmap.md`](architecture-roadmap.md) | Approved runtime architecture queue and human-gated harness backlog. | 2026-12-22 |
 | [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-22 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |
-| [`mobile-native.md`](mobile-native.md) | Public iOS and Android companion apps for self-hosted instances. | 2026-12-21 |
+| [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-23 |
+| [`mobile-native.md`](mobile-native.md) | Public iOS and Android companion apps for self-hosted instances. | 2026-12-23 |
 | [`model-usage-quota.md`](model-usage-quota.md) | Canonical capability-based usage events, compositional quota constraints, and materialized rollups. | 2026-12-22 |
 | [`offline.md`](offline.md) | Read-through UI cache and durable causal offline write queue. | 2026-12-21 |
+| [`plugin-setup.md`](plugin-setup.md) | Declarative plugin.toml [setup], DoorClass::OneWay install recipes, keychain/vault secrets, and readiness UX. | 2026-12-23 |
 | [`ui-roadmap.md`](ui-roadmap.md) | Phased M0–M9 execution backlog for the domain-free UI engine. | 2026-12-22 |
 
 <!-- mdformat on -->
@@ -126,12 +131,11 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`app-host-contract.md`](app-host-contract.md) | Typed boundaries for external hosts composing Impromptu cleanly. | 2026-12-22 |
 | [`code-style.md`](code-style.md) | Rust/TS standards, architecture boundaries, and review rubric. | 2026-12-22 |
 | [`concentric-trust-rings.md`](concentric-trust-rings.md) | Four inward-only trust rings and single composition root contract. | 2026-12-22 |
-| [`flywheel.md`](flywheel.md) | Continuous self-maintenance, demo isolation, audits, and triage loop. | 2026-12-22 |
 | [`self-hosting-tiers.md`](self-hosting-tiers.md) | Three-tier self-hosting lifecycle and anti-brick promotion invariants. | 2026-12-22 |
 | [`store.md`](store.md) | Typed nodes, typed edges, O(1) schema registry, and edge backfill. | 2026-12-22 |
 | [`tool-access.md`](tool-access.md) | Default agent toolsets, DoorClass risk tiers, and safe escalation. | 2026-12-22 |
 | [`visual-style.md`](visual-style.md) | Calm operational workbench tokens, component rules, and UI rubric. | 2026-12-22 |
-| [`workbench.md`](workbench.md) | Three-plugin Workbench shell, omnibox, settings, quota, and chat. | 2026-12-22 |
+| [`workbench.md`](workbench.md) | Three-plugin Workbench shell, omnibox, settings, quota, and chat. | 2026-12-23 |
 | [`workflows.md`](workflows.md) | Composing multi-step workflows externally over imp spawn and Context. | 2026-12-22 |
 
 <!-- mdformat on -->

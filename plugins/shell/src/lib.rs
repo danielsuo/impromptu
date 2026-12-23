@@ -6,6 +6,8 @@ pub mod contract;
 pub mod dry_run;
 mod guard;
 pub mod loop_breaker;
+pub mod net_access;
+mod net_hosts;
 pub mod path_guard;
 pub mod policy;
 pub mod process_env;
@@ -22,6 +24,11 @@ pub use {
     backend::*, contract::*, dry_run::*, loop_breaker::*, policy::*, remote::*, runtime::*,
     sandbox::*, shell_guard::*, shell_output::*,
 };
+pub use net_access::{
+    extract_command_net_targets, format_network_blocked_hint, scrub_command_preview,
+    CommandNetTargets, NetGrantDecision, NetGrantResolver, NetworkBlockedHintInput,
+    SAFE_SHELL_NETWORK_BLOCKED_PREFIX,
+};
 
 use impromptu_core::stack::{
     asset_allowed, canonical_root_check, discover_assets_from_paths, has_ext_ci,
@@ -31,10 +38,11 @@ use impromptu_core::child::{
     is_sensitive_env_var, run_command_pgid, scrub_std_child_env, CommandRunOutcome,
 };
 use impromptu_core::{Context, Func, Input, Output};
+use impromptu_store::{AttachedStore, Store};
 use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
@@ -87,6 +95,7 @@ pub struct Shell {
     pub sandbox: SandboxConfig,
     pub shell_sandbox: Option<Arc<dyn ShellSandbox>>,
     pub backend: Option<Arc<dyn BashOperations>>,
+    pub net_grants: NetGrantResolver,
 }
 
 impl Default for Shell {
@@ -101,6 +110,7 @@ impl Default for Shell {
             sandbox: SandboxConfig::unconfined(),
             shell_sandbox: None,
             backend: None,
+            net_grants: NetGrantResolver::default(),
         }
     }
 }
@@ -145,6 +155,14 @@ impl Shell {
     }
     pub fn with_backend(mut self, backend: Arc<dyn BashOperations>) -> Self {
         self.backend = Some(backend);
+        self
+    }
+    pub fn with_net_grant_store(mut self, store: Store) -> Self {
+        self.net_grants = NetGrantResolver::with_store(store);
+        self
+    }
+    pub fn with_net_grant_resolver(mut self, resolver: NetGrantResolver) -> Self {
+        self.net_grants = resolver;
         self
     }
     pub fn would_refuse(&self, command: &str) -> DryRunRefusal {
@@ -247,6 +265,7 @@ impl Shell {
                 cfg.sandbox = sb;
             }
         }
+        cfg.net_grants = NetGrantResolver::from_host_and_env(None, None, env);
         cfg
     }
 
@@ -271,6 +290,7 @@ impl Shell {
             attached_policy: policy,
             backend: self.backend.clone(),
             max_timeout_secs,
+            net_grants: self.net_grants.clone(),
         };
         let sh = bash_tool_in(cfg.clone());
         let dry = dry_run_tool_in(cfg);
@@ -466,6 +486,7 @@ struct ShellExecCfg {
     attached_policy: Option<SafeShell>,
     backend: Option<Arc<dyn BashOperations>>,
     max_timeout_secs: Option<u64>,
+    net_grants: NetGrantResolver,
 }
 
 #[derive(Clone, Copy)]
@@ -484,14 +505,27 @@ pub(crate) fn safe_shell_for_workspace(pol: &SafeShell, ws_cwd: Option<&Path>) -
     next
 }
 
-fn ctx_trusted_path(inp: &Input, key: &str) -> Option<PathBuf> {
+fn ctx_trusted_str(inp: &Input, key: &str) -> Option<String> {
     inp.ctx().and_then(|c| {
         c.trusted()
             .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(str::to_string)
+    })
+}
+
+fn ctx_trusted_path(inp: &Input, key: &str) -> Option<PathBuf> {
+    ctx_trusted_str(inp, key).map(PathBuf::from)
+}
+
+fn ctx_net_grant_store(inp: &Input) -> Option<Store> {
+    inp.ctx().and_then(|c| {
+        c.extensions
+            .get::<AttachedStore>()
+            .map(|a| a.store.clone())
+            .or_else(|| c.extensions.get::<Store>().map(|s| (*s).clone()))
     })
 }
 
@@ -709,14 +743,13 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             .map(|p| safe_shell_for_workspace(&p, ws_cwd.as_deref()))
     });
     let active_policy = attached_policy.as_ref().or(ctx_policy.as_ref());
-    let sandbox_hook = exec_cfg.sandbox_hook.clone().or_else(|| {
+    let mut sandbox_hook = exec_cfg.sandbox_hook.clone().or_else(|| {
         inp.ctx()
             .and_then(|c| c.extensions.get::<Arc<dyn ShellSandbox>>().map(|h| Arc::clone(&*h)))
     });
-    let sandbox = sandbox_hook
-        .as_deref()
-        .and_then(ShellSandbox::sandbox_config)
-        .unwrap_or_else(SandboxConfig::unconfined);
+    let hook_sandbox = sandbox_hook.as_deref().and_then(ShellSandbox::sandbox_config);
+    let can_lift_hook = sandbox_hook.is_none() || hook_sandbox.is_some();
+    let mut sandbox = hook_sandbox.unwrap_or_else(SandboxConfig::unconfined);
     let requested_secs = a.timeout_seconds.unwrap_or_else(|| ctx_timeout(&inp));
     let secs = exec_cfg
         .max_timeout_secs
@@ -754,8 +787,44 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
     }
     let cwd = spawn_cwd.or(ws_cwd).or(effective_jail_root);
     let spawn_env = ctx_spawn_env(&inp);
+    let command = a.command;
+    // Evaluate live `net:<domain>` grants strictly after all `SafeShell`, backend, and `spawn_cwd`
+    // jail checks pass so a refused command never consumes a single-use `allow_once` grant.
+    let net_ctx = if sandbox.network_namespace {
+        let targets = extract_command_net_targets(&command);
+        let resolver = inp
+            .ctx()
+            .and_then(|c| c.extensions.get::<NetGrantResolver>().map(|r| (*r).clone()))
+            .unwrap_or_else(|| exec_cfg.net_grants.clone());
+        let principal = ctx_trusted_str(&inp, "principal")
+            .or_else(|| resolver.host_principal().map(str::to_string));
+        let ctx_store = ctx_net_grant_store(&inp);
+        let decision = if sandbox.require_network_namespace {
+            NetGrantDecision::mandatory(targets.ambiguous)
+        } else {
+            resolver
+                .evaluate_targets(&targets, principal.as_deref(), ctx_store.clone(), can_lift_hook)
+                .await
+        };
+        if decision.lifted && !sandbox.require_network_namespace && can_lift_hook {
+            sandbox.network_namespace = false;
+            sandbox_hook = (!sandbox.is_empty())
+                .then(|| Arc::new(sandbox.clone()) as Arc<dyn ShellSandbox>);
+        }
+        Some((targets, decision, resolver, principal, ctx_store))
+    } else {
+        None
+    };
+    let netns_applied = sandbox.network_namespace
+        && match &exec_cfg.backend {
+            Some(backend) => backend.applies_network_namespace(&sandbox),
+            None => sandbox_hook.as_deref().map_or_else(
+                || network_namespace_active(&sandbox, cached_sandbox_capabilities()),
+                ShellSandbox::network_namespace_active,
+            ),
+        };
     let req = BashExecRequest {
-        command: a.command,
+        command: command.clone(),
         timeout_secs: secs,
         cwd,
         env_passthrough: exec_cfg.env_passthrough,
@@ -783,11 +852,45 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             SHELL_TOOL_TIMEOUT_MS / 1_000
         ));
     }
+    let mut net_hint = None;
+    if netns_applied && out.exit_code != 0 {
+        if let Some((targets, mut decision, resolver, principal, ctx_store)) = net_ctx {
+            if !decision.lifted {
+                let (is_net_fail, output_hosts) = net_hosts::detect_network_isolation_failure(
+                    &command,
+                    &targets,
+                    out.exit_code,
+                    &out.stdout,
+                    &out.stderr,
+                );
+                if is_net_fail {
+                    if !decision.mandatory {
+                        let extra: BTreeSet<String> =
+                            output_hosts.difference(&targets.hosts).cloned().collect();
+                        if !extra.is_empty() {
+                            let extra_dec = resolver
+                                .evaluate_hosts(
+                                    &extra,
+                                    principal.as_deref(),
+                                    ctx_store,
+                                    false,
+                                    decision.ambiguous,
+                                )
+                                .await;
+                            net_access::merge_extra_output_decision(&mut decision, extra_dec);
+                        }
+                    }
+                    net_hint = Some(net_access::render_network_blocked_hint(&command, &decision));
+                }
+            }
+        }
+    }
     Ok(Output::text(format_shell_output(
         out.exit_code,
         &out.stdout,
         &out.stderr,
         exec_cfg.spill_dir.as_deref(),
+        net_hint.as_deref(),
     )))
 }
 fn bash_tool_in(exec_cfg: ShellExecCfg) -> Func {

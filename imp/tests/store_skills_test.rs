@@ -280,7 +280,16 @@ fn role_skills_inheritance_and_legacy_swarm_db_migration() {
         }),
     )
     .unwrap();
-    put_node(&store, "skills:w-legacy", json!({"agent": "w-legacy", "disabled": ["keep-skill"]}));
+    // Seed a legacy pre-table `skills:<agent>` untagged node via explicit `schema_mode = "warn"`.
+    let warn_cfg = write_file(&tmp.path().join("warn.toml"), "[store]\nschema_mode = \"warn\"\n");
+    {
+        use impromptu_store::StoreOpener;
+        let legacy = impromptu_store::RpcStoreOpener::from_config_path(Some(&warn_cfg))
+            .unwrap()
+            .open(&impromptu_store::StoreTarget::Sqlite(db.clone()))
+            .unwrap();
+        put_node(&legacy, "skills:w-legacy", json!({"agent": "w-legacy", "disabled": ["keep-skill"]}));
+    }
 
     // Migration is idempotent and cleans up both legacy nodes and agents.meta.skills.
     ensure_skill_tables(&store).unwrap();
@@ -353,7 +362,17 @@ async fn wire_store_and_role_exposes_store_tools_without_legacy_task_tools() {
     let cfg_p =
         write_file(&tmp.path().join("c.toml"), &format!("[store]\npath = \"{}\"\n", db.display()));
     let store = impromptu_store::open_store_path(&db).unwrap();
-    put_node(&store, "thread-1", json!({"title": "Q", "prompt": "Hello"}));
+    store
+        .node_put(
+            &impromptu_store::human_caller(),
+            NodePutReq {
+                id: Some("thread-1".into()),
+                tags: vec!["message".into()],
+                body: json!({"title": "Q", "body": "Hello"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
     let calls = vec![
         tc("tr1", "edge_delete", json!({"src": "thread-1", "dst": "agent:chat-1"})),
         tc("tr2", "tags_apply", json!({"node_id": "thread-1", "add": ["Rust", "Tag Wiring"]})),

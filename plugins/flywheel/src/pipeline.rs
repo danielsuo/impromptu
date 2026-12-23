@@ -256,7 +256,7 @@ impl FlywheelPipeline {
             let (changed_paths, path_changed_at_ms) =
                 collect_recent_task_file_scopes(&self.store, now_ms);
             let hreq = crate::health::HealthRunReq {
-                suite_id: suite_filter,
+                suite_id: suite_filter.clone(),
                 only_due: true,
                 force: false,
                 changed_paths,
@@ -264,7 +264,19 @@ impl FlywheelPipeline {
                 store_path: None,
             };
             match crate::health::run_health_suites(&self.store, &self.caller, &cfg, &hreq, now_ms).await {
-                Ok(hr) => {
+                Ok(mut hr) => {
+                    if let Err(e) = crate::triage::reconcile_health_run_report(
+                        &self.store,
+                        &self.caller,
+                        &cfg,
+                        suite_filter.as_deref(),
+                        now_ms,
+                        &mut hr,
+                    ) {
+                        report
+                            .errors
+                            .push(format!("health binding reconciliation failed: {e}"));
+                    }
                     report.health_suites_run = hr.suites_run;
                     report.health_triage_emitted = hr.triage_emitted;
                     report.health_triage_resolved = hr.triage_resolved;

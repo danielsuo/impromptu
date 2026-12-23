@@ -14,9 +14,75 @@ PLUGIN_NAME="{{NAME}}"
   exit 1
 }
 
-# 1. Behavioral manifest & bundled-asset contract tests.
+# 1. Behavioral manifest, [setup]/[config_schema] hygiene, & asset tests.
 sh -n "${PLUGIN_DIR}/tests/{{SNAKE}}_test.sh"
 "${PLUGIN_DIR}/tests/{{SNAKE}}_test.sh"
+python3 - "${PLUGIN_DIR}" "${PLUGIN_NAME}" <<'PY'
+import pathlib, re, sys, tomllib
+
+manifest = tomllib.loads((pathlib.Path(sys.argv[1]) / "plugin.toml").read_text("utf-8"))
+expected_name = sys.argv[2]
+errors: list[str] = []
+secret_keys: set[str] = set()
+secret_prop_re = re.compile(
+    r"(?:^|_)(?:api_key|secret|password|passwd|credential|private_key)s?$"
+    r"|(?:^|_)(?:access|auth|bearer|oauth|refresh|session)_token$|^token$",
+    re.I,
+)
+setup = manifest.get("setup")
+if isinstance(setup, dict):
+    shells = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe"}
+    sflags = {"-c", "/c", "-command", "-enc", "-encodedcommand"}
+    for sec in setup.get("secrets", []):
+        key = str(sec.get("key", ""))
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", key):
+            errors.append(f"invalid [[setup.secrets]].key {key!r}")
+        secret_keys.add(key)
+        for ufield, uval in (("console_url", sec.get("console_url")), ("validate.url", (sec.get("validate") or {}).get("url"))):
+            if uval is not None and not str(uval).startswith("https://"):
+                errors.append(f"[[setup.secrets]] {key} {ufield} must use https://")
+    auth = setup.get("auth")
+    if isinstance(auth, dict):
+        unknown_sat = sorted(set(map(str, auth.get("satisfies_secrets") or ())) - secret_keys)
+        if unknown_sat:
+            errors.append(f"[setup.auth].satisfies_secrets references undeclared key(s): {unknown_sat}")
+    for entry in setup.get("requires_binaries", []):
+        durl = entry.get("docs_url")
+        if durl is not None and not str(durl).startswith("https://"):
+            errors.append(f"[[setup.requires_binaries]] {entry.get('binary')!r} docs_url must use https://")
+        inst_map = entry.get("install") or {}
+        uninst_map = entry.get("uninstall") or {}
+        manual_uninst = bool(str(entry.get("manual_uninstall_instructions") or "").strip())
+        for os_key, recipes in inst_map.items():
+            inst_ids = {str(r.get("id", "")) for r in (recipes if isinstance(recipes, list) else []) if isinstance(r, dict)}
+            uninst_ids = {str(r.get("id", "")) for r in (uninst_map.get(os_key) or []) if isinstance(r, dict)}
+            if inst_ids - uninst_ids and not manual_uninst:
+                errors.append(f"install.{os_key} missing paired uninstall.{os_key} id(s): {sorted(inst_ids - uninst_ids)}")
+        for kind in ("install", "uninstall"):
+            for recipes in (entry.get(kind) or {}).values():
+                for rec in recipes if isinstance(recipes, list) else []:
+                    rcmd = rec.get("cmd")
+                    if isinstance(rcmd, list) and rcmd:
+                        prog = pathlib.PurePosixPath(str(rcmd[0])).name
+                        if prog == "env" and len(rcmd) > 1:
+                            prog = pathlib.PurePosixPath(str(rcmd[1])).name
+                        if prog.lower() in shells and any(str(a).lower() in sflags or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", str(a)) for a in rcmd[1:]):
+                            errors.append(f"recipe {rec.get('id')!r} uses shell in cmd; declare shell = ... instead")
+cschema = manifest.get("config_schema")
+if isinstance(cschema, dict):
+    if cschema.get("additionalProperties") is not False:
+        errors.append("[config_schema] must set additionalProperties = false")
+    if cschema.get("x-section") != f"plugins.{expected_name}":
+        errors.append(f"[config_schema] x-section must be 'plugins.{expected_name}'")
+    props = cschema.get("properties") or {}
+    leaked = sorted(k for k in props if k.upper() in secret_keys or secret_prop_re.search(k))
+    if leaked:
+        errors.append(f"secret field(s) forbidden in [config_schema]: {leaked}")
+if errors:
+    for err in errors:
+        print(f"error: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
 
 # 2. Optional strict TypeScript widget check (fail closed when REQUIRE_TSC=1).
 if [[ -f "${PLUGIN_DIR}/ui/tsconfig.json" ]]; then

@@ -2,7 +2,7 @@
 title: Unified Tasks Plugin, Provenance, Navigation & Self-Organizing DAG
 status: review
 summary: Unified recursive tasks plugin, provenance, nav tab, badge, and DAG.
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # Unified Tasks (`plugins/tasks`)
@@ -368,7 +368,7 @@ multiple predicates match one item, deterministic precedence is
 | `decision` | `Decision` | Task (leaf or container) or provenance-linked question message carrying viewer `WaitTarget` (`waiting:human:<id>`) that does not match `review` or `triage` (including `blocked_kind == "owner"` scope/trade-off holds, or `blocked_kind == "owner"` when `swarm` is absent); plus `plugins/services` `input_request` (`get_input`), `tool_access_request`, and `elevation_request` nodes carrying viewer `waiting:human:<id>`. | 1-line ask (wait reason / question / `blocked_reason`), **blast radius** (`unblocks N tasks` from exact transitive non-terminal dependents when `N > 0`), `TaskStatus` badge, workstream/parent chip, and wait age. | `Decide` (inline 1-line reply or option/approve/deny clearing viewer `waiting:human:<id>` via `PATCH /api/tasks/{id}` / `POST /api/inbox/{id}/respond`; `one-way` approvals keep `<imp-confirm-gate>`) and `Defer`. |
 | `review` | `Review` | Task carrying viewer `WaitTarget` (`waiting:human:<id>`) with explicit human sign-off intent — `status == "in_review"`, a typed `review_by -> human:<id>` edge, or `wait.opened` reason `"review_requested"` (covering code/PR `pending_change`, spec, and UX deliverables, while an `in_progress` task with an early draft `pending_change` asking a scope question stays in `decision`); plus `plugins/services` `review_request` nodes carrying viewer `waiting:human:<id>`. | 1-line review ask, deliverable chip (spec path, UX surface, or change/PR ref + compact diffstat), blast radius (`unblocks N tasks` when `N > 0`), round, and wait age. | `Approve` (records human sign-off via `task_review` / `POST /api/inbox/{id}/respond` and clears viewer `waiting:human:<id>`), `Decide` (request changes with 1-line note), and `Defer`. |
 | `triage` | `Triage` | Pending `task_proposal` nodes (`group \| depends_on \| merge`); untrusted/external or feedback intake `todo` tasks tagged `triage` (carrying viewer `waiting:human:<id>` when `swarm` is active); plus optional decoupled `tasks.attention` peer intake items (when `plugins/flywheel` is enabled and in scope: pending external issues, PRs, health findings, and `shift_left` recurring-defect proposals from `GET /api/flywheel/triage?status=pending`). | 1-line intake summary, source & trust badge (`issue`, `pr`, `shift-left`, `proposal`, author/trust), target area/scope, priority, and age. | `Accept`, `Reject` (or `Dismiss` for proposals), and `Defer` (routing to `POST /api/tasks/proposals/{id}/resolve`, `PATCH /api/tasks/{id}`, or peer `POST /api/flywheel/triage/{binding_id}`). |
-| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask: (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | 1-line diagnosis (`retry-capped (3/3)`, `peeled 2x · ui/src/api.rs`, `idle 47m in review`, `circuit-open`), blast radius (`unblocks N tasks` when `N > 0`), owner/reviewer, `TaskStatus`, and stall age. | `Decide` (retry / reassign / open drawer with context) and `Defer` (snooze `deferred_until_ms` or `parked`). |
+| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask: (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Defer <dur>` promoted primary when the assigned agent is still running; `Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks). |
 
 <!-- mdformat on -->
 
@@ -1020,29 +1020,44 @@ Pinned directly under the topbar and partitioned strictly by `attention_reason`
 
 1.  **`Decision` (`attention_reason = "decision"`):** Scope or trade-off rulings
     (and `services` input/tool-access/elevation prompts) explicitly awaiting the
-    viewer. Displays a 1-line ask, blast-radius badge (`unblocks N tasks`,
-    `tabular-nums`, shown whenever `unblocks_count > 0`), workstream chip, wait
-    age, and inline **`Decide`** (compact 1-line reply / option / approve-deny
-    popover that resolves the wait in place) + **`Defer`** actions.
+    viewer. Displays a readable ask (clamped to 3 lines on cards), blast-radius
+    badge (`unblocks N tasks`, `tabular-nums`, shown whenever
+    `unblocks_count > 0`), workstream chip (omitted when identical to the
+    compact parent eyebrow), wait age, and inline option buttons / **`Reply`**
+    (compact 1-line reply form that resolves the wait in place) +
+    **`Defer <dur>`** actions.
 2.  **`Review` (`attention_reason = "review"`):** Spec, UX, or change/PR
     deliverables explicitly awaiting the viewer's human sign-off. Displays a
-    1-line review ask, deliverable chip (spec path or change ref + diffstat),
+    readable review ask, deliverable chip (spec path or change ref + diffstat),
     optional blast-radius badge, review round (`r<k>`), wait age, and inline
-    **`Approve`** + **`Decide`** (request changes with 1-line note) +
-    **`Defer`** actions.
+    **`Approve`** + **`Request changes`** (1-line note) + **`Defer <dur>`**
+    actions.
 3.  **`Triage` (`attention_reason = "triage"`):** Pending `task_proposal`s
     (`group | depends_on | merge`), untrusted/external intake tasks, and
     decoupled `tasks.attention` peer items (external issues, PRs, health
     findings, and recurring-defect `shift-left` proposals from
-    `/api/flywheel/triage` when `plugins/flywheel` is enabled and in scope).
-    Displays a 1-line intake ask, source/trust chip, target area, age, and
-    inline **`Accept`** / **`Reject`** (or `Dismiss`) / **`Defer`** actions.
+    `/api/flywheel/triage` when `plugins/flywheel` is enabled and in scope;
+    terminal `landed`/`cancelled` bindings are excluded and expired deferrals
+    re-surface with `defer_expired`). Displays a plain-English headline and
+    summary, source/kind/trust and landing-impact badges, `Why it matters` (plus
+    optional caveat), `Relates to` scope with clickable trusted task/view links
+    (omitting disabled plugins), inline expandable `Details` (findings,
+    evidence, suggested fix, related tasks, metadata, and action hints), age,
+    and per-card inline **`Accept`** / **`Reject`** (or `Dismiss`) /
+    **`Defer <dur>`** actions (`!trusted` items render escaped plain text with
+    `https://`-only source URLs and no auto-linked prose task IDs).
 4.  **`Stalled / Failed` (`attention_reason = "stalled"`):** Retry-capped,
     `circuit-open`, repeatedly conflict-peeled (`peel_count >= peel_threshold`),
-    or idle-past-SLA tasks. Displays a 1-line failure/stall diagnosis (including
-    top conflicting path when peeled), optional blast-radius badge,
-    owner/reviewer, age, and inline **`Decide`** (retry / unblock / inspect in
-    drawer) + **`Defer`** (snooze or park) actions.
+    or idle-past-SLA tasks. Displays a structured, tone-coded diagnosis block
+    (`danger` for failures/conflicts, `warn` for quiet/idle) with a
+    plain-English headline, summarized failure cause or conflicting paths,
+    worker/reviewer liveness (when `swarm` is enabled), step progress (never
+    showing stale `active_form` on `status == "blocked"`), and a 1-line decision
+    prompt, alongside optional blast-radius badge, age, and direct contextual
+    1-tap actions (**`Retry`** / **`Unblock`** / **`Details`** / **`Park`** /
+    **`Defer <dur>`** — no intermediate `Decide` toggle; **`Defer <dur>`** is
+    primary while an agent is still running, and **`Retry`** is omitted on
+    submitted changes and idle `in_review`/`approved` tasks).
 
 -   **Ordering, bucket compaction & empty strip:** Hide any sub-bucket with `0`
     items (never render four empty headers). Within each bucket, sort by
@@ -1395,9 +1410,9 @@ Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
         Projects on each `TaskView`: `waiting_on` (`WaitTargetView[]`),
         `descendant_waiting`, `attention_reason`
         (`"decision" | "review" | "triage" | "stalled" | null`), `attention` (`{
-        reason, ask, unblocks_count, since_ms, stall_kind?, inline_actions } |
-        null`), `stage_entered_ms`, `completed_at_ms`, `deferred_until_ms`,
-        `areas` (`string[]`), `review`
+        reason, ask, unblocks_count, since_ms, stall_kind?, stall?,
+        inline_actions } | null`), `stage_entered_ms`, `completed_at_ms`,
+        `deferred_until_ms`, `areas` (`string[]`), `review`
         (`{ reviewers, round, approvals, required_approvals } | null`), `change`
         (`{ pending_change?, submitted_change?, batch_id?, batch_phase?,
         peel_count?, conflict_files?, diff_stat? } | null`), `edges` (normalized

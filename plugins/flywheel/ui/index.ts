@@ -9,7 +9,6 @@ import type { SyncStatus } from '@imp/core/state';
 import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
 import {
   FLYWHEEL_QUEUE_PAGE_SIZE,
-  FLYWHEEL_TRIAGE_PAGE_SIZE,
   IMP_FLYWHEEL_VIEW_TAG,
   ImpFlywheelView,
   computeFlywheelBadgeIndicator,
@@ -19,17 +18,20 @@ import {
   computeThroughputSeriesSig,
   defineFlywheelView,
   formatBottleneckReason,
+  formatFlywheelBlockedTabLabel,
   formatFlywheelCountTick,
   formatFlywheelRateTick,
+  formatFlywheelTasksBlocked,
   formatFlywheelTimeTick,
   hasFlywheelBottleneck,
-  isSafeHttpsUrl,
   normalizeFlywheelFacet,
-  shortRev,
+  resolveFlywheelItemBlocker,
   toggleFlywheelFacet,
   type FlywheelActivePrep,
   type FlywheelBadgeIndicator,
+  type FlywheelBlockerCategory,
   type FlywheelDashboardData,
+  type FlywheelItemBlocker,
   type FlywheelExecutorInfo,
   type FlywheelHealthData,
   type FlywheelHealthHistoryPoint,
@@ -44,12 +46,6 @@ import {
   type FlywheelStageChipId,
   type FlywheelStageSummary,
   type FlywheelThroughputBucket,
-  type FlywheelTriageActionKind,
-  type FlywheelTriageAuditEntry,
-  type FlywheelTriageData,
-  type FlywheelTriageExecutorOption,
-  type FlywheelTriageItem,
-  type FlywheelTriageStatusFilter,
   type FlywheelViewCallbacks,
   type FlywheelViewStatePatch,
   type FlywheelWindowId,
@@ -57,7 +53,6 @@ import {
 
 export {
   FLYWHEEL_QUEUE_PAGE_SIZE,
-  FLYWHEEL_TRIAGE_PAGE_SIZE,
   IMP_FLYWHEEL_VIEW_TAG,
   ImpFlywheelView,
   computeFlywheelBadgeIndicator,
@@ -67,17 +62,20 @@ export {
   computeThroughputSeriesSig,
   defineFlywheelView,
   formatBottleneckReason,
+  formatFlywheelBlockedTabLabel,
   formatFlywheelCountTick,
   formatFlywheelRateTick,
+  formatFlywheelTasksBlocked,
   formatFlywheelTimeTick,
   hasFlywheelBottleneck,
-  isSafeHttpsUrl,
   normalizeFlywheelFacet,
-  shortRev,
+  resolveFlywheelItemBlocker,
   toggleFlywheelFacet,
   type FlywheelActivePrep,
   type FlywheelBadgeIndicator,
+  type FlywheelBlockerCategory,
   type FlywheelDashboardData,
+  type FlywheelItemBlocker,
   type FlywheelExecutorInfo,
   type FlywheelHealthData,
   type FlywheelHealthHistoryPoint,
@@ -92,12 +90,6 @@ export {
   type FlywheelStageChipId,
   type FlywheelStageSummary,
   type FlywheelThroughputBucket,
-  type FlywheelTriageActionKind,
-  type FlywheelTriageAuditEntry,
-  type FlywheelTriageData,
-  type FlywheelTriageExecutorOption,
-  type FlywheelTriageItem,
-  type FlywheelTriageStatusFilter,
   type FlywheelViewCallbacks,
   type FlywheelViewStatePatch,
   type FlywheelWindowId,
@@ -107,10 +99,28 @@ export const FLYWHEEL_NAV_SLOT_ID = 'flywheel' as const;
 export const FLYWHEEL_NAV_ORDER = 35;
 export const FLYWHEEL_DASHBOARD_WIDGET = 'flywheel.dashboard' as const;
 export const FLYWHEEL_DASHBOARD_PATH: string = ['', 'api', 'flywheel', 'dashboard'].join('/');
-/** Relative HTTP endpoint for Flywheel human triage queue and decisions. */
-export const FLYWHEEL_TRIAGE_PATH: string = ['', 'api', 'flywheel', 'triage'].join('/');
 export const FLYWHEEL_HEALTH_PATH: string = ['', 'api', 'flywheel', 'health'].join('/');
 export const FLYWHEEL_HEALTH_RUN_PATH: string = ['', 'api', 'flywheel', 'health', 'run'].join('/');
+
+export {
+  FLYWHEEL_HEALTH_FINDINGS_PAGE_SIZE,
+  FLYWHEEL_HEALTH_RUN_STRIP_COUNT,
+  classifyHealthMetric,
+  describeHealthSuite,
+  estimateHealthCronIntervalMs,
+  evaluateHealthFreshness,
+  explainHealthSuite,
+  formatHealthCron,
+  formatHealthTrigger,
+  formatHealthUsedPct,
+  getEffectiveHealthStatus,
+  isHealthSuiteActive,
+  isHealthSuiteConfigured,
+  parseHealthViolation,
+  summarizeHealthOverview,
+  type FlywheelHealthGateSummary,
+  type FlywheelHealthSeverityCounts,
+} from './flywheel_health_render.js';
 
 /** Trailing debounce and minimum interval for active-view SSE-driven refreshes (ms). */
 export const FLYWHEEL_SSE_DEBOUNCE_MS = 400;
@@ -152,22 +162,10 @@ export interface FlywheelWidgetHost {
 }
 
 export function normalizeFlywheelWindow(raw: unknown): FlywheelWindowId {
-  if (raw === '6h' || raw === '24h' || raw === '4d' || raw === '7d') return raw;
+  if (typeof raw !== 'string') return '24h';
+  const v = raw.trim().toLowerCase();
+  if (v === '6h' || v === '24h' || v === '4d' || v === '7d') return v;
   return '24h';
-}
-
-/** Normalizes untrusted query values into a valid triage status filter. */
-export function normalizeFlywheelTriageStatus(raw: unknown): FlywheelTriageStatusFilter {
-  if (
-    raw === 'pending' ||
-    raw === 'accepted' ||
-    raw === 'rejected' ||
-    raw === 'deferred' ||
-    raw === 'all'
-  ) {
-    return raw;
-  }
-  return 'pending';
 }
 
 export function buildFlywheelDashboardUrl(
@@ -184,21 +182,9 @@ export function buildFlywheelDashboardUrl(
   return `${FLYWHEEL_DASHBOARD_PATH}?${qs.toString()}`;
 }
 
-/** Builds the query URL for `GET /api/flywheel/triage`. */
-export function buildFlywheelTriageUrl(
-  status: FlywheelTriageStatusFilter,
-  source: string,
-): string {
-  const qs = new URLSearchParams();
-  qs.set('status', status);
-  const src = normalizeFlywheelFacet(source);
-  if (src !== 'all') qs.set('source', src);
-  return `${FLYWHEEL_TRIAGE_PATH}?${qs.toString()}`;
-}
-
-/** Builds the encoded action endpoint URL for `POST /api/flywheel/triage/:id`. */
-export function buildFlywheelTriageActionUrl(bindingId: string): string {
-  return `${FLYWHEEL_TRIAGE_PATH}/${encodeURIComponent(bindingId)}`;
+/** Builds the query URL for `GET /api/flywheel/health`. */
+export function buildFlywheelHealthUrl(detailFull = false): string {
+  return detailFull ? `${FLYWHEEL_HEALTH_PATH}?detail=full` : FLYWHEEL_HEALTH_PATH;
 }
 
 export interface CoalescedSchedulerOptions {
@@ -264,9 +250,8 @@ interface EtagEntry<T> {
 
 interface ClientSnapshotCache {
   readonly dashboard: Map<string, EtagEntry<FlywheelDashboardData>>;
-  readonly triage: Map<string, EtagEntry<FlywheelTriageData>>;
   health: EtagEntry<FlywheelHealthData> | null;
-  triageUnavailable: boolean;
+  healthFull: EtagEntry<FlywheelHealthData> | null;
   healthUnavailable: boolean;
 }
 
@@ -277,9 +262,8 @@ function getClientCache(client: Pick<ImpClient, 'fetch'>): ClientSnapshotCache {
   if (!entry) {
     entry = {
       dashboard: new Map(),
-      triage: new Map(),
       health: null,
-      triageUnavailable: false,
+      healthFull: null,
       healthUnavailable: false,
     };
     clientCaches.set(client, entry);
@@ -386,7 +370,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       let windowId: FlywheelWindowId = normalizeFlywheelWindow(initParams['window']);
       let executor = parseExecutorParam(initParams);
       let source = parseSourceParam(initParams);
-      let triageStatus: FlywheelTriageStatusFilter = normalizeFlywheelTriageStatus(initParams['triage']);
 
       let countedUnfiltered = false;
       const syncUnfilteredCount = (): void => {
@@ -398,7 +381,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       };
       syncUnfilteredCount();
 
-      // Coalesce async dashboard/triage/health/SSE state patches into at most one
+      // Coalesce async dashboard/health/SSE state patches into at most one
       // synchronous DOM render per animation frame.
       let pendingPatch: FlywheelViewStatePatch | null = null;
       let rafId: number | null = null;
@@ -410,6 +393,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const patch = pendingPatch;
         pendingPatch = null;
         if (patch && !ctx.signal.aborted) {
+          if (patch.data) hasData = true;
           view.setState(patch);
         }
       };
@@ -429,17 +413,15 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       };
 
       let dashAc: AbortController | null = null;
-      let triageAc: AbortController | null = null;
+      let dashReqSeq = 0;
       let healthAc: AbortController | null = null;
       let dashInFlight = false;
-      let triageInFlight = false;
       let healthInFlight = false;
       let hasData = false;
-      let triageLoaded = false;
       let healthLoaded = false;
+      let wantFullHealth = false;
       let lastHealthFetchAt = -Infinity;
       let pendingDashSse = false;
-      let pendingTriageSse = false;
       let pendingHealthSse = false;
       let deferredWhileHidden = false;
       let warmingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -454,109 +436,10 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const isHidden = (): boolean => doc.visibilityState === 'hidden';
 
-      const loadTriage = async (reason: LoadReason, showLoading: boolean): Promise<void> => {
+      const loadHealth = async (reason: LoadReason, requestFull = false): Promise<void> => {
         if (ctx.signal.aborted) return;
-        const client = host?.client ?? getDefaultImpClient();
-        const cache = getClientCache(client);
-        if (cache.triageUnavailable && reason !== 'user') return;
-        if (triageInFlight) {
-          if (reason === 'sse' || reason === 'warming') {
-            pendingTriageSse = true;
-            return;
-          }
-          triageAc?.abort();
-        }
-        const myAc = new AbortController();
-        triageAc = myAc;
-        triageInFlight = true;
-        pendingTriageSse = false;
-        const sig = AbortSignal.any([ctx.signal, myAc.signal]);
-        const tUrl = buildFlywheelTriageUrl(triageStatus, source);
-        const cached = cache.triage.get(tUrl) ?? null;
-        if (showLoading) {
-          scheduleState({
-            ...(cached ? { triage: cached.data } : {}),
-            triageLoading: !cached,
-            triageError: null,
-            triageStatus,
-          });
-        }
-        try {
-          const resp = await fetchWithEtag(client, tUrl, sig, cached?.etag ?? null);
-          if (sig.aborted) return;
-          if (resp.status === 304 && cached) {
-            triageLoaded = true;
-            scheduleState({
-              triage: cached.data,
-              triageUnavailable: false,
-              triageLoading: false,
-              triageError: null,
-              triageStatus,
-            });
-            return;
-          }
-          if (resp.status === 404) {
-            cache.triageUnavailable = true;
-            triageLoaded = true;
-            scheduleState({
-              triage: null,
-              triageUnavailable: true,
-              triageLoading: false,
-              triageError: null,
-              triageStatus,
-            });
-            return;
-          }
-          if (!resp.ok) {
-            let errText = `Triage HTTP ${resp.status}`;
-            try {
-              const parsed = (await resp.json()) as { error?: string };
-              if (parsed?.error) errText = parsed.error;
-            } catch {
-              // keep status text
-            }
-            if (!sig.aborted) {
-              scheduleState({
-                triageUnavailable: false,
-                triageLoading: false,
-                triageError: errText,
-                triageStatus,
-              });
-            }
-            return;
-          }
-          const triage = (await resp.json()) as FlywheelTriageData;
-          if (sig.aborted) return;
-          cache.triageUnavailable = false;
-          putBounded(cache.triage, tUrl, { etag: readEtag(resp), data: triage });
-          triageLoaded = true;
-          scheduleState({
-            triage,
-            triageUnavailable: false,
-            triageLoading: false,
-            triageError: null,
-            triageStatus,
-          });
-        } catch (err: unknown) {
-          if (sig.aborted) return;
-          scheduleState({
-            triageLoading: false,
-            triageError: err instanceof Error ? err.message : String(err),
-          });
-        } finally {
-          if (triageAc === myAc) {
-            triageInFlight = false;
-            triageAc = null;
-            if (pendingTriageSse && !ctx.signal.aborted) {
-              pendingTriageSse = false;
-              sseScheduler.trigger();
-            }
-          }
-        }
-      };
-
-      const loadHealth = async (reason: LoadReason): Promise<void> => {
-        if (ctx.signal.aborted) return;
+        if (requestFull) wantFullHealth = true;
+        const useFull = wantFullHealth;
         const client = host?.client ?? getDefaultImpClient();
         const cache = getClientCache(client);
         if (cache.healthUnavailable && reason !== 'user') return;
@@ -576,9 +459,13 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         pendingHealthSse = false;
         lastHealthFetchAt = Date.now();
         const sig = AbortSignal.any([ctx.signal, myAc.signal]);
-        const cached = cache.health;
+        const cached = useFull ? cache.healthFull : cache.health;
+        const url = buildFlywheelHealthUrl(useFull);
+        if (requestFull && !cached) {
+          scheduleState({ healthDetailLoading: true });
+        }
         try {
-          const resp = await fetchWithEtag(client, FLYWHEEL_HEALTH_PATH, sig, cached?.etag ?? null);
+          const resp = await fetchWithEtag(client, url, sig, cached?.etag ?? null);
           if (sig.aborted) return;
           if (resp.status === 304 && cached) {
             healthLoaded = true;
@@ -586,17 +473,27 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
               healthData: cached.data,
               healthUnavailable: false,
               healthError: null,
+              healthDetailLoading: false,
             });
             return;
           }
           if (resp.status === 404) {
             cache.healthUnavailable = true;
             healthLoaded = true;
-            scheduleState({ healthData: null, healthUnavailable: true, healthError: null });
+            scheduleState({
+              healthData: null,
+              healthUnavailable: true,
+              healthError: null,
+              healthDetailLoading: false,
+            });
             return;
           }
           if (!resp.ok) {
-            scheduleState({ healthUnavailable: false, healthError: `Health HTTP ${resp.status}` });
+            scheduleState({
+              healthUnavailable: false,
+              healthError: `Health HTTP ${resp.status}`,
+              healthDetailLoading: false,
+            });
             return;
           }
           const parsed = (await resp.json()) as Partial<FlywheelHealthData> | null;
@@ -605,16 +502,29 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (parsed && Array.isArray(parsed.suites)) {
             const healthData = parsed as FlywheelHealthData;
             cache.healthUnavailable = false;
-            cache.health = { etag: readEtag(resp), data: healthData };
-            scheduleState({ healthData, healthUnavailable: false, healthError: null });
+            const entry = { etag: readEtag(resp), data: healthData };
+            if (useFull) cache.healthFull = entry;
+            else cache.health = entry;
+            scheduleState({
+              healthData,
+              healthUnavailable: false,
+              healthError: null,
+              healthDetailLoading: false,
+            });
           } else {
             cache.healthUnavailable = true;
-            scheduleState({ healthData: null, healthUnavailable: true, healthError: null });
+            scheduleState({
+              healthData: null,
+              healthUnavailable: true,
+              healthError: null,
+              healthDetailLoading: false,
+            });
           }
         } catch (err: unknown) {
           if (sig.aborted) return;
           scheduleState({
             healthError: err instanceof Error ? err.message : String(err),
+            healthDetailLoading: false,
           });
         } finally {
           if (healthAc === myAc) {
@@ -647,7 +557,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             deferredWhileHidden = true;
             return;
           }
-          void load({ reason: 'warming', includeTriage: false, includeHealth: false });
+          void load({ reason: 'warming', includeHealth: false });
         }, delay);
       };
 
@@ -663,6 +573,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           dashAc?.abort();
         }
         const myAc = new AbortController();
+        const mySeq = ++dashReqSeq;
         dashAc = myAc;
         dashInFlight = true;
         pendingDashSse = false;
@@ -671,40 +582,43 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           cancelWarming();
           warmingAttempts = 0;
         }
+        const reqWindow = windowId;
+        const reqExecutor = executor;
+        const reqSource = source;
         const sig = AbortSignal.any([ctx.signal, myAc.signal]);
+        const isStale = (): boolean => sig.aborted || mySeq !== dashReqSeq;
         const client = host?.client ?? getDefaultImpClient();
         const cache = getClientCache(client);
-        const url = buildFlywheelDashboardUrl(windowId, executor, source);
+        const url = buildFlywheelDashboardUrl(reqWindow, reqExecutor, reqSource);
         const cached = cache.dashboard.get(url) ?? null;
 
         if (reason === 'init' || reason === 'user') {
-          const cachedTriage =
-            reason === 'init'
-              ? (cache.triage.get(buildFlywheelTriageUrl(triageStatus, source))?.data ?? undefined)
-              : undefined;
           const cachedHealth = reason === 'init' ? (cache.health?.data ?? undefined) : undefined;
-          if (cached) hasData = true;
+          if (
+            !cached &&
+            pendingPatch?.data &&
+            (pendingPatch.data.window !== reqWindow ||
+              normalizeFlywheelFacet(pendingPatch.data.executor) !== reqExecutor ||
+              normalizeFlywheelFacet(pendingPatch.data.source) !== reqSource)
+          ) {
+            // Drop an unflushed snapshot from a superseded same-rAF filter switch.
+            delete pendingPatch.data;
+          }
           scheduleState({
             ...(cached ? { data: cached.data } : {}),
-            ...(cachedTriage ? { triage: cachedTriage, triageLoading: false } : {}),
             ...(cachedHealth ? { healthData: cachedHealth } : {}),
-            ...(reason === 'init' && !cachedTriage && !cache.triageUnavailable
-              ? { triageLoading: true }
-              : {}),
-            ...(cache.triageUnavailable ? { triageUnavailable: true } : {}),
             ...(cache.healthUnavailable ? { healthUnavailable: true } : {}),
             loading: true,
             error: null,
-            window: windowId,
-            executor,
-            source,
-            triageStatus,
+            window: reqWindow,
+            executor: reqExecutor,
+            source: reqSource,
           });
         }
 
         try {
           const resp = await fetchWithEtag(client, url, sig, cached?.etag ?? null);
-          if (sig.aborted) return;
+          if (isStale()) return;
           let data: FlywheelDashboardData;
           if (resp.status === 304 && cached) {
             data = cached.data;
@@ -713,31 +627,31 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
               throw new Error(`HTTP ${resp.status}`);
             }
             data = (await resp.json()) as FlywheelDashboardData;
-            if (sig.aborted) return;
+            if (isStale()) return;
             putBounded(cache.dashboard, url, { etag: readEtag(resp), data });
           }
           hasData = true;
-          if (executor === 'all' && source === 'all') {
+          if (reqExecutor === 'all' && reqSource === 'all') {
             updateSharedBadgeFromData(data);
           }
-          // Paint primary dashboard immediately without waiting for triage/health.
+          // Paint primary dashboard immediately without waiting for health.
           scheduleState({
             data,
             loading: false,
             error: null,
-            window: windowId,
-            executor,
-            source,
+            window: reqWindow,
+            executor: reqExecutor,
+            source: reqSource,
           });
           scheduleWarmingRetry(data.warming === true);
         } catch (err: unknown) {
-          if (sig.aborted) return;
+          if (isStale()) return;
           scheduleState({
             loading: false,
             error: err instanceof Error ? err.message : String(err),
           });
         } finally {
-          if (dashAc === myAc) {
+          if (dashAc === myAc && mySeq === dashReqSeq) {
             dashInFlight = false;
             dashAc = null;
             sharedActiveViewFetchInFlight = false;
@@ -751,15 +665,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const load = async (opts: {
         reason: LoadReason;
-        includeTriage: boolean;
         includeHealth: boolean;
       }): Promise<void> => {
         if (ctx.signal.aborted) return;
         if (opts.reason !== 'warming') sseScheduler.markRan();
         const tasks: Promise<void>[] = [loadDashboard(opts.reason)];
-        if (opts.includeTriage) {
-          tasks.push(loadTriage(opts.reason, opts.reason === 'init' && !triageLoaded));
-        }
         if (opts.includeHealth) {
           tasks.push(loadHealth(opts.reason));
         }
@@ -773,7 +683,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             deferredWhileHidden = true;
             return;
           }
-          void load({ reason: 'sse', includeTriage: true, includeHealth: true });
+          void load({ reason: 'sse', includeHealth: true });
         },
         {
           debounceMs: FLYWHEEL_SSE_DEBOUNCE_MS,
@@ -783,7 +693,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       view.setCallbacks({
         onFilterChange(patch) {
-          const prevSource = source;
           if (patch.window !== undefined) windowId = normalizeFlywheelWindow(patch.window);
           if (patch.executor !== undefined) executor = normalizeFlywheelFacet(patch.executor);
           if (patch.source !== undefined) source = normalizeFlywheelFacet(patch.source);
@@ -799,108 +708,43 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           }
           void load({
             reason: 'user',
-            includeTriage: source !== prevSource || (!triageLoaded && !triageInFlight),
             includeHealth: !healthLoaded && !healthInFlight,
           });
         },
-        onTriageStatusChange(nextStatus) {
-          triageStatus = nextStatus;
-          void loadTriage('user', true);
-        },
-        async onTriageAction(req) {
-          if (ctx.signal.aborted) return;
-          flushState();
-          view.markTriageInFlight(req.bindingId, true);
-          const client = host?.client ?? getDefaultImpClient();
-          const cache = getClientCache(client);
-          try {
-            const resp = await client.fetch(buildFlywheelTriageActionUrl(req.bindingId), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                action: req.action,
-                expected_revision: req.expectedRevision,
-                ...(req.executor ? { executor: req.executor } : {}),
-                ...(req.note ? { note: req.note } : {}),
-              }),
-              signal: ctx.signal,
-              cache: 'no-store',
-            });
-            if (resp.status === 409) {
-              let msg = 'Item updated since review. Review the new revision before acting.';
-              let refreshed: FlywheelTriageItem | null = null;
-              try {
-                const body = (await resp.json()) as {
-                  readonly error?: string;
-                  readonly expected_revision?: string;
-                  readonly new_revision?: string;
-                  readonly item?: FlywheelTriageItem | null;
-                };
-                if (body.expected_revision && body.new_revision) {
-                  msg = `Updated since review (${shortRev(body.expected_revision)} → ${shortRev(body.new_revision)}). Card refreshed — review the latest revision before acting.`;
-                } else if (body.error) {
-                  msg = body.error;
-                }
-                refreshed = body.item ?? null;
-              } catch {
-                // keep default message
-              }
-              cache.triage.clear();
-              flushState();
-              view.applyTriageConflict(req.bindingId, msg, refreshed);
-              return;
-            }
-            if (!resp.ok) {
-              let errText = `Triage failed (HTTP ${resp.status})`;
-              try {
-                const body = (await resp.json()) as { readonly error?: string };
-                if (body.error) errText = body.error;
-              } catch {
-                // keep default message
-              }
-              flushState();
-              view.markTriageInFlight(req.bindingId, false);
-              view.setState({ triageError: errText });
-              return;
-            }
-            const body = (await resp.json()) as { readonly item?: FlywheelTriageItem | null };
-            cache.triage.clear();
-            cache.dashboard.clear();
-            cache.health = null;
-            flushState();
-            view.applyTriageResult(req.bindingId, body.item ?? null);
-            await load({ reason: 'user', includeTriage: true, includeHealth: true });
-          } catch (err: unknown) {
-            if (ctx.signal.aborted) return;
-            flushState();
-            view.markTriageInFlight(req.bindingId, false);
-            view.setState({
-              triageError: err instanceof Error ? err.message : String(err),
-            });
-          }
-        },
         onRefresh() {
-          void load({ reason: 'user', includeTriage: true, includeHealth: true });
+          void load({ reason: 'user', includeHealth: true });
         },
-        onRunHealth(suiteId) {
+        onRunHealth(suiteId, force) {
           void (async () => {
             if (ctx.signal.aborted) return;
             scheduleState({ healthRunningSuite: suiteId ?? '__all__', healthError: null });
             const client = host?.client ?? getDefaultImpClient();
             const cache = getClientCache(client);
             try {
+              const payload: Record<string, unknown> = {};
+              if (suiteId) payload['suite_id'] = suiteId;
+              if (force) payload['force'] = true;
               const resp = await client.fetch(FLYWHEEL_HEALTH_RUN_PATH, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(suiteId ? { suite_id: suiteId } : {}),
+                body: JSON.stringify(payload),
                 signal: ctx.signal,
               });
-              if (!resp.ok) throw new Error(`Health run HTTP ${resp.status}`);
+              if (!resp.ok) {
+                let errText = `Health run HTTP ${resp.status}`;
+                try {
+                  const body = (await resp.json()) as { readonly error?: string };
+                  if (body.error) errText = body.error;
+                } catch {
+                  // keep default HTTP status message
+                }
+                throw new Error(errText);
+              }
               if (!ctx.signal.aborted) {
                 cache.health = null;
-                cache.triage.clear();
+                cache.healthFull = null;
                 scheduleState({ healthRunningSuite: null });
-                await load({ reason: 'user', includeTriage: true, includeHealth: true });
+                await load({ reason: 'user', includeHealth: true });
               }
             } catch (err: unknown) {
               if (ctx.signal.aborted) return;
@@ -910,6 +754,9 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
               });
             }
           })();
+        },
+        onLoadFullHealth() {
+          void loadHealth('user', true);
         },
         onNavigate(url) {
           const qs = new URLSearchParams(url.split('?')[1] ?? '');
@@ -928,19 +775,18 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const unsubParams = ctx.params.subscribe((p) => {
         if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') {
           view.closeFilters();
+          return;
         }
         const nw = normalizeFlywheelWindow(p['window']);
         const ne = parseExecutorParam(p);
         const ns = parseSourceParam(p);
         if (nw !== windowId || ne !== executor || ns !== source) {
-          const sourceChanged = ns !== source;
           windowId = nw;
           executor = ne;
           source = ns;
           syncUnfilteredCount();
           void load({
             reason: 'user',
-            includeTriage: sourceChanged || (!triageLoaded && !triageInFlight),
             includeHealth: !healthLoaded && !healthInFlight,
           });
         }
@@ -963,7 +809,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (!isHidden() && deferredWhileHidden && !ctx.signal.aborted) {
           deferredWhileHidden = false;
           if (hasData) sseScheduler.trigger();
-          else void load({ reason: 'sse', includeTriage: true, includeHealth: true });
+          else void load({ reason: 'sse', includeHealth: true });
         }
       };
       doc.addEventListener?.('visibilitychange', onVisibilityChange);
@@ -984,14 +830,13 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           }
           pendingPatch = null;
           dashAc?.abort();
-          triageAc?.abort();
           healthAc?.abort();
           view.remove();
         },
         { once: true },
       );
 
-      void load({ reason: 'init', includeTriage: true, includeHealth: true });
+      void load({ reason: 'init', includeHealth: true });
     },
   });
 }

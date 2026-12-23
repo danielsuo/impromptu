@@ -3,10 +3,9 @@
 //! and `git blame --porcelain` parsing.
 
 use crate::contract::{
-    BlameSpan, DiffHunk, DiffLine, DiffLineKind, DiffSpan, DiffSpanKind, FileCategory,
-    FileDiffMeta, FileStatus, SnapshotStats, TruncationInfo, COLLAPSE_FILE_BYTES,
-    COLLAPSE_FILE_CHANGED_LINES, MAX_DIFF_LINE_BYTES, MAX_INTRALINE_CHARS,
-    MIN_INTRALINE_SIMILARITY,
+    BlameSpan, DiffHunk, DiffLine, DiffLineKind, DiffSpan, FileCategory, FileDiffMeta, FileStatus,
+    SnapshotStats, TruncationInfo, COLLAPSE_FILE_BYTES, COLLAPSE_FILE_CHANGED_LINES,
+    MAX_DIFF_LINE_BYTES, MAX_INTRALINE_CHARS, MIN_INTRALINE_SIMILARITY,
 };
 use crate::validate::{is_git_oid, truncate_utf8};
 use sha2::{Digest, Sha256};
@@ -640,11 +639,12 @@ pub fn finalize_parsed_diff(
                 deleted: 0,
                 hunk_ids: Vec::new(),
                 file_hash,
-                size_bytes: Some(0),
+                size_bytes: 0,
                 is_file_only: true,
                 collapsed_reason: None,
                 old_mode: None,
                 new_mode: None,
+                external_url: None,
             },
             hunks: Vec::new(),
             raw_patch: raw,
@@ -695,8 +695,7 @@ pub fn finalize_parsed_diff(
         stats.added = stats.added.saturating_add(m.added);
         stats.deleted = stats.deleted.saturating_add(m.deleted);
         if m.category == FileCategory::Generated {
-            stats.generated = stats.generated.saturating_add(changed);
-            stats.generated_files = stats.generated_files.saturating_add(1);
+            stats.generated_lines = stats.generated_lines.saturating_add(changed);
         }
         let special =
             is_special_mode(m.old_mode.as_deref()) || is_special_mode(m.new_mode.as_deref());
@@ -720,13 +719,20 @@ pub fn finalize_parsed_diff(
         f.meta.collapsed_reason = compute_collapsed_reason(&f.meta, stats.orphan_dist_only);
     }
 
-    let truncated = truncation_reason.map(|reason| TruncationInfo {
-        reason,
-        indexed_files: files.len() as u32,
-        total_files: total_files_hint,
-        indexed_bytes,
-        max_files: opts.max_files as u32,
-        max_bytes: opts.max_bytes as u64,
+    let truncated = truncation_reason.map(|reason| {
+        let total = total_files_hint.map(|n| n as usize);
+        let indexed_files = files.len();
+        let omitted_files =
+            total.and_then(|t| t.checked_sub(indexed_files)).filter(|&n| n > 0);
+        TruncationInfo {
+            reason,
+            max_files: opts.max_files,
+            max_bytes: opts.max_bytes as u64,
+            indexed_files,
+            indexed_bytes,
+            total_files: total,
+            omitted_files,
+        }
     });
 
     let snapshot_hash = compute_snapshot_hash(opts.base_rev, &files, truncated.is_some());
@@ -752,7 +758,7 @@ fn compute_collapsed_reason(meta: &FileDiffMeta, orphan_dist_only: bool) -> Opti
     if meta.added.saturating_add(meta.deleted) > COLLAPSE_FILE_CHANGED_LINES {
         return Some("large_line_count".to_string());
     }
-    if meta.size_bytes.is_some_and(|sz| sz > COLLAPSE_FILE_BYTES) {
+    if meta.size_bytes > COLLAPSE_FILE_BYTES {
         return Some("large_file_bytes".to_string());
     }
     None
@@ -856,11 +862,12 @@ pub fn build_untracked_file(
                 deleted: 0,
                 hunk_ids: Vec::new(),
                 file_hash,
-                size_bytes: Some(size_bytes),
+                size_bytes,
                 is_file_only: true,
                 collapsed_reason: None,
                 old_mode: None,
                 new_mode: Some(mode.to_string()),
+                external_url: None,
             },
             hunks: Vec::new(),
             raw_patch,
@@ -888,11 +895,12 @@ pub fn build_untracked_file(
                 deleted: 0,
                 hunk_ids: Vec::new(),
                 file_hash,
-                size_bytes: Some(0),
+                size_bytes: 0,
                 is_file_only: true,
                 collapsed_reason: None,
                 old_mode: None,
                 new_mode: Some(mode.to_string()),
+                external_url: None,
             },
             hunks: Vec::new(),
             raw_patch,
@@ -953,15 +961,16 @@ pub fn build_untracked_file(
             old_path: None,
             status: FileStatus::Added,
             category,
-            added: u64::from(count),
+            added: count,
             deleted: 0,
             hunk_ids,
             file_hash,
-            size_bytes: Some(size_bytes),
+            size_bytes,
             is_file_only: false,
             collapsed_reason: None,
             old_mode: None,
             new_mode: Some(mode.to_string()),
+            external_url: None,
         },
         hunks: if include_lines {
             vec![hunk]
@@ -1219,15 +1228,15 @@ impl FileBuilder {
             &self.raw_patch,
         );
         let is_file_only = self.hunk_ids.is_empty();
-        let size_bytes = Some(self.raw_patch.len() as u64);
+        let size_bytes = self.raw_patch.len() as u64;
         ParsedFile {
             meta: FileDiffMeta {
                 path,
                 old_path,
                 status,
                 category,
-                added: self.added,
-                deleted: self.deleted,
+                added: self.added.min(u64::from(u32::MAX)) as u32,
+                deleted: self.deleted.min(u64::from(u32::MAX)) as u32,
                 hunk_ids: self.hunk_ids,
                 file_hash,
                 size_bytes,
@@ -1235,6 +1244,7 @@ impl FileBuilder {
                 collapsed_reason: None,
                 old_mode: self.old_mode,
                 new_mode: self.new_mode,
+                external_url: None,
             },
             hunks: self.hunks,
             raw_patch: self.raw_patch,
@@ -1637,38 +1647,34 @@ fn compute_intraline_pair(old: &str, new: &str) -> Option<(Vec<DiffSpan>, Vec<Di
             i += 1;
             j += 1;
         } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            push_merged_span(&mut del_spans, a[i].0, a[i].1, DiffSpanKind::Del);
+            push_merged_span(&mut del_spans, a[i].0, a[i].1);
             i += 1;
         } else {
-            push_merged_span(&mut add_spans, b[j].0, b[j].1, DiffSpanKind::Add);
+            push_merged_span(&mut add_spans, b[j].0, b[j].1);
             j += 1;
         }
     }
     while i < n {
-        push_merged_span(&mut del_spans, a[i].0, a[i].1, DiffSpanKind::Del);
+        push_merged_span(&mut del_spans, a[i].0, a[i].1);
         i += 1;
     }
     while j < m {
-        push_merged_span(&mut add_spans, b[j].0, b[j].1, DiffSpanKind::Add);
+        push_merged_span(&mut add_spans, b[j].0, b[j].1);
         j += 1;
     }
     Some((del_spans, add_spans))
 }
 
-fn push_merged_span(spans: &mut Vec<DiffSpan>, start: usize, end: usize, kind: DiffSpanKind) {
+fn push_merged_span(spans: &mut Vec<DiffSpan>, start: usize, end: usize) {
     let s = start as u32;
     let e = end as u32;
     if let Some(last) = spans.last_mut() {
-        if last.end == s && last.kind == kind {
+        if last.end == s {
             last.end = e;
             return;
         }
     }
-    spans.push(DiffSpan {
-        start: s,
-        end: e,
-        kind,
-    });
+    spans.push(DiffSpan { start: s, end: e });
 }
 
 #[derive(Default, Clone)]

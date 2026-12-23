@@ -633,6 +633,8 @@ async fn drive_turn_loop(
         compactions_in_turn: 0,
         compactions_since_progress: 0,
         last_seen_compaction_count: None,
+        file_writes_in_turn: 0,
+        steps_since_write: 0,
         last_tool_batch_sig: None,
         identical_tool_streak: 0,
     };

@@ -4,7 +4,7 @@
 import type { BadgeTone, BadgeVariant, ImpBadge } from '@imp/components/badge.js';
 import { formatRelativeTime } from '@imp/core/format.js';
 import { normalizeChannelParam } from './channel_mute.js';
-import type { GraphMessage } from './graph.js';
+import type { GraphMessage, ReplySummary } from './graph.js';
 import {
   type ThreadReadCursor,
   type ThreadReadMessage,
@@ -129,6 +129,54 @@ export function addUnreadMessage(
   if (isDirectSelfMention(msg, selfId)) addUnreadMention(counts, key, 1);
 }
 
+const SUMMARY_MONOTONIC_SEQ_MAX = 1e11;
+const ZERO_SUMMARY_UNREAD = Object.freeze({ unread: 0, mentions: 0 });
+
+const sameSummarySeqSpace = (a: number, b: number): boolean =>
+  a === 0 || b === 0 || (a >= SUMMARY_MONOTONIC_SEQ_MAX) === (b >= SUMMARY_MONOTONIC_SEQ_MAX);
+
+const cursorCovers = (c: ThreadReadCursor, seq: number, id?: string): boolean =>
+  seq < c.s || (seq === c.s && Boolean(c.f || (id ? c.h?.includes(id) : true)));
+
+/** Counts unread & direct-mention entries in `summary.replies` not already present in committed live `replies`. */
+export function countUnreadSummaryEntries(
+  replies: readonly ThreadReadMessage[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+  summary: ReplySummary | undefined,
+): { readonly unread: number; readonly mentions: number } {
+  const entries = summary?.replies;
+  if (!cursor || !summary || summary.count <= 0 || !entries || entries.length === 0) {
+    return ZERO_SUMMARY_UNREAD;
+  }
+  const sTs = summary.lastReplyAt;
+  const sId = summary.lastReplyId;
+  if (sTs !== null && Number.isFinite(sTs) && sTs >= 0 && sameSummarySeqSpace(cursor.s, sTs) && cursorCovers(cursor, sTs, sId)) {
+    return ZERO_SUMMARY_UNREAD;
+  }
+  const seen = new Set<string>();
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    if (!r.pending && r.status !== 'failed' && typeof r.seq === 'number' && Number.isFinite(r.seq) && r.seq >= 0 && r.id) {
+      seen.add(r.id);
+    }
+  }
+  let unread = 0;
+  let mentions = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (!e.id || seen.has(e.id)) continue;
+    if (typeof e.seq !== 'number' || !Number.isFinite(e.seq) || e.seq < 0) continue;
+    if (!sameSummarySeqSpace(cursor.s, e.seq) || cursor.h?.includes(e.id)) continue;
+    const msg: ThreadReadMessage = { id: e.id, seq: e.seq, author: e.author, pending: false, ...(e.mentions ? { mentions: e.mentions } : {}) };
+    if (!isThreadReplyUnread(msg, cursor, selfId)) continue;
+    seen.add(e.id);
+    unread++;
+    if (e.mentions && e.mentions.length > 0 && isDirectSelfMention(msg, selfId)) mentions++;
+  }
+  return unread === 0 ? ZERO_SUMMARY_UNREAD : { unread, mentions };
+}
+
 /** Adds a thread's unread reply count and paired direct-mention count (clamped to `unread`). */
 export function addUnreadReplies(
   counts: Map<string, number>,
@@ -137,12 +185,15 @@ export function addUnreadReplies(
   replies: readonly ThreadReadMessage[],
   cursor: ThreadReadCursor | null | undefined,
   selfId: string,
+  summary?: ReplySummary,
 ): void {
   if (unread <= 0) return;
   counts.set(key, (counts.get(key) ?? 0) + unread);
-  if (replies.length > 0) {
-    addUnreadMention(counts, key, Math.min(unread, countUnreadThreadMentions(replies, cursor, selfId)));
+  let mentions = replies.length > 0 ? countUnreadThreadMentions(replies, cursor, selfId) : 0;
+  if (summary?.replies?.length) {
+    mentions += countUnreadSummaryEntries(replies, cursor, selfId, summary).mentions;
   }
+  if (mentions > 0) addUnreadMention(counts, key, Math.min(unread, mentions));
 }
 
 /** Returns the paired per-key unread direct-mention map for an unread `counts` map. */
@@ -441,6 +492,7 @@ export function syncChannelRowBadges(
   mentions: number,
   format: (n: number) => string,
   muted = false,
+  pendingLabel = '',
 ): void {
   const u = clampUnreadCount(unread);
   const m = clampUnreadCount(mentions, u);
@@ -470,11 +522,26 @@ export function syncChannelRowBadges(
     entry.badge.variant = 'soft';
     const other = u - m;
     syncBadgeText(entry.badge, other > 0 ? format(other) : '');
-    entry.trailing.hidden = u <= 0 && !muted;
+    entry.trailing.hidden = u <= 0 && !muted && !pendingLabel;
+  }
+  const prevPend = entry.row.dataset['pendingLabel'] ?? '';
+  if (prevPend !== pendingLabel) {
+    if (pendingLabel) entry.row.dataset['pendingLabel'] = pendingLabel;
+    else delete entry.row.dataset['pendingLabel'];
+    let pBadge = entry.trailing.querySelector<ImpBadge>('[data-part="channel-pending"]');
+    if (pendingLabel && !pBadge) {
+      pBadge = makeBadge(entry.trailing.ownerDocument, 'swarm-channel-pending', 'channel-pending', 'neutral', 'soft', true);
+      insertBadge(entry.trailing, pBadge, entry.muteIcon, false);
+    }
+    if (pBadge) {
+      pBadge.tone = pendingLabel === 'Needs review' ? 'warn' : pendingLabel === 'Failed' ? 'danger' : 'neutral';
+      syncBadgeText(pBadge, pendingLabel);
+    }
+    entry.trailing.hidden = u <= 0 && !muted && !pendingLabel;
   }
   const summary = formatUnreadSummary(u, m);
-  // Keep label first (no leading `#`) so `attachRovingFocus` typeahead matches channel names.
-  const aria = `${label}${muted ? ', muted' : ''}${summary ? `, ${summary}` : ''}${description ? ` — ${description}` : ''}`;
+  // Keep label first (no leading `>`) so `attachRovingFocus` typeahead matches channel names.
+  const aria = `${label}${pendingLabel ? `, ${pendingLabel}` : ''}${muted ? ', muted' : ''}${summary ? `, ${summary}` : ''}${description ? ` — ${description}` : ''}`;
   if (entry.ariaLabel !== aria) {
     entry.ariaLabel = aria;
     entry.row.setAttribute('aria-label', aria);
@@ -511,10 +578,12 @@ export interface ChannelViewActionMeta {
   readonly indicatorMentions?: number;
   readonly badgeCount?: number;
   readonly mentionBadgeCount?: number;
+  readonly badgeAction?: ChatBreadcrumbBadgeAction;
+  readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction;
   readonly focusKey: 'swarm-channel-trigger';
 }
 
-/** Builds top-left Chat trigger metadata, omitting mention fields at `0` for clean parity. */
+/** Builds top-left Chat trigger metadata, omitting mention/toggle fields when absent for clean parity. */
 export function buildChannelViewActionMeta(
   activeItem: { readonly label: string; readonly description: string },
   drawerId: string,
@@ -523,6 +592,7 @@ export function buildChannelViewActionMeta(
   activeBadge = 0,
   otherMentions = 0,
   activeMentions = 0,
+  toggle?: ChannelUnreadToggle,
 ): ChannelViewActionMeta {
   const unread = clampUnreadCount(otherUnread);
   const mentions = clampUnreadCount(otherMentions, unread);
@@ -534,8 +604,8 @@ export function buildChannelViewActionMeta(
     ? `Chat, channel ${activeItem.label}, ${summary} in other channels, ${verb}`
     : `Chat, channel ${activeItem.label}, ${verb}`;
   const title = activeItem.description
-    ? `Channels · #${activeItem.label} — ${activeItem.description}`
-    : `Channels · #${activeItem.label}`;
+    ? `Channels · > ${activeItem.label} — ${activeItem.description}`
+    : `Channels · > ${activeItem.label}`;
   return Object.freeze({
     hasPopup: 'dialog' as const,
     expanded: isOpen,
@@ -547,12 +617,13 @@ export function buildChannelViewActionMeta(
     ...(mentions > 0 ? { indicatorMentions: mentions } : {}),
     ...(badge > 0 ? { badgeCount: badge } : {}),
     ...(mentionBadge > 0 ? { mentionBadgeCount: mentionBadge } : {}),
+    ...buildChannelBadgeActions(activeItem.label, toggle, badge, mentionBadge),
     focusKey: 'swarm-channel-trigger' as const,
   });
 }
 
-/** Interactive action payload published on a Chat channel-view leaf breadcrumb segment. */
-export interface ChatBreadcrumbAction {
+/** Interactive toggle payload bound to a Chat breadcrumb count or mention badge pill. */
+export interface ChatBreadcrumbBadgeAction {
   readonly onActivate: () => void;
   readonly pressed?: boolean;
   readonly ariaLabel?: string;
@@ -560,10 +631,75 @@ export interface ChatBreadcrumbAction {
   readonly focusKey?: string;
 }
 
-/** Live unread-filter toggle binding shared between `swarm.feed` and `swarm.thread` on one bus. */
+/** Interactive action payload published on a Chat channel-view leaf breadcrumb segment. */
+export interface ChatBreadcrumbAction extends ChatBreadcrumbBadgeAction {
+  readonly badgeAction?: ChatBreadcrumbBadgeAction;
+  readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction;
+}
+
+/** Live unread/mentions filter toggle binding shared between `swarm.feed` and `swarm.thread` on one bus. */
 export interface ChannelUnreadToggle {
   readonly isActive: () => boolean;
   readonly onToggle: () => void;
+  readonly isMentionsActive?: () => boolean;
+  readonly onToggleMentions?: () => void;
+}
+
+/** Wraps a `ChannelUnreadToggle` so stale callbacks become no-ops after `signal` aborts. */
+export function guardChannelUnreadToggle(
+  toggle: ChannelUnreadToggle | undefined,
+  signal: AbortSignal,
+): ChannelUnreadToggle | undefined {
+  if (!toggle) return undefined;
+  const isMent = toggle.isMentionsActive;
+  const onMent = toggle.onToggleMentions;
+  return {
+    isActive: toggle.isActive,
+    onToggle: () => { if (!signal.aborted) toggle.onToggle(); },
+    ...(isMent && onMent
+      ? { isMentionsActive: isMent, onToggleMentions: () => { if (!signal.aborted) onMent(); } }
+      : {}),
+  };
+}
+
+function buildChannelBadgeActions(
+  label: string,
+  toggle: ChannelUnreadToggle | undefined,
+  unread = 0,
+  mentions = 0,
+): { readonly badgeAction?: ChatBreadcrumbBadgeAction; readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction } {
+  if (!toggle) return {};
+  const u = clampUnreadCount(unread);
+  const m = clampUnreadCount(mentions, u);
+  const other = u - m;
+  const uPressed = toggle.isActive();
+  const uCount = m > 0 ? `${other} other unread (${u} total)` : `${u} unread`;
+  const badgeAction: ChatBreadcrumbBadgeAction = Object.freeze({
+    onActivate: toggle.onToggle,
+    pressed: uPressed,
+    ariaLabel: `${uCount}, filter unread`,
+    title: uPressed ? `${label} · Unread filter on` : `${label} · Filter unread`,
+    focusKey: 'swarm-channel-unread-badge',
+  });
+  if (!toggle.isMentionsActive || !toggle.onToggleMentions) return { badgeAction };
+  const mPressed = toggle.isMentionsActive();
+  const mentionBadgeAction: ChatBreadcrumbBadgeAction = Object.freeze({
+    onActivate: toggle.onToggleMentions,
+    pressed: mPressed,
+    ariaLabel: `${m} unread ${m === 1 ? 'mention' : 'mentions'}, filter mentions`,
+    title: mPressed ? `${label} · Mentions filter on` : `${label} · Filter unread mentions`,
+    focusKey: 'swarm-channel-mentions-badge',
+  });
+  return { badgeAction, mentionBadgeAction };
+}
+
+/** Compact deduplication key capturing presence and `pressed` state of paired badge toggle actions. */
+export function channelBadgeActionSig(
+  a?: { readonly badgeAction?: ChatBreadcrumbBadgeAction; readonly mentionBadgeAction?: ChatBreadcrumbBadgeAction },
+): string {
+  const u = a?.badgeAction ? (a.badgeAction.pressed ? '1' : '0') : '';
+  const m = a?.mentionBadgeAction ? (a.mentionBadgeAction.pressed ? '1' : '0') : '';
+  return `${u}:${m}`;
 }
 
 const unreadToggleByBus = new WeakMap<object, ChannelUnreadToggle>();
@@ -578,31 +714,39 @@ export function setBusChannelUnreadToggle(
   else if (!expected || unreadToggleByBus.get(bus) === expected) unreadToggleByBus.delete(bus);
 }
 
-/** Builds the leaf-breadcrumb unread-filter toggle action (stable `aria-label` paired with `aria-pressed`). */
+/** Builds the leaf-breadcrumb unread-filter toggle action plus paired badge toggle actions. */
 export function buildChannelUnreadAction(
   label: string,
   toggle: ChannelUnreadToggle | undefined,
+  unread = 0,
+  mentions = 0,
 ): ChatBreadcrumbAction | undefined {
   if (!toggle) return undefined;
-  const pressed = toggle.isActive();
+  const badges = buildChannelBadgeActions(label, toggle, unread, mentions);
+  const pressed = Boolean(badges.badgeAction?.pressed);
   return Object.freeze({
     onActivate: toggle.onToggle,
     pressed,
     ariaLabel: `${label}, filter unread`,
     title: pressed ? `${label} · Unread filter on` : `${label} · Filter unread`,
     focusKey: 'swarm-channel-unread',
+    ...badges,
   });
 }
 
 /** Reads the bus-registered channel unread-filter toggle action (if a feed is mounted). */
-export function getBusChannelUnreadAction(bus: object, label: string): ChatBreadcrumbAction | undefined {
-  return buildChannelUnreadAction(label, unreadToggleByBus.get(bus));
+export function getBusChannelUnreadAction(
+  bus: object,
+  label: string,
+  unread = 0,
+  mentions = 0,
+): ChatBreadcrumbAction | undefined {
+  return buildChannelUnreadAction(label, unreadToggleByBus.get(bus), unread, mentions);
 }
 
 /** Single Chat breadcrumb tail segment published via `imp-workbench-detail`. */
 export interface ChatBreadcrumbSegment {
   readonly label: string;
-  readonly meta?: string;
   readonly badge?: number;
   readonly mentionBadge?: number;
   readonly patch?: Readonly<{ readonly channel?: string; readonly thread?: string }>;
@@ -613,7 +757,7 @@ export interface ChatBreadcrumbSegment {
 export function buildChatBreadcrumbSegments(
   activeChannel: string,
   visibleCount: number,
-  thread?: { readonly label: string; readonly meta?: string; readonly mentionBadge?: number } | null,
+  thread?: { readonly label: string; readonly mentionBadge?: number } | null,
   channelLabel?: string,
   channelUnread?: number,
   channelMentions?: number,
@@ -623,7 +767,7 @@ export function buildChatBreadcrumbSegments(
   const chLabel = (channelLabel ?? '').trim() || ch;
   const tMent = clampUnreadCount(thread?.mentionBadge);
   const threadSeg: ChatBreadcrumbSegment | null = thread && thread.label.trim()
-    ? { label: thread.label.trim(), ...(thread.meta ? { meta: thread.meta } : {}), ...(tMent > 0 ? { mentionBadge: tMent } : {}) }
+    ? { label: thread.label.trim(), ...(tMent > 0 ? { mentionBadge: tMent } : {}) }
     : null;
   if (visibleCount > 1) {
     if (!threadSeg) {

@@ -11,7 +11,7 @@ use impromptu_turn::Part;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use crate::input::{err_if, parse_terminal_input_line, GetInput, InputRequest, InputResponse};
-use impromptu_store::{Caller, Node, Store, StoreEvent};
+use impromptu_store::{canonical_caller_principal, Caller, Node, Store, StoreEvent};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -265,6 +265,7 @@ async fn request_prompt_via_inbox(
     let meta_val = meta.metadata.filter(|v| !v.is_null()).cloned();
     let bk_clone = eff_blocked_kind.clone();
 
+    let actor_handle = canonical_caller_principal(eff_principal)?;
     let (inbox_id, since_seq) = create_inbox_node_and_emit(
         store,
         InboxCreateSpec {
@@ -272,7 +273,7 @@ async fn request_prompt_via_inbox(
             node_owner: eff_principal.to_string(),
             event_kind: INPUT_REQUESTED_EVENT.to_string(),
             event_actor: eff_principal.to_string(),
-            handles: vec!["role:human".into(), format!("agent:{eff_principal}")],
+            handles: vec!["role:human".into(), actor_handle],
         },
         move |id| {
             let mut body = json!({
@@ -357,6 +358,7 @@ pub fn store_get_input_handler(
     cancel: Option<CancellationToken>,
 ) -> GetInput {
     let principal = principal.into();
+    let bridge_cancel = cancel.clone();
     GetInput::handler(move |req: InputRequest| {
         let started = Instant::now();
         let store = store.clone();
@@ -379,4 +381,5 @@ pub fn store_get_input_handler(
             Ok(resp)
         }
     })
+    .with_store_backed(bridge_cancel)
 }

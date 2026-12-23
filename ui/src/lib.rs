@@ -22,18 +22,23 @@ pub mod api_settings;
 mod api_skills;
 mod api_tags;
 mod api_tasks;
+mod api_tasks_view;
 mod api_threads;
 pub mod api_ui_drive;
 pub mod asset_pack;
+mod attachments;
 mod auth;
+mod blobs;
 pub mod config;
 pub mod device_auth;
+mod diff_rpc;
 mod flywheel_index;
 mod flywheel_rpc;
 pub mod frame;
 mod hot_reload;
 pub mod logo;
 mod multistore;
+mod mvp_pages;
 mod plugin_graph;
 mod plugins;
 pub mod rpc;
@@ -44,9 +49,11 @@ pub mod shortcuts;
 mod sse;
 mod standalone_assets;
 pub mod surface_verify;
+mod tasks_cache;
 pub mod trace_rpc;
 pub mod ui_construct;
 pub mod upgrade;
+pub mod view_compiler;
 
 pub use asset_pack::{
     register_embedded_ui_assets, EmbeddedPluginAssetPack, EmbeddedUiAssetBundle,
@@ -66,6 +73,12 @@ pub use ui_construct::{
     apply_ui_construct, apply_ui_construct_with_ui_dir, register_ui_construct_tool,
     register_ui_construct_tool_with_ui_dir, ui_assets_dir_for_config, UiConstructArgs,
     UiConstructStage, UI_CONSTRUCT_EVENT_KIND, UI_CONSTRUCT_NODE_KIND, UI_CONSTRUCT_TOOL_NAME,
+};
+pub use view_compiler::{
+    compile_view_spec, compile_view_spec_json, compile_view_spec_json_with_options,
+    compile_view_spec_with_options, compute_metric_agg, document_to_patches,
+    transition_document_patches, validate_ui_document, DeclarativeCommand, MountMode, UiDocument,
+    UiNode, UiPatch, UiQuerySpec, ViewCompileError, ViewCompileErrorCode, ViewCompileOptions,
 };
 
 use hot_reload::{discover_frontend_dir, read_asset};

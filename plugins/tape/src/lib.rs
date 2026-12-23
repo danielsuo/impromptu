@@ -48,6 +48,43 @@ pub use lightbulb::{
     STATE_LIGHTBULB_SIGNALS,
 };
 
+/// Idempotently registers `plugins/tape` lightbulb/friction graph schemas (`idea`, `decision`,
+/// `promoted_to`, `dismissed_by`) onto `reg`.
+pub fn register_tape_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    use impromptu_store::{ActorHandleKind, EdgeKind, EdgeSchema, NodeKind, NodeSchema};
+    for kind in [KIND_IDEA, "decision"] {
+        let schema = NodeSchema::new(NodeKind::new(kind)?);
+        if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    let edges = [
+        EdgeSchema::new(
+            EdgeKind::new(EDGE_IDEA_PROMOTED_TO)?,
+            [
+                NodeKind::new(KIND_IDEA)?,
+                NodeKind::new("feedback_record")?,
+                NodeKind::new("message")?,
+            ],
+            [NodeKind::new("decision")?, NodeKind::new("task")?],
+        ),
+        EdgeSchema::new(
+            EdgeKind::new(EDGE_IDEA_DISMISSED_BY)?,
+            [NodeKind::new(KIND_IDEA)?],
+            std::iter::empty(),
+        )
+        .with_to_actors([ActorHandleKind::Human, ActorHandleKind::Agent]),
+    ];
+    for schema in edges {
+        if reg.edge_schema(schema.kind.as_str()).is_none_or(|cur| cur != &schema) {
+            reg.register_edge(schema)?;
+        }
+    }
+    Ok(())
+}
+
 pub use branch_ops::{
     export_tape_path_to_script_json, export_tape_to_script_json, reconstruct_branch_from_path,
     resume_branch, resume_branch_with_summary, rewind_tape_turns, summarize_abandoned_branch,
@@ -358,8 +395,8 @@ impl TapeRecorder {
     pub fn on_app_shutdown(&mut self, rid: u64) {
         if let Some((active_rid, wr, _, _)) = self.active.as_mut() {
             if *active_rid == rid {
-                if let Err(e) = wr.file.flush().and_then(|()| wr.file.sync_data()) {
-                    self.open_error.get_or_insert_with(|| e.to_string());
+                if let Err(e) = wr.flush_sync() {
+                    self.open_error.get_or_insert(e);
                 }
                 self.active = None;
             }
@@ -368,7 +405,7 @@ impl TapeRecorder {
 
     pub fn flush(&mut self) -> Result<(), String> {
         if let Some((_, wr, _, _)) = self.active.as_mut() {
-            wr.file.flush().and_then(|()| wr.file.sync_data()).map_err(str_err)?;
+            wr.flush_sync()?;
         }
         Ok(())
     }
@@ -410,7 +447,9 @@ impl TapeRecorder {
             if !should_record_turn_done(&pl) {
                 return;
             }
-            sync_now = pl["status"].as_str() == Some("preempted");
+            // Flush and sync completed and preempted turns immediately so post-tape hooks
+            // (priority `i32::MAX`) observe a durable `turn.done` node in both in-proc and OOP modes.
+            sync_now = matches!(pl["status"].as_str(), Some("completed" | "preempted"));
             inp_v = json!({"turn": pl["turn"], "steps": pl["steps"], "status": pl["status"]});
             out = json!({"reply": pl["reply"]});
         }
@@ -434,8 +473,8 @@ impl TapeRecorder {
         ) {
             self.open_error.get_or_insert(e);
         } else if sync_now {
-            if let Err(e) = wr.file.flush().and_then(|()| wr.file.sync_data()) {
-                self.open_error.get_or_insert_with(|| e.to_string());
+            if let Err(e) = wr.flush_sync() {
+                self.open_error.get_or_insert(e);
             }
         }
     }
@@ -835,6 +874,7 @@ struct TapeWriter {
     last_id: Option<String>,
     known_ids: HashSet<String>,
     next_seq: u64,
+    dirty: bool,
     // Unredacted baselines for the active branch so unchanged keys/prefixes skip `redact_json`
     // and serialization. Reset on open (create/append/fork) and `set_branch_head` so every new
     // segment starts with a self-contained keyframe.
@@ -846,7 +886,7 @@ impl TapeWriter {
     fn open(p: &Path, header: Option<TapeHeader>, pid: Option<String>) -> Result<Self, String> {
         let blobs_dir = blobs_dir(p);
         fs::create_dir_all(&blobs_dir).map_err(io_err(&blobs_dir))?;
-        let (file, session_id, last_id, known_ids, next_seq) = if let Some(mut hdr) = header {
+        let (file, session_id, last_id, known_ids, next_seq, dirty) = if let Some(mut hdr) = header {
             if let Some(par) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(par).map_err(io_err(par))?;
             }
@@ -855,7 +895,7 @@ impl TapeWriter {
             let mut file = File::create(p).map_err(io_err(p))?;
             let hdr_val = redact_json(&serde_json::to_value(&hdr).map_err(str_err)?);
             writeln!(file, "{}", json!({"header": hdr_val})).map_err(io_err(p))?;
-            (file, sid, hdr.parent_node_id, HashSet::new(), 0)
+            (file, sid, hdr.parent_node_id, HashSet::new(), 0, true)
         } else {
             let idx = read_tape_index(p)?;
             let last_id = match pid.as_deref().map(str::trim) {
@@ -867,7 +907,7 @@ impl TapeWriter {
                 None => idx.tail_id,
             };
             let file = File::options().append(true).open(p).map_err(io_err(p))?;
-            (file, sess_id(idx.session_id.as_deref(), p), last_id, idx.known_ids, idx.max_seq)
+            (file, sess_id(idx.session_id.as_deref(), p), last_id, idx.known_ids, idx.max_seq, false)
         };
         Ok(Self {
             blobs_dir,
@@ -876,9 +916,19 @@ impl TapeWriter {
             last_id,
             known_ids,
             next_seq,
+            dirty,
             last_plugin_state: None,
             last_model_messages: None,
         })
+    }
+
+    fn flush_sync(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.file.flush().and_then(|()| self.file.sync_data()).map_err(str_err)?;
+        self.dirty = false;
+        Ok(())
     }
 
     fn set_branch_head(&mut self, head_id: Option<String>) {
@@ -1029,6 +1079,7 @@ impl TapeWriter {
         };
         let mut line = serde_json::to_string(&wire).map_err(str_err)?;
         line.push('\n');
+        self.dirty = true;
         self.file.write_all(line.as_bytes()).map_err(str_err)?;
 
         self.commit_plugin_state(plugin_state, wire.plugin_state_delta.as_ref());
@@ -1428,6 +1479,21 @@ pub(crate) fn walk_files(dir: &Path, max_depth: Option<usize>) -> impl Iterator<
 }
 
 pub(crate) fn split_tape_ref(spec: &str) -> (&str, Option<&str>) {
+    if Path::new(spec).is_file() {
+        return (spec, None);
+    }
+    // Prefer the rightmost separator whose left-hand side is an existing tape file so
+    // `<tape_path>@<node_id>` still splits cleanly when the path or node ID contains `@`/`#`.
+    for sep in ['@', '#'] {
+        for (idx, _) in spec.rmatch_indices(sep) {
+            let (p, rest) = (&spec[..idx], &spec[idx + 1..]);
+            if non_empty(p).is_some() && Path::new(p).is_file() {
+                if let Some(nid) = non_empty(rest) {
+                    return (p, Some(nid));
+                }
+            }
+        }
+    }
     for sep in ['@', '#'] {
         if let Some((p, nid)) = spec.rsplit_once(sep) {
             if non_empty(p).is_some() {

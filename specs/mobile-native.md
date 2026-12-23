@@ -2,7 +2,7 @@
 title: Mobile Native Companion Apps (iOS & Android)
 status: active
 summary: Public iOS and Android companion apps for self-hosted instances.
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 
 # Mobile Native Companion Apps (iOS & Android)
@@ -67,8 +67,9 @@ Pair with `ARCHITECTURE.md`, [`app-host-contract.md`](./app-host-contract.md),
 5.  **Day-1 store readiness, deployment & minimal `imp/` touch:** Reuse
     `MemoryTransport` for a one-tap offline App Review / Play Review demo
     instance, enforce HTTPS by default with clean LAN/Tailscale rules, keep an
-    always-reachable native switcher/disconnect/report escape hatch, ship via a
-    tag-driven TestFlight / Play Internal -> Production pipeline (§7), and roll
+    always-reachable native switcher/disconnect/report escape hatch, ship via an
+    automated push- and tag-driven TestFlight / Play Internal -> Production
+    pipeline (§7), and roll
     out in small single-change M1 -> M2 -> M3 slices (`core/` untouched; `imp/`
     gets only thin `imp pair` CLI wiring).
 
@@ -1384,7 +1385,7 @@ and `push-relay/` land in M2 and M3 respectively; nothing in §7.1 blocks M1.)
 
 | Item | Requirement | Notes |
 |---|---|---|
-| **Apple Developer Program** | Paid membership ($99/yr, `developer.apple.com`) + **macOS with Xcode 26+** (local Mac or macOS CI runner) | Provides signing certs, provisioning profiles, APNs `.p8` auth key, TestFlight, and App Store Connect. Apple requires macOS to sign and archive iOS builds, and Xcode 26+ (iOS 26+ SDK) for App Store Connect uploads. |
+| **Apple Developer Program** | Paid membership ($99/yr, `developer.apple.com`) + **Apple silicon macOS with Xcode 27+** (local Mac or GitHub Actions `xcode-27` runner) | Provides signing certs, provisioning profiles, APNs `.p8` auth key, TestFlight, and App Store Connect. Apple requires macOS to sign and archive iOS builds, and Xcode 27+ (iOS 27+ SDK) for App Store Connect and TestFlight uploads starting April 2027 (`ITMS-90725`); the minimum deployment target stays iOS 17.5+ (`IPHONEOS_DEPLOYMENT_TARGET = 17.5`). |
 | **Google Play + Firebase** | Google Play Developer account ($25 one-time, `play.google.com/console`) + free **Firebase project** | Firebase is used **only** for FCM HTTP v1 credentials (zero analytics SDK). Android builds run on Linux or macOS (Android Studio / Gradle + JDK). Recently created individual Play accounts require a 14-day closed test with 12 testers before Production; an Organization account (D-U-N-S number) skips that gate. |
 | **Bundle ID / package name** | Canonical default: `is.suo.impromptu` (iOS App Group: `group.is.suo.impromptu`) | Confirmed for iOS and Android; **permanent** once published to either store. Forks override via untracked `Config/Local.xcconfig`, `IMP_BUNDLE_IDENTIFIER` / `IMP_APP_GROUP_IDENTIFIER`, or CI vars `IMP_IOS_BUNDLE_IDENTIFIER` / `IMP_IOS_APP_GROUP_IDENTIFIER` (`IMP_KEYCHAIN_SERVICE` derives `$(IMP_BUNDLE_IDENTIFIER).pairing.v1`, defaulting to `is.suo.impromptu.pairing.v1`). |
 | **Relay domain & listing URLs** | Site/support/privacy base: `https://impromptu.suo.is`; proposed M3 relay: `https://push.impromptu.suo.is` | Public listing, support, and privacy-policy URLs live under `https://impromptu.suo.is`; `https://push.impromptu.suo.is` is needed at M3 for the default public `push-relay` (see §7.5 and §9). |
@@ -1405,11 +1406,12 @@ Build the static web shell and sync assets into Capacitor first (introduced in
 -   **iOS (direct device -> TestFlight):**
     -   *Direct USB / Wi-Fi install:* `npx --prefix mobile cap run ios` (or open
         `mobile/ios/App` in Xcode and run on a connected iPhone).
-    -   *TestFlight:* archive in Xcode (or `xcodebuild` + `xcrun altool` /
-        `fastlane pilot` in CI) and upload to App Store Connect (~5–10 minutes
-        to appear in TestFlight). **Internal TestFlight** (up to 100 team users)
-        requires zero App Review; **External TestFlight** (up to 10,000 testers
-        via public link) requires one light review on the first build.
+    -   *TestFlight:* archive with Xcode 27+ / iOS 27+ SDK (via
+        `mobile/ios/scripts/archive_testflight.sh` or Xcode) and upload to App
+        Store Connect (~5–10 minutes to appear in TestFlight). **Internal
+        TestFlight** (up to 100 team users) requires zero App Review; **External
+        TestFlight** (up to 10,000 testers via public link) requires one light
+        review on the first build.
 -   **Android (direct device -> Play Internal Testing / signed APK):**
     -   *Direct install & sideloading:*
         `cd mobile/android && ./gradlew installDebug` (or
@@ -1424,13 +1426,53 @@ Build the static web shell and sync assets into Capacitor first (introduced in
 
 ### 7.3 Public Store CI Release & Review Flow (M3.4)
 
-1.  **Tag-driven CI (GitHub Actions):** pushing tag `mobile-vX.Y.Z` (e.g.
-    `mobile-v0.1.0`) runs two jobs:
-    -   *macOS runner:* builds, signs, and uploads the `.ipa` to TestFlight
-        using an App Store Connect API `.p8` key.
-    -   *Linux runner:* builds, signs, and uploads the `.aab` to Play Internal
-        Testing using a Google Play service-account JSON, and attaches a signed
-        `.apk` to the GitHub Release.
+1.  **Lockstep versioning & automated CI (GitHub Actions):**
+    `Cargo.toml` `[workspace.package].version` (`X.Y.Z`) stays in lockstep with
+    `mobile/ios/Config/Signing.xcconfig` (`MARKETING_VERSION`) and
+    `mobile/android/gradle.properties` (`VERSION_NAME`, once present), enforced
+    by `mobile/scripts/release_meta.py` and `verifiers/doctor.sh`
+    (`mobile-version-sync` and `mobile-workflow-contract`). Every non-empty
+    automated export push to `main` advances the patch version monotonically
+    past `origin/main` (preserving an explicit higher `X.Y.Z` on first push and
+    skipping zero-diff exports with no version-only commit). Both workflows run
+    a fast `changes` job on `push` to `main` that compares
+    `github.event.before..github.sha` (with shallow-fetch and full-tree fallback
+    on force-push or zero-SHA) and ignores lockstep version-only edits to
+    `Signing.xcconfig` and `gradle.properties`, so routine `core/`, `plugins/`,
+    and `ui/` pushes do not trigger mobile uploads. Workflows also accept
+    `mobile-v*` tags and `workflow_dispatch`, pin all actions to 40-hex commit
+    SHAs with `contents: read` permissions, isolate non-PR workflow runs by
+    `github.run_id`, and set `cancel-in-progress: false` on build and
+    release/upload jobs:
+    -   *iOS (`.github/workflows/ios.yml`, `xcode-27`):* triggers automatically
+        on `push` to `main` touching `mobile/ios/**`, `mobile/src/**`,
+        `mobile/scripts/**`, `mobile/tsconfig.json`, or
+        `.github/workflows/ios.yml` (plus `mobile-v*` tags and
+        `workflow_dispatch` with `upload_testflight=true`). Selects the latest
+        stable Xcode 27+ (iOS 27+ SDK) via
+        `mobile/ios/scripts/select_xcode.sh` (failing fast if Xcode or the
+        `iphoneos` SDK is `< 27`), runs Zone A web sync, Swift tests, and an
+        unsigned Simulator build, then archives and uploads to TestFlight using
+        the lockstep `MARKETING_VERSION` and monotonic `CURRENT_PROJECT_VERSION`
+        (`github.run_number`) via `mobile/ios/scripts/archive_testflight.sh`
+        (skipping upload cleanly when App Store Connect secrets are absent).
+    -   *Android (`.github/workflows/android.yml`, `ubuntu-24.04`):* triggers
+        automatically on `push` to `main` touching `mobile/android/**`,
+        `mobile/src/**`, `mobile/scripts/**`, `mobile/tsconfig.json`, or
+        `.github/workflows/android.yml` (plus `mobile-v*` tags and
+        `workflow_dispatch` with `upload_play_internal=true`). Validates Zone A
+        web sync and invokes `mobile/scripts/build_android.sh` with the lockstep
+        `VERSION_NAME` and monotonic `VERSION_CODE` (`github.run_number`). While
+        `mobile/android/gradlew` has not yet landed, it skips Gradle cleanly
+        with a step summary; once `mobile/android/gradlew` is present, it runs
+        `./gradlew --no-daemon test assembleRelease bundleRelease` (JDK 21),
+        uploads build artifacts, and runs the `play-internal` job to build a
+        signed APK/AAB and upload the `.aab` to the Google Play `internal` track
+        when `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+        `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and
+        `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` (or `_BASE64`) are configured
+        (skipping upload cleanly when absent; forks may override
+        `IMP_ANDROID_APPLICATION_ID`).
 2.  **Store review checklist** (policy details in §6):
     -   Upload screenshots, support URL, and privacy-policy URL.
     -   Complete Apple privacy nutrition labels (`PrivacyInfo.xcprivacy`) and
@@ -1448,8 +1490,10 @@ Build the static web shell and sync assets into Capacitor first (introduced in
     -   *Routine UI and plugin changes:* upgrade `imp` on the server as usual —
         **zero mobile build and zero store release**. Paired phones load the new
         server-served TypeScript UI immediately.
-    -   *Native shell, plugin, permission, icon, `ImpHost`, or OS SDK changes*
-        (a few times a year): tag a new `mobile-vX.Y.Z` and promote through
+    -   *Native shell, Zone A, plugin, permission, icon, `ImpHost`, or OS SDK
+        changes:* landing on `main` automatically bumps the patch version and
+        kicks off the matching iOS TestFlight and/or Android build workflow (or
+        tag `mobile-vX.Y.Z` for an explicit release) for promotion through
         TestFlight and Play Internal -> Production.
 
 ### 7.4 Self-Hosted Server Exposure & PWA Fallback

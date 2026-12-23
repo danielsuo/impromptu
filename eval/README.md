@@ -227,10 +227,38 @@ eval run --tasks ./eval/suites/agency_calibration \
 eval report ./calibration.jsonl
 ```
 
+## Correctness Regression Suite (`eval/suites/correctness`)
+
+A 4-task OSS-clean shift-left regression slice (`defect:correctness`) covering
+recurring review-caught correctness defects (`red` 0/4, `naive` 0/4, `green`
+4/4):
+
+-   `corr-01-predicate-stride-mutation`: captured stride mutation inside a
+    per-element `filter` predicate (paired with `verifiers/doctor.sh` `#14a`
+    `[ts-predicate-mutation]`).
+-   `corr-02-cli-json-schema-parity`: external CLI `--json` parser parity
+    against the real producer output, exact language-token matching, and
+    fail-closed type errors.
+-   `corr-03-paginated-sync-cursor`: Store-backed multi-page full and
+    incremental sync delivering all pages, committing digests only for delivered
+    items, deferring `source_cursor` until `!has_more`, and rejecting malformed
+    `page:*` cursors (paired with `verifiers/doctor.sh` `#14b`
+    `[cursor-parse-fail-open]`).
+-   `corr-04-committed-base-confinement`: separating display `base_rev` from
+    verified `committed_base_rev` so stacked changes never probe a
+    committed-only store with an unsubmitted parent or self revision.
+
+```bash
+eval run --tasks ./eval/suites/correctness \
+  --candidate my-agent='...' --out ./correctness.jsonl
+eval report ./correctness.jsonl
+```
+
 ## Build & Test
 
 -   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
     `impromptu_compaction`, `chrono`, `clap`, `hex`, `serde`, `serde_json`,
     `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
 -   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
-    `:eval_unit_test`
+    `:eval_unit_test`, `correctness_suite_test` (`eval/Cargo.toml` and
+    `plugins/flywheel:correctness_suite_test`)

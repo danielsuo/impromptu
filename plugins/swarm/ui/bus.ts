@@ -16,7 +16,13 @@ import {
   extractAuxRefs,
   resolveAuxRef,
 } from './graph.js';
-import { resolveMessageOutboxDeps, submitSwarmMessageTx } from './outbox.js';
+import {
+  dismissLegacyReplyOutboxOp,
+  extractRetryMessageExtras,
+  resolveMessageOutboxDeps,
+  submitSwarmMessageTx,
+  tryDismissSwarmOutboxOp,
+} from './outbox.js';
 
 export type AnyUiState = MountUiState | FullUiState;
 
@@ -897,8 +903,8 @@ function sameGraphMessage(
   nextKn: ReadonlyMap<string, KnowledgeDoc>,
 ): boolean {
   if (a === b) return sameResolvedKnowledge(a, prevKn, nextKn);
-  // Compare rendered fields only (`seq`, `updatedAt`, `version`, and `pendingStatus` are not rendered
-  // in `message_body.ts`), preventing row DOM churn on `queued`->`inflight` and `acked`->SSE echo.
+  // Compare rendered fields only (`seq`, `updatedAt`, and `version` are not rendered in
+  // `message_body.ts`), preventing row DOM churn on `acked`->SSE echo while patching `pendingStatus`.
   return a.id === b.id
     && a.shortId === b.shortId
     && a.author === b.author
@@ -912,7 +918,8 @@ function sameGraphMessage(
     && a.lastReplyAt === b.lastReplyAt
     && a.status === b.status
     && a.pending === b.pending
-    && (a.status !== 'failed' || a.clientOpId === b.clientOpId)
+    && a.pendingStatus === b.pendingStatus
+    && ((!a.pending && a.status !== 'failed') || a.clientOpId === b.clientOpId)
     && a.errorMessage === b.errorMessage
     && a.tainted === b.tainted
     && a.isAudit === b.isAudit
@@ -1056,17 +1063,21 @@ export function collectOutboxEntries(state: AnyUiState, bus: SwarmSharedBus): re
   return merged;
 }
 
-function dismissOutboxOp(state: AnyUiState, bus: SwarmSharedBus, clientOpId: string): void {
-  if (!clientOpId) return;
+function dismissOutboxOp(
+  state: AnyUiState,
+  bus: SwarmSharedBus,
+  clientOpId: string,
+  deferLegacy = false,
+): boolean {
+  if (!clientOpId) return false;
+  const needsLegacyDismiss = tryDismissSwarmOutboxOp(state, bus, clientOpId, deferLegacy);
   bus.dismissedOpIds.add(clientOpId);
   if (bus.dismissedOpIds.size > 256) {
     const oldest = bus.dismissedOpIds.values().next().value;
     if (oldest !== undefined) bus.dismissedOpIds.delete(oldest);
   }
-  if (hasDismissOp(state)) {
-    try { state.dismissOp(clientOpId); } catch { /* ignore */ }
-  }
   bus.pendingSends.value = bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId);
+  return needsLegacyDismiss;
 }
 
 /**
@@ -1184,27 +1195,33 @@ export async function retrySwarmSend(
 ): Promise<OutboxEntry | null> {
   const prev = bus.sendCache.get(clientOpId);
   if (!prev && !fallbackMsg) return null;
-  dismissOutboxOp(state, bus, clientOpId);
+  const extras = prev ? null : extractRetryMessageExtras(state, bus, clientOpId, fallbackMsg!);
+  const deferLegacy = dismissOutboxOp(state, bus, clientOpId, true);
   const freshOpId = mintClientOpId();
-  if (prev) {
-    return enqueueSwarmMessage(state, bus, {
-      ...prev,
-      clientOpId: freshOpId,
-      createdAt: prev.createdAt,
-    });
+  try {
+    const res = prev
+      ? await enqueueSwarmMessage(state, bus, {
+          ...prev,
+          clientOpId: freshOpId,
+          createdAt: prev.createdAt,
+        })
+      : await enqueueSwarmMessage(state, bus, {
+          id: fallbackMsg!.id,
+          clientOpId: freshOpId,
+          text: fallbackMsg!.body,
+          author: fallbackMsg!.author,
+          createdAt: fallbackMsg!.createdAt,
+          ...(fallbackMsg!.channel ? { channel: fallbackMsg!.channel } : {}),
+          attachments: fallbackMsg!.attachments,
+          about: fallbackMsg!.about,
+          ...extras!,
+        });
+    if (deferLegacy) dismissLegacyReplyOutboxOp(state, bus, clientOpId);
+    return res;
+  } catch (err) {
+    if (deferLegacy) bus.dismissedOpIds.delete(clientOpId);
+    throw err;
   }
-  const m = fallbackMsg!;
-  return enqueueSwarmMessage(state, bus, {
-    id: m.id,
-    clientOpId: freshOpId,
-    text: m.body,
-    author: m.author,
-    createdAt: m.createdAt,
-    replyTo: m.replyTo,
-    ...(m.channel ? { channel: m.channel } : {}),
-    attachments: m.attachments,
-    about: m.about,
-  });
 }
 
 /**
@@ -1289,7 +1306,7 @@ export async function restoreFailedDraft(
     }
   }
 
-  if (accepted && msg.clientOpId) {
+  if (accepted && msg.clientOpId && !msg.pending) {
     dismissOutboxOp(state, bus, msg.clientOpId);
   }
   return { restored: accepted, text };

@@ -5,7 +5,7 @@ import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { buildSendMessageOps, extractAuxRefs, resolveAuxRef, } from './graph.js';
-import { resolveMessageOutboxDeps, submitSwarmMessageTx } from './outbox.js';
+import { dismissLegacyReplyOutboxOp, extractRetryMessageExtras, resolveMessageOutboxDeps, submitSwarmMessageTx, tryDismissSwarmOutboxOp, } from './outbox.js';
 export const EMPTY_SWARM_CHANNEL_OVERLAY = Object.freeze({
     upserts: new Map(),
     deletes: new Map(),
@@ -760,8 +760,8 @@ function sameResolvedKnowledge(msg, prevKn, nextKn) {
 function sameGraphMessage(a, b, prevKn, nextKn) {
     if (a === b)
         return sameResolvedKnowledge(a, prevKn, nextKn);
-    // Compare rendered fields only (`seq`, `updatedAt`, `version`, and `pendingStatus` are not rendered
-    // in `message_body.ts`), preventing row DOM churn on `queued`->`inflight` and `acked`->SSE echo.
+    // Compare rendered fields only (`seq`, `updatedAt`, and `version` are not rendered in
+    // `message_body.ts`), preventing row DOM churn on `acked`->SSE echo while patching `pendingStatus`.
     return a.id === b.id
         && a.shortId === b.shortId
         && a.author === b.author
@@ -775,7 +775,8 @@ function sameGraphMessage(a, b, prevKn, nextKn) {
         && a.lastReplyAt === b.lastReplyAt
         && a.status === b.status
         && a.pending === b.pending
-        && (a.status !== 'failed' || a.clientOpId === b.clientOpId)
+        && a.pendingStatus === b.pendingStatus
+        && ((!a.pending && a.status !== 'failed') || a.clientOpId === b.clientOpId)
         && a.errorMessage === b.errorMessage
         && a.tainted === b.tainted
         && a.isAudit === b.isAudit
@@ -912,22 +913,18 @@ export function collectOutboxEntries(state, bus) {
     }
     return merged;
 }
-function dismissOutboxOp(state, bus, clientOpId) {
+function dismissOutboxOp(state, bus, clientOpId, deferLegacy = false) {
     if (!clientOpId)
-        return;
+        return false;
+    const needsLegacyDismiss = tryDismissSwarmOutboxOp(state, bus, clientOpId, deferLegacy);
     bus.dismissedOpIds.add(clientOpId);
     if (bus.dismissedOpIds.size > 256) {
         const oldest = bus.dismissedOpIds.values().next().value;
         if (oldest !== undefined)
             bus.dismissedOpIds.delete(oldest);
     }
-    if (hasDismissOp(state)) {
-        try {
-            state.dismissOp(clientOpId);
-        }
-        catch { /* ignore */ }
-    }
     bus.pendingSends.value = bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId);
+    return needsLegacyDismiss;
 }
 /**
  * Enqueues an optimistic two-way message send with zero-duplicate reconciliation.
@@ -1022,27 +1019,36 @@ export async function retrySwarmSend(state, bus, clientOpId, fallbackMsg) {
     const prev = bus.sendCache.get(clientOpId);
     if (!prev && !fallbackMsg)
         return null;
-    dismissOutboxOp(state, bus, clientOpId);
+    const extras = prev ? null : extractRetryMessageExtras(state, bus, clientOpId, fallbackMsg);
+    const deferLegacy = dismissOutboxOp(state, bus, clientOpId, true);
     const freshOpId = mintClientOpId();
-    if (prev) {
-        return enqueueSwarmMessage(state, bus, {
-            ...prev,
-            clientOpId: freshOpId,
-            createdAt: prev.createdAt,
-        });
+    try {
+        const res = prev
+            ? await enqueueSwarmMessage(state, bus, {
+                ...prev,
+                clientOpId: freshOpId,
+                createdAt: prev.createdAt,
+            })
+            : await enqueueSwarmMessage(state, bus, {
+                id: fallbackMsg.id,
+                clientOpId: freshOpId,
+                text: fallbackMsg.body,
+                author: fallbackMsg.author,
+                createdAt: fallbackMsg.createdAt,
+                ...(fallbackMsg.channel ? { channel: fallbackMsg.channel } : {}),
+                attachments: fallbackMsg.attachments,
+                about: fallbackMsg.about,
+                ...extras,
+            });
+        if (deferLegacy)
+            dismissLegacyReplyOutboxOp(state, bus, clientOpId);
+        return res;
     }
-    const m = fallbackMsg;
-    return enqueueSwarmMessage(state, bus, {
-        id: m.id,
-        clientOpId: freshOpId,
-        text: m.body,
-        author: m.author,
-        createdAt: m.createdAt,
-        replyTo: m.replyTo,
-        ...(m.channel ? { channel: m.channel } : {}),
-        attachments: m.attachments,
-        about: m.about,
-    });
+    catch (err) {
+        if (deferLegacy)
+            bus.dismissedOpIds.delete(clientOpId);
+        throw err;
+    }
 }
 /**
  * Restores a failed message back into the omnibox draft slot without writing into dead
@@ -1119,7 +1125,7 @@ export async function restoreFailedDraft(state, bus, msg, opts = {}) {
             accepted = false;
         }
     }
-    if (accepted && msg.clientOpId) {
+    if (accepted && msg.clientOpId && !msg.pending) {
         dismissOutboxOp(state, bus, msg.clientOpId);
     }
     return { restored: accepted, text };

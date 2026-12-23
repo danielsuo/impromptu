@@ -12,7 +12,7 @@ use impromptu_core::plugin::{
 };
 use impromptu_core::rpc::Request;
 use impromptu_workbench::{
-    run_plugin_io, Workbench, WorkbenchConfig, WorkbenchRuntime, WorkbenchView,
+    is_valid_page_id, run_plugin_io, Workbench, WorkbenchConfig, WorkbenchRuntime,
     BUILTIN_GLOBAL_CHORDS, DEFAULT_DRAFT_LIMIT, DEFAULT_LAYOUT_JSON, EMBEDDED_UI_ASSETS,
     PLUGIN_NAME,
 };
@@ -47,6 +47,33 @@ fn manifest_schema_and_default_config_match_1_to_1() {
         assert_eq!(&prop["default"], &def_obj[k], "default drift for key '{k}'");
     }
 
+    assert!(props["default_view"].get("enum").is_none(), "default_view must not hardcode a closed enum");
+    assert_eq!(props["default_view"]["default"], json!(""));
+    assert_eq!(props["default_view"]["maxLength"], json!(32));
+    assert_eq!(props["default_view"]["pattern"], json!("^(|[a-z][a-z0-9_-]{0,31})$"));
+
+    // Valid open page IDs (empty automatic, first-party, and third-party/OOP slugs, up to 32 bytes).
+    let max_slug = format!("p{}", "a".repeat(31));
+    for valid in ["", "chat", "tasks", "flywheel", "quota", "agents", "settings", "notes", "my_page-2", max_slug.as_str()] {
+        let cfg = WorkbenchConfig::from_json_value(&json!({ "default_view": valid }))
+            .unwrap_or_else(|e| panic!("expected valid default_view {valid:?}: {e}"));
+        assert_eq!(cfg.default_view, valid);
+        assert_eq!(is_valid_page_id(valid), !valid.is_empty());
+        let val = serde_json::to_value(&cfg).expect("serialize config");
+        validate_json_schema(schema, &val).expect("valid config satisfies schema");
+        let round_trip: WorkbenchConfig = serde_json::from_value(val).expect("deserialize config");
+        assert_eq!(round_trip, cfg);
+    }
+
+    // Fail-closed invalid default_view slugs.
+    let too_long = format!("p{}", "a".repeat(32));
+    for bad in ["Chat", "1chat", "-chat", "_chat", "chat/thread", "chat?x=1", "my.page", " ", "chat ", too_long.as_str()] {
+        assert!(!is_valid_page_id(bad), "expected is_valid_page_id({bad:?}) == false");
+        assert!(
+            WorkbenchConfig::from_json_value(&json!({ "default_view": bad })).is_err(),
+            "expected default_view {bad:?} to fail closed"
+        );
+    }
     assert!(WorkbenchConfig::from_json_value(&json!({ "draft_limit": 0 })).is_err());
     assert!(WorkbenchConfig::from_json_value(&json!({ "draft_limit": 65 })).is_err());
     assert!(WorkbenchConfig::from_json_value(&json!({ "unknown": true })).is_err());
@@ -56,9 +83,10 @@ fn manifest_schema_and_default_config_match_1_to_1() {
     let mut ctx = Context::default();
     wb.register(&mut ctx).expect("register Workbench");
     let stored = ctx.extensions.get::<WorkbenchConfig>().expect("WorkbenchConfig extension");
-    assert_eq!(stored.default_view, WorkbenchView::Chat);
+    assert_eq!(stored.default_view, "");
     assert_eq!(stored.draft_limit, DEFAULT_DRAFT_LIMIT);
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "plugin.toml" && !b.is_empty()));
+    assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/approvals.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/boot.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS.iter().any(|(k, b)| *k == "ui/dist/index.js" && !b.is_empty()));
     assert!(EMBEDDED_UI_ASSETS
@@ -78,6 +106,7 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
         &[
             ("Mod+Shift+f", "workbench.feedback.open"),
             ("Mod+Shift+p", "workbench.omnibox.focus"),
+            ("Mod+p", "omnibox.focus"),
         ]
     );
     let layout: Value = serde_json::from_str(DEFAULT_LAYOUT_JSON).expect("valid layout JSON");
@@ -126,15 +155,24 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
 
     let raw_toml: toml::Value = toml::from_str(MANIFEST_TOML).expect("valid TOML");
     assert_eq!(raw_toml["ui"]["omnibox"]["enabled"].as_bool(), Some(true));
+    let ui_pages = raw_toml["ui"]["pages"].as_array().expect("ui.pages entries");
+    let page_ids: Vec<&str> = ui_pages.iter().filter_map(|p| p["id"].as_str()).collect();
+    assert_eq!(page_ids, vec!["settings"], "workbench must declare only settings in [[ui.pages]]");
+    assert_eq!(ui_pages[0]["nav"].as_str(), Some("actions"));
+    assert_eq!(ui_pages[0]["nav_order"].as_integer(), Some(100));
+    assert_eq!(ui_pages[0]["default_priority"].as_integer(), Some(1000));
+    assert_eq!(ui_pages[0]["widget"].as_str(), Some("workbench.settings"));
+
     let ui_layouts = raw_toml["ui"]["layouts"].as_array().expect("ui.layouts entries");
     let layout_ids: Vec<&str> = ui_layouts.iter().filter_map(|l| l["id"].as_str()).collect();
-    assert_eq!(
-        layout_ids,
-        vec!["chat", "tasks", "flywheel", "quota", "slots", "models", "guardrails", "agents", "settings"]
+    assert_eq!(layout_ids, vec!["settings"]);
+    assert!(
+        ui_layouts.iter().all(|l| l.get("requires_plugin").is_none()),
+        "workbench ui.layouts must not reference sibling requires_plugin"
     );
     let chrome = raw_toml["ui"]["chrome"].as_array().expect("ui.chrome entries");
     let ids: Vec<&str> = chrome.iter().filter_map(|c| c["id"].as_str()).collect();
-    assert_eq!(ids, vec!["back", "chat", "feedback", "settings"]);
+    assert_eq!(ids, vec!["back", "feedback"]);
 }
 
 #[tokio::test]
@@ -148,7 +186,7 @@ async fn inproc_rpc_handshake_and_live_config_reload_succeed() {
     .expect("write config");
 
     let rt = WorkbenchRuntime::from_config_path(Some(&cfg_path));
-    assert_eq!(rt.effective_config().default_view, WorkbenchView::Settings);
+    assert_eq!(rt.effective_config().default_view, "settings");
     assert_eq!(rt.effective_config().draft_limit, 32);
 
     let (host_side, plugin_side) = tokio::io::duplex(16 * 1024);
@@ -182,7 +220,7 @@ async fn inproc_rpc_handshake_and_live_config_reload_succeed() {
         GroupConfigEntry {
             enabled: true,
             config: json!({
-                "default_view": "quota",
+                "default_view": "custom-notes",
                 "feedback_include_screenshot": false,
                 "draft_limit": 16
             }),
@@ -207,11 +245,37 @@ async fn inproc_rpc_handshake_and_live_config_reload_succeed() {
     assert_eq!(
         rt_check.effective_config(),
         WorkbenchConfig {
-            default_view: WorkbenchView::Quota,
+            default_view: "custom-notes".into(),
             feedback_include_screenshot: false,
             draft_limit: 16,
         }
     );
+
+    // Invalid default_view reload rejects fail-closed and retains last known good configuration.
+    let mut bad_view_groups = BTreeMap::new();
+    bad_view_groups.insert(
+        PLUGIN_NAME.to_string(),
+        GroupConfigEntry {
+            enabled: true,
+            config: json!({ "default_view": "Bad/Slug" }),
+        },
+    );
+    let bad_view_reload = Request::call(
+        25_u64,
+        "config/reload",
+        serde_json::to_value(ConfigReloadParams {
+            config: Value::Null,
+            group_configs: bad_view_groups,
+        })
+        .unwrap(),
+    );
+    hw.write_all(format!("{}\n", serde_json::to_string(&bad_view_reload).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let bad_view_reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+        .expect("bad default_view reload reply");
+    assert!(bad_view_reply["error"].is_object());
+    assert_eq!(rt_check.effective_config().default_view, "custom-notes");
 
     // Invalid reload rejects cleanly and retains last known good configuration.
     let mut bad_groups = BTreeMap::new();

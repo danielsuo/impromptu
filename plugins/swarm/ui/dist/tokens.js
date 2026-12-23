@@ -883,7 +883,7 @@ function hoistTagStyles(html, hoisted) {
     });
 }
 /** Builds strict `/api/frame` payload (`default-src 'none'`, zero `unsafe-inline`/`blob:`, 1-paint `--sd-*`->`--imp-*` bridge). */
-export function buildSandboxFramePayload(kind, rawHtml, opts) {
+export function buildSandboxFramePayload(kind, rawHtml, opts = {}) {
     const styles = [];
     const scripts = [];
     const dataIslands = [];
@@ -936,28 +936,13 @@ export function buildSandboxFramePayload(kind, rawHtml, opts) {
         ...styles,
         ...hoisted,
     ].join('\n');
-    const safeOrigin = /^https?:\/\/[a-z0-9.:\-[\]]+$/i.test(opts.parentOrigin) ? opts.parentOrigin : '';
-    const safeTok = /^[0-9a-f]{32,64}$/.test(opts.escapeToken) ? opts.escapeToken : '';
     const maxH = Math.max(MIN_INLINE_FRAME_PX, Math.min(2_000, Math.round(opts.maxHeight ?? MAX_INLINE_FRAME_PX)));
-    // Scrub executable <script> DOM nodes (including our own module text containing TOK) BEFORE any guest code runs,
+    // Scrub executable <script> DOM nodes BEFORE any guest code runs,
     // while leaving inert <script type="application/json"> data islands intact.
     const prelude = `(()=>{
 for(const s of document.querySelectorAll('script')){const t=(s.getAttribute('type')||'').trim().toLowerCase();if(!t||t==='module'||t.includes('javascript')||t.includes('ecmascript'))s.remove();}
-const f=window.impFrame,p=window.parent,pm=p&&p!==window?p.postMessage.bind(p):null;
-const ORIGIN=${JSON.stringify(safeOrigin)},TOK=${JSON.stringify(safeTok)},MIN=${MIN_INLINE_FRAME_PX},MAX=${maxH};
+const f=window.impFrame,MIN=${MIN_INLINE_FRAME_PX},MAX=${maxH};
 try{const sh=new CSSStyleSheet();sh.replaceSync(${JSON.stringify(baseCss)});document.adoptedStyleSheets=[...document.adoptedStyleSheets,sh];}catch{}
-const bubble=(chord,ev)=>{
-  ev.preventDefault();ev.stopImmediatePropagation();
-  if(f)try{f.escapeFocus('prev');}catch{}
-  if(pm&&ORIGIN&&TOK)try{pm({v:1,type:'swarm.frame.chord',token:TOK,chord},ORIGIN);}catch{}
-};
-window.addEventListener('keydown',(ev)=>{
-  if(!ev.isTrusted||ev.isComposing||ev.keyCode===229)return;
-  const mod=(ev.metaKey||ev.ctrlKey)&&ev.shiftKey&&!ev.altKey;
-  const k=typeof ev.key==='string'?ev.key.toLowerCase():'';
-  if(mod&&(k==='p'||k==='f')){bubble(k==='p'?'Mod+Shift+p':'Mod+Shift+f',ev);return;}
-  if(ev.key==='Escape'&&!ev.metaKey&&!ev.ctrlKey&&!ev.altKey&&!ev.shiftKey){bubble('Escape',ev);}
-},true);
 let lastH=0,pend=0;
 const measure=()=>{
   pend=0;

@@ -5,11 +5,18 @@
 //! paired atomically with `wait.opened` / `wait.resolved` Store events.
 
 use crate::actors::{actor_get, TAG_ACTOR};
-use crate::conversation::{is_reply_edge_kind, parent_thread_ref, MESSAGE_TAG};
+use crate::conversation::{
+    is_diff_review_entity_node, is_reply_edge_kind, parent_thread_ref, DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG, MESSAGE_TAG,
+};
 use crate::dedup::EVENT_TAGS_MERGED;
 use crate::edges::workflow::de_null_vec;
 use crate::edges::{swarm_protected_writes_rules, EDGE_KIND_DERIVED_FROM};
 use crate::store_util::{parse_after_event, read_edges, read_node, read_state_typed, statuses_of};
+use crate::tool_access_wait::{
+    build_explicit_wait_claim_op, is_tool_access_request_node, tool_access_event_inbox_id,
+    PulseAodIndex, EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
+};
 use impromptu_core::{Event, StateFn};
 use impromptu_store::tags::node_tag_entries;
 use impromptu_store::{
@@ -80,14 +87,39 @@ const TERMINAL_INBOX_STATUSES: &[&str] = &[
     "canceled",
 ];
 
+/// Canonical `plugins/diff` lifecycle events whose `await_targets` are mapped solely by
+/// `plugins/swarm` into typed [`WaitTarget`] tags (`specs/diff-mode.md` §7.3).
+pub const EVENT_DIFF_REVIEW_SYNCED: &str = "diff.review.synced";
+pub const EVENT_DIFF_COMMENT_PUBLISHED: &str = "diff.comment.published";
+pub const EVENT_DIFF_COMMENT_REPLIED: &str = "diff.comment.replied";
+pub const EVENT_DIFF_COMMENT_DISPATCHED: &str = "diff.comment.dispatched";
+pub const EVENT_DIFF_COMMENT_ADDRESSED: &str = "diff.comment.addressed";
+pub const EVENT_DIFF_COMMENT_RESOLVED: &str = "diff.comment.resolved";
+pub const EVENT_DIFF_COMMENT_REOPENED: &str = "diff.comment.reopened";
+
 /// Collaborative node kinds on which non-privileged agents may attach/manage waits
 /// even when the node was created by `store` (e.g. an auto-created goal).
-const COLLABORATIVE_STORE_NODE_TAGS: &[&str] =
-    &["task", "goal", "message", "feedback", "knowledge"];
+const COLLABORATIVE_STORE_NODE_TAGS: &[&str] = &[
+    "task",
+    "goal",
+    "message",
+    "feedback",
+    "knowledge",
+    DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG,
+];
 
 /// Node tags that automatically strip leftover `waiting:*` tags on terminal status.
-const AUTO_CLEAR_NODE_TAGS: &[&str] =
-    &["task", "goal", "feedback", "request", "inbox", "digest"];
+const AUTO_CLEAR_NODE_TAGS: &[&str] = &[
+    "task",
+    "goal",
+    "feedback",
+    "request",
+    "inbox",
+    "digest",
+    DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG,
+];
 
 const RESERVED_COMMON_IDS: &[&str] = &[
     "all",
@@ -259,6 +291,8 @@ pub const AWAITS_SOURCE_NODE_KINDS: &[&str] = &[
     "review",
     "note",
     "thread",
+    DIFF_COMMENT_TAG,
+    DIFF_REVIEW_TAG,
 ];
 
 /// Returns `true` when `tags` includes at least one canonical [`AWAITS_SOURCE_NODE_KINDS`] kind,
@@ -549,7 +583,7 @@ fn tag_enters_attention_namespace(tag: &str) -> bool {
         || normalize_tag(tag).ok().is_some_and(|norm| norm.starts_with(ATTENTION_TAG_PREFIX))
 }
 
-fn validate_strict_attention_tag(tag: &str) -> Result<AttentionReason, String> {
+pub(crate) fn validate_strict_attention_tag(tag: &str) -> Result<AttentionReason, String> {
     let Some(rest) = tag.strip_prefix(ATTENTION_TAG_PREFIX) else {
         return Err(format!(
             "invalid attention tag '{tag}' (expected exact lowercase 'attention:decision|review|triage|stalled')"
@@ -1085,13 +1119,19 @@ pub fn infer_default_human_attention(node: &Node) -> AttentionReason {
         }
         return AttentionReason::Decision;
     }
+    if node.has_tag("goal") || node.has_tag("status:waiting_on_human") {
+        return AttentionReason::Decision;
+    }
     if node.has_tag("feedback") {
         return AttentionReason::Triage;
     }
     if node_has_decision_marker(node) {
         return AttentionReason::Decision;
     }
-    if node.has_tag("review") || node.has_tag("status:in_review") {
+    if node.has_tag("review")
+        || node.has_tag("status:in_review")
+        || is_diff_review_entity_node(node)
+    {
         return AttentionReason::Review;
     }
     AttentionReason::Triage
@@ -1134,7 +1174,7 @@ pub fn classify_human_attention_for(
     Some(infer_default_human_attention(node))
 }
 
-fn plan_attention_tag_ops(
+pub(crate) fn plan_attention_tag_ops(
     node: &Node,
     actor: &str,
     requested: Option<AttentionReason>,
@@ -1181,7 +1221,7 @@ fn plan_attention_tag_ops(
     ops
 }
 
-fn is_inbox_or_digest(tags: &[String]) -> bool {
+pub(crate) fn is_inbox_or_digest(tags: &[String]) -> bool {
     tags.iter().any(|t| t == "inbox" || t == "digest")
 }
 
@@ -1199,13 +1239,19 @@ pub fn node_should_clear_waits(tags: &[String], body: &Value) -> bool {
         return false;
     }
     let is_inbox = is_inbox_or_digest(tags);
+    let is_goal = tags.iter().any(|t| t == "goal");
+    let is_diff_comment = tags.iter().any(|t| t == DIFF_COMMENT_TAG);
+    let is_diff_review = tags.iter().any(|t| t == DIFF_REVIEW_TAG);
     let matches_terminal = |raw: &str| {
         let s = raw.trim().to_ascii_lowercase();
         TERMINAL_WAIT_STATUSES.contains(&s.as_str())
+            || (is_goal && matches!(s.as_str(), "shipped" | "canceled"))
             || (is_inbox && TERMINAL_INBOX_STATUSES.contains(&s.as_str()))
+            || (is_diff_comment && s == "resolved")
     };
     statuses_of(tags, body).iter().any(|s| matches_terminal(s))
-        || (is_inbox && body.get("status").and_then(Value::as_str).is_some_and(matches_terminal))
+        || ((is_inbox || is_diff_comment || is_diff_review)
+            && body.get("status").and_then(Value::as_str).is_some_and(matches_terminal))
 }
 
 fn terminal_clear_reason(tags: &[String], body: &Value) -> &'static str {
@@ -1225,6 +1271,15 @@ fn terminal_clear_reason(tags: &[String], body: &Value) -> &'static str {
                 return r;
             }
         }
+    }
+    if tags.iter().any(|t| t == DIFF_COMMENT_TAG)
+        && (body
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("resolved"))
+            || statuses_of(tags, body).iter().any(|s| s.eq_ignore_ascii_case("resolved")))
+    {
+        return "resolved";
     }
     WAIT_REASON_CLOSED
 }
@@ -1366,16 +1421,34 @@ impl WaitTagDelta {
         })
     }
 
-    /// Replaces all `waiting:*` tags in `tags` with `self.remaining`, keeping other tags intact.
+    fn strip_waiting_and_stranded_attention(&self, tags: &mut Vec<String>) {
+        let drop_human_attn = self.removed.iter().any(|t| is_human_wait_tag(t))
+            && !self.remaining.iter().any(|t| is_human_wait_tag(t));
+        let drop_stalled = drop_human_attn && self.remaining.is_empty();
+        tags.retain(|t| {
+            if is_waiting_tag(t) {
+                return false;
+            }
+            if drop_human_attn && is_attention_tag(t) {
+                return !drop_stalled
+                    && t.trim().eq_ignore_ascii_case(AttentionReason::Stalled.tag_str());
+            }
+            true
+        });
+    }
+
+    /// Replaces all `waiting:*` tags in `tags` with `self.remaining`, stripping any stranded
+    /// `attention:*` tags when the last human wait is removed and keeping other tags intact.
     pub fn apply_to_tags(&self, tags: &mut Vec<String>) {
-        tags.retain(|t| !is_waiting_tag(t));
+        self.strip_waiting_and_stranded_attention(tags);
         for t in &self.remaining {
             tags.push(t.clone());
         }
     }
 
     /// Applies this delta to a `PutNode` tag list while preserving `actor` as the
-    /// `node_tag_index.source` for newly added `waiting:*` tags.
+    /// `node_tag_index.source` for newly added `waiting:*` tags and stripping any stranded
+    /// `attention:*` tags when the last human wait is removed.
     ///
     /// Because `PutNode` stamps `node_tag_index.source` from `owner`, when
     /// `node_owner != actor` newly added tags are returned as a trailing
@@ -1387,7 +1460,7 @@ impl WaitTagDelta {
         node_owner: &str,
         actor: &str,
     ) -> Option<CommitOp> {
-        tags.retain(|t| !is_waiting_tag(t));
+        self.strip_waiting_and_stranded_attention(tags);
         if self.added.is_empty() || node_owner == actor {
             tags.extend(self.remaining.iter().cloned());
             return None;
@@ -1494,7 +1567,7 @@ impl WaitTagDelta {
         self.event_ops_inner(ctx, attention_reason, true)
     }
 
-    fn event_ops_inner(
+    pub(crate) fn event_ops_inner(
         &self,
         ctx: &WaitEventCtx<'_>,
         attention_reason: Option<AttentionReason>,
@@ -1869,15 +1942,14 @@ pub async fn plan_waiting_tag_ops_async(
             "expected_version must be >= 1 for an existing node".into(),
         ));
     }
-    let current = read_node(sf, &node_id)
-        .await
-        .map_err(WaitingError::Internal)?
-        .filter(|n| !n.deleted)
-        .map(|n| collect_waiting_tags(&n.tags))
-        .unwrap_or_default();
+    let node = read_node(sf, &node_id).await.map_err(WaitingError::Internal)?.filter(|n| !n.deleted);
+    let current = node.as_ref().map(|n| collect_waiting_tags(&n.tags)).unwrap_or_default();
     let (desired, _) = compute_desired_tags(&current, req).map_err(WaitingError::Invalid)?;
     let delta = WaitTagDelta::from_sets(&current, &desired).map_err(WaitingError::Invalid)?;
-    let ops = delta.tag_ops(&node_id, actor);
+    let mut ops = delta.tag_ops(&node_id, actor);
+    if let Some(ref n) = node {
+        ops.extend(crate::waiting_sync::goal_status_ops_for_wait_delta(n, &current, &delta, actor, 0));
+    }
     if ops.is_empty() {
         Ok(vec![CommitOp::RemoveTags { id: node_id, tags: Vec::new(), actor: actor.to_string() }])
     } else {
@@ -1947,7 +2019,19 @@ pub fn set_waiting_on_typed(
         delta.remaining.is_empty(),
     );
 
+    let claim_op = build_explicit_wait_claim_op(store, &actor, &node, &req)
+        .map_err(WaitingError::Internal)?;
     if delta.is_empty() && attn_ops.is_empty() {
+        if let Some(op) = claim_op {
+            let expected = req.expected_version.unwrap_or(node.version);
+            store
+                .commit_as(
+                    &Caller::new(&actor),
+                    &[Precondition::NodeVersion { id: node_id.clone(), expected }],
+                    &[op],
+                )
+                .map_err(map_waiting_commit_err)?;
+        }
         return Ok(SetWaitingOnResult {
             node_id,
             version: node.version,
@@ -1968,6 +2052,13 @@ pub fn set_waiting_on_typed(
     let emit_put_edges = node_supports_awaits_edge(&node.tags);
     let mut ops = delta.tag_ops_preserving_stalled(&node_id, &actor, preserve_stalled);
     ops.extend(attn_ops);
+    ops.extend(crate::waiting_sync::goal_status_ops_for_wait_delta(
+        &node,
+        &current,
+        &delta,
+        &actor,
+        store.now_ms(),
+    ));
     let event_attention = req.attention_reason.or_else(|| {
         remaining_has_human.then(|| infer_default_human_attention(&node))
     });
@@ -1985,6 +2076,9 @@ pub fn set_waiting_on_typed(
         event_attention,
         emit_put_edges,
     ));
+    if let Some(op) = claim_op {
+        ops.push(op);
+    }
 
     let expected = req.expected_version.unwrap_or(node.version);
     let outcome = store
@@ -1993,17 +2087,7 @@ pub fn set_waiting_on_typed(
             &[Precondition::NodeVersion { id: node_id.clone(), expected }],
             &ops,
         )
-        .map_err(|e: CommitError| match e {
-            CommitError::PreconditionFailed(m) | CommitError::IdempotencyConflict(m) => {
-                WaitingError::Conflict(m)
-            }
-            CommitError::PermissionDenied(m) => WaitingError::Forbidden(m),
-            CommitError::Vetoed { .. } => WaitingError::Forbidden(e.to_string()),
-            CommitError::Validation(m) => WaitingError::Invalid(m),
-            CommitError::DepthExceeded { .. } | CommitError::Backend(_) => {
-                WaitingError::Internal(e.to_string())
-            }
-        })?;
+        .map_err(map_waiting_commit_err)?;
     let updated_node = outcome.nodes.iter().rev().find(|n| n.id == node_id);
     let version = updated_node.map(|n| n.version).unwrap_or(node.version);
     let attention_reason = updated_node
@@ -2035,11 +2119,25 @@ pub fn set_waiting_on(
     set_waiting_on_typed(store, caller, req).map_err(WaitingError::into_message)
 }
 
-fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+fn map_waiting_commit_err(e: CommitError) -> WaitingError {
+    match e {
+        CommitError::PreconditionFailed(m) | CommitError::IdempotencyConflict(m) => {
+            WaitingError::Conflict(m)
+        }
+        CommitError::PermissionDenied(m) => WaitingError::Forbidden(m),
+        CommitError::Vetoed { .. } => WaitingError::Forbidden(e.to_string()),
+        CommitError::Validation(m) => WaitingError::Invalid(m),
+        CommitError::DepthExceeded { .. } | CommitError::Backend(_) => {
+            WaitingError::Internal(e.to_string())
+        }
+    }
+}
+
+pub(crate) fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
     val.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn strip_node_handle(raw: &str) -> Option<String> {
+pub(crate) fn strip_node_handle(raw: &str) -> Option<String> {
     let t = raw.trim();
     let id = t.strip_prefix("node:").unwrap_or(t).trim();
     (!id.is_empty()).then(|| id.to_string())
@@ -2053,6 +2151,9 @@ fn request_event_node_id(ev: &StoreEvent) -> Option<String> {
             .find_map(|k| non_empty_str(&ev.payload, k))
             .and_then(strip_node_handle);
     }
+    if ev.kind == EVENT_TOOL_ACCESS_REQUESTED || ev.kind == EVENT_TOOL_ACCESS_RESOLVED {
+        return tool_access_event_inbox_id(ev);
+    }
     ["inbox_node_id", "node_id", "request_id", "task_id"]
         .into_iter()
         .find_map(|k| non_empty_str(&ev.payload, k))
@@ -2063,7 +2164,7 @@ fn request_event_node_id(ev: &StoreEvent) -> Option<String> {
         .and_then(strip_node_handle)
 }
 
-fn extract_handles(val: &Value) -> Vec<String> {
+pub(crate) fn extract_handles(val: &Value) -> Vec<String> {
     val.get("handles")
         .and_then(Value::as_array)
         .into_iter()
@@ -2075,7 +2176,7 @@ fn extract_handles(val: &Value) -> Vec<String> {
         .collect()
 }
 
-fn extract_decision_handles(payload: &Value, body: &Value) -> Vec<String> {
+pub(crate) fn extract_decision_handles(payload: &Value, body: &Value) -> Vec<String> {
     let mut handles = extract_handles(payload);
     let push_candidate = |raw: &str, out: &mut Vec<String>| {
         let trimmed = raw.trim();
@@ -2123,7 +2224,7 @@ fn open_event_attention_reason(ev: &StoreEvent) -> AttentionReason {
         "review.requested" => AttentionReason::Review,
         "digest.created" => AttentionReason::Triage,
         "input.requested"
-        | "tool_access.requested"
+        | EVENT_TOOL_ACCESS_REQUESTED
         | "elevation.requested"
         | "decision.requested"
         | "task.needs_decision" => AttentionReason::Decision,
@@ -2138,11 +2239,32 @@ fn is_pending_status_value(raw: Option<&Value>) -> bool {
         .is_none_or(|s| s.eq_ignore_ascii_case("pending"))
 }
 
-fn is_pending_inbox_node(node: &Node) -> bool {
+pub(crate) fn is_pending_inbox_node(node: &Node) -> bool {
     is_pending_status_value(node.body.get("status"))
         && statuses_of(&node.tags, &node.body)
             .iter()
             .all(|s| s.eq_ignore_ascii_case("pending"))
+}
+
+pub(crate) fn is_open_decision_event(ev: &StoreEvent, node: &Node) -> bool {
+    let payload_status = ev.payload.get("status");
+    let status_ok = is_pending_status_value(payload_status)
+        || non_empty_str(&ev.payload, "status")
+            .is_some_and(|s| s.eq_ignore_ascii_case("needs_decision"))
+        || (ev.kind == "task.needs_decision"
+            && payload_status.is_none()
+            && (statuses_of(&node.tags, &node.body).contains("needs_decision")
+                || node.body.get("decision").and_then(Value::as_object).is_some_and(|d| {
+                    !d.contains_key("answer")
+                        && !d.contains_key("resolved_at")
+                        && d.get("status").and_then(Value::as_str).is_none_or(|s| {
+                            matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "pending" | "open" | "needs_decision"
+                            )
+                        })
+                })));
+    status_ok && (!is_inbox_or_digest(&node.tags) || is_pending_inbox_node(node))
 }
 
 fn resolve_event_reason(ev: &StoreEvent) -> &'static str {
@@ -2158,7 +2280,7 @@ fn resolve_event_reason(ev: &StoreEvent) -> &'static str {
                 "responded"
             }
         }
-        "tool_access.resolved" => match status.as_deref() {
+        EVENT_TOOL_ACCESS_RESOLVED => match status.as_deref() {
             Some("approved") => "approved",
             Some("denied") => "denied",
             Some("rejected") => "rejected",
@@ -2423,6 +2545,282 @@ async fn sync_awaits_edges_for_node(node: Node, sf: &StateFn) -> Result<Option<E
     ))
 }
 
+fn diff_wait_event_expected_tag(kind: &str) -> Option<&'static str> {
+    match kind {
+        EVENT_DIFF_REVIEW_SYNCED => Some(DIFF_REVIEW_TAG),
+        EVENT_DIFF_COMMENT_PUBLISHED
+        | EVENT_DIFF_COMMENT_REPLIED
+        | EVENT_DIFF_COMMENT_DISPATCHED
+        | EVENT_DIFF_COMMENT_ADDRESSED
+        | EVENT_DIFF_COMMENT_RESOLVED
+        | EVENT_DIFF_COMMENT_REOPENED => Some(DIFF_COMMENT_TAG),
+        _ => None,
+    }
+}
+
+fn diff_wait_event_node_id(ev: &StoreEvent) -> Option<String> {
+    let keys: &[&str] = match diff_wait_event_expected_tag(&ev.kind)? {
+        DIFF_REVIEW_TAG => &["review_id", "node_id"],
+        // Intentionally skip `task_id` because `diff.comment.dispatched` carries both.
+        _ => &["comment_id", "node_id"],
+    };
+    keys.iter()
+        .find_map(|k| non_empty_str(&ev.payload, k))
+        .or_else(|| (!ev.target.trim().is_empty()).then_some(ev.target.trim()))
+        .and_then(strip_node_handle)
+}
+
+fn diff_wait_event_reason(ev: &StoreEvent) -> String {
+    if let Some(raw) = non_empty_str(&ev.payload, "await_reason") {
+        if let Ok(Some(clean)) = validate_wait_reason(Some(raw)) {
+            return clean;
+        }
+    }
+    ev.kind.clone()
+}
+
+/// Maps a `diff.review.synced` or `diff.comment.*` Store event into a canonical
+/// [`SetWaitingOnReq`] validated strictly through [`WaitTarget::parse`].
+fn build_diff_wait_req(
+    ev: &StoreEvent,
+    actor: &str,
+    node: &Node,
+) -> Result<Option<SetWaitingOnReq>, String> {
+    let Some(expected_tag) = diff_wait_event_expected_tag(&ev.kind) else {
+        return Ok(None);
+    };
+    if node.deleted || !node.has_tag(expected_tag) {
+        return Ok(None);
+    }
+    if ProtectedWrites::default()
+        .with_rules(swarm_protected_writes_rules())
+        .is_protected_node(Some(&node.id), &node.tags)
+    {
+        return Ok(None);
+    }
+    let actor = actor.trim();
+    let privileged = is_human_principal(actor) || is_store_principal(actor);
+    if node_should_clear_waits(&node.tags, &node.body) {
+        return Ok(Some(SetWaitingOnReq {
+            node_id: node.id.clone(),
+            clear: true,
+            reason: Some(terminal_clear_reason(&node.tags, &node.body).to_string()),
+            expected_version: Some(node.version),
+            ..Default::default()
+        }));
+    }
+    let payload_status = non_empty_str(&ev.payload, "status");
+    let explicit_resolved = ev.kind == EVENT_DIFF_COMMENT_RESOLVED
+        || (expected_tag == DIFF_COMMENT_TAG
+            && payload_status.is_some_and(|s| s.eq_ignore_ascii_case("resolved")));
+    let explicit_closed = expected_tag == DIFF_REVIEW_TAG
+        && (ev.payload.get("clear_awaits").and_then(Value::as_bool) == Some(true)
+            || payload_status.is_some_and(|s| s.eq_ignore_ascii_case("closed")));
+    if explicit_resolved || explicit_closed {
+        if !privileged {
+            return Ok(None);
+        }
+        let reason = if explicit_resolved { "resolved" } else { WAIT_REASON_CLOSED };
+        return Ok(Some(SetWaitingOnReq {
+            node_id: node.id.clone(),
+            clear: true,
+            reason: Some(reason.to_string()),
+            expected_version: Some(node.version),
+            ..Default::default()
+        }));
+    }
+    let Some(raw_targets) = ev.payload.get("await_targets").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = raw_targets
+        .as_array()
+        .ok_or_else(|| format!("{}: payload.await_targets must be an array", ev.kind))?;
+    let mut parsed = BTreeSet::new();
+    for item in arr {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| format!("{}: payload.await_targets entries must be strings", ev.kind))?;
+        parsed.insert(WaitTarget::parse(raw)?);
+    }
+    if parsed.len() > MAX_WAIT_TARGETS_PER_NODE {
+        return Err(format!(
+            "too many waiting targets ({} > {MAX_WAIT_TARGETS_PER_NODE})",
+            parsed.len()
+        ));
+    }
+    let has_human = parsed.iter().any(|t| {
+        matches!(t.kind(), WaitTargetKind::Human)
+            || (matches!(t.kind(), WaitTargetKind::Role) && t.id() == "human")
+    });
+    Ok(Some(SetWaitingOnReq {
+        node_id: node.id.clone(),
+        set: Some(parsed.into_iter().map(|t| t.as_target_string()).collect()),
+        reason: Some(diff_wait_event_reason(ev)),
+        attention_reason: has_human.then_some(AttentionReason::Review),
+        expected_version: Some(node.version),
+        ..Default::default()
+    }))
+}
+
+/// Synchronously applies a `diff.review.synced` or `diff.comment.*` event's `await_targets`
+/// through typed [`WaitTarget`] validation and [`set_waiting_on`].
+pub fn apply_diff_wait_event(
+    store: &Store,
+    caller: &Caller,
+    ev: &StoreEvent,
+) -> Result<Option<SetWaitingOnResult>, String> {
+    let Some(node_id) = diff_wait_event_node_id(ev) else {
+        return Ok(None);
+    };
+    let Some(node) = store.node_get(&node_id)?.filter(|n| !n.deleted) else {
+        return Ok(None);
+    };
+    let Some(req) = build_diff_wait_req(ev, &caller.principal, &node)? else {
+        return Ok(None);
+    };
+    set_waiting_on(store, caller, req).map(Some)
+}
+
+async fn caller_matches_wait_target_async(sf: &StateFn, caller: &str, tag: &str) -> bool {
+    let Ok(target) = WaitTarget::from_tag(tag) else {
+        return false;
+    };
+    let trimmed = caller.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let canon = if trimmed.starts_with("agent:") || trimmed.starts_with("human:") {
+        trimmed.to_string()
+    } else {
+        format!("agent:{trimmed}")
+    };
+    match target.kind() {
+        WaitTargetKind::Agent | WaitTargetKind::Human => {
+            target.as_target_string().eq_ignore_ascii_case(&canon)
+        }
+        WaitTargetKind::Role => {
+            let role_tag = format!("role:{}", target.id());
+            read_node(sf, &canon)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|n| !n.deleted && n.tags.iter().any(|t| t.eq_ignore_ascii_case(&role_tag)))
+        }
+        WaitTargetKind::External => false,
+    }
+}
+
+async fn reconcile_diff_wait_after_commit(
+    ev: &StoreEvent,
+    sf: &StateFn,
+) -> Result<Option<Event>, String> {
+    let Some(node_id) = diff_wait_event_node_id(ev) else {
+        return Ok(None);
+    };
+    let Some(node) = read_node(sf, &node_id).await?.filter(|n| !n.deleted) else {
+        return Ok(None);
+    };
+    let Some(req) = build_diff_wait_req(ev, &ev.actor, &node)? else {
+        return Ok(None);
+    };
+    if req.clear {
+        let reason = req.reason.as_deref().unwrap_or(WAIT_REASON_CLOSED);
+        let resolved_by = non_empty_str(&ev.payload, "resolved_by").unwrap_or(ev.actor.as_str());
+        return build_clear_waits_commit(node, sf, resolved_by, reason, WaitClearScope::All, false)
+            .await;
+    }
+    let cur = collect_waiting_tags(&node.tags);
+    let (mut desired, default_resolve_reason) = compute_desired_tags(&cur, &req)?;
+    let mut tag_sources = BTreeMap::new();
+    let would_remove: Vec<String> = cur.difference(&desired).cloned().collect();
+    if !would_remove.is_empty() {
+        if let Ok(Some(entries)) =
+            read_state_typed::<Vec<NodeTagEntry>>(sf, &format!("tag_entries:{}", node.id)).await
+        {
+            for entry in entries {
+                if is_waiting_tag(&entry.tag) && !entry.source.trim().is_empty() {
+                    tag_sources.insert(entry.tag, entry.source);
+                }
+            }
+        }
+        let actor = ev.actor.trim();
+        if !is_human_principal(actor) && !is_store_principal(actor) {
+            for tag in &would_remove {
+                if let Some(src) = tag_sources.get(tag) {
+                    if (is_human_principal(src) || is_store_principal(src))
+                        && !caller_matches_wait_target_async(sf, actor, tag).await
+                    {
+                        desired.insert(tag.clone());
+                    }
+                }
+            }
+        }
+    }
+    let delta = WaitTagDelta::from_sets(&cur, &desired)?;
+    let remaining_has_human = delta.remaining.iter().any(|t| is_human_wait_tag(t));
+    let event_attention = remaining_has_human.then_some(AttentionReason::Review);
+    let attn_ops = plan_attention_tag_ops(
+        &node,
+        STORE_PRINCIPAL,
+        event_attention,
+        remaining_has_human,
+        delta.remaining.is_empty(),
+    );
+    let emit_put_edges = node_supports_awaits_edge(&node.tags);
+    let mut missing_edge_ops = Vec::new();
+    if emit_put_edges && delta.is_empty() {
+        let existing: BTreeSet<String> =
+            read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_AWAITS}", node.id))
+                .await?
+                .into_iter()
+                .map(|e| e.dst)
+                .collect();
+        for tag in &desired {
+            if let Some(dst) = wait_tag_to_actor_handle(tag) {
+                if !existing.contains(&dst.as_str()) {
+                    if let Ok(op) =
+                        CommitOp::put_typed_edge::<AwaitsEdge>(STORE_PRINCIPAL, &node.id, dst)
+                    {
+                        missing_edge_ops.push(op);
+                    }
+                }
+            }
+        }
+    }
+    if delta.is_empty() && attn_ops.is_empty() && missing_edge_ops.is_empty() {
+        return Ok(None);
+    }
+    let requester = (!ev.actor.trim().is_empty() && !is_store_principal(&ev.actor))
+        .then(|| ev.actor.trim().to_string())
+        .or_else(|| node_wait_requester(&node));
+    let resolved_by = (!ev.actor.trim().is_empty()).then_some(ev.actor.trim());
+    let mut ops = delta.tag_ops(&node.id, STORE_PRINCIPAL);
+    ops.extend(attn_ops);
+    ops.extend(missing_edge_ops);
+    ops.extend(delta.event_ops_inner(
+        &WaitEventCtx {
+            node_id: &node.id,
+            actor: STORE_PRINCIPAL,
+            resolved_by,
+            open_reason: req.reason.as_deref(),
+            resolve_reason: req.reason.as_deref().or(Some(default_resolve_reason)),
+            tag_sources: Some(&tag_sources),
+            fallback_requester: requester.as_deref(),
+            wake_via_lifecycle: false,
+        },
+        event_attention,
+        emit_put_edges,
+    ));
+    Ok(Some(
+        StoreAfterCommit {
+            preconditions: vec![Precondition::NodeVersion { id: node.id, expected: node.version }],
+            ops,
+            on_ok_emit: Vec::new(),
+        }
+        .into_event(),
+    ))
+}
+
 /// Idempotently reconciles `waiting:*` tags, `attention:*` tags, and typed [`AwaitsEdge`]s on
 /// `store.commit.after` for:
 /// - terminal close transitions (`node.put` / `node.tags_added`, including `PatchNode`),
@@ -2450,6 +2848,10 @@ pub async fn reconcile_waiting_after_commit(
                 return Ok(None);
             };
             if !node_should_clear_waits(&node.tags, &node.body) {
+                if ev.kind == "node.put" {
+                    return crate::waiting_sync::reconcile_human_reply_after_commit(&ev, &node, sf)
+                        .await;
+                }
                 return Ok(None);
             }
             let reason = terminal_clear_reason(&node.tags, &node.body);
@@ -2462,11 +2864,19 @@ pub async fn reconcile_waiting_after_commit(
             } else {
                 ev.actor.clone()
             };
-            build_clear_waits_commit(node, sf, &resolved_by, reason, WaitClearScope::All, false)
-                .await
+            let wake_via_lifecycle = is_tool_access_request_node(&node);
+            build_clear_waits_commit(
+                node,
+                sf,
+                &resolved_by,
+                reason,
+                WaitClearScope::All,
+                wake_via_lifecycle,
+            )
+            .await
         }
         "input.requested"
-        | "tool_access.requested"
+        | EVENT_TOOL_ACCESS_REQUESTED
         | "elevation.requested"
         | "review.requested"
         | "digest.created" => {
@@ -2486,13 +2896,15 @@ pub async fn reconcile_waiting_after_commit(
                     .find_map(|k| non_empty_str(&node.body, k))
                     .unwrap_or(STORE_PRINCIPAL)
                     .to_string();
+                let wake_via_lifecycle =
+                    ev.kind == EVENT_TOOL_ACCESS_REQUESTED || is_tool_access_request_node(&node);
                 return build_clear_waits_commit(
                     node,
                     sf,
                     &resolved_by,
                     reason,
                     WaitClearScope::All,
-                    false,
+                    wake_via_lifecycle,
                 )
                 .await;
             }
@@ -2534,26 +2946,7 @@ pub async fn reconcile_waiting_after_commit(
                 )
                 .await;
             }
-            let payload_status = ev.payload.get("status");
-            let status_ok = is_pending_status_value(payload_status)
-                || non_empty_str(&ev.payload, "status")
-                    .is_some_and(|s| s.eq_ignore_ascii_case("needs_decision"))
-                || (ev.kind == "task.needs_decision"
-                    && payload_status.is_none()
-                    && (statuses_of(&node.tags, &node.body).contains("needs_decision")
-                        || node.body.get("decision").and_then(Value::as_object).is_some_and(
-                            |d| {
-                                !d.contains_key("answer")
-                                    && !d.contains_key("resolved_at")
-                                    && d.get("status").and_then(Value::as_str).is_none_or(|s| {
-                                        matches!(
-                                            s.trim().to_ascii_lowercase().as_str(),
-                                            "pending" | "open" | "needs_decision"
-                                        )
-                                    })
-                            },
-                        )));
-            if !status_ok || (is_inbox_or_digest(&node.tags) && !is_pending_inbox_node(&node)) {
+            if !is_open_decision_event(&ev, &node) {
                 return Ok(None);
             }
             let handles = extract_decision_handles(&ev.payload, &node.body);
@@ -2604,7 +2997,7 @@ pub async fn reconcile_waiting_after_commit(
             .await
         }
         "input.responded"
-        | "tool_access.resolved"
+        | EVENT_TOOL_ACCESS_RESOLVED
         | "elevation.approved"
         | "elevation.dropped"
         | "elevation.expired"
@@ -2644,8 +3037,18 @@ pub async fn reconcile_waiting_after_commit(
                 .unwrap_or(ev.actor.as_str())
                 .to_string();
             let scope = if human_only { WaitClearScope::AllHumans } else { WaitClearScope::All };
-            build_clear_waits_commit(node, sf, &resolved_by, reason, scope, false).await
+            let wake_via_lifecycle =
+                ev.kind == EVENT_TOOL_ACCESS_RESOLVED || is_tool_access_request_node(&node);
+            build_clear_waits_commit(node, sf, &resolved_by, reason, scope, wake_via_lifecycle)
+                .await
         }
+        EVENT_DIFF_REVIEW_SYNCED
+        | EVENT_DIFF_COMMENT_PUBLISHED
+        | EVENT_DIFF_COMMENT_REPLIED
+        | EVENT_DIFF_COMMENT_DISPATCHED
+        | EVENT_DIFF_COMMENT_ADDRESSED
+        | EVENT_DIFF_COMMENT_RESOLVED
+        | EVENT_DIFF_COMMENT_REOPENED => reconcile_diff_wait_after_commit(&ev, sf).await,
         EVENT_WAIT_OPENED | EVENT_WAIT_RESOLVED => {
             let Some(node_id) = non_empty_str(&ev.payload, "node_id")
                 .or_else(|| (!ev.target.trim().is_empty()).then_some(ev.target.trim()))
@@ -2764,30 +3167,45 @@ pub fn collect_waiting_for_pulse(store: &Store, req: &Value) -> Result<Value, St
         }
     }
 
+    let aod_idx = PulseAodIndex::load(store, &nodes, &candidates)?;
     let mut seen_keys = BTreeSet::new();
     let mut items: Vec<(u8, u64, String, Value)> = Vec::new();
+    let mut suppressed_max_ts: Option<u64> = None;
     for (target, entry) in candidates {
         let Some(node) = nodes.get(&entry.node_id) else {
             continue;
         };
-        if !node.has_tag(&target.to_tag()) {
+        let tag = target.to_tag();
+        if !node.has_tag(&tag) {
+            continue;
+        }
+        let ts_ms = entry.created_at.max(0) as u64;
+        if aod_idx.is_suppressed_task_mirror(node, &tag) {
+            suppressed_max_ts = Some(suppressed_max_ts.map_or(ts_ms, |prev| prev.max(ts_ms)));
             continue;
         }
         let dkey = sanitize_pulse_dedup_key(&format!("wait:{}:{target}", node.id));
         if !seen_keys.insert(dkey.clone()) {
             continue;
         }
-        let ts_ms = entry.created_at.max(0) as u64;
-        let prio = node.body.get("priority").and_then(Value::as_u64).unwrap_or(2).min(4) as u8;
+        let prio = aod_idx.effective_priority(node);
         let (tier, tier_rank) = if target.kind() == WaitTargetKind::Human && prio == 0 {
             ("urgent", 0u8)
         } else {
             ("digest", 1u8)
         };
-        let label = ["title", "prompt", "summary", "body", "text"]
+        let aod_label;
+        let label = if let Some(found) = ["title", "prompt", "summary", "body", "text"]
             .into_iter()
             .find_map(|k| non_empty_str(&node.body, k))
-            .unwrap_or(&node.id);
+        {
+            found
+        } else if let Some(fallback) = PulseAodIndex::fallback_label(node) {
+            aod_label = fallback;
+            aod_label.as_str()
+        } else {
+            node.id.as_str()
+        };
         let requester = (!entry.source.trim().is_empty() && !is_store_principal(&entry.source))
             .then(|| entry.source.trim().to_string())
             .or_else(|| node_wait_requester(node));
@@ -2807,6 +3225,7 @@ pub fn collect_waiting_for_pulse(store: &Store, req: &Value) -> Result<Value, St
                 "requester": requester,
             },
         });
+        aod_idx.annotate_item(node, &tag, &mut item);
         if let Some(summary) =
             ["prompt", "summary", "reason"].into_iter().find_map(|k| non_empty_str(&node.body, k))
         {
@@ -2816,11 +3235,18 @@ pub fn collect_waiting_for_pulse(store: &Store, req: &Value) -> Result<Value, St
     }
 
     items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    if items.len() > MAX_PULSE_WAITING_ITEMS {
+    let truncated = items.len() > MAX_PULSE_WAITING_ITEMS;
+    if truncated {
         items.truncate(MAX_PULSE_WAITING_ITEMS);
     }
     items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-    let cursor = items.iter().map(|(_, ts, _, _)| *ts).max().map(|ts| ts.to_string());
+    let mut cursor_ts = items.iter().map(|(_, ts, _, _)| *ts).max();
+    if !truncated {
+        if let Some(sup_ts) = suppressed_max_ts {
+            cursor_ts = Some(cursor_ts.map_or(sup_ts, |cur| cur.max(sup_ts)));
+        }
+    }
+    let cursor = cursor_ts.map(|ts| ts.to_string());
     let out_items: Vec<Value> = items.into_iter().map(|(_, _, _, v)| v).collect();
     Ok(json!({
         "items": out_items,
@@ -2890,11 +3316,11 @@ pub struct ActiveWaitsSnapshot {
     pub items: Vec<ActiveWaitNode>,
 }
 
-fn is_wait_message_node(node: &Node) -> bool {
-    node.has_tag(MESSAGE_TAG) || node.has_tag("post")
+pub(crate) fn is_wait_message_node(node: &Node) -> bool {
+    !is_diff_review_entity_node(node) && (node.has_tag(MESSAGE_TAG) || node.has_tag("post"))
 }
 
-fn is_inactive_work_node(node: &Node) -> bool {
+pub(crate) fn is_inactive_work_node(node: &Node) -> bool {
     if node.has_tag("superseded")
         || node.body.get("resolved").and_then(Value::as_bool) == Some(true)
         || non_empty_str(&node.body, "superseded_by").is_some()

@@ -835,21 +835,12 @@ describe('M2a live headless Chrome CDP suite', () => {
         origin: string; readTitle: string; theme: string; resized: number[]; escaped: string[];
         windowSpoofIgnored: boolean; violations: string[]; abortedClosed: boolean;
       }>(tab.sessionId, `(async () => {
-        const { attachFrameHost, createFrameChannel } = await import('/core/transports/frame.js');
+        const { FRAME_VERSION, bindFramePort, createFrameChannel, createFrameTransport } = await import('/core/transports/frame.js');
         const { createMemoryTransport } = await import('/core/transports/memory.js');
         const mem = createMemoryTransport({ storeUid: 'frame-uid' });
-        const ac = new AbortController();
-        const ch = createFrameChannel();
         const resized = [];
         const escaped = [];
         let dispatches = 0;
-        const host = attachFrameHost(ch.port1, {
-          transport: mem,
-          signal: ac.signal,
-          onDispatch: (action, payload) => { dispatches++; return { action, payload }; },
-          onResize: (h) => resized.push(h),
-          onEscapeFocus: (d) => escaped.push(d),
-        });
 
         const iframe = document.createElement('iframe');
         iframe.setAttribute('sandbox', 'allow-scripts');
@@ -859,7 +850,7 @@ describe('M2a live headless Chrome CDP suite', () => {
             const port = ev.ports[0];
             if (!port) return;
             // Attempt untrusted window.postMessage('*') spoof -> host must ignore completely!
-            parent.postMessage({ p: 'imp-frame-v1', t: 'req', id: 99, op: 'dispatch', a: { action: 'spoof' } }, '*');
+            parent.postMessage({ v: 1, type: 'frame.dispatch', reqId: '99', command: 'spoof' }, '*');
             const ac = new AbortController();
             const tr = createFrameTransport(port, { signal: ac.signal });
             let gotTheme = '';
@@ -870,38 +861,28 @@ describe('M2a live headless Chrome CDP suite', () => {
             tr.escapeFocus('region');
             const out = await tr.dispatch('report', { origin: window.origin, readTitle: rd.node.body.title });
             await new Promise((r) => setTimeout(r, 20));
-            await tr.dispatch('theme', { theme: gotTheme, echo: out.action });
+            await tr.dispatch('theme', { theme: gotTheme, echo: out.command });
           }, { once: true });
         <\\/script>\`;
         let report = null;
         let theme = '';
-        const done = new Promise((resolve) => {
-          const origHost = host;
-          // Re-bind via second channel with report hook:
-          void origHost;
-          resolve(null);
-        });
-        await done;
-        ac.abort();
-
-        // Clean end-to-end sandbox run:
         const ac2 = new AbortController();
         const ch2 = createFrameChannel();
         let finish;
         const finished = new Promise((r) => { finish = r; });
-        const host2 = attachFrameHost(ch2.port1, {
-          transport: mem,
-          signal: ac2.signal,
-          canRead: (sid, q) => sid === 'default' && q.kind === 'node',
-          canWrite: (req) => req.storeId === 'default',
-          onDispatch: (action, payload) => {
+        const host2 = bindFramePort(ch2.port1, { signal: ac2.signal }, async (m, bad) => {
+          if (m.type === 'frame.resize') resized.push(m.height);
+          else if (m.type === 'frame.escape_focus') escaped.push(m.dir);
+          else if (m.type === 'frame.state' && m.method === 'commit' && m.payload.storeId === 'default') {
+            host2.send({ type: 'host.rpc_result', reqId: m.reqId, ok: true, data: await mem.commit(m.payload, ac2.signal) });
+          } else if (m.type === 'frame.state' && m.method === 'read' && m.payload.storeId === 'default' && m.payload.query.kind === 'node') {
+            host2.send({ type: 'host.rpc_result', reqId: m.reqId, ok: true, data: await mem.read(m.payload.storeId, m.payload.query, ac2.signal) });
+          } else if (m.type === 'frame.dispatch') {
             dispatches++;
-            if (action === 'report') { report = payload; host2.sendTheme({ name: 'obsidian' }); }
-            if (action === 'theme') { theme = payload.theme; finish(); }
-            return { action };
-          },
-          onResize: (h) => resized.push(h),
-          onEscapeFocus: (d) => escaped.push(d),
+            if (m.command === 'report') { report = m.args; host2.send({ type: 'host.theme', theme: { name: 'obsidian' } }); }
+            if (m.command === 'theme') { theme = m.args.theme; finish(); }
+            host2.send({ type: 'host.rpc_result', reqId: m.reqId, ok: true, data: { command: m.command } });
+          } else bad('unknown_type');
         });
         document.body.appendChild(iframe);
         await new Promise((r) => iframe.addEventListener('load', r, { once: true }));
@@ -911,10 +892,11 @@ describe('M2a live headless Chrome CDP suite', () => {
         ac2.abort();
         iframe.remove();
 
-        // Fail-closed default, multibyte UTF-8 size cap, spoof, and rate-flood rejection over real browser MessageChannel:
+        // E_CAP_DENIED commit maps to permission + sent:false; read rejects; adversarial & rate-flood over real MessageChannel:
         const cf0 = createFrameChannel();
-        const fh0 = attachFrameHost(cf0.port1, { transport: mem });
-        const { createFrameTransport } = await import('/core/transports/frame.js');
+        const fh0 = bindFramePort(cf0.port1, {}, (m) => {
+          fh0.send({ type: 'host.rpc_result', reqId: m.reqId, ok: false, error: { code: 'E_CAP_DENIED', message: 'E_CAP_DENIED' } });
+        });
         const fl0 = createFrameTransport(cf0.port2, { timeoutMs: 100 });
         const defAc = new AbortController();
         const defCommit = await fl0.commit({ storeId: 'default', clientOpId: 'op-def', preconditions: [], ops: [] }, defAc.signal);
@@ -926,18 +908,19 @@ describe('M2a live headless Chrome CDP suite', () => {
         const violations = [];
         for (const [msg, cfg] of [
           [{ hello: 'spoof' }, {}],
-          [{ p: 'imp-frame-v1', t: 'req', id: 1, op: 'dispatch', a: { action: 'big', payload: 'a'.repeat(2000) } }, { maxBytes: 512 }],
-          [{ p: 'imp-frame-v1', t: 'req', id: 1, op: 'dispatch', a: { action: 'cjk', payload: ['中'.repeat(100), '中'.repeat(100)] } }, { maxBytes: 512 }],
+          [{ v: FRAME_VERSION, type: 'frame.confirm', reqId: '1' }, {}],
+          [{ v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'big', args: { payload: 'a'.repeat(2000) } }, { maxBytes: 512 }],
+          [{ v: FRAME_VERSION, type: 'frame.dispatch', reqId: '1', command: 'cjk', args: { payload: ['中'.repeat(100), '中'.repeat(100)] } }, { maxBytes: 512 }],
         ]) {
           const c = createFrameChannel();
-          attachFrameHost(c.port1, { ...cfg, onViolation: (r) => violations.push(r) });
+          bindFramePort(c.port1, { ...cfg, onViolation: (r) => violations.push(r) }, () => {});
           c.port2.postMessage(msg);
           await new Promise((r) => setTimeout(r, 20));
           c.port2.close();
         }
         const cf = createFrameChannel();
-        attachFrameHost(cf.port1, { burst: 3, ratePerSec: 1, onViolation: (r) => violations.push(r) });
-        for (let i = 0; i < 8; i++) cf.port2.postMessage({ p: 'imp-frame-v1', t: 'frame.escape_focus', dir: 'next' });
+        bindFramePort(cf.port1, { burst: 3, ratePerSec: 1, onViolation: (r) => violations.push(r) }, () => {});
+        for (let i = 0; i < 8; i++) cf.port2.postMessage({ v: FRAME_VERSION, type: 'frame.escape_focus', dir: 'next' });
         await new Promise((r) => setTimeout(r, 20));
         cf.port2.close();
 
@@ -959,7 +942,7 @@ describe('M2a live headless Chrome CDP suite', () => {
       assert.deepEqual(res.resized, [320]);
       assert.deepEqual(res.escaped, ['region']);
       assert.equal(res.windowSpoofIgnored, true);
-      assert.deepEqual(res.violations, ['bad_envelope', 'max_bytes', 'max_bytes', 'rate_limit']);
+      assert.deepEqual(res.violations, ['bad_envelope', 'forbidden_confirm', 'max_bytes', 'max_bytes', 'rate_limit']);
       assert.equal(res.abortedClosed, true);
       assert.deepEqual(cdp!.pageErrors.get(tab.sessionId), []);
     } finally {

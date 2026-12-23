@@ -122,10 +122,11 @@ struct TaskLifecycle {
     id: String,
     title: String,
     status: String,
+    exempt_resolution: Option<&'static str>,
     tags: Vec<String>,
     created_ms: Option<i64>,
     updated_ms: i64,
-    submitted_cl: Option<u64>,
+    submitted_cl: Option<String>,
     submitted_at_ms: Option<i64>,
     dispatched_model: Option<String>,
     dispatched_workers: Vec<String>,
@@ -133,6 +134,16 @@ struct TaskLifecycle {
     approved_at_ms: Option<i64>,
     promoted_at_ms: Option<i64>,
     first_review_at_ms: Option<i64>,
+}
+
+impl TaskLifecycle {
+    fn is_non_shipped_resolution(&self) -> bool {
+        self.exempt_resolution.is_some() || crate::landing_gate::has_tag(&self.tags, "superseded")
+    }
+
+    fn is_landed_code_task(&self) -> bool {
+        self.submitted_cl.is_some() && !self.is_non_shipped_resolution()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -330,6 +341,10 @@ pub fn evaluate_runtime_efficiency(
         suite_id: RUNTIME_EFFICIENCY_SUITE_ID.into(),
         kind: RUNTIME_EFFICIENCY_KIND.into(),
         status,
+        description: Some(format!(
+            "Zero-LLM audit of the trailing {window_hours}h of Store telemetry covering KV-cache reuse, token waste, landing time, and provider quota balance."
+        )),
+        revision: None,
         metrics,
         violations,
     })
@@ -380,6 +395,32 @@ pub fn render_efficiency_text(report: &HealthReport, verbose: bool) -> String {
     out
 }
 
+fn efficiency_metric_description(id: &str) -> Option<&'static str> {
+    match id {
+        "cache_hit_rate_pct" => Some("Share of cache-capable input tokens served from KV cache instead of re-processed."),
+        "uncached_tokens_per_landed_cl" => Some("Average uncached input tokens spent per landed change in this suite's own audit window."),
+        "non_productive_waste_pct" => Some("Share of uncached tokens spent on retry/rework rounds or abandoned tasks."),
+        "landing_time_p50_mins" => Some("Median elapsed minutes from task creation to landing."),
+        "landing_time_p90_mins" => Some("90th-percentile elapsed minutes from task creation to landing."),
+        "sub5m_cache_bust_rate_pct" => Some("Share of warm sessions that dropped to a cold cache within five minutes."),
+        "compaction_thrash_rate" => Some("Average context compactions triggered per active agent session."),
+        "oversized_input_churn_rate_pct" => Some("Share of model calls sending at least 30,000 uncached input tokens."),
+        "thought_to_output_ratio" => Some("Ratio of reasoning tokens to visible output tokens across sampled calls."),
+        "queue_wait_share_pct" => Some("Share of total task landing time spent waiting in queues rather than running."),
+        "review_bounce_rate_pct" => Some("Share of reviewed tasks returned with changes requested before approval."),
+        "batch_coalescing_ratio" => Some("Average changes grouped together per landing/promotion batch."),
+        "provider_concentration_pct" => Some("Share of traffic concentrated on the single busiest provider target."),
+        "rate_429_pct" => Some("Share of tracked model requests throttled with HTTP 429 rate-limit errors."),
+        "retry_amplification" => Some("HTTP request attempts per completed model turn (1x means zero retries)."),
+        "ttft_miss_penalty_ratio" => Some("Time-to-first-token slowdown on cache misses compared with cache hits."),
+        "failover_hop_waste_pct" => Some("Share of uncached tokens triggered by switching providers mid-session."),
+        "frontier_on_lightweight_tasks_pct" => Some("Share of lightweight tasks routed to frontier-tier models."),
+        "samples_usage_events" => Some("Model usage events observed in this suite's own audit window (sample-size context)."),
+        "samples_tasks_window" => Some("Tasks observed in this suite's own audit window (sample-size context)."),
+        _ => None,
+    }
+}
+
 fn push_opt_metric(
     out: &mut Vec<HealthMetric>,
     id: &str,
@@ -393,6 +434,7 @@ fn push_opt_metric(
         out.push(HealthMetric {
             id: id.into(),
             label: label.into(),
+            description: efficiency_metric_description(id).map(str::to_string),
             value: round3(v),
             unit: unit.into(),
             direction,
@@ -576,6 +618,7 @@ fn assemble_metrics(
     metrics.push(HealthMetric {
         id: "samples_usage_events".into(),
         label: "Sampled Model Calls".into(),
+        description: efficiency_metric_description("samples_usage_events").map(str::to_string),
         value: sample_calls as f64,
         unit: "calls".into(),
         direction: MetricDirection::Up,
@@ -585,6 +628,7 @@ fn assemble_metrics(
     metrics.push(HealthMetric {
         id: "samples_tasks_window".into(),
         label: "Sampled Tasks".into(),
+        description: efficiency_metric_description("samples_tasks_window").map(str::to_string),
         value: land.window_task_count as f64,
         unit: "tasks".into(),
         direction: MetricDirection::Up,
@@ -900,7 +944,7 @@ fn analyze_kv_cache_and_tokens(
         .iter()
         .filter(|t| {
             let landed_ts = t.submitted_at_ms.or(t.promoted_at_ms).unwrap_or(t.updated_ms);
-            t.submitted_cl.is_some() && landed_ts >= cur_start_ms && landed_ts <= now_ms
+            t.is_landed_code_task() && landed_ts >= cur_start_ms && landed_ts <= now_ms
         })
         .map(|t| t.id.as_str())
         .collect();
@@ -1020,16 +1064,20 @@ fn analyze_landing_and_pipeline(
     let mut total_ms_samples: Vec<f64> = Vec::new();
     let mut paired_landed_queue_ms: Vec<f64> = Vec::new();
     let mut paired_landed_total_ms: Vec<f64> = Vec::new();
-    let mut queue_ms_samples: Vec<f64> = Vec::new();
-    let mut work_ms_samples: Vec<f64> = Vec::new();
-    let mut review_ms_samples: Vec<f64> = Vec::new();
-    let mut promote_ms_samples: Vec<f64> = Vec::new();
+    let mut queue_ms_samples: Vec<(&str, f64)> = Vec::new();
+    let mut work_ms_samples: Vec<(&str, f64)> = Vec::new();
+    let mut review_ms_samples: Vec<(&str, f64)> = Vec::new();
+    let mut promote_ms_samples: Vec<(&str, f64)> = Vec::new();
 
     for t in &window_tasks {
-        let end_ts = t
-            .submitted_at_ms
-            .or(t.promoted_at_ms)
-            .or_else(|| (t.status == "done" && t.submitted_cl.is_some()).then_some(t.updated_ms));
+        let non_shipped = t.is_non_shipped_resolution();
+        let end_ts = if non_shipped {
+            None
+        } else {
+            t.submitted_at_ms
+                .or(t.promoted_at_ms)
+                .or_else(|| (t.status == "done" && t.submitted_cl.is_some()).then_some(t.updated_ms))
+        };
         if let (Some(c), Some(end)) = (t.created_ms, end_ts) {
             if end >= c {
                 let total_ms = (end - c) as f64;
@@ -1044,7 +1092,7 @@ fn analyze_landing_and_pipeline(
         }
         if let (Some(c), Some(d)) = (t.created_ms, t.dispatched_at_ms) {
             if d >= c {
-                queue_ms_samples.push((d - c) as f64);
+                queue_ms_samples.push((t.id.as_str(), (d - c) as f64));
             }
         }
         if let (Some(d), Some(rev_end)) = (
@@ -1052,18 +1100,21 @@ fn analyze_landing_and_pipeline(
             t.first_review_at_ms.or(t.approved_at_ms),
         ) {
             if rev_end >= d {
-                work_ms_samples.push((rev_end - d) as f64);
+                work_ms_samples.push((t.id.as_str(), (rev_end - d) as f64));
             }
         }
         if let (Some(r0), Some(app)) = (t.first_review_at_ms, t.approved_at_ms) {
             if app >= r0 {
-                review_ms_samples.push((app - r0) as f64);
+                review_ms_samples.push((t.id.as_str(), (app - r0) as f64));
             }
         }
-        if let (Some(app), Some(sub)) = (t.approved_at_ms, t.submitted_at_ms.or(t.promoted_at_ms))
-        {
-            if sub >= app {
-                promote_ms_samples.push((sub - app) as f64);
+        if !non_shipped {
+            if let (Some(app), Some(sub)) =
+                (t.approved_at_ms, t.submitted_at_ms.or(t.promoted_at_ms))
+            {
+                if sub >= app {
+                    promote_ms_samples.push((t.id.as_str(), (sub - app) as f64));
+                }
             }
         }
     }
@@ -1089,9 +1140,17 @@ fn analyze_landing_and_pipeline(
         if samples_ms.len() < opts.min_task_samples {
             continue;
         }
-        let p50_m = percentile(samples_ms, 0.50).unwrap_or(0.0) / 60_000.0;
-        let p90_m = percentile(samples_ms, 0.90).unwrap_or(0.0) / 60_000.0;
+        let vals: Vec<f64> = samples_ms.iter().map(|(_, ms)| *ms).collect();
+        let p50_m = percentile(&vals, 0.50).unwrap_or(0.0) / 60_000.0;
+        let p90_m = percentile(&vals, 0.90).unwrap_or(0.0) / 60_000.0;
         if p90_m > warn_p90_min {
+            let mut ranked = samples_ms.clone();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let slowest: Vec<String> = ranked
+                .into_iter()
+                .take(3)
+                .map(|(id, ms)| format!("{id} ({:.1}m)", ms / 60_000.0))
+                .collect();
             violations.push(HealthViolation {
                 fingerprint: format!("eff:land:stage_bottleneck:{stage}"),
                 gate_id: "EFF-LAND-01".into(),
@@ -1107,10 +1166,12 @@ fn analyze_landing_and_pipeline(
                 path: "store.db:tasks".into(),
                 line: None,
                 detail: format!(
-                    "stage={stage} N={} p50={p50_m:.1}m p90={p90_m:.1}m threshold_p90={warn_p90_min:.0}m; \
-                     est_p90_savings={:.1}m/task.",
+                    "window={}h stage={stage} N={} p50={p50_m:.1}m p90={p90_m:.1}m threshold_p90={warn_p90_min:.0}m; \
+                     est_p90_savings={:.1}m/task; slowest=[{}].",
+                    opts.window_hours,
                     samples_ms.len(),
-                    (p90_m - warn_p90_min).max(0.0)
+                    (p90_m - warn_p90_min).max(0.0),
+                    slowest.join(", ")
                 ),
             });
         }
@@ -1267,6 +1328,18 @@ struct ProviderMetricsOut {
     frontier_on_lightweight_tasks_pct: Option<f64>,
 }
 
+fn bare_model_id<'a>(provider: &str, model: &'a str) -> &'a str {
+    let p = provider.trim();
+    if !p.is_empty() {
+        if let Some(rest) = model.strip_prefix(p).and_then(|s| s.strip_prefix(':')) {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    model
+}
+
 fn analyze_providers_and_quota(
     cur_samples: &[&UsageSample],
     cur_agg: &TokenWindowAgg,
@@ -1282,41 +1355,48 @@ fn analyze_providers_and_quota(
     let mut out = ProviderMetricsOut::default();
 
     // 3a. Same-provider concentration vs confirmed idle sibling headroom.
+    // Key by `(provider, bare_model)` so a model name served by multiple providers never sums
+    // cross-provider input over one provider's denominator (or treats `<provider>:<model>` as idle).
     if cur_samples.len() >= opts.min_samples && cur_agg.total_input > 0 {
-        let mut by_model: BTreeMap<String, (String, u64, usize)> = BTreeMap::new();
+        let mut by_model: BTreeMap<(String, String), (u64, usize)> = BTreeMap::new();
         let mut input_by_provider: BTreeMap<String, u64> = BTreeMap::new();
         for s in cur_samples {
             let inp = s.total_input_tokens().unwrap_or(0);
-            let e = by_model
-                .entry(s.model.clone())
-                .or_insert_with(|| (s.provider.clone(), 0, 0));
-            e.1 = e.1.saturating_add(inp);
-            e.2 += 1;
-            *input_by_provider.entry(s.provider.clone()).or_insert(0) =
-                input_by_provider.get(&s.provider).copied().unwrap_or(0).saturating_add(inp);
+            let bare = bare_model_id(&s.provider, &s.model).to_string();
+            let e = by_model.entry((s.provider.clone(), bare)).or_insert((0, 0));
+            e.0 = e.0.saturating_add(inp);
+            e.1 += 1;
+            let p_tot = input_by_provider.entry(s.provider.clone()).or_insert(0);
+            *p_tot = p_tot.saturating_add(inp);
         }
-        if let Some((top_model, (top_prov, top_in, top_n))) =
-            by_model.iter().max_by_key(|(_, (_, inp, _))| *inp)
+        if let Some(((top_prov, top_model), (top_in, top_n))) =
+            by_model.iter().max_by_key(|(_, (inp, _))| *inp)
         {
             let prov_in = input_by_provider.get(top_prov).copied().unwrap_or(0);
             if prov_in > 0 {
-                let conc_pct = (*top_in as f64 / prov_in as f64) * 100.0;
+                let conc_pct = ((*top_in as f64 / prov_in as f64) * 100.0).min(100.0);
+                let mut seen_sibs = BTreeSet::new();
                 let idle_siblings: Vec<String> = models
                     .iter()
                     .filter(|m| {
-                        m.provider == *top_prov
-                            && m.id != *top_model
-                            && has_confirmed_headroom(m, headroom_by_bucket)
-                            && by_model
-                                .get(&m.id)
-                                .is_none_or(|(_, inp, _)| (*inp as f64 / prov_in as f64) < 0.10)
+                        if m.provider != *top_prov {
+                            return false;
+                        }
+                        let bare = bare_model_id(top_prov, &m.id);
+                        if bare == top_model.as_str()
+                            || !has_confirmed_headroom(m, headroom_by_bucket)
+                        {
+                            return false;
+                        }
+                        let used = by_model
+                            .get(&(top_prov.clone(), bare.to_string()))
+                            .map_or(0, |(inp, _)| *inp);
+                        (used as f64 / prov_in as f64) < 0.10
+                            && seen_sibs.insert(bare.to_string())
                     })
                     .map(|m| m.id.clone())
                     .collect();
-                let same_prov_models = by_model
-                    .values()
-                    .filter(|(p, _, _)| p == top_prov)
-                    .count();
+                let same_prov_models = by_model.keys().filter(|(p, _)| p == top_prov).count();
                 if !idle_siblings.is_empty() || same_prov_models >= 2 {
                     out.provider_concentration_pct = Some(conc_pct);
                     if conc_pct > 75.0 && !idle_siblings.is_empty() {
@@ -1337,8 +1417,9 @@ fn analyze_providers_and_quota(
                             path: "store.db:models+usage_events".into(),
                             line: None,
                             detail: format!(
-                                "top_model={top_model} input={top_in}/{prov_in} ({conc_pct:.1}% of {top_prov}) idle_siblings=[{}]. \
+                                "window={}h top_model={top_model} input={top_in}/{prov_in} ({conc_pct:.1}% of {top_prov}) idle_siblings=[{}]. \
                                  Spread BranchSticky task assignments across healthy sibling slots/buckets.",
+                                opts.window_hours,
                                 preview.join(", ")
                             ),
                         });

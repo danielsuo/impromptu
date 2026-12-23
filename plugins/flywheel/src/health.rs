@@ -4,25 +4,47 @@
 //!
 //! Strictly repository-agnostic: zero hardcoded project names, crate paths, or vendor symbols.
 
-use crate::config::{FlywheelConfig, HealthGateMode, HealthSuiteConfig, HealthSuiteKind, TriageMode};
+use crate::config::{
+    FlywheelConfig, HealthGateMode, HealthSuiteConfig, HealthSuiteKind, TriageMode,
+};
 use crate::triage::{
     binding_node_id, commit_binding_cas, is_human_principal, load_all_bindings, load_binding_node,
     ExecutionPhase, FlywheelBinding, FlywheelTriage, SourceItem, SourceItemKind, TriageState,
 };
-use chrono::{Datelike, TimeZone, Timelike, Utc};
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-use impromptu_core::config::parse_toml_str;
 use impromptu_store::{Caller, CommitOp, Node, NodeQuery, Precondition, Store};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+mod policy;
+mod recheck;
+mod report;
+
+pub use policy::{
+    classify_metric, cron_cadence_interval_ms, evaluate_suite_freshness, infer_baseline_capped,
+    metric_has_goal_gap, next_cron_fire_after_ms, suite_has_ratchet, HealthDisplayStatus,
+    HealthFreshnessState, HealthMetricCheckState, HealthSuiteCounts, HealthSuiteFreshness,
+    SuiteFreshnessInput, MAX_CONCURRENT_POST_FIX_RECHECKS, MIN_CRON_FRESHNESS_BUDGET_MS,
+    PATH_FRESHNESS_GRACE_MS, POST_FIX_RECHECK_DEBOUNCE_MS,
+};
+pub use recheck::{
+    record_promotion_health_relevance, resolve_promoted_fix_health_suites, PendingPostFixRecheck,
+    PostFixRecheckScheduler,
+};
+pub use report::{
+    cron_matches_utc_minute, evaluate_ratchet, evaluate_ratchet_with_warn,
+    parse_health_report_json, suite_matches_paths, suite_matching_paths, validate_cron_expr,
+};
+use report::{
+    evaluate_ratchet_detailed, extract_explicit_baseline_capped_fps, parse_cron_field,
+    resolve_ratchet_path, resolve_suite_cwd,
+};
 
 pub const HEALTH_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const RATCHET_FILE_SCHEMA_VERSION: u32 = 1;
@@ -38,6 +60,28 @@ pub const BLOCKING_HEALTH_GATE_TIMEOUT_SECS: u64 = 30;
 const MAX_BLOCKING_HEALTH_GATE_TIMEOUT_SECS: u64 = 300;
 const MAX_RESOLVED_FINGERPRINTS: usize = 512;
 const MAX_RATCHET_PREVIEW_FAILURES: usize = 8;
+const MAX_HISTORY_SUMMARY_CHARS: usize = 200;
+const MAX_PROMOTE_STATE_NODES: usize = 32;
+
+fn default_true() -> bool {
+    true
+}
+
+fn trimmed_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut chars = line.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    Some(out)
+}
 
 /// Overall status of a [`HealthReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,7 +111,9 @@ pub enum MetricDirection {
 }
 
 /// Severity of an individual [`HealthViolation`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthSeverity {
     Error,
@@ -93,11 +139,46 @@ impl HealthSeverity {
     }
 }
 
+/// Deduplicated open-violation counts broken down by [`HealthSeverity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HealthSeverityCounts {
+    pub error: usize,
+    pub warning: usize,
+    pub info: usize,
+}
+
+/// Reason a health suite run was triggered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthRunTrigger {
+    Manual,
+    Initial,
+    PathChange,
+    Schedule,
+    TriageBackfill,
+    PostFixRecheck,
+}
+
+impl HealthRunTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Initial => "initial",
+            Self::PathChange => "path_change",
+            Self::Schedule => "schedule",
+            Self::TriageBackfill => "triage_backfill",
+            Self::PostFixRecheck => "post_fix_recheck",
+        }
+    }
+}
+
 /// One quantitative ratchet metric inside [`HealthReport`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HealthMetric {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub value: f64,
     #[serde(default)]
     pub unit: String,
@@ -131,395 +212,14 @@ pub struct HealthReport {
     pub suite_id: String,
     pub kind: String,
     pub status: HealthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     #[serde(default)]
     pub metrics: Vec<HealthMetric>,
     #[serde(default)]
     pub violations: Vec<HealthViolation>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RatchetFile {
-    schema_version: u32,
-    #[serde(default)]
-    metrics: BTreeMap<String, f64>,
-}
-
-/// Validated 5-field UTC cron schedule (`min hour dom month dow`).
-pub fn validate_cron_expr(expr: &str) -> Result<(), String> {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(format!(
-            "expected 5 whitespace-separated fields (min hour dom month dow), got {}",
-            fields.len()
-        ));
-    }
-    let bounds = [(0u32, 59u32), (0, 23), (1, 31), (1, 12), (0, 7)];
-    for (field, (min, max)) in fields.iter().zip(bounds.iter()) {
-        parse_cron_field(field, *min, *max)?;
-    }
-    Ok(())
-}
-
-fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>, String> {
-    let mut out = Vec::new();
-    for part in field.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err(format!("empty segment in cron field '{field}'"));
-        }
-        let (range_part, step) = match part.split_once('/') {
-            Some((r, s)) => {
-                let step = s
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid cron step '{s}' in '{field}'"))?;
-                if step == 0 {
-                    return Err(format!("cron step must be >= 1 in '{field}'"));
-                }
-                (r.trim(), step)
-            }
-            None => (part, 1),
-        };
-        let (start, end) = if range_part == "*" {
-            (min, max)
-        } else if let Some((a, b)) = range_part.split_once('-') {
-            let start = a
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("invalid cron range start '{a}' in '{field}'"))?;
-            let end = b
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("invalid cron range end '{b}' in '{field}'"))?;
-            if start < min || end > max || start > end {
-                return Err(format!(
-                    "cron range {start}-{end} out of bounds {min}..={max} in '{field}'"
-                ));
-            }
-            (start, end)
-        } else {
-            let val = range_part
-                .parse::<u32>()
-                .map_err(|_| format!("invalid cron value '{range_part}' in '{field}'"))?;
-            if val < min || val > max {
-                return Err(format!(
-                    "cron value {val} out of bounds {min}..={max} in '{field}'"
-                ));
-            }
-            (val, val)
-        };
-        let mut cur = start;
-        while cur <= end {
-            out.push(cur);
-            cur = match cur.checked_add(step) {
-                Some(n) => n,
-                None => break,
-            };
-        }
-    }
-    Ok(out)
-}
-
-/// Returns `true` when `ts_ms` (UTC minute granularity) matches `expr`.
-pub fn cron_matches_utc_minute(expr: &str, ts_ms: i64) -> Result<bool, String> {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(format!("invalid 5-field cron expression '{expr}'"));
-    }
-    let dt = Utc
-        .timestamp_millis_opt(ts_ms)
-        .single()
-        .ok_or_else(|| format!("invalid timestamp {ts_ms}"))?;
-    let mins = parse_cron_field(fields[0], 0, 59)?;
-    let hours = parse_cron_field(fields[1], 0, 23)?;
-    let doms = parse_cron_field(fields[2], 1, 31)?;
-    let months = parse_cron_field(fields[3], 1, 12)?;
-    let dows = parse_cron_field(fields[4], 0, 7)?;
-    let dow = dt.weekday().num_days_from_sunday();
-    let dow_match = dows.contains(&dow) || (dow == 0 && dows.contains(&7));
-    Ok(mins.contains(&dt.minute())
-        && hours.contains(&dt.hour())
-        && doms.contains(&dt.day())
-        && months.contains(&dt.month())
-        && dow_match)
-}
-
-/// Parses and strictly validates a [`HealthReport`] JSON payload emitted by a suite's `check_cmd`.
-pub fn parse_health_report_json(
-    raw: &str,
-    expected_suite_id: Option<&str>,
-) -> Result<HealthReport, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty stdout (expected HealthReport JSON)".to_string());
-    }
-    let report: HealthReport =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid HealthReport JSON: {e}"))?;
-    if report.schema_version != HEALTH_REPORT_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported HealthReport schema_version {} (expected {HEALTH_REPORT_SCHEMA_VERSION})",
-            report.schema_version
-        ));
-    }
-    let sid = report.suite_id.trim();
-    if sid.is_empty() {
-        return Err("HealthReport.suite_id must be non-empty".to_string());
-    }
-    if let Some(exp) = expected_suite_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if sid != exp {
-            return Err(format!(
-                "HealthReport.suite_id '{sid}' does not match configured suite id '{exp}'"
-            ));
-        }
-    }
-    if report.kind.trim().is_empty() {
-        return Err("HealthReport.kind must be non-empty".to_string());
-    }
-    let mut seen_metrics = BTreeSet::new();
-    for m in &report.metrics {
-        let mid = m.id.trim();
-        if mid.is_empty() {
-            return Err("HealthReport metric id must be non-empty".to_string());
-        }
-        if !seen_metrics.insert(mid.to_string()) {
-            return Err(format!("duplicate metric id '{mid}' in HealthReport"));
-        }
-        if !m.value.is_finite() {
-            return Err(format!("metric '{mid}' value must be finite"));
-        }
-        if m.baseline.is_some_and(|b| !b.is_finite()) {
-            return Err(format!("metric '{mid}' baseline must be finite"));
-        }
-        if m.target.is_some_and(|t| !t.is_finite()) {
-            return Err(format!("metric '{mid}' target must be finite"));
-        }
-    }
-    for (idx, v) in report.violations.iter().enumerate() {
-        if v.fingerprint.trim().is_empty() {
-            return Err(format!(
-                "HealthReport.violations[{idx}].fingerprint must be non-empty"
-            ));
-        }
-        if v.summary.trim().is_empty() {
-            return Err(format!(
-                "HealthReport.violations[{idx}].summary must be non-empty"
-            ));
-        }
-    }
-    Ok(report)
-}
-
-fn load_ratchet_file(path: &Path) -> Result<RatchetFile, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("read ratchet file '{}': {e}", path.display()))?;
-    let val = if path.extension().and_then(|s| s.to_str()) == Some("json") {
-        serde_json::from_str::<Value>(&raw)
-            .map_err(|e| format!("parse JSON ratchet file '{}': {e}", path.display()))?
-    } else {
-        match parse_toml_str(&raw) {
-            Ok(v) => v,
-            Err(toml_err) => serde_json::from_str::<Value>(&raw).map_err(|json_err| {
-                format!(
-                    "parse ratchet file '{}': TOML ({toml_err}) / JSON ({json_err})",
-                    path.display()
-                )
-            })?,
-        }
-    };
-    let parsed: RatchetFile = serde_json::from_value(val)
-        .map_err(|e| format!("decode ratchet file '{}': {e}", path.display()))?;
-    if parsed.schema_version != RATCHET_FILE_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported ratchet file '{}' schema_version {} (expected {RATCHET_FILE_SCHEMA_VERSION})",
-            path.display(),
-            parsed.schema_version
-        ));
-    }
-    for (k, v) in &parsed.metrics {
-        if !v.is_finite() {
-            return Err(format!(
-                "ratchet file '{}' metric '{k}' must be finite",
-                path.display()
-            ));
-        }
-    }
-    Ok(parsed)
-}
-
-/// Evaluates monotonic metric ratchets against `ratchet_path` (if provided) and inline
-/// `baseline` fields, populating missing `metric.baseline` values from `ratchet_path`.
-pub fn evaluate_ratchet(
-    report: &mut HealthReport,
-    ratchet_path: Option<&Path>,
-) -> Result<Vec<String>, String> {
-    evaluate_ratchet_with_warn(report, ratchet_path, 100)
-}
-
-/// Evaluates monotonic metric ratchets against `ratchet_path` (if provided) and inline
-/// `baseline` fields, populating missing `metric.baseline` values from `ratchet_path`, and
-/// marking `HealthStatus::Warn` when a metric approaches its ceiling (`>= warn_pct%` of span).
-pub fn evaluate_ratchet_with_warn(
-    report: &mut HealthReport,
-    ratchet_path: Option<&Path>,
-    warn_pct: u8,
-) -> Result<Vec<String>, String> {
-    evaluate_ratchet_detailed(report, ratchet_path, warn_pct).map(|(all, _)| all)
-}
-
-fn evaluate_ratchet_detailed(
-    report: &mut HealthReport,
-    ratchet_path: Option<&Path>,
-    warn_pct: u8,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let ratchet = ratchet_path.map(load_ratchet_file).transpose()?;
-    let mut failures = Vec::new();
-    let mut near_ceiling = false;
-    let mut seen_ids = BTreeSet::new();
-
-    for m in &mut report.metrics {
-        let mid = m.id.trim().to_string();
-        seen_ids.insert(mid.clone());
-        let limit = ratchet
-            .as_ref()
-            .and_then(|r| r.metrics.get(&mid).copied())
-            .or(m.baseline);
-        if let Some(rv) = ratchet.as_ref().and_then(|r| r.metrics.get(&mid).copied()) {
-            if m.baseline.is_none() {
-                m.baseline = Some(rv);
-            }
-        }
-        if let Some(lim) = limit {
-            match m.direction {
-                MetricDirection::Down if m.value > lim => {
-                    failures.push(format!(
-                        "metric '{mid}' regressed upward: {} > ratchet {lim}",
-                        format_scalar(m.value)
-                    ));
-                }
-                MetricDirection::Up if m.value < lim => {
-                    failures.push(format!(
-                        "metric '{mid}' regressed downward: {} < ratchet {lim}",
-                        format_scalar(m.value)
-                    ));
-                }
-                _ => {
-                    if warn_pct > 0 && warn_pct < 100 {
-                        if let Some(target) = m.target {
-                            let pct = match m.direction {
-                                MetricDirection::Down if lim > target && m.value > target => {
-                                    Some(((m.value - target) / (lim - target)) * 100.0)
-                                }
-                                MetricDirection::Up if target > lim && m.value < target => {
-                                    Some(((target - m.value) / (target - lim)) * 100.0)
-                                }
-                                _ => None,
-                            };
-                            if pct.is_some_and(|p| p >= f64::from(warn_pct)) {
-                                near_ceiling = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if report.kind != crate::efficiency::RUNTIME_EFFICIENCY_KIND
-        && report.kind != crate::coordination_health::COORDINATION_AXIOMS_KIND
-    {
-        if let Some(ref rf) = ratchet {
-            for key in rf.metrics.keys() {
-                if !seen_ids.contains(key) {
-                    failures.push(format!("ratchet metric '{key}' missing from HealthReport"));
-                }
-            }
-        }
-    }
-
-    if failures.is_empty() && near_ceiling && report.status == HealthStatus::Pass {
-        report.status = HealthStatus::Warn;
-    }
-
-    let metric_failures = failures.clone();
-    if report.status == HealthStatus::Fail && failures.is_empty() {
-        failures.push(format!(
-            "health suite '{}' reported status='fail'",
-            report.suite_id
-        ));
-    }
-
-    Ok((failures, metric_failures))
-}
-
-fn format_scalar(v: f64) -> String {
-    if (v.fract()).abs() < 1e-9 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v:.3}")
-    }
-}
-
-fn resolve_suite_cwd(suite: &HealthSuiteConfig, config: &FlywheelConfig) -> Option<PathBuf> {
-    suite
-        .working_dir
-        .as_deref()
-        .or(config.promotion.workspace_root.as_deref())
-        .or(config.workspace.root.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
-
-fn resolve_ratchet_path(suite: &HealthSuiteConfig, cwd: Option<&Path>) -> Option<PathBuf> {
-    let raw = suite.ratchet_file.as_deref()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        Some(p)
-    } else if let Some(base) = cwd {
-        Some(base.join(p))
-    } else {
-        Some(p)
-    }
-}
-
-fn build_trigger_globset(suite: &HealthSuiteConfig) -> Result<Option<GlobSet>, String> {
-    if suite.trigger_paths.is_empty() {
-        return Ok(None);
-    }
-    let mut builder = GlobSetBuilder::new();
-    for pat in &suite.trigger_paths {
-        let g = Glob::new(pat.trim())
-            .map_err(|e| format!("invalid trigger_paths glob '{pat}': {e}"))?;
-        builder.add(g);
-    }
-    builder
-        .build()
-        .map(Some)
-        .map_err(|e| format!("build trigger_paths globset: {e}"))
-}
-
-pub fn suite_matching_paths<'a>(suite: &HealthSuiteConfig, paths: &'a [String]) -> Vec<&'a str> {
-    if suite.trigger_paths.is_empty() || paths.is_empty() {
-        return Vec::new();
-    }
-    let Ok(Some(gs)) = build_trigger_globset(suite) else {
-        return Vec::new();
-    };
-    paths
-        .iter()
-        .filter_map(|p| {
-            let trimmed = p.trim();
-            let norm = trimmed.trim_start_matches("./");
-            (!norm.is_empty() && gs.is_match(norm)).then_some(trimmed)
-        })
-        .collect()
-}
-
-pub fn suite_matches_paths(suite: &HealthSuiteConfig, paths: &[String]) -> bool {
-    !suite_matching_paths(suite, paths).is_empty()
 }
 
 /// Outcome of executing one health suite subprocess + ratchet evaluation.
@@ -529,6 +229,7 @@ pub enum SuiteExecOutcome {
         report: HealthReport,
         ratchet_failures: Vec<String>,
         metric_ratchet_failures: Vec<String>,
+        explicit_baseline_capped: BTreeSet<String>,
         duration_ms: u64,
     },
     Err {
@@ -605,7 +306,11 @@ pub async fn execute_health_suite(
         }
     }
     let timeout = timeout_override.unwrap_or_else(|| {
-        Duration::from_secs(suite.timeout_secs.unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS))
+        Duration::from_secs(
+            suite
+                .timeout_secs
+                .unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS),
+        )
     });
 
     let outcome = match run_command_pgid(cmd, None, timeout, None).await {
@@ -654,19 +359,36 @@ pub async fn execute_health_suite(
     let parsed = parse_health_report_json(&stdout_str, Some(expected_report_id));
     match parsed {
         Ok(mut report) => {
+            let explicit_baseline_capped = extract_explicit_baseline_capped_fps(&stdout_str);
             let ratchet_path = resolve_ratchet_path(suite, cwd.as_deref());
-            match evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref(), warn_pct) {
+            match evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref()) {
                 Ok((mut failures, metric_ratchet_failures)) => {
+                    let has_error_violation = report
+                        .violations
+                        .iter()
+                        .any(|v| v.severity == HealthSeverity::Error);
                     if exit_code != 0 && failures.is_empty() {
-                        failures.push(format!(
-                            "health suite '{}' exited with code {exit_code}",
-                            suite.id
-                        ));
+                        let exit_msg =
+                            format!("health suite '{}' exited with code {exit_code}", suite.id);
+                        if !has_error_violation {
+                            return SuiteExecOutcome::Err {
+                                error: exit_msg,
+                                duration_ms: duration_ms(),
+                            };
+                        }
+                        // Record the non-zero exit in `ratchet_failures` so `effective_status`
+                        // becomes `"fail"` and `gate = "blocking"` fail-closes, while keeping
+                        // `metric_ratchet_failures` strictly limited to hard ceiling breaches
+                        // (`ratchet_ok = true`, and non-blocking suites surface `needs_triage` /
+                        // `advisory` rather than `run_error`).
+                        failures.push(exit_msg);
                     }
+                    let _ = warn_pct;
                     SuiteExecOutcome::Ok {
                         report,
                         ratchet_failures: failures,
                         metric_ratchet_failures,
+                        explicit_baseline_capped,
                         duration_ms: duration_ms(),
                     }
                 }
@@ -744,6 +466,7 @@ async fn execute_builtin_coordination_axioms_suite(
     let cwd = explicit_wd.or_else(|| default_cwd.map(Path::to_path_buf));
     let ratchet_path = resolve_ratchet_path(suite, cwd.as_deref());
     let store_owned = store.clone();
+    let _ = warn_pct;
     let join = tokio::task::spawn_blocking(move || {
         let mut report = crate::coordination_health::evaluate_coordination_axioms(
             &store_owned,
@@ -751,7 +474,7 @@ async fn execute_builtin_coordination_axioms_suite(
             &opts,
         )?;
         let (failures, metric_ratchet_failures) =
-            evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref(), warn_pct)?;
+            evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref())?;
         Ok::<_, String>((report, failures, metric_ratchet_failures))
     })
     .await;
@@ -761,6 +484,7 @@ async fn execute_builtin_coordination_axioms_suite(
             report,
             ratchet_failures,
             metric_ratchet_failures,
+            explicit_baseline_capped: BTreeSet::new(),
             duration_ms: duration_ms(),
         },
         Ok(Err(error)) => SuiteExecOutcome::Err {
@@ -847,7 +571,12 @@ pub async fn check_blocking_health_snapshots(
             ));
             continue;
         }
-        if let Some(err) = snap.last_error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(err) = snap
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             errors.push(format!("[{}] {err}", suite.id));
         } else if !snap.ratchet_failures.is_empty() {
             let preview: Vec<&str> = snap
@@ -862,6 +591,37 @@ pub async fn check_blocking_health_snapshots(
                 "[{}] health ratchet failed (status='{}')",
                 suite.id, snap.last_status
             ));
+        } else if matches!(
+            snap.last_status.trim().to_ascii_lowercase().as_str(),
+            "fail" | "error"
+        ) {
+            let detail =
+                summarize_run_failure(&[], &[], &snap.open_violations).unwrap_or_else(|| {
+                    format!(
+                        "health suite '{}' reported status='{}'",
+                        suite.id, snap.last_status
+                    )
+                });
+            errors.push(format!("[{}] {detail}", suite.id));
+        } else if let Some(uncapped) = snap.open_violations.iter().find(|v| {
+            v.severity == HealthSeverity::Error
+                && !policy::infer_baseline_capped_in_suite(
+                    &v.gate_id,
+                    v.severity,
+                    v.baseline_capped,
+                    Some(&snap.last_status),
+                    v.binding_id.is_some(),
+                    &snap.metrics,
+                    snap.ratchet_ok,
+                )
+        }) {
+            let gid = uncapped.gate_id.trim();
+            let detail = if gid.is_empty() {
+                uncapped.summary.clone()
+            } else {
+                format!("{gid}: {}", uncapped.summary)
+            };
+            errors.push(format!("[{}] {detail}", suite.id));
         }
     }
     if errors.is_empty() {
@@ -960,7 +720,11 @@ pub async fn run_blocking_health_gates_for_workspace(
             Ok((
                 sid,
                 SuiteExecOutcome::Ok {
-                    ratchet_failures, ..
+                    report,
+                    ratchet_failures,
+                    metric_ratchet_failures,
+                    explicit_baseline_capped,
+                    ..
                 },
             )) => {
                 if !ratchet_failures.is_empty() {
@@ -969,6 +733,33 @@ pub async fn run_blocking_health_gates_for_workspace(
                         .take(MAX_RATCHET_PREVIEW_FAILURES)
                         .collect();
                     errors.push(format!("[{sid}] {}", preview.join("; ")));
+                } else if report.status == HealthStatus::Fail {
+                    errors.push(format!(
+                        "[{sid}] health suite '{sid}' reported status='fail'"
+                    ));
+                } else {
+                    let ratchet_ok = metric_ratchet_failures.is_empty();
+                    let status_str = report.status.as_str();
+                    if let Some(uncapped) = report.violations.iter().find(|v| {
+                        v.severity == HealthSeverity::Error
+                            && !policy::infer_baseline_capped_in_suite(
+                                &v.gate_id,
+                                v.severity,
+                                explicit_baseline_capped.contains(&v.fingerprint),
+                                Some(status_str),
+                                false,
+                                &report.metrics,
+                                ratchet_ok,
+                            )
+                    }) {
+                        let gid = uncapped.gate_id.trim();
+                        let detail = if gid.is_empty() {
+                            uncapped.summary.clone()
+                        } else {
+                            format!("{gid}: {}", uncapped.summary)
+                        };
+                        errors.push(format!("[{sid}] {detail}"));
+                    }
                 }
             }
         }
@@ -985,7 +776,7 @@ pub async fn run_blocking_health_gates_for_workspace(
     }
 }
 
-/// Compact historical point persisted inside [`FlywheelHealthSnapshot`] for scorecard sparklines.
+/// Compact historical point persisted inside [`FlywheelHealthSnapshot`] for scorecard run history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HealthHistoryPoint {
     pub ts_ms: i64,
@@ -993,6 +784,16 @@ pub struct HealthHistoryPoint {
     pub ratchet_ok: bool,
     pub violation_count: usize,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_counts: Option<HealthSeverityCounts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metric_values: BTreeMap<String, f64>,
 }
@@ -1017,6 +818,8 @@ pub struct ActiveViolationState {
     pub occurrence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
+    #[serde(default)]
+    pub baseline_capped: bool,
 }
 
 /// Durable per-suite Store snapshot (`flywheel_health_snapshot` tag, ID `flywheel_health_snapshot:<id>`).
@@ -1025,12 +828,28 @@ pub struct FlywheelHealthSnapshot {
     pub suite_id: String,
     #[serde(default)]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub kind: HealthSuiteKind,
     pub gate: HealthGateMode,
     pub last_run_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_promoted_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_relevant_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_relevant_at_ms: Option<i64>,
     pub last_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub has_ratchet: bool,
     pub ratchet_ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ratchet_failures: Vec<String>,
@@ -1044,6 +863,100 @@ pub struct FlywheelHealthSnapshot {
     pub resolved_fingerprints: BTreeMap<String, u64>,
     #[serde(default)]
     pub history: Vec<HealthHistoryPoint>,
+}
+
+fn empty_snapshot(
+    suite: &HealthSuiteConfig,
+    now_ms: i64,
+    status: String,
+    ratchet_ok: bool,
+) -> FlywheelHealthSnapshot {
+    FlywheelHealthSnapshot {
+        suite_id: suite.id.clone(),
+        label: suite.display_label().to_string(),
+        description: suite.display_description().map(str::to_string),
+        kind: suite.kind,
+        gate: suite.gate,
+        last_run_at_ms: now_ms,
+        last_duration_ms: None,
+        last_trigger: None,
+        last_revision: None,
+        last_promoted_rev: None,
+        last_relevant_rev: None,
+        last_relevant_at_ms: None,
+        last_status: status,
+        last_error: None,
+        has_ratchet: suite_has_ratchet(suite.ratchet_file.as_deref(), &[]),
+        ratchet_ok,
+        ratchet_failures: Vec::new(),
+        ratchet_binding_id: None,
+        metrics: Vec::new(),
+        open_violations: Vec::new(),
+        resolved_fingerprints: BTreeMap::new(),
+        history: Vec::new(),
+    }
+}
+
+fn count_violation_severities(violations: &[ActiveViolationState]) -> HealthSeverityCounts {
+    let mut counts = HealthSeverityCounts::default();
+    for v in violations {
+        match v.severity {
+            HealthSeverity::Error => counts.error += 1,
+            HealthSeverity::Warning => counts.warning += 1,
+            HealthSeverity::Info => counts.info += 1,
+        }
+    }
+    counts
+}
+
+fn summarize_run_failure(
+    metric_failures: &[String],
+    ratchet_failures: &[String],
+    violations: &[ActiveViolationState],
+) -> Option<String> {
+    if let Some(first) = metric_failures.first() {
+        return truncate_single_line(first, MAX_HISTORY_SUMMARY_CHARS);
+    }
+    if let Some(err_v) = violations
+        .iter()
+        .find(|v| v.severity == HealthSeverity::Error)
+    {
+        let gate = err_v.gate_id.trim();
+        let raw = if gate.is_empty() {
+            err_v.summary.clone()
+        } else {
+            format!("{gate}: {}", err_v.summary)
+        };
+        return truncate_single_line(&raw, MAX_HISTORY_SUMMARY_CHARS);
+    }
+    ratchet_failures
+        .first()
+        .and_then(|s| truncate_single_line(s, MAX_HISTORY_SUMMARY_CHARS))
+}
+
+fn read_latest_promoted_rev(store: &Store) -> Option<u64> {
+    let key = crate::promote_train::STATE_PROMOTE_TRAIN_KEY;
+    let nodes = store
+        .node_query(NodeQuery {
+            owner: None,
+            tags: vec!["state".into(), "flywheel".into()],
+            limit: Some(MAX_PROMOTE_STATE_NODES),
+            ..Default::default()
+        })
+        .ok()?;
+    nodes
+        .into_iter()
+        .filter(|n| {
+            !n.deleted
+                && n.id
+                    .strip_suffix(key)
+                    .is_some_and(|prefix| prefix.ends_with(':'))
+        })
+        .max_by(|a, b| {
+            (a.updated_at, a.version, a.id.as_str()).cmp(&(b.updated_at, b.version, b.id.as_str()))
+        })
+        .and_then(|n| n.body.get("last_promoted_rev").and_then(Value::as_u64))
+        .filter(|&rev| rev > 0)
 }
 
 pub fn health_snapshot_node_id(suite_id: &str) -> String {
@@ -1149,6 +1062,8 @@ pub struct HealthRunReq {
 pub struct HealthSuiteRunResult {
     pub suite_id: String,
     pub status: String,
+    pub display_status: HealthDisplayStatus,
+    pub has_ratchet: bool,
     pub ratchet_ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ratchet_failures: Vec<String>,
@@ -1252,18 +1167,13 @@ fn build_grouped_health_rule_source_item(
             suite.id,
             first.summary.trim()
         )
-    } else if !unique_paths.is_empty() {
-        format!(
-            "[health:{}/{rule_id}] {count} error findings across {} files: {}",
-            suite.id,
-            unique_paths.len(),
-            first.summary.trim()
-        )
     } else {
-        format!(
-            "[health:{}/{rule_id}] {count} error findings: {}",
-            suite.id,
-            first.summary.trim()
+        crate::triage_context::format_grouped_health_title(
+            &suite.id,
+            rule_id,
+            count,
+            &unique_paths,
+            &first.summary,
         )
     };
 
@@ -1293,6 +1203,9 @@ fn build_grouped_health_rule_source_item(
                 (true, _) => String::new(),
             };
             lines.push(format!("- {loc}{}", v.summary.trim()));
+            if let Some(d) = truncate_single_line(&v.detail, 240) {
+                lines.push(format!("  {d}"));
+            }
         }
         if count > MAX_GROUPED_FINDINGS_IN_BODY {
             lines.push(format!(
@@ -1311,7 +1224,7 @@ fn build_grouped_health_rule_source_item(
         .map(|v| v.fingerprint.as_str())
         .collect();
 
-    SourceItem {
+    let mut item = SourceItem {
         source_name: source_name.clone(),
         source_item_id,
         dedup_key,
@@ -1347,7 +1260,9 @@ fn build_grouped_health_rule_source_item(
             "path": first.path,
             "line": first.line,
         }),
-    }
+    };
+    crate::triage_context::attach_source_item_context(&mut item, Some(suite), Some(violations));
+    item
 }
 
 /// Builds a single grouped Human Triage proposal for metric ratchet breaches on a `triage` suite.
@@ -1390,7 +1305,7 @@ fn build_ratchet_breach_source_item(
         .map(|s| vec![s.to_string()])
         .unwrap_or_default();
 
-    SourceItem {
+    let mut item = SourceItem {
         source_name: source_name.clone(),
         source_item_id,
         dedup_key,
@@ -1423,7 +1338,9 @@ fn build_ratchet_breach_source_item(
             "occurrence": occurrence,
             "severity": "error",
         }),
-    }
+    };
+    crate::triage_context::attach_source_item_context(&mut item, Some(suite), None);
+    item
 }
 
 fn snapshot_has_unbound_triage_breach(snap: &FlywheelHealthSnapshot) -> bool {
@@ -1435,21 +1352,24 @@ fn snapshot_has_unbound_triage_breach(snap: &FlywheelHealthSnapshot) -> bool {
         return true;
     }
     snap.last_error.is_none()
-        && snap.resolved_fingerprints.contains_key(RATCHET_OPEN_OCC_KEY)
+        && snap
+            .resolved_fingerprints
+            .contains_key(RATCHET_OPEN_OCC_KEY)
         && snap.ratchet_binding_id.is_none()
 }
 
-fn should_run_due_suite(
+fn due_suite_trigger(
     suite: &HealthSuiteConfig,
     prev: Option<&FlywheelHealthSnapshot>,
     req: &HealthRunReq,
+    ctx: &policy::HealthStoreContext,
     emit_triage: bool,
     now_ms: i64,
-) -> bool {
+) -> Option<HealthRunTrigger> {
     // Populate initial snapshot on cold boot for `blocking` suites out-of-band so
     // `LandingGate::on_before` has a fresh O(1) Store snapshot without running subprocesses.
     if suite.gate == HealthGateMode::Blocking && prev.is_none() {
-        return true;
+        return Some(HealthRunTrigger::Initial);
     }
     // Only backfill missing bindings for actionable `error` violations or metric ratchet
     // breaches — baseline `warning`/`info` findings stay on the read-only scorecard with
@@ -1458,17 +1378,50 @@ fn should_run_due_suite(
         && suite.gate == HealthGateMode::Triage
         && prev.is_some_and(snapshot_has_unbound_triage_breach)
     {
-        return true;
+        return Some(HealthRunTrigger::TriageBackfill);
     }
     let last_run_at_ms = prev.map(|p| p.last_run_at_ms);
-    for matched_path in suite_matching_paths(suite, &req.changed_paths) {
-        let changed_at = req
-            .path_changed_at_ms
-            .get(matched_path)
-            .copied()
-            .unwrap_or(now_ms);
-        if last_run_at_ms.is_none_or(|last| changed_at > last) {
-            return true;
+    let last_promoted_rev = prev.and_then(|p| p.last_promoted_rev);
+
+    // Debounced (`60s`) post-fix recheck (`OD-8`): coalesce rapid promotions of fixes linked to
+    // this suite's `Accepted` bindings and fire once `now_ms - fix_promoted_at_ms >= 60s`.
+    let (fix_promoted, fix_promoted_at_ms, _, _) =
+        policy::detect_fix_promoted_since_run(&suite.id, last_run_at_ms, last_promoted_rev, ctx);
+    let mut fix_debouncing = false;
+    if fix_promoted {
+        let elapsed = fix_promoted_at_ms.map_or(POST_FIX_RECHECK_DEBOUNCE_MS, |t| now_ms - t);
+        if elapsed >= POST_FIX_RECHECK_DEBOUNCE_MS {
+            return Some(HealthRunTrigger::PostFixRecheck);
+        }
+        fix_debouncing = true;
+    }
+
+    if !fix_debouncing {
+        for matched_path in suite_matching_paths(suite, &req.changed_paths) {
+            let changed_at = req
+                .path_changed_at_ms
+                .get(matched_path)
+                .copied()
+                .unwrap_or(now_ms);
+            if last_run_at_ms.is_none_or(|last| changed_at > last) {
+                return Some(HealthRunTrigger::PathChange);
+            }
+        }
+        if !suite.trigger_paths.is_empty() {
+            let (rel_rev, rel_at) =
+                policy::resolve_last_relevant_promotion(&suite.trigger_paths, prev, ctx);
+            let behind = match (rel_rev, last_promoted_rev) {
+                (Some(rel), Some(last)) => rel > last,
+                (Some(_), None) => match (rel_at, last_run_at_ms) {
+                    (Some(rt), Some(lt)) => rt > lt,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                },
+                (None, _) => false,
+            };
+            if behind {
+                return Some(HealthRunTrigger::PathChange);
+            }
         }
     }
     if let Some(ref cron) = suite.schedule_cron {
@@ -1476,7 +1429,7 @@ fn should_run_due_suite(
         match last_run_at_ms {
             None => {
                 if cron_matches_utc_minute(cron, now_ms).unwrap_or(false) {
-                    return true;
+                    return Some(HealthRunTrigger::Schedule);
                 }
             }
             Some(last) => {
@@ -1488,14 +1441,14 @@ fn should_run_due_suite(
                     let scan_start = start_min.max(now_min - 10_080 + 1);
                     for m in scan_start..=now_min {
                         if cron_matches_utc_minute(cron, m * 60_000).unwrap_or(false) {
-                            return true;
+                            return Some(HealthRunTrigger::Schedule);
                         }
                     }
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn ensure_grouped_health_triage_binding(
@@ -1547,12 +1500,14 @@ fn ensure_grouped_health_triage_binding(
     Ok(bid)
 }
 
-fn close_resolved_health_binding(
+fn close_resolved_health_binding_with_receipt(
     store: &Store,
     caller: &Caller,
     bnode: &Node,
     mut binding: FlywheelBinding,
     now_ms: i64,
+    promoted_rev: Option<u64>,
+    trigger: Option<HealthRunTrigger>,
 ) -> Result<bool, String> {
     if matches!(
         binding.triage_state,
@@ -1564,9 +1519,75 @@ fn close_resolved_health_binding(
         if let Some(obj) = binding.metadata.as_object_mut() {
             obj.insert("health_resolved".into(), Value::Bool(true));
             obj.insert("resolved_at_ms".into(), json!(now_ms));
+            if let Some(rev) = promoted_rev {
+                obj.insert("resolved_rev".into(), json!(rev));
+            }
+            if let Some(t) = trigger {
+                obj.insert("resolved_by_trigger".into(), json!(t.as_str()));
+            }
         }
         commit_binding_cas(store, caller, &binding, Some(bnode.version), None)?;
         return Ok(true);
+    }
+    // When an `Accepted` fix task has promoted and a clean suite recheck confirms the finding
+    // cleared, close the binding's execution phase as `Landed` with an explicit resolution
+    // receipt (never touching `Accepted` bindings whose tasks are still active or unpromoted).
+    if trigger.is_some()
+        && matches!(binding.triage_state, TriageState::Accepted { .. })
+        && binding.metadata.get("health_resolved") != Some(&Value::Bool(true))
+    {
+        let fix_promoted = binding
+            .execution_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|tid| store.node_get(tid).ok().flatten())
+            .filter(|n| !n.deleted)
+            .and_then(|n| policy::extract_task_promoted_rev(&n, promoted_rev))
+            .or_else(|| {
+                let bid = binding.binding_id.trim();
+                if bid.is_empty() {
+                    return None;
+                }
+                store
+                    .node_query(NodeQuery {
+                        owner: None,
+                        tags: vec!["task".into()],
+                        limit: None,
+                        ..Default::default()
+                    })
+                    .ok()?
+                    .into_iter()
+                    .filter(|n| {
+                        !n.deleted
+                            && n.body
+                                .get("binding_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                == Some(bid)
+                    })
+                    .filter_map(|n| policy::extract_task_promoted_rev(&n, promoted_rev))
+                    .max()
+            });
+        if let Some(fix_rev) = fix_promoted {
+            let was_open = !binding.execution_phase.is_terminal();
+            binding.execution_phase = ExecutionPhase::Landed;
+            binding.updated_at_ms = now_ms;
+            if let Some(obj) = binding.metadata.as_object_mut() {
+                obj.insert("health_resolved".into(), Value::Bool(true));
+                obj.insert("resolved_at_ms".into(), json!(now_ms));
+                obj.insert(
+                    "resolved_rev".into(),
+                    json!(promoted_rev.unwrap_or(fix_rev)),
+                );
+                obj.insert("fix_promoted_rev".into(), json!(fix_rev));
+                if let Some(t) = trigger {
+                    obj.insert("resolved_by_trigger".into(), json!(t.as_str()));
+                }
+            }
+            commit_binding_cas(store, caller, &binding, Some(bnode.version), None)?;
+            return Ok(was_open);
+        }
     }
     Ok(false)
 }
@@ -1614,6 +1635,17 @@ pub async fn run_health_suites(
     req: &HealthRunReq,
     now_ms: i64,
 ) -> Result<HealthRunReport, String> {
+    run_health_suites_with_trigger(store, caller, config, req, now_ms, None).await
+}
+
+pub(super) async fn run_health_suites_with_trigger(
+    store: &Store,
+    caller: &Caller,
+    config: &FlywheelConfig,
+    req: &HealthRunReq,
+    now_ms: i64,
+    trigger_override: Option<HealthRunTrigger>,
+) -> Result<HealthRunReport, String> {
     let mut out = HealthRunReport::default();
     if !config.enabled || !config.health.enabled {
         return Ok(out);
@@ -1625,6 +1657,9 @@ pub async fn run_health_suites(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let emit_triage = can_emit_triage_bindings(caller);
+    let mut cached_promoted_rev: Option<Option<u64>> = None;
+    let mut cached_due_ctx: Option<policy::HealthStoreContext> = None;
+    let mut post_fix_runs_this_pass = 0usize;
 
     for suite in &config.health.suites {
         if let Some(target) = filter_suite {
@@ -1640,12 +1675,32 @@ pub async fn run_health_suites(
             Some((n, s)) => (Some(n.version), Some(s)),
             None => (None, None),
         };
-        if req.only_due
-            && !req.force
-            && !should_run_due_suite(suite, prev_snap.as_ref(), req, emit_triage, now_ms)
-        {
-            continue;
-        }
+        let trigger = if let Some(forced_trigger) = trigger_override {
+            forced_trigger
+        } else if req.only_due && !req.force {
+            let due_ctx = cached_due_ctx.get_or_insert_with(|| {
+                let rev =
+                    *cached_promoted_rev.get_or_insert_with(|| read_latest_promoted_rev(store));
+                let bindings = load_all_bindings(store).unwrap_or_default();
+                policy::load_health_store_context(store, rev, bindings)
+            });
+            match due_suite_trigger(suite, prev_snap.as_ref(), req, due_ctx, emit_triage, now_ms) {
+                Some(HealthRunTrigger::PostFixRecheck) => {
+                    if post_fix_runs_this_pass >= MAX_CONCURRENT_POST_FIX_RECHECKS {
+                        continue;
+                    }
+                    post_fix_runs_this_pass += 1;
+                    HealthRunTrigger::PostFixRecheck
+                }
+                Some(t) => t,
+                None => continue,
+            }
+        } else {
+            HealthRunTrigger::Manual
+        };
+        let promoted_rev =
+            *cached_promoted_rev.get_or_insert_with(|| read_latest_promoted_rev(store));
+        let trigger_str = trigger.as_str().to_string();
 
         let default_cwd = resolve_suite_cwd(suite, config);
         let outcome =
@@ -1668,7 +1723,10 @@ pub async fn run_health_suites(
                         )
                         .await
                     }
-                    Err(error) => SuiteExecOutcome::Err { error, duration_ms: 0 },
+                    Err(error) => SuiteExecOutcome::Err {
+                        error,
+                        duration_ms: 0,
+                    },
                 }
             };
         out.suites_run += 1;
@@ -1676,36 +1734,43 @@ pub async fn run_health_suites(
         match outcome {
             SuiteExecOutcome::Err { error, duration_ms } => {
                 out.failures += 1;
-                let mut snap = prev_snap.unwrap_or_else(|| FlywheelHealthSnapshot {
-                    suite_id: suite.id.clone(),
-                    label: suite.display_label().to_string(),
-                    kind: suite.kind,
-                    gate: suite.gate,
-                    last_run_at_ms: now_ms,
-                    last_status: "error".to_string(),
-                    last_error: None,
-                    ratchet_ok: false,
-                    ratchet_failures: Vec::new(),
-                    ratchet_binding_id: None,
-                    metrics: Vec::new(),
-                    open_violations: Vec::new(),
-                    resolved_fingerprints: BTreeMap::new(),
-                    history: Vec::new(),
-                });
+                let mut snap = prev_snap
+                    .unwrap_or_else(|| empty_snapshot(suite, now_ms, "error".to_string(), true));
+                let has_ratchet = suite_has_ratchet(suite.ratchet_file.as_deref(), &snap.metrics);
+                let display_status = if suite.gate == HealthGateMode::Blocking {
+                    HealthDisplayStatus::BlockingFail
+                } else {
+                    HealthDisplayStatus::RunError
+                };
                 snap.label = suite.display_label().to_string();
+                snap.description = suite
+                    .display_description()
+                    .map(str::to_string)
+                    .or(snap.description);
                 snap.kind = suite.kind;
                 snap.gate = suite.gate;
                 snap.last_run_at_ms = now_ms;
+                snap.last_duration_ms = Some(duration_ms);
+                snap.last_trigger = Some(trigger_str.clone());
+                snap.last_revision = None;
+                snap.last_promoted_rev = promoted_rev;
                 snap.last_status = "error".to_string();
                 snap.last_error = Some(error.clone());
-                snap.ratchet_ok = false;
-                snap.ratchet_failures = vec![error.clone()];
+                snap.has_ratchet = has_ratchet;
+                snap.ratchet_ok = true;
+                snap.ratchet_failures = Vec::new();
+                let sev_counts = count_violation_severities(&snap.open_violations);
                 snap.history.push(HealthHistoryPoint {
                     ts_ms: now_ms,
                     status: "error".to_string(),
-                    ratchet_ok: false,
+                    ratchet_ok: true,
                     violation_count: snap.open_violations.len(),
                     duration_ms,
+                    trigger: Some(trigger_str),
+                    revision: None,
+                    promoted_rev,
+                    error_summary: truncate_single_line(&error, MAX_HISTORY_SUMMARY_CHARS),
+                    severity_counts: Some(sev_counts),
                     metric_values: BTreeMap::new(),
                 });
                 trim_history(&mut snap.history, config.health.history_limit);
@@ -1717,15 +1782,18 @@ pub async fn run_health_suites(
                     Some(json!({
                         "suite_id": suite.id,
                         "status": "error",
-                        "ratchet_ok": false,
+                        "display_status": display_status.as_str(),
+                        "ratchet_ok": true,
                         "error": error,
                     })),
                 )?;
                 out.results.push(HealthSuiteRunResult {
                     suite_id: suite.id.clone(),
                     status: "error".to_string(),
-                    ratchet_ok: false,
-                    ratchet_failures: snap.ratchet_failures,
+                    display_status,
+                    has_ratchet,
+                    ratchet_ok: true,
+                    ratchet_failures: Vec::new(),
                     metrics_count: snap.metrics.len(),
                     violations_count: 0,
                     triage_emitted: 0,
@@ -1738,31 +1806,26 @@ pub async fn run_health_suites(
                 report,
                 ratchet_failures,
                 metric_ratchet_failures,
+                explicit_baseline_capped,
                 duration_ms,
             } => {
-                let ratchet_ok = ratchet_failures.is_empty();
-                let effective_status = if !ratchet_ok || report.status == HealthStatus::Fail {
+                // Strict hard-limit compliance (`OD-2`): `ratchet_ok` is `false` iff a hard
+                // `baseline`/`ratchet_file` limit was breached or a required ratchet metric was
+                // missing — never on unratcheted/advisory findings.
+                let ratchet_ok = metric_ratchet_failures.is_empty();
+                let has_ratchet = suite_has_ratchet(suite.ratchet_file.as_deref(), &report.metrics);
+                let effective_status = if !ratchet_ok
+                    || !ratchet_failures.is_empty()
+                    || report.status == HealthStatus::Fail
+                {
                     out.failures += 1;
                     "fail".to_string()
                 } else {
                     report.status.as_str().to_string()
                 };
 
-                let mut prev = prev_snap.unwrap_or_else(|| FlywheelHealthSnapshot {
-                    suite_id: suite.id.clone(),
-                    label: suite.display_label().to_string(),
-                    kind: suite.kind,
-                    gate: suite.gate,
-                    last_run_at_ms: now_ms,
-                    last_status: effective_status.clone(),
-                    last_error: None,
-                    ratchet_ok,
-                    ratchet_failures: Vec::new(),
-                    ratchet_binding_id: None,
-                    metrics: Vec::new(),
-                    open_violations: Vec::new(),
-                    resolved_fingerprints: BTreeMap::new(),
-                    history: Vec::new(),
+                let mut prev = prev_snap.unwrap_or_else(|| {
+                    empty_snapshot(suite, now_ms, effective_status.clone(), ratchet_ok)
                 });
 
                 // Index prior open `error` rules -> (max occurrence, existing binding_ids) so
@@ -1795,7 +1858,16 @@ pub async fn run_health_suites(
                     if !seen_fps.insert(v.fingerprint.clone()) {
                         continue;
                     }
-                    if v.severity == HealthSeverity::Error {
+                    let is_capped = policy::infer_baseline_capped_in_suite(
+                        &v.gate_id,
+                        v.severity,
+                        explicit_baseline_capped.contains(&v.fingerprint),
+                        Some(&effective_status),
+                        false,
+                        &report.metrics,
+                        ratchet_ok,
+                    );
+                    if v.severity == HealthSeverity::Error && !is_capped {
                         let rid = normalized_rule_id(suite, &v.gate_id);
                         error_groups.entry(rid).or_default().push(v);
                     }
@@ -1887,8 +1959,14 @@ pub async fn run_health_suites(
                         if let Some(bid) = prev_ratchet_bid {
                             if closed_binding_ids.insert(bid.clone()) {
                                 if let Some((bnode, binding)) = load_binding_node(store, &bid)? {
-                                    if close_resolved_health_binding(
-                                        store, caller, &bnode, binding, now_ms,
+                                    if close_resolved_health_binding_with_receipt(
+                                        store,
+                                        caller,
+                                        &bnode,
+                                        binding,
+                                        now_ms,
+                                        promoted_rev,
+                                        Some(trigger),
                                     )? {
                                         resolved_count += 1;
                                     }
@@ -1902,7 +1980,17 @@ pub async fn run_health_suites(
                 for v in deduped {
                     let prev_v = prev_by_fp.remove(&v.fingerprint);
                     let first_seen_ms = prev_v.as_ref().map_or(now_ms, |p| p.first_seen_ms);
-                    let (occ, binding_id) = if v.severity == HealthSeverity::Error {
+                    let explicit_cap = explicit_baseline_capped.contains(&v.fingerprint);
+                    let pre_capped = policy::infer_baseline_capped_in_suite(
+                        &v.gate_id,
+                        v.severity,
+                        explicit_cap,
+                        Some(&effective_status),
+                        false,
+                        &report.metrics,
+                        ratchet_ok,
+                    );
+                    let (occ, binding_id) = if v.severity == HealthSeverity::Error && !pre_capped {
                         let rid = normalized_rule_id(suite, &v.gate_id);
                         let (rule_occ, ref rule_bid) = active_rule_state[&rid];
                         let effective_bid = rule_bid.clone().or_else(|| {
@@ -1913,7 +2001,7 @@ pub async fn run_health_suites(
                         });
                         (rule_occ, effective_bid)
                     } else {
-                        // Warning/info findings stay scorecard-only (`binding_id: None`).
+                        // Warning/info/baseline-capped findings stay scorecard-only (`binding_id: None`).
                         let fp_occ = match prev_v.as_ref() {
                             Some(p) => p.occurrence,
                             None => prev
@@ -1924,6 +2012,15 @@ pub async fn run_health_suites(
                         };
                         (fp_occ, None)
                     };
+                    let baseline_capped = policy::infer_baseline_capped_in_suite(
+                        &v.gate_id,
+                        v.severity,
+                        explicit_cap,
+                        Some(&effective_status),
+                        binding_id.is_some(),
+                        &report.metrics,
+                        ratchet_ok,
+                    );
                     next_open.push(ActiveViolationState {
                         fingerprint: v.fingerprint.clone(),
                         gate_id: v.gate_id.clone(),
@@ -1936,6 +2033,7 @@ pub async fn run_health_suites(
                         last_seen_ms: now_ms,
                         occurrence: occ,
                         binding_id,
+                        baseline_capped,
                     });
                 }
 
@@ -1950,8 +2048,14 @@ pub async fn run_health_suites(
                                 && closed_binding_ids.insert(bid.clone())
                             {
                                 if let Some((bnode, binding)) = load_binding_node(store, &bid)? {
-                                    if close_resolved_health_binding(
-                                        store, caller, &bnode, binding, now_ms,
+                                    if close_resolved_health_binding_with_receipt(
+                                        store,
+                                        caller,
+                                        &bnode,
+                                        binding,
+                                        now_ms,
+                                        promoted_rev,
+                                        Some(trigger),
                                     )? {
                                         resolved_count += 1;
                                     }
@@ -1976,7 +2080,15 @@ pub async fn run_health_suites(
                         {
                             continue;
                         }
-                        if close_resolved_health_binding(store, caller, &bnode, binding, now_ms)? {
+                        if close_resolved_health_binding_with_receipt(
+                            store,
+                            caller,
+                            &bnode,
+                            binding,
+                            now_ms,
+                            promoted_rev,
+                            Some(trigger),
+                        )? {
                             resolved_count += 1;
                         }
                     }
@@ -2012,14 +2124,31 @@ pub async fn run_health_suites(
                     metric_values.insert(m.id.clone(), m.value);
                 }
 
+                let report_rev = trimmed_opt(report.revision.as_deref());
+                let sev_counts = count_violation_severities(&next_open);
+                let deduped_count = next_open.len();
+                let error_summary = if effective_status == "fail" {
+                    summarize_run_failure(&metric_ratchet_failures, &ratchet_failures, &next_open)
+                } else {
+                    None
+                };
                 prev.label = suite.display_label().to_string();
+                prev.description = suite
+                    .display_description()
+                    .map(str::to_string)
+                    .or_else(|| trimmed_opt(report.description.as_deref()));
                 prev.kind = suite.kind;
                 prev.gate = suite.gate;
                 prev.last_run_at_ms = now_ms;
+                prev.last_duration_ms = Some(duration_ms);
+                prev.last_trigger = Some(trigger_str.clone());
+                prev.last_revision = report_rev.clone();
+                prev.last_promoted_rev = promoted_rev;
                 prev.last_status = effective_status.clone();
                 prev.last_error = None;
+                prev.has_ratchet = has_ratchet;
                 prev.ratchet_ok = ratchet_ok;
-                prev.ratchet_failures = ratchet_failures.clone();
+                prev.ratchet_failures = metric_ratchet_failures.clone();
                 prev.ratchet_binding_id = next_ratchet_bid;
                 prev.metrics = report.metrics.clone();
                 prev.open_violations = next_open;
@@ -2027,16 +2156,46 @@ pub async fn run_health_suites(
                     ts_ms: now_ms,
                     status: effective_status.clone(),
                     ratchet_ok,
-                    violation_count: report.violations.len(),
+                    violation_count: deduped_count,
                     duration_ms,
+                    trigger: Some(trigger_str),
+                    revision: report_rev,
+                    promoted_rev,
+                    error_summary,
+                    severity_counts: Some(sev_counts),
                     metric_values,
                 });
                 trim_history(&mut prev.history, config.health.history_limit);
+
+                let post_ctx = policy::load_health_store_context(
+                    store,
+                    promoted_rev,
+                    load_all_bindings(store).unwrap_or_default(),
+                );
+                if !suite.trigger_paths.is_empty() {
+                    let (rel_rev, rel_at) = policy::resolve_last_relevant_promotion(
+                        &suite.trigger_paths,
+                        Some(&prev),
+                        &post_ctx,
+                    );
+                    prev.last_relevant_rev = rel_rev;
+                    prev.last_relevant_at_ms = rel_at;
+                }
+                let display_status = policy::evaluate_suite_severity(
+                    suite.gate,
+                    suite.ratchet_file.as_deref(),
+                    Some(&prev),
+                    &post_ctx,
+                    now_ms,
+                )
+                .display_status;
 
                 let mut trace_payload = json!({
                     "suite_id": suite.id,
                     "report_kind": report.kind,
                     "status": effective_status,
+                    "display_status": display_status.as_str(),
+                    "has_ratchet": has_ratchet,
                     "ratchet_ok": ratchet_ok,
                     "triage_emitted": emitted_count,
                     "triage_resolved": resolved_count,
@@ -2050,23 +2209,19 @@ pub async fn run_health_suites(
                         obj.insert("error_rule_occurrences".into(), json!(rule_occ));
                     }
                 }
-                commit_snapshot_cas(
-                    store,
-                    caller,
-                    &prev,
-                    prev_ver,
-                    Some(trace_payload),
-                )?;
+                commit_snapshot_cas(store, caller, &prev, prev_ver, Some(trace_payload))?;
 
                 out.triage_emitted += emitted_count;
                 out.triage_resolved += resolved_count;
                 out.results.push(HealthSuiteRunResult {
                     suite_id: suite.id.clone(),
                     status: effective_status,
+                    display_status,
+                    has_ratchet,
                     ratchet_ok,
-                    ratchet_failures,
+                    ratchet_failures: metric_ratchet_failures,
                     metrics_count: report.metrics.len(),
-                    violations_count: report.violations.len(),
+                    violations_count: deduped_count,
                     triage_emitted: emitted_count,
                     triage_resolved: resolved_count,
                     duration_ms,
@@ -2093,7 +2248,9 @@ pub async fn run_health_suites(
             {
                 continue;
             }
-            if close_resolved_health_binding(store, caller, &bnode, binding, now_ms)? {
+            if close_resolved_health_binding_with_receipt(
+                store, caller, &bnode, binding, now_ms, None, None,
+            )? {
                 out.triage_resolved += 1;
             }
         }
@@ -2115,20 +2272,50 @@ fn trim_history(history: &mut Vec<HealthHistoryPoint>, limit: usize) {
 pub struct HealthSuiteStatus {
     pub suite_id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub kind: HealthSuiteKind,
     pub gate: HealthGateMode,
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_promoted_rev: Option<u64>,
     pub last_status: String,
+    pub display_status: HealthDisplayStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_subtext: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    pub has_ratchet: bool,
     pub ratchet_ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ratchet_failures: Vec<String>,
+    pub freshness: HealthSuiteFreshness,
+    pub counts: HealthSuiteCounts,
+    #[serde(default)]
+    pub linked_tasks: Vec<String>,
     #[serde(default)]
     pub metrics: Vec<HealthMetric>,
     #[serde(default)]
     pub open_violations: Vec<ActiveViolationState>,
+    #[serde(default)]
+    pub violation_counts: HealthSeverityCounts,
     #[serde(default)]
     pub open_triage_count: usize,
     #[serde(default)]
@@ -2141,6 +2328,8 @@ pub struct HealthStatusReport {
     pub now_ms: i64,
     pub enabled: bool,
     pub ratchet_warn_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_promoted_rev: Option<u64>,
     pub open_triage_count: usize,
     pub suites: Vec<HealthSuiteStatus>,
 }
@@ -2156,8 +2345,9 @@ pub fn query_health_status(
         .map(|s| (s.suite_id.clone(), s))
         .collect();
 
+    let all_bindings = load_all_bindings(store)?;
     let mut open_triage_by_suite: BTreeMap<String, usize> = BTreeMap::new();
-    for (_node, binding) in load_all_bindings(store)? {
+    for (_node, binding) in &all_bindings {
         if let Some(sid) = binding.source_name.strip_prefix("health:") {
             let is_open = matches!(
                 binding.triage_state,
@@ -2168,41 +2358,105 @@ pub fn query_health_status(
             }
         }
     }
+    let current_promoted_rev = read_latest_promoted_rev(store);
+    let ctx = policy::load_health_store_context(store, current_promoted_rev, all_bindings);
 
     let mut suites = Vec::new();
     for cfg_suite in &config.health.suites {
         let snap = snapshots.remove(&cfg_suite.id);
-        let open_triage = open_triage_by_suite.get(&cfg_suite.id).copied().unwrap_or(0);
+        let open_triage = open_triage_by_suite
+            .get(&cfg_suite.id)
+            .copied()
+            .unwrap_or(0);
+        let cfg_desc = cfg_suite.display_description().map(str::to_string);
+        let schedule_cron = trimmed_opt(cfg_suite.schedule_cron.as_deref());
+        let trigger_paths = cfg_suite.trigger_paths.clone();
+        let ratchet_file = trimmed_opt(cfg_suite.ratchet_file.as_deref());
+        let sev = policy::evaluate_suite_severity(
+            cfg_suite.gate,
+            ratchet_file.as_deref(),
+            snap.as_ref(),
+            &ctx,
+            now_ms,
+        );
+        let freshness =
+            policy::project_configured_suite_freshness(cfg_suite, snap.as_ref(), &ctx, now_ms);
         match snap {
-            Some(s) => suites.push(HealthSuiteStatus {
-                suite_id: cfg_suite.id.clone(),
-                label: cfg_suite.display_label().to_string(),
-                kind: cfg_suite.kind,
-                gate: cfg_suite.gate,
-                enabled: cfg_suite.enabled,
-                last_run_at_ms: Some(s.last_run_at_ms),
-                last_status: s.last_status,
-                last_error: s.last_error,
-                ratchet_ok: s.ratchet_ok,
-                ratchet_failures: s.ratchet_failures,
-                metrics: s.metrics,
-                open_violations: s.open_violations,
-                open_triage_count: open_triage,
-                history: s.history,
-            }),
+            Some(mut s) => {
+                policy::annotate_snapshot_baseline_capped(&mut s, sev.ratchet_ok, &ctx);
+                let violation_counts = count_violation_severities(&s.open_violations);
+                let last_duration_ms = s
+                    .last_duration_ms
+                    .or_else(|| s.history.last().map(|h| h.duration_ms));
+                let ratchet_failures = if sev.ratchet_ok {
+                    Vec::new()
+                } else {
+                    s.ratchet_failures
+                };
+                suites.push(HealthSuiteStatus {
+                    suite_id: cfg_suite.id.clone(),
+                    label: cfg_suite.display_label().to_string(),
+                    description: cfg_desc.or(s.description),
+                    kind: cfg_suite.kind,
+                    gate: cfg_suite.gate,
+                    enabled: cfg_suite.enabled,
+                    configured: true,
+                    schedule_cron,
+                    trigger_paths,
+                    ratchet_file,
+                    timeout_secs: cfg_suite.timeout_secs,
+                    last_run_at_ms: Some(s.last_run_at_ms),
+                    last_duration_ms,
+                    last_trigger: s.last_trigger,
+                    last_revision: s.last_revision,
+                    last_promoted_rev: s.last_promoted_rev,
+                    last_status: s.last_status,
+                    display_status: sev.display_status,
+                    display_subtext: sev.display_subtext,
+                    last_error: s.last_error,
+                    has_ratchet: sev.has_ratchet,
+                    ratchet_ok: sev.ratchet_ok,
+                    ratchet_failures,
+                    freshness,
+                    counts: sev.counts,
+                    linked_tasks: sev.linked_tasks,
+                    metrics: s.metrics,
+                    open_violations: s.open_violations,
+                    violation_counts,
+                    open_triage_count: open_triage,
+                    history: s.history,
+                });
+            }
             None => suites.push(HealthSuiteStatus {
                 suite_id: cfg_suite.id.clone(),
                 label: cfg_suite.display_label().to_string(),
+                description: cfg_desc,
                 kind: cfg_suite.kind,
                 gate: cfg_suite.gate,
                 enabled: cfg_suite.enabled,
+                configured: true,
+                schedule_cron,
+                trigger_paths,
+                ratchet_file,
+                timeout_secs: cfg_suite.timeout_secs,
                 last_run_at_ms: None,
+                last_duration_ms: None,
+                last_trigger: None,
+                last_revision: None,
+                last_promoted_rev: None,
                 last_status: "pending".to_string(),
+                display_status: sev.display_status,
+                display_subtext: sev.display_subtext,
                 last_error: None,
+                has_ratchet: sev.has_ratchet,
                 ratchet_ok: true,
                 ratchet_failures: Vec::new(),
+                freshness,
+                counts: sev.counts,
+                linked_tasks: sev.linked_tasks,
                 metrics: Vec::new(),
                 open_violations: Vec::new(),
+                violation_counts: HealthSeverityCounts::default(),
                 open_triage_count: open_triage,
                 history: Vec::new(),
             }),
@@ -2210,8 +2464,33 @@ pub fn query_health_status(
     }
 
     // Preserve any persisted suites not currently in config (e.g., disabled/removed history).
-    for (sid, s) in snapshots {
+    for (sid, mut s) in snapshots {
         let open_triage = open_triage_by_suite.get(&sid).copied().unwrap_or(0);
+        let sev = policy::evaluate_suite_severity(s.gate, None, Some(&s), &ctx, now_ms);
+        let freshness = evaluate_suite_freshness(&SuiteFreshnessInput {
+            configured: false,
+            enabled: false,
+            schedule_cron: None,
+            trigger_paths: &[],
+            last_run_at_ms: Some(s.last_run_at_ms),
+            last_promoted_rev: s.last_promoted_rev,
+            current_promoted_rev,
+            last_relevant_rev: None,
+            last_relevant_at_ms: None,
+            fix_promoted_since_run: false,
+            fix_promoted_at_ms: None,
+            now_ms,
+        });
+        policy::annotate_snapshot_baseline_capped(&mut s, sev.ratchet_ok, &ctx);
+        let violation_counts = count_violation_severities(&s.open_violations);
+        let last_duration_ms = s
+            .last_duration_ms
+            .or_else(|| s.history.last().map(|h| h.duration_ms));
+        let ratchet_failures = if sev.ratchet_ok {
+            Vec::new()
+        } else {
+            s.ratchet_failures
+        };
         suites.push(HealthSuiteStatus {
             suite_id: sid,
             label: if s.label.is_empty() {
@@ -2219,16 +2498,33 @@ pub fn query_health_status(
             } else {
                 s.label
             },
+            description: s.description,
             kind: s.kind,
             gate: s.gate,
             enabled: false,
+            configured: false,
+            schedule_cron: None,
+            trigger_paths: Vec::new(),
+            ratchet_file: None,
+            timeout_secs: None,
             last_run_at_ms: Some(s.last_run_at_ms),
+            last_duration_ms,
+            last_trigger: s.last_trigger,
+            last_revision: s.last_revision,
+            last_promoted_rev: s.last_promoted_rev,
             last_status: s.last_status,
+            display_status: sev.display_status,
+            display_subtext: sev.display_subtext,
             last_error: s.last_error,
-            ratchet_ok: s.ratchet_ok,
-            ratchet_failures: s.ratchet_failures,
+            has_ratchet: sev.has_ratchet,
+            ratchet_ok: sev.ratchet_ok,
+            ratchet_failures,
+            freshness,
+            counts: sev.counts,
+            linked_tasks: sev.linked_tasks,
             metrics: s.metrics,
             open_violations: s.open_violations,
+            violation_counts,
             open_triage_count: open_triage,
             history: s.history,
         });
@@ -2239,6 +2535,7 @@ pub fn query_health_status(
         now_ms,
         enabled: config.enabled && config.health.enabled,
         ratchet_warn_pct: config.health.ratchet_warn_pct,
+        current_promoted_rev,
         open_triage_count,
         suites,
     })

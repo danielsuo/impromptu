@@ -15,10 +15,11 @@ use crate::hooks::{
 };
 use crate::orm::{
     prepare_typed_node, EdgeBackfillReport, EdgeBackfillRule, EdgeKind, EdgeSchema, Filter,
-    GraphSchemaProvider, GraphSchemaRegistry, NodeSchema, RowData, SqlVal, StoreRecord, TableQuery,
+    GraphSchemaProvider, GraphSchemaRegistry, GraphValidationIssue, GraphValidationReport,
+    NodeSchema, RowData, SqlVal, StoreRecord, TableQuery,
     TableSchema, TableSpec, TypedEdge, TypedEdgeRecord, TypedNode, VersionedNode, VersionedRow,
 };
-use crate::policy::{ProtectedWrites, PROTECTED_WRITES_PLUGIN};
+use crate::policy::{validate_node_with_builtin_state, ProtectedWrites, PROTECTED_WRITES_PLUGIN};
 use crate::pubsub::PublishHub;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::tools::{StoreRouter, StoreSlot};
@@ -216,6 +217,43 @@ impl Store {
             None => self.protected_writes.schema_registry(),
         }
     }
+    /// Returns `true` when `kind` is registered on this store's active [`GraphSchemaRegistry`].
+    pub fn has_registered_node_kind(&self, kind: &str) -> bool {
+        match &self.hooks {
+            Some(h) => h.has_registered_node_kind(kind),
+            None => self.protected_writes.schema_registry().node_schema(kind).is_some(),
+        }
+    }
+    /// Namespaces `tag` as `topic:<tag>` when it collides with any registered sibling [`NodeKind`]
+    /// (either on this store's active [`GraphSchemaRegistry`] or in the process-wide known-kind
+    /// registry) distinct from `own_kind`.
+    pub fn namespace_sibling_kind_tag(&self, tag: &str, own_kind: &str) -> String {
+        if tag != own_kind
+            && (self.has_registered_node_kind(tag) || crate::orm::is_known_node_kind_tag(tag))
+        {
+            format!("{}{tag}", crate::orm::TOPIC_TAG_PREFIX)
+        } else {
+            tag.to_string()
+        }
+    }
+    /// Returns the currently active `mutable_tag_prefixes` (reflecting in-place
+    /// [`Self::update_protected_writes`] extensions on hooked stores).
+    pub fn mutable_tag_prefixes(&self) -> Vec<String> {
+        self.hooks
+            .as_deref()
+            .and_then(StoreHooks::live_protected_writes_cloned)
+            .map(|pw| pw.mutable_tag_prefixes)
+            .unwrap_or_else(|| self.protected_writes.mutable_tag_prefixes.clone())
+    }
+    /// Clones the live [`ProtectedWrites`] policy (including its current [`GraphSchemaRegistry`]
+    /// snapshot after [`Self::update_protected_writes`] and schema registrations) for a sibling
+    /// store without aliasing future mutations back onto `self`.
+    pub(crate) fn clone_live_protected_writes(&self) -> ProtectedWrites {
+        self.hooks
+            .as_deref()
+            .and_then(StoreHooks::live_protected_writes_cloned)
+            .unwrap_or_else(|| self.protected_writes.clone())
+    }
     /// Registers [`NodeSchema`]s / [`EdgeSchema`]s enforced in O(1) inside [`ProtectedWrites`]
     /// without adding any extra `store.commit.before` hooks.
     pub fn register_graph_schemas(
@@ -256,6 +294,12 @@ impl Store {
             "cannot toggle require_non_empty_edge_kinds on unhooked/remote Store".to_string()
         })?;
         hooks.set_require_non_empty_edge_kinds(require)
+    }
+    pub fn set_schema_warn_only(&self, warn_only: bool) -> Result<(), String> {
+        let hooks = self.hooks.as_ref().ok_or_else(|| {
+            "cannot toggle schema warn_only on unhooked/remote Store".to_string()
+        })?;
+        hooks.set_schema_warn_only(warn_only)
     }
     /// Mutates this store's commit-hook `Context` (e.g. registering `store.commit.before`/`.after`
     /// `Func`s or tuning `max_event_depth`).
@@ -370,8 +414,8 @@ impl Store {
         let Some(sib_backend) = self.backend.open_sibling(filename)? else {
             return Ok(None);
         };
-        let mut sib =
-            Store::from_backend(sib_backend).with_protected_writes(self.protected_writes.clone());
+        let mut sib = Store::from_backend(sib_backend)
+            .with_protected_writes(self.clone_live_protected_writes());
         sib.sibling_name = Some(clean);
         Ok(Some(sib))
     }
@@ -395,11 +439,14 @@ impl Store {
                     next.func(f.clone());
                 }
             }
-            if let Ok(rebuilt) = StoreHooks::new_with_schema_handle(
+            let stored_policy = policy.shared_clone();
+            let schema_handle = policy.schema_handle();
+            if let Ok(rebuilt) = StoreHooks::new_with_policy_and_schema(
                 existing.store_id().to_string(),
                 Arc::clone(&self.backend),
                 next,
-                Some(policy.schema_handle()),
+                Some(stored_policy),
+                Some(schema_handle),
             ) {
                 self.hooks = Some(rebuilt);
             }
@@ -699,6 +746,123 @@ impl Store {
     rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
     rd_fn!(SyncMeta, sync_meta() -> StoreSyncMeta => StoreRead::SyncMeta);
     rd_fn!(Snapshot, read_snapshot(reads: Vec<StoreRead>) -> StoreSnapshot => StoreRead::Snapshot { reads });
+    /// Updates the live [`ProtectedWrites`] policy on this store while preserving its shared
+    /// [`GraphSchemaRegistry`] handle.
+    pub fn update_protected_writes(
+        &self,
+        f: impl FnOnce(&mut ProtectedWrites),
+    ) -> Result<bool, String> {
+        match &self.hooks {
+            Some(h) => h.update_protected_writes(f),
+            None => Err(
+                "update_protected_writes requires an authoritative hooked Store (not a remote RPC client)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Keyset-paginated active (`deleted == false`) nodes ordered by `id ASC` (`id > after_id`).
+    pub fn active_nodes_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Node>, String> {
+        self.backend.active_nodes_page(after_id, limit)
+    }
+
+    /// Audits every active node and every edge in this store under strict enforcement of its
+    /// currently registered [`GraphSchemaRegistry`] (forcing `enforce_registered_schemas = true`
+    /// and `require_non_empty_edge_kinds = true`).
+    pub fn validate_graph_strict(&self) -> Result<GraphValidationReport, String> {
+        let mut reg = self.graph_schema_registry();
+        reg.enforce_registered_schemas = true;
+        reg.require_non_empty_edge_kinds = true;
+        self.validate_graph_against(&reg)
+    }
+
+    /// Audits every active node and every edge in this store against `registry` (forcing
+    /// `enforce_registered_schemas = true` and `require_non_empty_edge_kinds = true`), using
+    /// the exact same rules enforced at pre-commit time by [`ProtectedWrites`].
+    pub fn validate_graph_against(
+        &self,
+        registry: &GraphSchemaRegistry,
+    ) -> Result<GraphValidationReport, String> {
+        const PAGE_SIZE: usize = 500;
+        let mut reg = registry.clone();
+        reg.enforce_registered_schemas = true;
+        reg.require_non_empty_edge_kinds = true;
+
+        let mut report = GraphValidationReport::default();
+        let mut node_tags: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.active_nodes_page(cursor.as_deref(), PAGE_SIZE)?;
+            if page.is_empty() {
+                break;
+            }
+            let done = page.len() < PAGE_SIZE;
+            cursor = page.last().map(|n| n.id.clone());
+            for node in page {
+                report.nodes_scanned += 1;
+                if let Err(err) = validate_node_with_builtin_state(
+                    &reg,
+                    Some(&node.id),
+                    None,
+                    &node.tags,
+                    &node.body,
+                ) {
+                    report.node_errors.push(GraphValidationIssue {
+                        subject: node.id.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                node_tags.insert(node.id, node.tags);
+            }
+            if done {
+                break;
+            }
+        }
+
+        for edge in self.edge_list(None, None)? {
+            report.edges_scanned += 1;
+            let subject = format!("{} --{}--> {}", edge.src, edge.kind, edge.dst);
+            let raw_kind = (!edge.kind.is_empty()).then_some(edge.kind.as_str());
+            let edge_schema = match reg.validate_put_edge_schema(raw_kind, &edge.kind) {
+                Ok(s) => s,
+                Err(message) => {
+                    report.edge_errors.push(GraphValidationIssue { subject, message });
+                    continue;
+                }
+            };
+            let dst_handle = match Handle::parse(&edge.dst) {
+                Ok(h) => h,
+                Err(message) => {
+                    report.edge_errors.push(GraphValidationIssue { subject, message });
+                    continue;
+                }
+            };
+            if let Some(schema) = edge_schema {
+                if schema.constrains_source() || schema.constrains_target() {
+                    let src_tags = node_tags.get(&edge.src).map(Vec::as_slice);
+                    let dst_tags = match &dst_handle {
+                        Handle::Node(nid) => node_tags.get(nid).map(Vec::as_slice),
+                        Handle::Human(_) | Handle::Agent(_) => {
+                            node_tags.get(&edge.dst).map(Vec::as_slice)
+                        }
+                        Handle::Role(_) => None,
+                    };
+                    if let Err(message) =
+                        schema.validate_endpoints(&edge.src, src_tags, &dst_handle, dst_tags)
+                    {
+                        report.edge_errors.push(GraphValidationIssue { subject, message });
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
     pub fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
         self.backend.query_tagged_page(req)
     }

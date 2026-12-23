@@ -59,8 +59,7 @@
       flex: 0 0 auto;
       gap: var(--imp-space-2);
       inline-size: 100%;
-      padding-block: var(--imp-space-2);
-      padding-inline: var(--imp-space-3);
+      padding: var(--imp-space-2) var(--imp-space-3);
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
       background: var(--imp-surface-2);
       color: var(--imp-fg);
@@ -185,9 +184,6 @@
       background: none;
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-2xs);
-      font-weight: var(--imp-fw-medium);
-      cursor: pointer;
-      touch-action: manipulation;
     }
 
     .swarm-activity-toggle-pill {
@@ -221,7 +217,7 @@
       .swarm-activity-toggle {
         min-block-size: max(2.75rem, var(--imp-touch-min));
         min-inline-size: max(2.75rem, var(--imp-touch-min));
-        margin-block: calc(-1 * var(--imp-space-1));
+        margin-block: calc(0px - var(--imp-space-1));
       }
 
       .swarm-activity-toggle-pill {
@@ -358,8 +354,7 @@
     }
 
     .swarm-activity-step {
-      padding-block: var(--imp-space-0h);
-      padding-inline: var(--imp-space-2);
+      padding: var(--imp-space-0h) var(--imp-space-2);
       border-radius: var(--imp-radius-xs);
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-2xs);
@@ -378,7 +373,6 @@
     }
 
     .swarm-activity-step-icon {
-      flex: 0 0 auto;
       color: var(--imp-ok);
     }
 

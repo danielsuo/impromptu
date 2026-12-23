@@ -26,7 +26,7 @@ imports.
 - `ui/omnibox.{ts,css}` (`workbench.omnibox`): Deterministic Omni vs Thread
   targeting, isolated 64-target drafts, `@mention` & `/` command providers,
   code-fence-safe mention extraction, durable offline outbox, and strict
-  2-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`) + live user
+  3-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live user
   `[ui.shortcuts].bindings` reload.
 - `ui/feedback.{ts,css}` (`workbench.feedback`): Silent pre-dialog secret-masked
   viewport capture, lazy-loaded `<imp-canvas-annotator>`, sanitized diagnostic

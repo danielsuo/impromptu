@@ -10,7 +10,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use impromptu_core::{Context, Event, Input};
 use impromptu_github::{
-    EDGE_REPLY_TO, Github, GithubClient, GithubCommitLookupReq, GithubEngine,
+    EDGE_REPLIES_TO, Github, GithubClient, GithubCommitLookupReq, GithubEngine,
     GithubIssueCommentReq, GithubIssueCreateReq, GithubIssueListReq, GithubIssueUpdateReq,
     GithubPluginConfig, GithubRepoConfig, GithubRepoPreviewReq, GithubSyncReq, IssueStateFilter,
     KIND_GITHUB_COMMENT, KIND_GITHUB_ISSUE, KIND_GITHUB_ISSUE_IDEM, MAX_PREVIEW_TEXT_BYTES,
@@ -789,14 +789,21 @@ async fn incremental_sync_etag_pagination_and_store_query() {
         .expect("comment 101 in store");
     assert!(comment101.tags.contains(&KIND_GITHUB_COMMENT.to_string()));
     assert!(comment101.tags.contains(&TAG_SELF.to_string()));
+    assert_eq!(EDGE_REPLIES_TO, "replies_to");
     let edges = store
         .edge_list_by_kind(
             Some("gh:comment:octo:impromptu:101"),
             None,
-            Some(EDGE_REPLY_TO),
+            Some(EDGE_REPLIES_TO),
         )
         .unwrap();
     assert_eq!(edges.len(), 1);
+    assert!(
+        store
+            .edge_list_by_kind(Some("gh:comment:octo:impromptu:101"), None, Some("reply_to"))
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         edges[0].dst,
         Handle::Node("gh:issue:octo:impromptu:1".into()).as_str()

@@ -19,8 +19,8 @@ use impromptu_core::Func;
 use impromptu_turn::{DoorClass, ToolCall, TurnState as State};
 use impromptu_store::{
     is_human_principal, is_store_principal, next_numbered_id, store_table, validate_id,
-    validate_non_empty, Caller, CommitOp, Filter, Node, NodeQuery, NodeTagEntry, OrderBy,
-    Precondition, Store, TableQuery, VersionedRow, STORE_PRINCIPAL,
+    validate_non_empty, Caller, CommitError, CommitOp, Filter, Node, NodeQuery, NodeTagEntry,
+    OrderBy, Precondition, SqlVal, Store, TableQuery, VersionedRow, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 pub const TOOL_NODE_KIND: &str = "tool";
+pub const TOOL_GRANTS_TABLE: &str = "tool_grants";
+pub(crate) const MAX_GRANT_ALLOC_ATTEMPTS: usize = 8;
 pub const TIER3_OWNER_ONLY_TAG: &str = "tier:owner-only";
 pub const DISABLED_TAG: &str = "disabled";
 pub const OVERRIDE_ALLOW_TAG: &str = "override:allow";
@@ -105,6 +107,8 @@ store_table! {
             granted_by: Text,
             reason: Option<Text>,
             expires_at: Option<Int>,
+            #[serde(default)]
+            one_shot: Bool,
             revoked: Bool,
             created_at: Int,
         },
@@ -123,10 +127,27 @@ pub struct GrantToolAccessReq {
     pub effect: Option<ToolGrantEffect>,
     pub reason: Option<String>,
     pub ttl_ms: Option<i64>,
+    #[serde(default)]
+    pub one_shot: bool,
 }
 
 pub fn ensure_tool_grant_table(store: &Store) -> Result<(), String> {
     store.ensure_record_table::<ToolGrant>()
+}
+
+pub(crate) fn allocate_grant_id_candidate(store: &Store, attempt: usize) -> Result<String, String> {
+    let existing: Vec<String> =
+        store.try_table_list::<ToolGrant>()?.into_iter().map(|g| g.id).collect();
+    let base = next_numbered_id("grant", existing.iter().map(String::as_str));
+    if attempt == 0 {
+        return Ok(base);
+    }
+    let seq = base
+        .strip_prefix("grant")
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(1)
+        .saturating_add(attempt as u64);
+    Ok(format!("grant{seq}"))
 }
 
 pub fn grant_tool_access(
@@ -149,27 +170,52 @@ pub fn grant_tool_access(
         }
     }
     let now = store.now_ms();
-    let id = match req.id.as_deref() {
-        Some(raw) => validate_id("grant id", raw)?.to_string(),
-        None => {
-            let existing: Vec<String> =
-                store.try_table_list::<ToolGrant>()?.into_iter().map(|g| g.id).collect();
-            next_numbered_id("grant", existing.iter().map(String::as_str))
-        }
-    };
-    let rec = ToolGrant {
+    let target = req.target.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let effect = req.effect.unwrap_or(ToolGrantEffect::Allow).as_str().to_string();
+    let granted_by = caller.principal.trim().to_string();
+    let reason = req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let expires_at = req.ttl_ms.map(|ttl| now.saturating_add(ttl));
+    let build_rec = |id: String| ToolGrant {
         id,
-        principal,
-        scope,
-        target: req.target.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        effect: req.effect.unwrap_or(ToolGrantEffect::Allow).as_str().to_string(),
-        granted_by: caller.principal.trim().to_string(),
-        reason: req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        expires_at: req.ttl_ms.map(|ttl| now.saturating_add(ttl)),
+        principal: principal.clone(),
+        scope: scope.clone(),
+        target: target.clone(),
+        effect: effect.clone(),
+        granted_by: granted_by.clone(),
+        reason: reason.clone(),
+        expires_at,
+        one_shot: req.one_shot,
         revoked: false,
         created_at: now,
     };
-    store.table_put(caller, &rec, None, false)
+    if let Some(raw) = req.id.as_deref() {
+        let id = validate_id("grant id", raw)?.to_string();
+        return store.table_put(caller, &build_rec(id), None, false);
+    }
+    for attempt in 0..MAX_GRANT_ALLOC_ATTEMPTS {
+        let id = allocate_grant_id_candidate(store, attempt)?;
+        let rec = build_rec(id.clone());
+        let pre = [Precondition::TableVersion {
+            table: TOOL_GRANTS_TABLE.to_string(),
+            pk: SqlVal::Text(id.clone()),
+            expected: 0,
+        }];
+        let ops = [CommitOp::table_put(&granted_by, &rec, false)?];
+        match store.commit_as(caller, &pre, &ops) {
+            Ok(_) => {
+                return store
+                    .table_get_versioned::<ToolGrant>(id.as_str())?
+                    .ok_or_else(|| format!("inserted tool grant '{id}' missing after commit"));
+            }
+            Err(CommitError::PreconditionFailed(_)) if attempt + 1 < MAX_GRANT_ALLOC_ATTEMPTS => {
+                continue;
+            }
+            Err(err) => return Err(String::from(err)),
+        }
+    }
+    Err(format!(
+        "exhausted {MAX_GRANT_ALLOC_ATTEMPTS} attempts allocating unique tool grant id"
+    ))
 }
 
 pub fn revoke_tool_grant(store: &Store, caller: &Caller, grant_id: &str) -> Result<bool, String> {

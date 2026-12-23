@@ -753,6 +753,10 @@ export function createAgentLifecycleController(doc, sig, deps) {
         const key = id.toLowerCase();
         if (!id || sig.aborted || !canCall(action))
             return Promise.resolve(null);
+        if (deps.isOffline?.()) {
+            notify('warn', 'Unavailable offline');
+            return Promise.resolve({ ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' });
+        }
         const cur = inflight.get(key);
         if (cur)
             return cur.action === action ? cur.promise : Promise.resolve(null);
@@ -864,6 +868,10 @@ export function createAgentLifecycleController(doc, sig, deps) {
     const request = (state, action) => {
         if (state.disabledReason || state.action !== action || !canCall(action))
             return Promise.resolve(null);
+        if (deps.isOffline?.()) {
+            notify('warn', 'Unavailable offline');
+            return Promise.resolve({ ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' });
+        }
         const key = normKey(state.id);
         if (activePending(overlay.peek().get(key), now())) {
             const cur = inflight.get(key);
@@ -884,11 +892,13 @@ export function createAgentLifecycleController(doc, sig, deps) {
                     disabled: true,
                 }];
         }
-        const locked = Boolean(state.disabledReason);
+        const off = Boolean(deps.isOffline?.());
+        const locked = Boolean(state.disabledReason) || off;
+        const sfx = off ? ' (Unavailable offline)' : '';
         if (state.action === 'stop' && canCall('stop')) {
             return [{
                     id: 'stop',
-                    label: !locked && state.midTurn ? 'Stop…' : 'Stop',
+                    label: `${!locked && state.midTurn ? 'Stop…' : 'Stop'}${sfx}`,
                     tone: 'danger',
                     ...(locked ? { disabled: true } : { onSelect: () => { void request(state, 'stop'); } }),
                 }];
@@ -896,7 +906,7 @@ export function createAgentLifecycleController(doc, sig, deps) {
         if (state.action === 'resume' && canCall('resume')) {
             return [{
                     id: 'resume',
-                    label: 'Resume',
+                    label: `Resume${sfx}`,
                     ...(locked ? { disabled: true } : { onSelect: () => { void request(state, 'resume'); } }),
                 }];
         }
@@ -991,8 +1001,10 @@ export function createAgentLifecycleController(doc, sig, deps) {
                 const showResume = pending ? pending.action === 'resume' : (state.action === 'resume' && canCall('resume'));
                 const stopBusy = pending?.action === 'stop';
                 const resumeBusy = pending?.action === 'resume';
-                const locked = Boolean(state.disabledReason);
-                const lockSuffix = state.disabledReason ? ` (${state.disabledReason})` : '';
+                const off = Boolean(deps.isOffline?.());
+                const reason = off ? 'Unavailable offline' : state.disabledReason;
+                const locked = Boolean(reason);
+                const lockSuffix = reason ? ` (${reason})` : '';
                 const handle = displayHandle(state.id);
                 syncBtn(stopBtn, showStop, stopBusy, locked, stopBusy ? `Stopping ${handle}` : `Stop ${handle}${lockSuffix}`);
                 syncBtn(resumeBtn, showResume, resumeBusy, locked, resumeBusy ? `Resuming ${handle}` : `Resume ${handle}${lockSuffix}`);
@@ -1080,15 +1092,17 @@ export function createAgentDeleteDialog(doc, sig, deps) {
     let target = null;
     let busy = false;
     const sync = () => {
+        const off = Boolean(deps.isOffline?.());
         confirm.loading = busy;
-        confirm.disabled = busy || Boolean(target?.requireForce && !forceChk.checked);
+        confirm.disabled = busy || off || Boolean(target?.requireForce && !forceChk.checked);
+        confirm.title = off ? 'Unavailable offline' : '';
         cancel.disabled = busy;
     };
     forceChk.addEventListener('imp-change', sync, { signal: sig });
     cancel.addEventListener('click', () => { if (!busy)
         dlg.open = false; }, { signal: sig });
     confirm.addEventListener('click', () => {
-        if (busy || !target)
+        if (busy || !target || deps.isOffline?.())
             return;
         const cur = target;
         if (cur.requireForce && !forceChk.checked)
@@ -1121,6 +1135,7 @@ export function createAgentDeleteDialog(doc, sig, deps) {
     }, { signal: sig });
     return {
         element: dlg,
+        sync,
         open: (agent, rawNode) => {
             const isPool = agent.isPool === true;
             if (isPool && agent.poolWritable === false)

@@ -237,6 +237,9 @@ const flush = async (): Promise<void> => { await Promise.resolve(); await Promis
 
 const makePlugin = (name: string, hash: string, bundled = true): WorkbenchPluginEntry => ({
   name,
+  sha16: hash,
+  trust: 'first-party',
+  ring: 'ring1a',
   entryUrl: `/plugin-assets/${name}/${hash}/ui/dist/index.js`,
   ...(name === 'workbench' ? { bootUrl: `/plugin-assets/${name}/${hash}/ui/dist/boot.js` } : {}),
   ...(bundled
@@ -626,7 +629,10 @@ describe('stylesheet atomic swap & recovery (task-fw-1be19ef922b72ad5)', () => {
 
     // shell.ts must load workbench styles in loadAndRegisterEntries while skipping JS re-import.
     const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
-    assert.match(shellSrc, /const wbEntry = entries\.find\(\(e\) => e\.name === 'workbench'\);/);
+    assert.match(
+      shellSrc,
+      /const wbEntry = entries\.find\(\s*\(e\) => e\.name === 'workbench' && !disabledSet\.has\(e\.name\) && isFirstPartyPluginEntry\(e\),\s*\);/,
+    );
     assert.match(shellSrc, /const wbCssReady = wbEntry \? ensurePluginStylesLoaded\(wbEntry\) : Promise\.resolve\(true\);/);
 
     ac.abort();
