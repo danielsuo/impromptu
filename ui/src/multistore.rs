@@ -404,7 +404,7 @@ fn collect_federated_state_with_catalog(
     let switch_plan = crate::api_observatory::build_switch_plan(
         &agents,
         &obs.models,
-        &obs.bucket_rows,
+        &obs.profile_rows,
         now_ms,
     );
     let user_name = crate::resolve_human_user(cfg);
@@ -433,7 +433,7 @@ fn collect_federated_state_with_catalog(
         "feedback": &cat.feedback,
         "models": &obs.slim_models,
         "default_model": &obs.default_model,
-        "quota_buckets": &obs.slim_quota_buckets,
+        "quota_profiles": &obs.slim_quota_profiles,
         "switch_plan": switch_plan,
         "usage_summary": &obs.usage_summary,
         "skills": &cat.skills,

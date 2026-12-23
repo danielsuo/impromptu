@@ -7,7 +7,6 @@ import CoreFoundation
 /// iOS companion app (`specs/mobile-native.md` and `specs/offline.md`).
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
-    public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
     public static let defaultAppVersion = "0.1.0"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
@@ -17,7 +16,7 @@ public enum ImpromptuConstants {
     public static let appMinProtocolVersion = 1
     public static let appMaxProtocolVersion = 1
 
-    /// Tier 2 `InstanceRegistry` key in App Group `UserDefaults` (§3.5).
+    /// Tier 2 `InstanceRegistry` key in app `UserDefaults` (§3.5).
     public static let registryStorageKey = "imp.instances.v1"
     public static let registryVersion = 1
     public static let maxAliasLength = 80

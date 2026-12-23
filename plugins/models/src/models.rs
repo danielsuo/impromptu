@@ -48,15 +48,166 @@ store_table! {
     }
 }
 
-pub use crate::quota::{
-    append_quota_sample, ensure_quota_tables, list_quota_buckets, prune_quota_samples,
-    query_quota_history, upsert_quota_bucket, ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket,
-    QuotaSample, MAX_QUOTA_QUERY_LIMIT, MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_SAMPLE_RETENTION_MS,
-};
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProbe {
+    pub target: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probed_at_ms: Option<i64>,
+}
+
+impl ModelProbe {
+    pub fn redacted(mut self) -> Self {
+        self.detail = self.detail.map(|d| redact_secrets(&d));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelEndpoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backing_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ModelEndpoint {
+    pub fn redacted(mut self) -> Self {
+        self.url = self.url.map(|s| redact_secrets(&s));
+        self.project = self.project.map(|s| redact_secrets(&s));
+        self.target_id = self.target_id.map(|s| redact_secrets(&s));
+        self.backing_model = self.backing_model.map(|s| redact_secrets(&s));
+        self.serving_path = self.serving_path.map(|s| redact_secrets(&s));
+        self.config_path = self.config_path.map(|s| redact_secrets(&s));
+        self.config_url = self.config_url.map(|s| redact_secrets(&s));
+        self.detail = self.detail.map(|s| redact_secrets(&s));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_bucket_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rewrites: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dropped_from: Vec<String>,
+    pub in_config: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_shorthand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_weights: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<ModelProbe>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<ModelEndpoint>,
+}
+
+const MODEL_META_KEYS: &[&str] = &[
+    "bucket_key",
+    "effective_bucket_keys",
+    "slot_id",
+    "surface",
+    "aliases",
+    "rewrites",
+    "dropped_from",
+    "in_config",
+    "cost_summary",
+    "cost_shorthand",
+    "cost_weights",
+    "probes",
+    "endpoints",
+];
+
+impl ModelMeta {
+    pub fn from_value(v: &Value) -> Self {
+        serde_json::from_value::<Self>(v.clone()).unwrap_or_default()
+    }
+
+    pub fn redacted(mut self) -> Self {
+        let mut deduped = Vec::new();
+        for bk in self.effective_bucket_keys {
+            let clean = redact_secrets(bk.trim());
+            if !clean.is_empty() && !deduped.contains(&clean) {
+                deduped.push(clean);
+            }
+        }
+        self.effective_bucket_keys = deduped;
+        self.slot_id = self
+            .slot_id
+            .map(|s| redact_secrets(s.trim()))
+            .filter(|s| !s.is_empty());
+        self.cost_summary = self.cost_summary.map(|s| redact_secrets(&s));
+        self.cost_shorthand = self.cost_shorthand.map(|s| redact_secrets(&s));
+        self.cost_weights = self.cost_weights.map(|v| redact_json(&v));
+        self.probes = self.probes.into_iter().map(ModelProbe::redacted).collect();
+        self.endpoints = self.endpoints.into_iter().map(ModelEndpoint::redacted).collect();
+        self
+    }
+
+    pub fn merge_into(&self, target: &mut Value) {
+        if !target.is_object() {
+            *target = json!({});
+        }
+        let clean = self.clone().redacted();
+        let serialized = serde_json::to_value(&clean).unwrap_or_else(|_| json!({}));
+        let Some(dst) = target.as_object_mut() else {
+            return;
+        };
+        for key in MODEL_META_KEYS {
+            dst.remove(*key);
+        }
+        if let Value::Object(src) = serialized {
+            for (k, v) in src {
+                dst.insert(k, v);
+            }
+        }
+        *target = redact_json(&Value::Object(std::mem::take(dst)));
+    }
+}
 
 pub fn ensure_model_tables(store: &Store) -> Result<(), String> {
-    store.ensure_record_table::<Model>()?;
-    ensure_quota_tables(store)
+    store.ensure_record_table::<Model>()
 }
 
 fn opt_str(v: &Value) -> Option<String> {

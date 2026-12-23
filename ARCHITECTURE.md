@@ -97,8 +97,8 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         GitHub Issues/comment sync, commit landing checks, and leak guards.
     -   `plugins/knowledge/` (`impromptu_knowledge`): Store-backed versioned
         artifacts, hybrid fuzzy search, and shared-decision memory helpers.
-    -   `plugins/models/` (`impromptu_models`): Store catalog/quota ORM
-        (`models`, `quota_buckets` / `quota_samples`), typed `CatalogDelta`
+    -   `plugins/models/` (`impromptu_models`): Store catalog/quota tables
+        (`models`, `quota_profiles` / `quota_snapshots`), typed `CatalogDelta`
         applier, and `impromptu-models` OOP server.
     -   `plugins/services/` (`impromptu_services`): Shared headless startup
         bootstrap (`AgentServices`, `StartupDiagnostic`), `PluginHost`,

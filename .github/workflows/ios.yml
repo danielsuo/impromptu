@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ios-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   build-and-test:
@@ -72,6 +72,7 @@ jobs:
             mobile/ios/Impromptu.xcodeproj/project.pbxproj
           bash -n mobile/ios/scripts/sync_web_phase.sh
           bash -n mobile/ios/scripts/archive_testflight.sh
+          bash -n mobile/ios/scripts/bootstrap_testflight.sh
 
       - name: Run ImpromptuIOSCore Swift package tests
         run: |
@@ -155,7 +156,6 @@ jobs:
           ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
           ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
           IMP_BUNDLE_IDENTIFIER: ${{ vars.IMP_IOS_BUNDLE_IDENTIFIER }}
-          IMP_APP_GROUP_IDENTIFIER: ${{ vars.IMP_IOS_APP_GROUP_IDENTIFIER }}
           RAW_REF: ${{ github.ref }}
           RAW_MARKETING_VERSION: ${{ inputs.marketing_version }}
           CURRENT_PROJECT_VERSION: ${{ github.run_number }}

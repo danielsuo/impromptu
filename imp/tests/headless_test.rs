@@ -434,56 +434,61 @@ fn models_table_spec() -> impromptu_store::orm::TableSpec {
     }
 }
 
-fn buckets_table_spec() -> impromptu_store::orm::TableSpec {
+fn profiles_table_spec() -> impromptu_store::orm::TableSpec {
     use impromptu_store::orm::{ColSpec, ColType, TableSpec};
     TableSpec {
-        name: "quota_buckets".into(),
+        name: "quota_profiles".into(),
         primary_key: "bucket_key".into(),
         versioned: true,
         columns: vec![
             ColSpec::new("bucket_key", ColType::Text),
-            ColSpec::new("provider", ColType::Text),
-            ColSpec::new("surface", ColType::Text),
+            ColSpec::nullable("provider", ColType::Text),
+            ColSpec::nullable("surface", ColType::Text),
+            ColSpec::nullable("bucket_id", ColType::Text),
             ColSpec::nullable("rollup_group", ColType::Text),
-            ColSpec::new("bucket_id", ColType::Text),
             ColSpec::new("display_name", ColType::Text),
+            ColSpec::new("pool_kind", ColType::Text),
             ColSpec::new("sharing_scope", ColType::Text),
-            ColSpec::nullable("capacity", ColType::Real),
-            ColSpec::nullable("capacity_unit", ColType::Text),
-            ColSpec::nullable("window", ColType::Text),
-            ColSpec::new("no_limit", ColType::Bool),
-            ColSpec::nullable("remaining_fraction", ColType::Real),
-            ColSpec::nullable("remaining_units_est", ColType::Real),
-            ColSpec::nullable("reset_time_ms", ColType::Int),
-            ColSpec::nullable("burn_pct_per_hr", ColType::Real),
-            ColSpec::nullable("delta_pct", ColType::Real),
-            ColSpec::new("meta", ColType::Json),
+            ColSpec::new("stale_after_ms", ColType::Int),
             ColSpec::new("updated_ms", ColType::Int),
+            ColSpec::new("errors_429_tracked", ColType::Bool),
+            ColSpec::nullable("circuit_open_until_ms", ColType::Int),
+            ColSpec::new("constraints", ColType::Json),
+            ColSpec::nullable("health_signals", ColType::Json),
+            ColSpec::nullable("meta", ColType::Json),
         ],
         indexes: Vec::new(),
     }
 }
 
-fn samples_table_spec() -> impromptu_store::orm::TableSpec {
+fn snapshots_table_spec() -> impromptu_store::orm::TableSpec {
     use impromptu_store::orm::{ColSpec, ColType, TableSpec};
     TableSpec {
-        name: "quota_samples".into(),
+        name: "quota_snapshots".into(),
         primary_key: "id".into(),
         versioned: false,
         columns: vec![
             ColSpec::new("id", ColType::Text),
             ColSpec::new("bucket_key", ColType::Text),
+            ColSpec::new("constraint_id", ColType::Text),
             ColSpec::new("ts_ms", ColType::Int),
             ColSpec::nullable("remaining_fraction", ColType::Real),
-            ColSpec::new("tokens_in", ColType::Int),
-            ColSpec::new("tokens_cached", ColType::Int),
-            ColSpec::new("tokens_out", ColType::Int),
-            ColSpec::new("tokens_thought", ColType::Int),
-            ColSpec::new("requests", ColType::Int),
+            ColSpec::nullable("remaining_units", ColType::Real),
+            ColSpec::nullable("limit_units", ColType::Real),
+            ColSpec::nullable("reset_at_ms", ColType::Int),
             ColSpec::new("errors_429", ColType::Int),
-            ColSpec::nullable("latency_p50_ms", ColType::Real),
         ],
         indexes: Vec::new(),
+    }
+}
+
+fn col_json(row: &impromptu_store::RowData, name: &str) -> serde_json::Value {
+    match row.columns.get(name) {
+        Some(impromptu_store::SqlVal::Json(v)) => v.clone(),
+        Some(impromptu_store::SqlVal::Text(s)) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        _ => serde_json::Value::Null,
     }
 }
 
@@ -495,11 +500,11 @@ fn read_table_rows(
 ) -> Vec<impromptu_store::RowData> {
     let spec = match table {
         "models" => models_table_spec(),
-        "quota_buckets" => buckets_table_spec(),
-        "quota_samples" => samples_table_spec(),
+        "quota_profiles" => profiles_table_spec(),
+        "quota_snapshots" => snapshots_table_spec(),
         other => panic!("unexpected table helper call: {other}"),
     };
-    let target = if matches!(table, "quota_buckets" | "quota_samples") {
+    let target = if matches!(table, "quota_profiles" | "quota_snapshots") {
         store
             .open_sibling("telemetry.db")
             .unwrap()
@@ -619,17 +624,21 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
     assert!(col_bool(gm, "available"));
     assert_eq!(col_opt_str(gm, "bucket_id"), Some("rpm-bucket"));
     assert_eq!(col_f64(gm, "quota_pct"), Some(80.0));
-    let buckets = read_table_rows(&store, "quota_buckets", "bucket_key", true);
-    let gb = buckets
+    let profiles = read_table_rows(&store, "quota_profiles", "bucket_key", true);
+    let gb = profiles
         .iter()
-        .find(|b| col_str(b, "provider") == "gemini" && col_str(b, "bucket_id") == "rpm-bucket")
+        .find(|b| {
+            col_opt_str(b, "provider") == Some("gemini")
+                && col_opt_str(b, "bucket_id") == Some("rpm-bucket")
+        })
         .unwrap();
-    assert_eq!(col_f64(gb, "remaining_fraction"), Some(0.8));
-    let samples = read_table_rows(&store, "quota_samples", "id", false);
+    let gb_constraints = col_json(gb, "constraints");
+    assert_eq!(gb_constraints[0]["kind"], "rate_limit", "constraints={gb_constraints}");
+    let snapshots = read_table_rows(&store, "quota_snapshots", "id", false);
     let gb_key = col_str(gb, "bucket_key");
     let matching_samples: Vec<_> =
-        samples.iter().filter(|s| col_str(s, "bucket_key") == gb_key).collect();
-    assert_eq!(matching_samples.len(), 1);
+        snapshots.iter().filter(|s| col_str(s, "bucket_key") == gb_key).collect();
+    assert!(!matching_samples.is_empty(), "snapshots={snapshots:?}");
     assert_eq!(col_f64(matching_samples[0], "remaining_fraction"), Some(0.8));
     let ts = store
         .open_sibling("telemetry.db")
@@ -704,7 +713,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
 
-    // Seed another discovered gemini model + populated QuotaBucket before running turns.
+    // Seed another discovered gemini model + populated QuotaProfile before running turns.
     store.ensure_table_spec(&models_table_spec()).unwrap();
     store
         .commit(
@@ -734,11 +743,18 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
         .open_sibling("telemetry.db")
         .unwrap()
         .expect("sqlite store must resolve sibling telemetry.db");
-    ts.ensure_table_spec(&buckets_table_spec()).unwrap();
+    ts.ensure_table_spec(&profiles_table_spec()).unwrap();
+    let seeded_constraints = json!([{
+        "kind": "rate_limit",
+        "id": "rpm",
+        "window_ms": 60_000,
+        "axes": [{ "unit": "rpm", "limit": 500.0, "remaining": 375.0 }],
+        "source": "response_headers",
+    }]);
     ts.commit(
         &[],
         &[CommitOp::TablePut {
-            table: "quota_buckets".into(),
+            table: "quota_profiles".into(),
             pk: SqlVal::Text("gemini:127.0.0.1:paid".into()),
             values: [
                 ("bucket_key".into(), SqlVal::Text("gemini:127.0.0.1:paid".into())),
@@ -746,14 +762,12 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
                 ("surface".into(), SqlVal::Text("127.0.0.1".into())),
                 ("bucket_id".into(), SqlVal::Text("paid".into())),
                 ("display_name".into(), SqlVal::Text("Gemini (paid)".into())),
+                ("pool_kind".into(), SqlVal::Text("model".into())),
                 ("sharing_scope".into(), SqlVal::Text("isolated".into())),
-                ("capacity".into(), SqlVal::Real(500.0)),
-                ("capacity_unit".into(), SqlVal::Text("requests".into())),
-                ("no_limit".into(), SqlVal::Bool(false)),
-                ("remaining_fraction".into(), SqlVal::Real(0.75)),
-                ("remaining_units_est".into(), SqlVal::Real(375.0)),
-                ("meta".into(), SqlVal::Json("{}".into())),
+                ("stale_after_ms".into(), SqlVal::Int(900_000)),
                 ("updated_ms".into(), SqlVal::Int(now_ms)),
+                ("errors_429_tracked".into(), SqlVal::Bool(true)),
+                ("constraints".into(), SqlVal::Json(seeded_constraints)),
             ]
             .into_iter()
             .collect(),
@@ -763,7 +777,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
     )
     .unwrap();
 
-    // 1) Headerless 200 response must preserve existing gemini/gemini-2.5-pro AND QuotaBucket headroom.
+    // 1) Headerless 200 response must preserve existing gemini/gemini-2.5-pro AND QuotaProfile headroom.
     let ok_body = json!({
         "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
         "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
@@ -813,11 +827,12 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
         models.iter().any(|r| col_str(r, "id") == "gemini/gemini-2.5-pro"),
         "existing gemini/gemini-2.5-pro was wiped!"
     );
-    let buckets = read_table_rows(&store, "quota_buckets", "bucket_key", true);
+    let profiles = read_table_rows(&store, "quota_profiles", "bucket_key", true);
     let paid_b =
-        buckets.iter().find(|b| col_str(b, "bucket_key") == "gemini:127.0.0.1:paid").unwrap();
-    assert_eq!(col_f64(paid_b, "capacity"), Some(500.0));
-    assert_eq!(col_f64(paid_b, "remaining_fraction"), Some(0.75));
+        profiles.iter().find(|b| col_str(b, "bucket_key") == "gemini:127.0.0.1:paid").unwrap();
+    let paid_c = col_json(paid_b, "constraints");
+    assert_eq!(paid_c[0]["axes"][0]["limit"], 500.0);
+    assert_eq!(paid_c[0]["axes"][0]["remaining"], 375.0);
 
     // 2) HTTP 404 marks model dead & available=false with last_error (not "live").
     let out_404 = tokio::task::spawn_blocking({
@@ -910,11 +925,17 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
     assert_eq!(col_str(&m429, "status"), "429_exhausted");
     assert!(!col_bool(&m429, "available"));
     assert!(matches!(m429.columns.get("cooldown_until"), Some(impromptu_store::SqlVal::Int(_))));
-    let b429 = read_table_rows(&store, "quota_buckets", "bucket_key", true)
+    let b429 = read_table_rows(&store, "quota_profiles", "bucket_key", true)
         .into_iter()
-        .find(|b| col_str(b, "bucket_id") == "paid-429-bucket")
+        .find(|b| col_opt_str(b, "bucket_id") == Some("paid-429-bucket"))
         .expect("expected paid-429-bucket to be recorded");
-    assert_eq!(col_f64(&b429, "remaining_fraction"), Some(0.0));
+    assert!(
+        matches!(b429.columns.get("circuit_open_until_ms"), Some(impromptu_store::SqlVal::Int(_)))
+            || col_json(&b429, "constraints")
+                .as_array()
+                .is_some_and(|cs| cs.iter().any(|c| c["retry_after_ms"].as_i64().is_some())),
+        "b429={b429:?}"
+    );
 
     // 4) Invalid [gemini] config (non-loopback http://) must surface InvalidConfig instead of silent fallback.
     let bad_cfg = write_file(

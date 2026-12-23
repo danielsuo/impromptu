@@ -7,7 +7,7 @@ use super::{
 };
 use impromptu_core::redact::redact_secrets;
 pub use crate::catalog_rpc::{
-    CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
+    CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
 };
 pub use impromptu_core::plugin::{
     EmitMsg,

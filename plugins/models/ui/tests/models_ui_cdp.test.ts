@@ -114,7 +114,126 @@ const HARNESS_HTML = `<!doctype html>
     import { createDispatcher } from '@imp/core/dispatch.js';
     import { signal } from '@imp/core/reactive.js';
     import { setTheme, setUserPrefs } from '@imp/theme';
-    globalThis.__test = { modelsUi, createWidgetRegistry, createDispatcher, signal, setTheme, setUserPrefs };
+    const toProfile = (row) => {
+      if (!row || typeof row !== 'object' || Array.isArray(row.constraints)) return row;
+      const meta = row.meta && typeof row.meta === 'object' ? { ...row.meta } : {};
+      const poolKind = row.pool_kind ?? meta.poolKind ?? meta.pool_kind ?? 'model';
+      const noLimit = row.no_limit === true || meta.no_limit === true;
+      const cap = typeof row.capacity === 'number' && Number.isFinite(row.capacity) ? row.capacity : null;
+      const remFrac = typeof row.remaining_fraction === 'number' && Number.isFinite(row.remaining_fraction) ? row.remaining_fraction : null;
+      const usedEst = typeof row.used_units_est === 'number' && Number.isFinite(row.used_units_est) ? row.used_units_est : null;
+      const remUnits = cap !== null && usedEst !== null ? Math.max(0, cap - usedEst) : cap !== null && remFrac !== null ? cap * remFrac : null;
+      const effRem = remFrac !== null ? remFrac : cap !== null && cap > 0 && remUnits !== null ? Math.max(0, Math.min(1, remUnits / cap)) : null;
+      const unit = typeof row.capacity_unit === 'string' && row.capacity_unit ? row.capacity_unit : 'requests';
+      const winMap = { '1m': 60e3, '5m': 300e3, '15m': 900e3, '1h': 3600e3, '4h': 14400e3, '5h': 18000e3, '6h': 21600e3, '12h': 43200e3, '20h': 72000e3, '24h': 86400e3, '7d': 604800e3, '30d': 2592e6 };
+      const winMs = winMap[String(row.window ?? '')] ?? 86400e3;
+      const resetMs = typeof row.reset_time_ms === 'number' && row.reset_time_ms > 0 ? Math.trunc(row.reset_time_ms) : null;
+      const burn = typeof row.burn_pct_per_hr === 'number' && row.burn_pct_per_hr > 0 ? row.burn_pct_per_hr : null;
+      const gr = meta.guardrail && typeof meta.guardrail === 'object' ? meta.guardrail : null;
+      const constraints = [];
+      if (noLimit) {
+        constraints.push({ kind: 'unmetered', id: 'unmetered' });
+      } else if (gr) {
+        const dims = gr.dims && typeof gr.dims === 'object' ? gr.dims : {};
+        const axes = [];
+        for (const [k, d] of Object.entries(dims)) {
+          if (!d || typeof d !== 'object') continue;
+          const mine = typeof d.mine === 'number' ? d.mine : null;
+          const pool = typeof d.pool === 'number' ? d.pool : null;
+          const share = mine !== null && pool !== null && pool > 0 ? mine / pool : null;
+          const ls = d.shareFraction ?? d.share_fraction;
+          const mf = d.minFloor ?? d.min_floor;
+          const cv = (n) => ({ origin: 'reported', value: n });
+          axes.push({
+            axis: k,
+            ...(typeof ls === 'number' ? { limit_share: ls } : {}),
+            ...(typeof mf === 'number' && mf > 0 ? { min_floor: mf } : {}),
+            ...(mine !== null ? { account_mine: cv(mine) } : {}),
+            ...(pool !== null ? { pool_total: cv(pool) } : {}),
+            ...(share !== null ? { share: cv(share) } : {}),
+          });
+        }
+        const gTs = gr.sampleTsMs ?? gr.sample_ts_ms ?? gr.updatedMs ?? gr.updated_ms;
+        const ch = gr.clampHours ?? gr.clamp_hours;
+        constraints.push({
+          kind: 'shared_pool_guardrail',
+          id: 'guardrail',
+          pool_id: gr.slotId ?? gr.slot_id ?? row.bucket_id ?? row.bucket_key ?? 'slot',
+          window_ms: 300e3,
+          require_overload: (gr.requireOverload ?? gr.require_overload) !== false,
+          endpoint_overloaded: (gr.endpointOverloaded ?? gr.endpoint_overloaded) === true,
+          volume_floor_met: (gr.volumeFloorMet ?? gr.volume_floor_met) !== false,
+          would_trigger: (gr.wouldTrigger ?? gr.would_trigger) === true,
+          ...(typeof ch === 'number' ? { clamp_hours: ch } : {}),
+          ...(typeof gTs === 'number' ? { sample_ts_ms: gTs } : {}),
+          axes,
+        });
+        const sl = gr.sourceLinks ?? gr.source_links;
+        if (sl && !meta.source_links && !meta.sourceLinks) meta.source_links = sl;
+        if (gr.windows && !meta.windows) meta.windows = gr.windows;
+        if (gr.series24h && !meta.series24h) meta.series24h = gr.series24h;
+        if (gr.health && !meta.guardrailHealth) meta.guardrailHealth = gr.health;
+        delete meta.guardrail;
+      } else if (typeof meta.rpmLimit === 'number' || typeof meta.tpmLimit === 'number') {
+        const axes = [];
+        if (typeof meta.rpmLimit === 'number') axes.push({ unit: 'rpm', limit: meta.rpmLimit, ...(effRem !== null ? { remaining: meta.rpmLimit * effRem } : {}) });
+        if (typeof meta.tpmLimit === 'number') axes.push({ unit: 'tpm', limit: meta.tpmLimit, ...(effRem !== null ? { remaining: meta.tpmLimit * effRem } : {}) });
+        constraints.push({ kind: 'rate_limit', id: 'rate', window_ms: 60e3, source: 'provider_api', axes });
+      } else if (effRem !== null || remUnits !== null || cap !== null || resetMs !== null || burn !== null) {
+        constraints.push({
+          kind: 'rolling_budget', id: 'primary', window_ms: winMs, unit,
+          ...(effRem !== null ? { remaining_fraction: effRem } : {}),
+          ...(cap !== null ? { limit_units: cap } : {}),
+          ...(remUnits !== null ? { remaining_units: remUnits } : {}),
+          ...(usedEst !== null ? { used_units: usedEst } : {}),
+          ...(resetMs !== null ? { reset_at_ms: resetMs } : {}),
+          ...(burn !== null ? { burn_pct_per_hr: burn } : {}),
+        });
+      }
+      const hs = {};
+      if (typeof meta.errors429Tracked === 'boolean') hs.errors_429_tracked = meta.errors429Tracked;
+      if (typeof meta.userQuota429Count1h === 'number') hs.user_quota_429_count_1h = meta.userQuota429Count1h;
+      if (typeof meta.userQuota429Pct1h === 'number') hs.user_quota_429_pct_1h = meta.userQuota429Pct1h;
+      if (typeof meta.capacity429Pct1h === 'number') hs.capacity_429_pct_1h = meta.capacity429Pct1h;
+      if (typeof meta.utilizationPct15m === 'number') hs.utilization_pct_15m = meta.utilizationPct15m;
+      const co = row.circuit_open_until_ms ?? meta.circuitOpenUntilMs ?? meta.circuit_open_until_ms;
+      const sa = row.stale_after_ms ?? meta.staleAfterMs ?? meta.stale_after_ms;
+      delete meta.regime;
+      const out = {
+        ...row,
+        pool_kind: poolKind,
+        constraints,
+        ...(typeof co === 'number' ? { circuit_open_until_ms: co } : {}),
+        ...(typeof sa === 'number' ? { stale_after_ms: sa } : {}),
+        ...(Object.keys(hs).length > 0 ? { health_signals: hs } : {}),
+        meta,
+      };
+      for (const k of ['remaining_fraction', 'remaining_units_est', 'used_units_est', 'capacity', 'capacity_unit', 'reset_time_ms', 'burn_pct_per_hr', 'no_limit', 'window']) delete out[k];
+      return out;
+    };
+    const pSig = (init) => {
+      const norm = (v) => v && Array.isArray(v.items) ? { ...v, items: v.items.map(toProfile) } : v;
+      const inner = signal(norm(init));
+      return {
+        get value() { return inner.value; },
+        set value(v) { inner.value = norm(v); },
+        peek() { return inner.peek(); },
+        subscribe(fn) { return inner.subscribe(fn); },
+      };
+    };
+    const normInput = (inp) => inp && Array.isArray(inp.profiles) ? { ...inp, profiles: inp.profiles.map(toProfile) } : inp;
+    for (const tag of ['imp-models-quota-pill', 'imp-models-quota-view']) {
+      const ctor = customElements.get(tag);
+      if (ctor?.prototype?.setData) {
+        const orig = ctor.prototype.setData;
+        ctor.prototype.setData = function (inp, now) { return orig.call(this, normInput(inp), now); };
+      }
+    }
+    const testModelsUi = {
+      ...modelsUi,
+      evaluateQuotaRisk: (inp, opts) => modelsUi.evaluateQuotaRisk(normInput(inp), opts),
+    };
+    globalThis.__test = { modelsUi: testModelsUi, rawModelsUi: modelsUi, createWidgetRegistry, createDispatcher, signal, pSig, toProfile, setTheme, setUserPrefs };
   </script>
 </body>
 </html>`;
@@ -386,16 +505,16 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       pill.setData({}, NOW);
       snap('empty');
-      pill.setData({ buckets: [{ bucket_key: 'a:ok', display_name: 'Alpha OK', provider: 'a', remaining_fraction: 0.84, updated_ms: NOW - MIN }] }, NOW);
+      pill.setData({ profiles: [{ bucket_key: 'a:ok', display_name: 'Alpha OK', provider: 'a', remaining_fraction: 0.84, updated_ms: NOW - MIN }] }, NOW);
       snap('ok');
-      pill.setData({ buckets: [{ bucket_key: 'a:stale', display_name: 'Alpha Stale', provider: 'a', remaining_fraction: 0.84, updated_ms: NOW - 25 * MIN }] }, NOW);
+      pill.setData({ profiles: [{ bucket_key: 'a:stale', display_name: 'Alpha Stale', provider: 'a', remaining_fraction: 0.84, updated_ms: NOW - 25 * MIN }] }, NOW);
       snap('stale');
-      pill.setData({ buckets: [{ bucket_key: 'a:warn', display_name: 'Alpha Low', provider: 'a', remaining_fraction: 0.19, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN }] }, NOW);
+      pill.setData({ profiles: [{ bucket_key: 'a:warn', display_name: 'Alpha Low', provider: 'a', remaining_fraction: 0.19, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN }] }, NOW);
       snap('warn');
-      pill.setData({ buckets: [{ bucket_key: 'a:crit', display_name: 'Alpha Critical', provider: 'a', remaining_fraction: 0.05, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN }] }, NOW);
+      pill.setData({ profiles: [{ bucket_key: 'a:crit', display_name: 'Alpha Critical', provider: 'a', remaining_fraction: 0.05, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN }] }, NOW);
       snap('danger');
       pill.setData({
-        buckets: [
+        profiles: [
           { bucket_key: 'p:ok', display_name: 'Pool Healthy', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN },
           { bucket_key: 'p:stale', display_name: 'Pool Stale', provider: 'a', remaining_fraction: 0.6, updated_ms: NOW - 22 * MIN },
           { bucket_key: 'p:warn', display_name: 'Pool Low', provider: 'a', remaining_fraction: 0.2, updated_ms: NOW - MIN },
@@ -547,7 +666,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       view.querySelector('[data-part="open-settings"]').click();
 
       view.setData({
-        buckets: [
+        profiles: [
           { bucket_key: 'u:one', display_name: 'Unlimited One', provider: 'alpha', no_limit: true, updated_ms: NOW - MIN },
           { bucket_key: 'u:two', display_name: 'Unlimited Two', provider: 'alpha', no_limit: true, updated_ms: NOW - MIN },
         ],
@@ -633,7 +752,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       const configRow = signal({ default: 'alpha:std-1', fallbacks: ['alpha:pro-1'] });
       const tables = {
-        quota_buckets: signal({
+        quota_profiles: globalThis.__test.pSig({
           completeness: 'complete',
           items: [
             {
@@ -729,7 +848,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
             { id: 'gamma:slot-m1', display_name: 'Gamma Slot Model', provider: 'gamma', bucket_id: 'slot:shared-1', max_tokens: 500000, meta: { slot_id: 'shared-1', in_config: true } },
           ],
         }),
-        quota_samples: signal({
+        quota_snapshots: signal({
           completeness: 'complete',
           items: [
             { bucket_key: 'alpha:pro', ts_ms: NOW - 3 * HR, remaining_fraction: 0.42 },
@@ -1146,7 +1265,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const NOW = 1_800_000_000_000;
       const payload = '<img src=x onerror="window.__xss=1"><script>window.__xss=2<\\/script>';
       const hostile = {
-        buckets: [{
+        profiles: [{
           bucket_key: 'slot:' + payload,
           display_name: payload,
           provider: payload,
@@ -1250,7 +1369,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const HR = 3_600_000;
 
       const configRow = signal({ default: 'gemini:gemini-2.5-pro', fallbacks: ['gemini:gemini-2.5-flash'] });
-      const bucketsSig = signal({ completeness: 'loading', items: [] });
+      const bucketsSig = globalThis.__test.pSig({ completeness: 'loading', items: [] });
       const modelsSig = signal({
         completeness: 'complete',
         items: [
@@ -1259,9 +1378,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         ],
       });
       const tables = {
-        quota_buckets: bucketsSig,
+        quota_profiles: bucketsSig,
         models: modelsSig,
-        quota_samples: signal({ completeness: 'complete', items: [] }),
+        quota_snapshots: signal({ completeness: 'complete', items: [] }),
         usage: signal({ completeness: 'complete', items: [] }),
         agents: signal({ completeness: 'complete', items: [{ id: 'w1', model: 'gemini:gemini-2.5-pro', status: 'working' }] }),
       };
@@ -1665,7 +1784,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // 2. Stale (>5m) sample -> neutral empty gauge, explicit stale state (never active 0%)
       pill.snapshot = modelsUi.evaluateQuotaRisk({
-        buckets: [{
+        profiles: [{
           bucket_key: 'slot:stale', display_name: 'Stale Slot', provider: 'router', updated_ms: NOW - 8 * MIN,
           meta: { poolKind: 'slot', metrics5m: [{ id: 'qps', label: 'QPS', usage: 2, level: 2.5, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.2, pool: 10, tsMs: NOW - 8 * MIN }] },
         }],
@@ -1674,7 +1793,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // 3. Fractional 2.5% of 25% level = 10% (ok/green, NOT 2.5%)
       pill.snapshot = modelsUi.evaluateQuotaRisk({
-        buckets: [{
+        profiles: [{
           bucket_key: 'slot:frac', display_name: 'Slot Frac', provider: 'router', updated_ms: NOW - MIN,
           meta: { poolKind: 'slot', metrics5m: [{ id: 'qps', label: 'QPS', usage: 0.25, level: 2.5, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.025, pool: 10, tsMs: NOW - MIN }] },
         }],
@@ -1683,7 +1802,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // 4. Multi-metric bucket: QPS 10%, Input tok/s 82% (20.5% / 25%), Output tok/s 40% (8% / 20%) -> max 82% (warn/amber)
       const multiInput = {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:multi', bucket_id: 'multi', display_name: 'Multi Slot', provider: 'router',
             sharing_scope: 'shared_pool', updated_ms: NOW - MIN,
@@ -1725,7 +1844,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // 5. Over-level burst: 24% on 20% level = 120% (clamped dashoffset=0, unclamped 120% text, danger/red)
       const burstSnap = modelsUi.evaluateQuotaRisk({
-        buckets: [{
+        profiles: [{
           bucket_key: 'slot:burst', display_name: 'Burst Slot', provider: 'router', updated_ms: NOW - 15_000,
           meta: { poolKind: 'slot', metrics5m: [{ id: 'output_tps', label: 'Output tok/s', usage: 240, level: 200, unit: 'tok/s', shareLimit: 0.2, shareUsage: 0.24, pool: 1000, tsMs: NOW - 15_000 }] },
         }],
@@ -1735,7 +1854,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // 6. Zero level: 0% allowed -> Blocked (danger/red, no NaN/Infinity)
       pill.snapshot = modelsUi.evaluateQuotaRisk({
-        buckets: [{
+        profiles: [{
           bucket_key: 'slot:zero', display_name: 'Zero Slot', provider: 'router', updated_ms: NOW - MIN,
           meta: { poolKind: 'slot', metrics5m: [{ id: 'qps', label: 'QPS', usage: 0, level: 0, unit: 'req/s', shareLimit: 0, shareUsage: 0, pool: 10, tsMs: NOW - MIN }] },
         }],
@@ -1886,8 +2005,8 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           item.style.cssText = 'display:inline-flex;align-items:center;gap:4px;';
           const p = document.createElement('imp-models-quota-pill');
           p.snapshot = su === null
-            ? modelsUi.evaluateQuotaRisk({ buckets: [{ bucket_key: 's:n', display_name: 'Unreported', provider: 'ext', updated_ms: NOW - MIN }] }, { nowMs: NOW })
-            : modelsUi.evaluateQuotaRisk({ buckets: [{ bucket_key: 's:x', display_name: 'Shared Slot', provider: 'router', updated_ms: NOW - 30_000, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: su * 100_000, level: 25_000, unit: 'tok/s', shareLimit: 0.25, shareUsage: su, pool: 100_000, tsMs: NOW - 30_000 }] } }] }, { nowMs: NOW });
+            ? modelsUi.evaluateQuotaRisk({ profiles: [{ bucket_key: 's:n', display_name: 'Unreported', provider: 'ext', updated_ms: NOW - MIN }] }, { nowMs: NOW })
+            : modelsUi.evaluateQuotaRisk({ profiles: [{ bucket_key: 's:x', display_name: 'Shared Slot', provider: 'router', updated_ms: NOW - 30_000, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: su * 100_000, level: 25_000, unit: 'tok/s', shareLimit: 0.25, shareUsage: su, pool: 100_000, tsMs: NOW - 30_000 }] } }] }, { nowMs: NOW });
           const sp = document.createElement('span');
           sp.textContent = lbl;
           item.append(p, sp);
@@ -1901,7 +2020,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           mineOutTps: 110 + i * 8, poolOutTps: 10_000,
         }));
         const data = {
-          buckets: [
+          profiles: [
             {
               bucket_key: 'slot:a', bucket_id: 'slot-a', display_name: 'Shared Slot 3', provider: 'router',
               sharing_scope: 'shared_pool', updated_ms: NOW - 45_000,
@@ -2175,7 +2294,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const selectedModels = [];
 
         const tables = {
-          quota_buckets: signal({
+          quota_profiles: globalThis.__test.pSig({
             completeness: 'complete',
             items: [
               {
@@ -2209,7 +2328,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
               }),
             ],
           }),
-          quota_samples: signal({ completeness: 'complete', items: [] }),
+          quota_snapshots: signal({ completeness: 'complete', items: [] }),
           usage: signal({ completeness: 'complete', items: [] }),
           agents: signal({
             completeness: 'complete',
@@ -2439,7 +2558,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const slotOnly = (await cdp.eval(`
         const v = globalThis.__task6185View;
         v.scope = 'all';
-        globalThis.__task6185Tables.quota_buckets.value = { completeness: 'complete', items: [] };
+        globalThis.__task6185Tables.quota_profiles.value = { completeness: 'complete', items: [] };
         await new Promise((r) => setTimeout(r, 40));
         return {
           tabVal: v.querySelector('[data-part="scope-tabs"]').value,
@@ -2451,7 +2570,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       // Pure per-user OSS config: remove shared-slot models -> Slots shows concise empty state with "View models", Models shows endpoint row.
       const ossClean = (await cdp.eval(`
-        globalThis.__task6185Tables.quota_buckets.value = {
+        globalThis.__task6185Tables.quota_profiles.value = {
           completeness: 'complete',
           items: [{ bucket_key: 'alpha:std', display_name: 'Alpha Standard', provider: 'alpha', remaining_fraction: 0.72, updated_ms: Date.now() - 30_000 }],
         };
@@ -2568,7 +2687,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
             { id: 'claude-opus-4-6', provider: 'anthropic', bucket_id: 'daily', available: true },
             { id: 'gemini-2.5-pro', provider: 'gemini', bucket_id: 'free', available: true, no_limit: true },
           ],
-          buckets: [
+          profiles: [
             {
               bucket_key: 'openai:tier4', bucket_id: 'tier4', display_name: 'OpenAI Tier 4',
               provider: 'openai', capacity: 10000, capacity_unit: 'requests',
@@ -2651,7 +2770,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         pPill.snapshot = evaluateQuotaRisk(
           {
             models: [{ id: 'ep-3-high', provider: 'gateway', bucket_id: 'general', available: true, meta: { slot_id: 'ep-3' } }],
-            buckets: [bucket],
+            profiles: [bucket],
             routing: { defaultModel: 'ep-3-high' },
           },
           { nowMs: now },
@@ -2670,7 +2789,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
             { id: 'claude-opus-4-6', provider: 'anthropic', bucket_id: 'daily', available: true, meta: { in_config: true } },
           ],
         }),
-        quota_buckets: signal({
+        quota_profiles: globalThis.__test.pSig({
           completeness: 'complete',
           items: [
             mkPluginDialBucket(49_600, 80_000, now - 10_000),
@@ -2943,7 +3062,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
               meta: { slot_id: 'slot-1', in_config: true },
             })),
           }),
-          quota_buckets: signal({ completeness: 'complete', items: [...slots, perUser] }),
+          quota_profiles: globalThis.__test.pSig({ completeness: 'complete', items: [...slots, perUser] }),
           usage_rollup: signal({ completeness: 'complete', items: [] }),
           agents: signal({ completeness: 'complete', items: [] }),
         };
@@ -3127,7 +3246,12 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const postCloseScroll = await cdp.eval<number>(`
         const view = globalThis.__ctx6268.host.querySelector('imp-models-quota-view');
         view.querySelector('imp-models-quota-drawer')?.close();
-        await new Promise((r) => setTimeout(r, 40));
+        for (let i = 0; i < 40; i++) {
+          const impD = view.querySelector('imp-models-quota-drawer imp-drawer');
+          if (!impD || impD.hidden) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 80));
         view.scrollTop = 0;
         return view.scrollTop;
       `);
@@ -3271,13 +3395,13 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         strip.style.cssText = 'display:flex;align-items:center;justify-content:space-around;gap:8px;padding:10px 12px;border-bottom:1px solid var(--imp-border-subtle);background:var(--imp-surface);flex:0 0 auto;';
         const dialSamples = [
           ['Empty', {}],
-          ['0%', { buckets: [{ bucket_key: 's:0', display_name: '0%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 0, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0, tsMs: NOW - MIN }] } }] }],
-          ['7%', { buckets: [{ bucket_key: 's:7', display_name: '7%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 70, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.0175, tsMs: NOW - MIN }] } }] }],
-          ['16%', { buckets: sharedSlots }],
-          ['64%', { buckets: [{ bucket_key: 's:64', display_name: '64%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 640, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.16, tsMs: NOW - MIN }] } }] }],
-          ['99%', { buckets: [{ bucket_key: 's:99', display_name: '99%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 990, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.2475, tsMs: NOW - MIN }] } }] }],
-          ['120%', { buckets: [{ bucket_key: 's:120', display_name: '120%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 1200, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.30, tsMs: NOW - MIN }] } }] }],
-          ['Blk', { buckets: [{ bucket_key: 's:blk', display_name: 'Blk', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', circuitOpenUntilMs: NOW + 8 * MIN, metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 500, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.125, tsMs: NOW - MIN }] } }] }],
+          ['0%', { profiles: [{ bucket_key: 's:0', display_name: '0%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 0, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0, tsMs: NOW - MIN }] } }] }],
+          ['7%', { profiles: [{ bucket_key: 's:7', display_name: '7%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 70, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.0175, tsMs: NOW - MIN }] } }] }],
+          ['16%', { profiles: sharedSlots }],
+          ['64%', { profiles: [{ bucket_key: 's:64', display_name: '64%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 640, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.16, tsMs: NOW - MIN }] } }] }],
+          ['99%', { profiles: [{ bucket_key: 's:99', display_name: '99%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 990, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.2475, tsMs: NOW - MIN }] } }] }],
+          ['120%', { profiles: [{ bucket_key: 's:120', display_name: '120%', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 1200, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.30, tsMs: NOW - MIN }] } }] }],
+          ['Blk', { profiles: [{ bucket_key: 's:blk', display_name: 'Blk', provider: 'r', updated_ms: NOW - MIN, meta: { poolKind: 'slot', circuitOpenUntilMs: NOW + 8 * MIN, metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 500, level: 1000, unit: 'tok/s', pool: 4000, shareLimit: 0.25, shareUsage: 0.125, tsMs: NOW - MIN }] } }] }],
         ];
         for (const [label, data] of dialSamples) {
           const cell = document.createElement('div');
@@ -3384,9 +3508,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           },
         ];
         const tables = {
-          quota_buckets: signal({ completeness: 'complete', items: [perUserBucket, ...sharedSlots, ...hiddenBuckets] }),
+          quota_profiles: globalThis.__test.pSig({ completeness: 'complete', items: [perUserBucket, ...sharedSlots, ...hiddenBuckets] }),
           models: signal({ completeness: 'complete', items: sharedModels }),
-          quota_samples: signal({ completeness: 'complete', items: [] }),
+          quota_snapshots: signal({ completeness: 'complete', items: [] }),
           usage: signal({ completeness: 'complete', items: [] }),
           agents: signal({ completeness: 'complete', items: [] }),
           slot_rollups: signal({ completeness: 'complete', items: [] }),
@@ -3769,15 +3893,15 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
           guardrail: { slotId: 'shared-1', endpointOverloaded: false, updatedMs: NOW - 20_000, dims: {} },
         },
       });
-      const bucketsSig = signal({ completeness: 'loading', items: [] });
+      const bucketsSig = globalThis.__test.pSig({ completeness: 'loading', items: [] });
       const modelsSig = signal({
         completeness: 'complete',
         items: [{ id: 'alpha:pro', display_name: 'Alpha Pro', provider: 'alpha', bucket_id: 'std', available: true, status: 'live' }],
       });
       const tables = {
-        quota_buckets: bucketsSig,
+        quota_profiles: bucketsSig,
         models: modelsSig,
-        quota_samples: signal({ completeness: 'complete', items: [] }),
+        quota_snapshots: signal({ completeness: 'complete', items: [] }),
         usage: signal({ completeness: 'complete', items: [] }),
         agents: signal({ completeness: 'complete', items: [] }),
       };
@@ -3841,7 +3965,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
       const hydratedWindow = view.window;
 
-      // Explicit switch to 6h survives live quota_buckets updates; invalid ?window= resets to 5m.
+      // Explicit switch to 6h survives live quota_profiles updates; invalid ?window= resets to 5m.
       mw.setParams({ view: 'quota', window: '6h' });
       await new Promise((r) => requestAnimationFrame(r));
       bucketsSig.value = { completeness: 'complete', items: [perUser, slotBucket(1.1)] };
@@ -3852,7 +3976,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       await new Promise((r) => requestAnimationFrame(r));
       const afterInvalidWindow = view.window + ':' + (view.querySelector('[data-part="slot-window-tabs"]')?.value ?? '');
 
-      // Explicit switch to Models + filter input + 24h window survives subsequent live quota_buckets updates.
+      // Explicit switch to Models + filter input + 24h window survives subsequent live quota_profiles updates.
       mw.setParams({ view: 'quota', tab: 'models', window: '24h' });
       await new Promise((r) => requestAnimationFrame(r));
       const inp = view.querySelector('[data-part="filter-input"] input, imp-input input');
@@ -4032,9 +4156,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
 
         let clock = NOW;
         const tables = {
-          quota_buckets: signal({ completeness: 'complete', items: mkBuckets(89_000, NOW - 12 * MIN) }),
+          quota_profiles: globalThis.__test.pSig({ completeness: 'complete', items: mkBuckets(89_000, NOW - 12 * MIN) }),
           models: signal({ completeness: 'complete', items: [] }),
-          quota_samples: signal({ completeness: 'complete', items: [] }),
+          quota_snapshots: signal({ completeness: 'complete', items: [] }),
           usage: signal({ completeness: 'complete', items: [] }),
           agents: signal({ completeness: 'complete', items: [] }),
         };
@@ -4238,7 +4362,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       // 3. Resolve refresh with fresh slot telemetry -> updates in place, clears busy, keeps focus on Refresh.
       const done = await cdp.eval<{ btn: Record<string, unknown>; sameBtn: boolean; slotText: string; errHidden: boolean }>(`
         const t = globalThis.__t17;
-        t.tables.quota_buckets.value = { completeness: 'complete', items: t.mkBuckets(420_000, t.NOW - 5_000, 0.55) };
+        t.tables.quota_profiles.value = { completeness: 'complete', items: t.mkBuckets(420_000, t.NOW - 5_000, 0.55) };
         t.pending.shift().resolve({ ok: true, status: 'updated', updated: true });
         await new Promise((r) => setTimeout(r, 60));
         const btn = t.view.querySelector('[data-part="refresh"]');
@@ -4324,7 +4448,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const t = globalThis.__t17;
         t.view.querySelector('[data-bucket-key="slot:shared-slot-2"] [data-part="slot-title-btn"]').focus();
         t.setClock(t.NOW + 10_000);
-        t.tables.quota_buckets.value = { completeness: 'complete', items: t.mkBuckets(300_000, t.NOW + 9_000, 0.6) };
+        t.tables.quota_profiles.value = { completeness: 'complete', items: t.mkBuckets(300_000, t.NOW + 9_000, 0.6) };
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const ae = document.activeElement;
         return ae?.getAttribute('data-part') === 'slot-title-btn' && ae.closest('[data-bucket-key]')?.dataset.bucketKey === 'slot:shared-slot-2';
@@ -4407,7 +4531,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       // 8. Empty/error state-primary button retains <span data-part="overlay"> across error <-> empty transitions.
       await cdp.eval(`
         const t = globalThis.__t17;
-        t.tables.quota_buckets.value = { completeness: 'complete', items: [] };
+        t.tables.quota_profiles.value = { completeness: 'complete', items: [] };
         t.view.error = 'Offline';
         await new Promise((r) => requestAnimationFrame(r));
         t.view.error = '';
@@ -4426,7 +4550,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       assert.ok(Number(emptyBusy.btn['spOpacity']) >= 0.95);
       const emptyRecovered = await cdp.eval<boolean>(`
         const t = globalThis.__t17;
-        t.tables.quota_buckets.value = { completeness: 'complete', items: t.mkBuckets(100_000, t.NOW + 10_000, 0.7) };
+        t.tables.quota_profiles.value = { completeness: 'complete', items: t.mkBuckets(100_000, t.NOW + 10_000, 0.7) };
         t.pending.shift().resolve({ ok: true, status: 'updated', updated: true });
         await new Promise((r) => setTimeout(r, 60));
         return document.activeElement === t.view.querySelector('[data-part="refresh"]');
@@ -4557,7 +4681,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         const MIN = 60_000;
         const HR = 3_600_000;
         const tables = {
-          quota_buckets: signal({
+          quota_profiles: globalThis.__test.pSig({
             completeness: 'complete',
             items: [
               {
@@ -4583,7 +4707,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
               { id: 'local:embed', display_name: 'Local Embed', provider: 'local', available: false, status: 'non_agent', meta: {} },
             ],
           }),
-          quota_samples: signal({ completeness: 'complete', items: [] }),
+          quota_snapshots: signal({ completeness: 'complete', items: [] }),
           usage: signal({ completeness: 'complete', items: [] }),
           agents: signal({ completeness: 'complete', items: [] }),
         };

@@ -1,5 +1,5 @@
 //! `SpareQuota` (Store scope): drains queued low-priority / `spare-quota` backlog tasks onto idle
-//! worker agents when a tracked `quota_buckets` window approaches reset with unspent headroom, and
+//! worker agents when a tracked `quota_profiles` window approaches reset with unspent headroom, and
 //! publishes smooth, hysteresis- and cooldown-guarded per-bucket concurrency scale-down state
 //! (`swarm.spare_quota.scale`) when normalized headroom tightens toward `QuotaGuard` hard-stop.
 
@@ -21,6 +21,7 @@ use impromptu_knowledge::{
     MIN_LESSON_EVIDENCE_SESSIONS,
 };
 use impromptu_store::{CommitOp, Node, Precondition, StoreAfterCommit, STORE_PRINCIPAL};
+use impromptu_turn::quota_contract::{GuardrailAxis, QuotaConstraint};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,7 +62,7 @@ pub const DEFAULT_DREAM_MAX_INDEX_BYTES: usize = KB_INDEX_MAX_BYTES;
 
 pub const DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS: i64 = 900_000;
 
-const TABLE_QUOTA_BUCKETS_KEY: &str = "table:quota_buckets?file=telemetry.db";
+const TABLE_QUOTA_PROFILES_KEY: &str = "table:quota_profiles?file=telemetry.db";
 const TABLE_MODELS_KEY: &str = "table:models?limit=10000";
 const STATE_QUOTA_MARK_PREFIX: &str = "quota.mark.";
 const STATE_QUOTA_CLEARED_PREFIX: &str = "quota.cleared.";
@@ -210,33 +211,61 @@ impl SpareQuotaModelRow {
     }
 }
 
-/// Decoded projection of a `quota_buckets` row read via `table:quota_buckets`.
+fn parse_typed_constraints(v: &Value) -> Vec<QuotaConstraint> {
+    let items: Vec<Value> = match v {
+        Value::Array(arr) => arr.clone(),
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<QuotaConstraint>(item).ok())
+        .collect()
+}
+
+fn parse_json_obj_or_str(v: &Value) -> Option<serde_json::Map<String, Value>> {
+    match v {
+        Value::Object(m) => Some(m.clone()),
+        Value::String(s) => serde_json::from_str::<serde_json::Map<String, Value>>(s).ok(),
+        _ => None,
+    }
+}
+
+/// Decoded projection of a compositional `quota_profiles` row read via `table:quota_profiles`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct SpareQuotaBucketRow {
+pub struct SpareQuotaProfileRow {
     pub bucket_key: String,
     pub provider: String,
     pub surface: String,
     pub rollup_group: Option<String>,
     pub bucket_id: String,
-    pub no_limit: bool,
-    pub remaining_fraction: Option<f64>,
-    pub reset_time_ms: Option<i64>,
-    pub meta: Value,
+    pub pool_kind: String,
+    pub sharing_scope: String,
+    pub stale_after_ms: i64,
     pub updated_ms: i64,
+    pub errors_429_tracked: bool,
+    pub circuit_open_until_ms: Option<i64>,
+    pub constraints: Value,
+    pub health_signals: Value,
+    pub meta: Value,
 }
 
-impl SpareQuotaBucketRow {
+impl SpareQuotaProfileRow {
+    fn meta_obj(&self) -> Option<serde_json::Map<String, Value>> {
+        parse_json_obj_or_str(&self.meta)
+    }
+
+    fn typed_constraints(&self) -> Vec<QuotaConstraint> {
+        parse_typed_constraints(&self.constraints)
+    }
+
     fn models(&self) -> Vec<String> {
-        self.meta
-            .get("models")
-            .and_then(Value::as_array)
+        self.meta_obj()
+            .and_then(|m| m.get("models").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
             .collect()
     }
 
@@ -263,29 +292,75 @@ impl SpareQuotaBucketRow {
     }
 
     fn is_unmetered(&self) -> bool {
-        self.no_limit
-            || self
-                .meta
-                .get("regime")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("unmetered"))
+        let cs = self.typed_constraints();
+        !cs.is_empty() && cs.iter().all(|c| matches!(c, QuotaConstraint::Unmetered { .. }))
     }
 
     fn effective_stale_after_ms(&self) -> i64 {
-        self.meta
-            .get("staleAfterMs")
-            .and_then(Value::as_i64)
-            .filter(|&ms| ms > 0)
-            .unwrap_or(DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS)
+        if self.stale_after_ms > 0 {
+            self.stale_after_ms
+        } else {
+            self.meta_obj()
+                .and_then(|m| m.get("staleAfterMs").and_then(Value::as_i64))
+                .filter(|&ms| ms > 0)
+                .unwrap_or(DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS)
+        }
     }
 
-    fn is_reset_window_expired(&self, now_ms: i64) -> bool {
-        self.reset_time_ms.is_some_and(|rt| rt > 0 && rt <= now_ms && self.updated_ms <= rt)
+    /// Picks the soonest resetting `rolling_budget` / `credit_balance` within `(0, horizon_ms]`
+    /// and clamps its available fraction by every sibling binding budget constraint on the same
+    /// profile (so e.g. a 70%-free 5h window never drains a 5%-remaining 7d cap). Returns
+    /// `(time_to_reset_ms, reset_at_ms, effective_remaining_fraction)`.
+    pub fn spare_reset_candidate(
+        &self,
+        now_ms: i64,
+        horizon_ms: i64,
+    ) -> Option<(i64, i64, f64)> {
+        if self.is_unmetered() {
+            return None;
+        }
+        if self.effective_headroom_and_block(now_ms).1.is_some() {
+            return None;
+        }
+        let stale_after_ms = self.effective_stale_after_ms();
+        let profile_fresh =
+            self.updated_ms > 0 && now_ms.saturating_sub(self.updated_ms) <= stale_after_ms;
+        let cs = self.typed_constraints();
+        let mut sibling_floor: f64 = 1.0;
+        let mut best: Option<(i64, i64, f64)> = None;
+        for c in &cs {
+            let reset_opt = match c {
+                QuotaConstraint::RollingBudget { reset_at_ms, .. }
+                | QuotaConstraint::CreditBalance { reset_at_ms, .. } => *reset_at_ms,
+                _ => continue,
+            };
+            if reset_opt.is_none() && !profile_fresh {
+                continue;
+            }
+            let Some(rem) = c.remaining_fraction_at(now_ms) else {
+                continue;
+            };
+            sibling_floor = sibling_floor.min(rem);
+            if let Some(reset_ms) = reset_opt {
+                let ttr = reset_ms.saturating_sub(now_ms);
+                if ttr > 0 && ttr <= horizon_ms {
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(prev_ttr, _, prev_rem)| {
+                            ttr < *prev_ttr || (ttr == *prev_ttr && rem > *prev_rem)
+                        });
+                    if replace {
+                        best = Some((ttr, reset_ms, rem));
+                    }
+                }
+            }
+        }
+        best.map(|(ttr, reset_ms, rem)| (ttr, reset_ms, rem.min(sibling_floor)))
     }
 
-    /// Computes the tightest fresh normalized headroom signal and any active bucket-level
-    /// hard-stop reason, matching `QuotaBucket::effective_headroom_fraction` and
-    /// `QuotaBucket::active_block_until_ms` in `plugins/models`.
+    /// Computes the tightest fresh normalized headroom signal and any active profile-level
+    /// hard-stop reason across all compositional `QuotaConstraint` entries, matching
+    /// `QuotaProfile::min_remaining_fraction_at` and `QuotaProfile::routing_block_until_ms`.
     pub fn effective_headroom_and_block(
         &self,
         now_ms: i64,
@@ -293,23 +368,18 @@ impl SpareQuotaBucketRow {
         if self.is_unmetered() {
             return (None, None);
         }
-        if self
-            .meta
-            .get("circuitOpenUntilMs")
-            .and_then(Value::as_i64)
-            .is_some_and(|u| u > now_ms)
-        {
+        if self.circuit_open_until_ms.is_some_and(|u| u > now_ms) {
             return (
                 Some(QuotaHeadroomSignal {
                     fraction: 0.0,
                     bps: 0,
-                    source: "circuitOpenUntilMs".into(),
+                    source: "circuit_open_until_ms".into(),
                 }),
-                Some("circuitOpenUntilMs active".into()),
+                Some("circuit_open_until_ms active".into()),
             );
         }
         let stale_after_ms = self.effective_stale_after_ms();
-        let bucket_fresh =
+        let profile_fresh =
             self.updated_ms > 0 && now_ms.saturating_sub(self.updated_ms) <= stale_after_ms;
         let mut tightest: Option<(f64, String)> = None;
         let mut block_reason: Option<String> = None;
@@ -322,60 +392,123 @@ impl SpareQuotaBucketRow {
             }
         };
 
-        if !self.is_reset_window_expired(now_ms) {
-            let rem_valid = match self.reset_time_ms {
-                Some(rt) => rt > now_ms,
-                None => bucket_fresh,
-            };
-            if rem_valid {
-                if let Some(rem) = self.remaining_fraction.filter(|f| f.is_finite()) {
-                    record(rem, "remaining_fraction");
-                    if rem <= 0.0 {
-                        block_reason = Some("remaining_fraction exhausted".into());
-                    }
-                }
-            }
-        }
-
-        if let Some(g) = self.meta.get("guardrail").and_then(Value::as_object) {
-            let g_upd = g.get("updatedMs").and_then(Value::as_i64).unwrap_or(0);
-            let guardrail_fresh = if g_upd > 0 {
-                now_ms.saturating_sub(g_upd) <= stale_after_ms
-            } else {
-                bucket_fresh
-            };
-            if guardrail_fresh {
-                if g.get("wouldTrigger").and_then(Value::as_bool) == Some(true) {
-                    record(0.0, "guardrail.wouldTrigger");
-                    block_reason = Some("guardrail.wouldTrigger".into());
-                }
-                if let Some(dims) = g.get("dims").and_then(Value::as_object) {
-                    for (axis, label) in [
-                        ("qps", "guardrail.qps"),
-                        ("input_tps", "guardrail.input_tps"),
-                        ("uncached_input_tps", "guardrail.uncached_input_tps"),
-                        ("output_tps", "guardrail.output_tps"),
-                    ] {
-                        let Some(dim) = dims.get(axis).and_then(Value::as_object) else {
-                            continue;
-                        };
-                        let prox = dim.get("proximity").and_then(Value::as_f64);
-                        let ceil =
-                            dim.get("effectiveCeiling").and_then(Value::as_f64).unwrap_or(0.0);
-                        if let Some(p) = prox.filter(|p| p.is_finite() && *p >= 0.0) {
-                            if ceil > 0.0 || p > 0.0 {
-                                record(1.0 - p, label);
+        for c in &self.typed_constraints() {
+            match c {
+                QuotaConstraint::RollingBudget { id, reset_at_ms, .. } => {
+                    let valid = match reset_at_ms {
+                        Some(rt) => *rt > now_ms,
+                        None => profile_fresh,
+                    };
+                    if valid {
+                        if let Some(rem) = c.remaining_fraction_at(now_ms) {
+                            let src = format!("rolling_budget.{id}");
+                            record(rem, &src);
+                            if rem <= 0.0 {
+                                block_reason = Some(format!("{src} exhausted"));
                             }
                         }
                     }
                 }
+                QuotaConstraint::RateLimit { id, retry_after_ms, axes, .. } => {
+                    if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
+                        if self.updated_ms.saturating_add(ms) > now_ms {
+                            let src = format!("rate_limit.{id}.retry_after_ms");
+                            record(0.0, &src);
+                            block_reason = Some(format!("{src} active"));
+                        }
+                    }
+                    for ax in axes {
+                        let valid = match ax.reset_at_ms {
+                            Some(rt) => rt > now_ms,
+                            None => profile_fresh,
+                        };
+                        if !valid {
+                            continue;
+                        }
+                        if let Some(rem) = ax.remaining_fraction_at(now_ms) {
+                            let src = format!("rate_limit.{}", ax.unit);
+                            record(rem, &src);
+                            if rem <= 0.0 && ax.reset_at_ms.is_some_and(|rt| rt > now_ms) {
+                                block_reason = Some(format!("{src} exhausted"));
+                            }
+                        }
+                    }
+                }
+                QuotaConstraint::CreditBalance { id, reset_at_ms, .. } => {
+                    let valid = match reset_at_ms {
+                        Some(rt) => *rt > now_ms,
+                        None => profile_fresh,
+                    };
+                    if valid {
+                        if let Some(rem) = c.remaining_fraction_at(now_ms) {
+                            let src = format!("credit_balance.{id}");
+                            record(rem, &src);
+                            if rem <= 0.0 {
+                                block_reason = Some(format!("{src} exhausted"));
+                            }
+                        }
+                    }
+                }
+                QuotaConstraint::SharedPoolGuardrail {
+                    require_overload,
+                    endpoint_overloaded,
+                    would_trigger,
+                    sample_ts_ms,
+                    axes,
+                    ..
+                } => {
+                    let guardrail_fresh = match sample_ts_ms {
+                        Some(ts) if *ts > 0 => now_ms.saturating_sub(*ts) <= stale_after_ms,
+                        _ => profile_fresh,
+                    };
+                    if guardrail_fresh {
+                        if *would_trigger == Some(true) {
+                            record(0.0, "guardrail.would_trigger");
+                            block_reason = Some("guardrail.would_trigger".into());
+                        } else if let Some(rem) = c.remaining_fraction_at(now_ms) {
+                            let binding_axis = axes
+                                .iter()
+                                .filter_map(|ax| {
+                                    GuardrailAxis::proximity(ax).map(|p| (ax.axis.as_str(), p))
+                                })
+                                .fold(None::<(&str, f64)>, |acc, cur| match acc {
+                                    Some((prev_name, prev_p)) if prev_p >= cur.1 => {
+                                        Some((prev_name, prev_p))
+                                    }
+                                    _ => Some(cur),
+                                })
+                                .map(|(name, _)| name)
+                                .unwrap_or("axis");
+                            let src = format!("guardrail.{binding_axis}");
+                            record(rem, &src);
+                            if rem <= 0.0
+                                && *would_trigger != Some(false)
+                                && (!*require_overload || *endpoint_overloaded == Some(true))
+                            {
+                                block_reason = Some(format!("{src} exhausted"));
+                            }
+                        }
+                    }
+                }
+                QuotaConstraint::ProvisionedCapacity { id, .. } if profile_fresh => {
+                    if let Some(rem) = c.remaining_fraction_at(now_ms) {
+                        record(rem, &format!("provisioned_capacity.{id}"));
+                    }
+                }
+                QuotaConstraint::LocalCapacity { id, .. } if profile_fresh => {
+                    if let Some(rem) = c.remaining_fraction_at(now_ms) {
+                        record(rem, &format!("local_capacity.{id}"));
+                    }
+                }
+                _ => {}
             }
         }
 
-        if bucket_fresh {
-            if let Some(util) = self
-                .meta
-                .get("utilizationPct15m")
+        let meta = self.meta_obj();
+        if profile_fresh {
+            if let Some(util) = meta
+                .as_ref()
+                .and_then(|m| m.get("utilizationPct15m"))
                 .and_then(Value::as_f64)
                 .filter(|u| u.is_finite() && *u >= 0.0)
             {
@@ -383,7 +516,7 @@ impl SpareQuotaBucketRow {
             }
         }
 
-        if let Some(dial) = self.meta.get("dial").and_then(Value::as_object) {
+        if let Some(dial) = meta.as_ref().and_then(|m| m.get("dial")).and_then(Value::as_object) {
             let dial_stale = dial
                 .get("staleAfterMs")
                 .and_then(Value::as_i64)
@@ -392,7 +525,7 @@ impl SpareQuotaBucketRow {
             let dial_fresh = match dial.get("tsMs").and_then(Value::as_i64) {
                 Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= dial_stale,
                 Some(_) => false,
-                None => bucket_fresh,
+                None => profile_fresh,
             };
             if dial_fresh {
                 let ratio = dial
@@ -413,12 +546,14 @@ impl SpareQuotaBucketRow {
             }
         }
 
-        if let Some(metrics) = self.meta.get("metrics5m").and_then(Value::as_array) {
+        if let Some(metrics) =
+            meta.as_ref().and_then(|m| m.get("metrics5m")).and_then(Value::as_array)
+        {
             for m in metrics.iter().filter_map(Value::as_object) {
                 let metric_fresh = match m.get("tsMs").and_then(Value::as_i64) {
                     Some(ts) if ts > 0 => now_ms.saturating_sub(ts) <= stale_after_ms,
                     Some(_) => false,
-                    None => bucket_fresh,
+                    None => profile_fresh,
                 };
                 if !metric_fresh {
                     continue;
@@ -426,7 +561,10 @@ impl SpareQuotaBucketRow {
                 let id = m.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
                 let label =
                     if id.is_empty() { "metrics5m".to_string() } else { format!("metrics5m.{id}") };
-                let usage = m.get("usage").and_then(Value::as_f64);
+                let usage = m
+                    .get("accountMine")
+                    .and_then(Value::as_f64)
+                    .or_else(|| m.get("localMine").and_then(Value::as_f64));
                 let level = m.get("level").and_then(Value::as_f64);
                 let share_limit = m.get("shareLimit").and_then(Value::as_f64);
                 let share_usage = m.get("shareUsage").and_then(Value::as_f64);
@@ -605,7 +743,7 @@ impl Plugin for SpareQuota {
                 EVENT_TRACE_QUOTA_SCALE_CHANGED,
             ],
             &[
-                TABLE_QUOTA_BUCKETS_KEY,
+                TABLE_QUOTA_PROFILES_KEY,
                 TABLE_MODELS_KEY,
                 "node:*",
                 "nodes?*",
@@ -652,7 +790,7 @@ impl TickSink {
 
 struct ScaleReconcileCtx<'a> {
     sf: &'a StateFn,
-    raw_buckets: &'a [SpareQuotaBucketRow],
+    raw_buckets: &'a [SpareQuotaProfileRow],
     marks: &'a QuotaMarkSnapshot,
     prev_scale: Option<&'a QuotaScaleState>,
     now_ms: i64,
@@ -720,8 +858,8 @@ impl SpareQuota {
             return Ok(sink.finish());
         }
 
-        let raw_buckets: Vec<SpareQuotaBucketRow> =
-            read_state_typed(sf, TABLE_QUOTA_BUCKETS_KEY).await?.unwrap_or_default();
+        let raw_buckets: Vec<SpareQuotaProfileRow> =
+            read_state_typed(sf, TABLE_QUOTA_PROFILES_KEY).await?.unwrap_or_default();
         let has_metered =
             raw_buckets.iter().any(|b| !b.bucket_key.trim().is_empty() && !b.is_unmetered());
         let marks =
@@ -841,13 +979,13 @@ impl SpareQuota {
     async fn maybe_plan_dream(
         &self,
         sf: &StateFn,
-        eligible: &[(i64, f64, SpareQuotaBucketRow)],
+        eligible: &[(i64, i64, f64, SpareQuotaProfileRow)],
         now_ms: i64,
     ) -> Result<Option<(Vec<Precondition>, Vec<CommitOp>, Event)>, String> {
         if !self.dream_enabled || self.dream_cooldown_ms <= 0 || self.dream_max_observations == 0 {
             return Ok(None);
         }
-        let Some((_, _, lead_bucket)) = eligible.first() else {
+        let Some((_, _, _, lead_bucket)) = eligible.first() else {
             return Ok(None);
         };
         let state_nodes = read_nodes(sf, "nodes?tags=state").await?;
@@ -1162,42 +1300,42 @@ impl SpareQuota {
 
     fn filter_eligible_buckets(
         &self,
-        raw_buckets: Vec<SpareQuotaBucketRow>,
+        raw_buckets: Vec<SpareQuotaProfileRow>,
         cooled: &BTreeSet<String>,
         active_scaled: &BTreeSet<String>,
         now_ms: i64,
-    ) -> Vec<(i64, f64, SpareQuotaBucketRow)> {
+    ) -> Vec<(i64, i64, f64, SpareQuotaProfileRow)> {
         let min_frac = f64::from(self.min_remaining_pct.clamp(1, 100)) / 100.0;
-        let mut eligible: Vec<(i64, f64, SpareQuotaBucketRow)> = Vec::new();
+        let mut eligible: Vec<(i64, i64, f64, SpareQuotaProfileRow)> = Vec::new();
         for b in raw_buckets {
             let key = b.bucket_key.trim();
-            if b.no_limit || key.is_empty() || active_scaled.contains(key) {
+            if key.is_empty() || active_scaled.contains(key) {
                 continue;
             }
-            let (Some(reset_ms), Some(rem)) = (b.reset_time_ms, b.remaining_fraction) else {
+            let Some((ttr, reset_ms, rem)) =
+                b.spare_reset_candidate(now_ms, self.reset_horizon_ms)
+            else {
                 continue;
             };
-            let ttr = reset_ms.saturating_sub(now_ms);
-            if ttr <= 0 || ttr > self.reset_horizon_ms || !rem.is_finite() || rem + 1e-9 < min_frac
-            {
+            if !rem.is_finite() || rem + 1e-9 < min_frac {
                 continue;
             }
             if b.mark_keys().iter().any(|k| cooled.contains(k)) {
                 continue;
             }
-            eligible.push((ttr, rem, b));
+            eligible.push((ttr, reset_ms, rem, b));
         }
         eligible.sort_by(|a, b| {
             a.0.cmp(&b.0)
-                .then_with(|| b.1.total_cmp(&a.1))
-                .then_with(|| a.2.bucket_key.cmp(&b.2.bucket_key))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.3.bucket_key.cmp(&b.3.bucket_key))
         });
         eligible
     }
 
     fn dispatch_eligible_buckets(
         &self,
-        eligible: &[(i64, f64, SpareQuotaBucketRow)],
+        eligible: &[(i64, i64, f64, SpareQuotaProfileRow)],
         backlog: &[Node],
         idle_workers: &mut Vec<Node>,
         assigned_map: &BTreeMap<String, String>,
@@ -1208,11 +1346,11 @@ impl SpareQuota {
         let mut ops = Vec::new();
         let mut emits = Vec::new();
 
-        for (ttr, rem, bucket) in eligible {
+        for (ttr, reset_ms, rem, bucket) in eligible {
             if emits.len() / 2 >= self.max_dispatch_per_tick || idle_workers.is_empty() {
                 break;
             }
-            let reset_ms = bucket.reset_time_ms.unwrap_or(now_ms);
+            let reset_ms = *reset_ms;
             let mut ordered_indices: Vec<usize> = (0..backlog.len())
                 .filter(|&i| {
                     let t = &backlog[i];
@@ -1428,7 +1566,7 @@ fn task_priority(task: &Node) -> u8 {
     2
 }
 
-fn task_compatible_with_bucket(task: &Node, bucket: &SpareQuotaBucketRow) -> bool {
+fn task_compatible_with_bucket(task: &Node, bucket: &SpareQuotaProfileRow) -> bool {
     let constrained = task.tags.iter().any(|t| {
         t.starts_with("model:") || t.starts_with("provider:") || t.starts_with("pool:")
     });

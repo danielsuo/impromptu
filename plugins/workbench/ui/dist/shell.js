@@ -4759,8 +4759,13 @@ export function mountWorkbench(root, options = {}) {
     let emitTransportResync = null;
     let emitTransportStatus = null;
     let emitQuotaTableOps = null;
-    const QUOTA_SYNC_TABLES = Object.freeze(['models', 'quota_buckets', 'quota_samples', 'usage']);
-    const USAGE_SYNC_TABLES = Object.freeze(['usage']);
+    const QUOTA_SYNC_TABLES = Object.freeze([
+        'models',
+        'quota_profiles',
+        'quota_snapshots',
+        'usage_events',
+    ]);
+    const USAGE_SYNC_TABLES = Object.freeze(['usage_events']);
     const QUOTA_TABLE_SET = new Set(QUOTA_SYNC_TABLES);
     const quotaRowDigests = new Map();
     const queriedQuotaTables = new Set();
@@ -5482,9 +5487,10 @@ export function mountWorkbench(root, options = {}) {
                                 catalogTouched = true;
                                 quotaTouched = true;
                             }
-                            else if ((op.kind === 'table_put' && (op.row.table === 'quota_buckets' || op.row.table === 'agents')) ||
+                            else if ((op.kind === 'table_put' &&
+                                (op.row.table === 'quota_profiles' || op.row.table === 'agents')) ||
                                 ((op.kind === 'table_patch' || op.kind === 'table_delete') &&
-                                    (op.table === 'quota_buckets' || op.table === 'agents'))) {
+                                    (op.table === 'quota_profiles' || op.table === 'agents'))) {
                                 quotaTouched = true;
                             }
                             else if ((op.kind === 'emit_event' && op.eventKind.startsWith('plugin.')) ||
@@ -5754,7 +5760,7 @@ export function mountWorkbench(root, options = {}) {
     const quotaTableInflight = new Map();
     const quotaTableTrailing = new Map();
     function quotaTableSpec(table) {
-        return table === 'quota_samples' || table === 'usage'
+        return table === 'quota_snapshots' || table === 'usage_events'
             ? { kind: 'table', table, orderBy: [{ col: 'ts_ms', dir: 'desc' }], limit: 2000 }
             : { kind: 'table', table };
     }

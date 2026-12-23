@@ -1,6 +1,7 @@
 use impromptu_telemetry::rollups::{
-    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_buckets,
+    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_profiles,
 };
+use impromptu_telemetry::QuotaProfile;
 use serde_json::{json, Value};
 
 #[test]
@@ -205,7 +206,7 @@ fn splits_429_5xx_tracks_429_provenance_isolates_secondary_and_drops_ghost_prod_
             "endpoints": [{ "surface": "prod", "serving_path": "/pool/prod" }]
         }),
     ];
-    let buckets = vec![json!({
+    let buckets: Vec<QuotaProfile> = vec![serde_json::from_value(json!({
         "bucket_key": "provider-a:prod+nightly:internal",
         "surface": "provider-a:prod+nightly",
         "rollup_group": "provider-a",
@@ -224,9 +225,10 @@ fn splits_429_5xx_tracks_429_provenance_isolates_secondary_and_drops_ghost_prod_
                 }
             }
         }
-    })];
+    }))
+    .unwrap()];
     let empty_store = json!({ "per_model": {} });
-    let out = build_slot_and_endpoint_rollups_with_buckets(&models, &empty_store, &buckets, None);
+    let out = build_slot_and_endpoint_rollups_with_profiles(&models, &empty_store, &buckets, None);
 
     // No ghost provider-a:prod+nightly endpoint row when provider-a:prod and provider-a:nightly cover it.
     assert!(
@@ -286,7 +288,7 @@ fn rollup_group_shares_source_links_only_within_matching_group() {
             { "surface": "beta:prod", "reqs_1h": 3.0 }
         ]
     })];
-    let buckets = vec![json!({
+    let buckets: Vec<QuotaProfile> = vec![serde_json::from_value(json!({
         "bucket_key": "alpha:prod+nightly:shared",
         "surface": "alpha:prod+nightly",
         "rollup_group": "alpha-pool",
@@ -296,9 +298,10 @@ fn rollup_group_shares_source_links_only_within_matching_group() {
                 "alpha:nightly": { "surface": "alpha:nightly", "reqs_1h": 5.0 }
             }
         }
-    })];
+    }))
+    .unwrap()];
     let empty_store = json!({ "per_model": {} });
-    let filtered = build_slot_and_endpoint_rollups_with_buckets(
+    let filtered = build_slot_and_endpoint_rollups_with_profiles(
         &models,
         &empty_store,
         &buckets,
@@ -858,7 +861,7 @@ fn rollups_respect_endpoint_filter_for_active_agents_recent_24h_and_by_source() 
     let empty_store =
         json!({ "active_window_covered": true, "covers_24h": true, "has_records": false });
     let filtered_a =
-        build_slot_and_endpoint_rollups_with_buckets(&models, &empty_store, &[], Some("ep-a"));
+        build_slot_and_endpoint_rollups_with_profiles(&models, &empty_store, &[], Some("ep-a"));
     let slot_a = &filtered_a.slot_rollups[0];
     assert_eq!(slot_a["mine_24h"]["requests"], json!(0));
     assert_eq!(slot_a["active_agents_now"], json!([]));
@@ -870,7 +873,7 @@ fn rollups_respect_endpoint_filter_for_active_agents_recent_24h_and_by_source() 
     assert_eq!(filtered_a.mine_usage_summary["by_source"], json!({}));
 
     let filtered_b =
-        build_slot_and_endpoint_rollups_with_buckets(&models, &empty_store, &[], Some("ep-b"));
+        build_slot_and_endpoint_rollups_with_profiles(&models, &empty_store, &[], Some("ep-b"));
     let slot_b = &filtered_b.slot_rollups[0];
     assert_eq!(slot_b["mine_24h"]["requests"], json!(20));
     assert_eq!(slot_b["active_agents_now"], json!(["agent-b"]));
@@ -888,7 +891,7 @@ fn bucket_rollups_consume_real_query_usage_summary_1h_slice_without_fake_zeros()
         query_usage_summary, UsageQuery, DEFAULT_USAGE_WINDOW_MS,
     };
     use impromptu_telemetry::{
-        ensure_usage_events_tables, ingest_usage, project_quota_bucket_rollups, CallOutcome,
+        ensure_usage_events_tables, ingest_usage, project_quota_profile_rollups, CallOutcome,
         ContextTier, ModelTargetRef, ObservationProvenance, SourceKind, TokenUsage, UsageEvent,
     };
     use std::collections::BTreeMap;
@@ -967,64 +970,130 @@ fn bucket_rollups_consume_real_query_usage_summary_1h_slice_without_fake_zeros()
     ));
     ingest_usage(&store, &caller, &rows).unwrap();
 
+    let mk_profile = |v: Value| -> QuotaProfile { serde_json::from_value(v).unwrap() };
     let buckets = vec![
-        json!({
+        mk_profile(json!({
             "bucket_key": "alpha:hit",
             "provider": "alpha",
-            "remaining_fraction": 0.6,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.6,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
             "updated_ms": now_ms,
-            "meta": { "errors429Tracked": true },
-        }),
-        json!({
+        })),
+        mk_profile(json!({
             "bucket_key": "alpha:quiet_1h",
             "provider": "alpha",
-            "remaining_fraction": 0.9,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.9,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
             "updated_ms": now_ms,
-            "meta": { "errors429Tracked": true },
-        }),
-        json!({
+        })),
+        mk_profile(json!({
             "bucket_key": "alpha:no_usage",
             "provider": "alpha",
-            "remaining_fraction": 0.8,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.8,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
             "updated_ms": now_ms,
-            "meta": { "errors429Tracked": true },
-        }),
-        json!({
+        })),
+        mk_profile(json!({
             "bucket_key": "alpha:explicit_cnt_only",
             "provider": "alpha",
-            "remaining_fraction": 0.5,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.5,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
+            "health_signals": { "user_quota_429_count_1h": 5 },
             "updated_ms": now_ms,
-            "meta": { "errors429Tracked": true, "userQuota429Count1h": 5 },
-        }),
-        json!({
+        })),
+        mk_profile(json!({
             "bucket_key": "alpha:unflagged",
             "provider": "alpha",
-            "remaining_fraction": 0.7,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.7,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": false,
+            "health_signals": { "user_quota_429_count_1h": 2, "user_quota_429_pct_1h": 10.0 },
             "updated_ms": now_ms,
-            "meta": { "userQuota429Count1h": 2, "userQuota429Pct1h": 10.0 },
-        }),
-        // Post-reset sample (`updated_ms > reset_time_ms`) is NOT marked `windowExpired`, and
-        // short-rate metadata wins over `capacity` in `infer_regime` (matching `quota.rs`).
-        json!({
+        })),
+        // Post-reset sample (`updated_ms > reset_at_ms`) is NOT marked `window_expired`, and
+        // short-window `rate_limit` constraints stay typed without collapsing to a single regime.
+        mk_profile(json!({
             "bucket_key": "alpha:rpm",
             "provider": "alpha",
-            "capacity": 120.0,
-            "capacity_unit": "qpm",
-            "window": "60s",
-            "remaining_fraction": 0.5,
-            "reset_time_ms": now_ms - 5_000,
+            "constraints": [{
+                "kind": "rate_limit",
+                "id": "rpm",
+                "axis": "rpm",
+                "window_ms": 60_000,
+                "limit": { "state": "reported", "value": 120.0 },
+                "remaining": { "state": "reported", "value": 60.0 },
+                "reset_at_ms": now_ms - 5_000,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
+            "health_signals": { "user_quota_429_count_1h": 0 },
             "updated_ms": now_ms - 1_000,
-            "meta": { "errors429Tracked": true, "userQuota429Count1h": 0 },
-        }),
-        json!({
+        })),
+        mk_profile(json!({
+            "bucket_key": "alpha:post_reset_pool",
+            "provider": "alpha",
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.95,
+                "reset_at_ms": now_ms - 5_000,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
+            "updated_ms": now_ms - 1_000,
+        })),
+        mk_profile(json!({
             "bucket_key": "alpha:hit_explicit_cnt",
             "provider": "alpha",
             "surface": "api",
-            "window": "5h",
-            "remaining_fraction": 0.5,
+            "constraints": [{
+                "kind": "rolling_budget",
+                "id": "5h",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.5,
+                "source": "response_headers",
+            }],
+            "errors_429_tracked": true,
+            "health_signals": { "user_quota_429_count_1h": 5 },
             "updated_ms": now_ms - 5_000,
-            "meta": { "errors429Tracked": true, "userQuota429Count1h": 5 },
-        }),
+        })),
     ];
 
     let agent_models = std::collections::HashMap::new();
@@ -1053,39 +1122,40 @@ fn bucket_rollups_consume_real_query_usage_summary_1h_slice_without_fake_zeros()
     let report_24h = query_usage_summary(make_q(now_ms - DEFAULT_USAGE_WINDOW_MS)).unwrap();
     assert_eq!(report_24h.summary["covers_1h"], true);
 
-    let projected = project_quota_bucket_rollups(&buckets, &report_24h.summary, now_ms);
+    let projected = project_quota_profile_rollups(&buckets, &report_24h.summary, now_ms);
     let by_key: BTreeMap<String, Value> =
         projected.into_iter().map(|v| (v["bucket_key"].as_str().unwrap().to_string(), v)).collect();
 
-    assert_eq!(by_key["alpha:hit"]["userQuota429Count1h"], 1);
-    assert_eq!(by_key["alpha:hit"]["userQuota429Pct1h"], 25.0);
-    assert_eq!(by_key["alpha:quiet_1h"]["userQuota429Count1h"], 0);
-    assert_eq!(by_key["alpha:quiet_1h"]["userQuota429Pct1h"], 0.0);
-    assert!(by_key["alpha:no_usage"]["userQuota429Count1h"].is_null());
-    assert!(by_key["alpha:no_usage"]["userQuota429Pct1h"].is_null());
-    assert_eq!(by_key["alpha:explicit_cnt_only"]["userQuota429Count1h"], 5);
+    assert_eq!(by_key["alpha:hit"]["user_quota_429_count_1h"], 1);
+    assert_eq!(by_key["alpha:hit"]["user_quota_429_pct_1h"], 25.0);
+    assert_eq!(by_key["alpha:quiet_1h"]["user_quota_429_count_1h"], 0);
+    assert_eq!(by_key["alpha:quiet_1h"]["user_quota_429_pct_1h"], 0.0);
+    assert!(by_key["alpha:no_usage"]["user_quota_429_count_1h"].is_null());
+    assert!(by_key["alpha:no_usage"]["user_quota_429_pct_1h"].is_null());
+    assert_eq!(by_key["alpha:explicit_cnt_only"]["user_quota_429_count_1h"], 5);
     assert!(
-        by_key["alpha:explicit_cnt_only"]["userQuota429Pct1h"].is_null(),
+        by_key["alpha:explicit_cnt_only"]["user_quota_429_pct_1h"].is_null(),
         "explicit_cnt > 0 without pct must not fabricate 0.0%"
     );
-    assert!(by_key["alpha:unflagged"]["userQuota429Count1h"].is_null());
-    assert!(by_key["alpha:unflagged"]["userQuota429Pct1h"].is_null());
-    assert_eq!(by_key["alpha:rpm"]["regime"], "rate_ceiling");
-    assert_eq!(by_key["alpha:rpm"]["windowExpired"], false);
-    assert_eq!(by_key["alpha:rpm"]["userQuota429Count1h"], 0);
-    assert_eq!(by_key["alpha:rpm"]["userQuota429Pct1h"], 0.0);
-    assert_eq!(by_key["alpha:hit_explicit_cnt"]["userQuota429Count1h"], 5);
+    assert!(by_key["alpha:unflagged"]["user_quota_429_count_1h"].is_null());
+    assert!(by_key["alpha:unflagged"]["user_quota_429_pct_1h"].is_null());
+    assert_eq!(by_key["alpha:rpm"]["constraints"][0]["kind"], "rate_limit");
+    assert_eq!(by_key["alpha:rpm"]["window_expired"], false);
+    assert_eq!(by_key["alpha:rpm"]["user_quota_429_count_1h"], 0);
+    assert_eq!(by_key["alpha:rpm"]["user_quota_429_pct_1h"], 0.0);
+    assert_eq!(by_key["alpha:post_reset_pool"]["window_expired"], false);
+    assert_eq!(by_key["alpha:hit_explicit_cnt"]["user_quota_429_count_1h"], 5);
     assert!(
-        by_key["alpha:hit_explicit_cnt"]["userQuota429Pct1h"].is_null(),
+        by_key["alpha:hit_explicit_cnt"]["user_quota_429_pct_1h"].is_null(),
         "explicit_cnt must not mix with store_w1h denominator to derive pct"
     );
 
     // Sub-1h query window (`15m`, `covers_1h == false`) must NOT claim a full 1h 429 count.
     let report_15m = query_usage_summary(make_q(now_ms - 15 * 60_000)).unwrap();
     assert_eq!(report_15m.summary["covers_1h"], false);
-    let proj_15m = project_quota_bucket_rollups(&buckets[..1], &report_15m.summary, now_ms);
-    assert!(proj_15m[0]["userQuota429Count1h"].is_null());
-    assert!(proj_15m[0]["userQuota429Pct1h"].is_null());
+    let proj_15m = project_quota_profile_rollups(&buckets[..1], &report_15m.summary, now_ms);
+    assert!(proj_15m[0]["user_quota_429_count_1h"].is_null());
+    assert!(proj_15m[0]["user_quota_429_pct_1h"].is_null());
 }
 
 #[test]

@@ -161,7 +161,7 @@ async fn models_agent_controls_trajectory_and_store_switch() {
     let gm0 = u_empty.req("GET", "/api/models/catalog", None, 200).await;
     mj(&gm0, r#"{"models": [], "default_model": null}"#);
     let qs0 = u_empty.req("GET", "/api/quota/summary", None, 200).await;
-    assert!(qs0["quota_buckets"].is_array());
+    assert!(qs0["quota_profiles"].is_array());
     u_empty.chk(r#"POST /api/agents/w0/model {"model":"default"} -> 400"#).await;
     u_empty
         .pm(
@@ -1031,7 +1031,7 @@ async fn ui_roster_hides_retired_ephemeral_workers_and_preserves_standing_paged_
     );
     // Observatory snapshot paths (`/api/quota/summary` + `/api/models/catalog`) stay healthy with filtered roster.
     let qsum = u.req("GET", "/api/quota/summary", None, 200).await;
-    assert!(qsum["quota_buckets"].is_array());
+    assert!(qsum["quota_profiles"].is_array());
     let models = u.req("GET", "/api/models/catalog", None, 200).await;
     assert!(models["models"].is_array());
 
@@ -2302,7 +2302,7 @@ async fn models_catalog_exposes_effective_buckets_context_tiers_etag_304_and_gzi
     assert!(h1.contains("vary:") && h1.contains("accept-encoding"), "headers:\n{}", r1.headers);
     let etag1 = extract_etag(&r1.headers);
     let v1: Value = serde_json::from_slice(&r1.bytes).unwrap();
-    assert!(v1.get("quota_buckets").is_none());
+    assert!(v1.get("quota_profiles").is_none());
     assert!(v1.get("usage_summary").is_none());
     assert!(v1.get("series").is_none());
 

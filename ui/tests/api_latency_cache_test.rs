@@ -1,10 +1,7 @@
 //! Deterministic latency benchmark & strict cache-freshness tests for `/api/usage/series`
 //! and `/api/state` (`kn-025347` P0 `api-p50-budget`).
 
-use impromptu_models::{
-    append_quota_sample, ensure_model_tables, model_from_json, upsert_models_for_provider,
-    upsert_quota_bucket, QuotaBucket, QuotaSample,
-};
+use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
 use impromptu_store::{epoch_now_ms, human_caller, open_store_path, NodePutReq};
 use impromptu_swarm::{actor_upsert, ActorUpsertReq};
 use impromptu_telemetry::{
@@ -77,7 +74,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let caller = human_caller();
     let now = epoch_now_ms();
 
-    // Seed realistic Store volume: 10 agents, 8 models, 6 quota buckets, 240 quota_samples,
+    // Seed realistic Store volume: 10 agents, 8 models, 6 quota buckets, 240 quota_snapshots,
     // 400 usage_records, 50 nodes, and 60 conversation entries.
     for i in 0..10 {
         let _ = actor_upsert(
@@ -107,59 +104,47 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
         .collect();
     upsert_models_for_provider(&store, &caller, "provider-a", &models, now).unwrap();
 
-    for b in 0..6 {
-        upsert_quota_bucket(
-            &store,
-            &caller,
-            QuotaBucket {
-                bucket_key: format!("primary:bucket-{b}"),
-                provider: "provider-a".into(),
-                surface: "api-v1".into(),
-                rollup_group: None,
-                bucket_id: format!("bucket-{b}"),
-                display_name: format!("Bucket {b}"),
-                sharing_scope: "shared".into(),
-                capacity: Some(1_000_000.0),
-                capacity_unit: Some("units".into()),
-                window: Some("24h".into()),
-                no_limit: false,
+    let profiles: Vec<impromptu_telemetry::QuotaProfile> = (0..6)
+        .map(|b| impromptu_telemetry::QuotaProfile {
+            bucket_key: format!("primary:bucket-{b}"),
+            provider: "provider-a".into(),
+            surface: "api-v1".into(),
+            bucket_id: format!("bucket-{b}"),
+            display_name: format!("Bucket {b}"),
+            sharing_scope: impromptu_telemetry::SharingScope::SharedPool,
+            constraints: vec![impromptu_telemetry::QuotaConstraint::RollingBudget {
+                id: "24h".into(),
+                window_ms: 86_400_000,
+                unit: "units".into(),
                 remaining_fraction: Some(0.80 - (b as f64) * 0.05),
-                remaining_units_est: Some(800_000.0),
-                reset_time_ms: Some(now + 3_600_000),
+                remaining_units: Some(800_000.0),
+                limit_units: Some(1_000_000.0),
+                reset_at_ms: Some(now + 3_600_000),
                 burn_pct_per_hr: Some(3.5),
-                delta_pct: Some(-1.0),
-                meta: json!({}),
-                updated_ms: now,
-            },
-        )
-        .unwrap();
-    }
-
-    // Keep quota_samples seed at 60 rows so unoptimized debug `cargo test` finishes in ~5s
-    // (each `append_quota_sample` prunes), while seeding 400 batched `usage_records`.
-    for i in 0..60 {
-        let ts = now - ((60 - i) as i64) * 300_000;
-        let b = i % 6;
-        append_quota_sample(
-            &store,
-            &caller,
-            QuotaSample {
-                id: format!("primary:bucket-{b}:{ts}:{i}"),
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            updated_ms: now,
+            ..Default::default()
+        })
+        .collect();
+    let snapshots: Vec<impromptu_telemetry::QuotaSnapshot> = (0..60)
+        .map(|i| {
+            let ts = now - ((60 - i) as i64) * 300_000;
+            let b = i % 6;
+            impromptu_telemetry::QuotaSnapshot {
                 bucket_key: format!("primary:bucket-{b}"),
+                constraint_id: "24h".into(),
                 ts_ms: ts,
                 remaining_fraction: Some(0.95 - (i as f64) * 0.004),
-                tokens_in: 1200,
-                tokens_cached: 400,
-                tokens_out: 300,
-                tokens_thought: 100,
-                requests: 1,
-                errors_429: 0,
-                latency_p50_ms: Some(120.0),
-            },
-            now,
-        )
-        .unwrap();
-    }
+                remaining_units: Some(800_000.0),
+                limit_units: Some(1_000_000.0),
+                reset_at_ms: Some(now + 3_600_000),
+                ..Default::default()
+            }
+        })
+        .collect();
+    impromptu_telemetry::ingest_quota(&store, &caller, &profiles, &snapshots).unwrap();
 
     let usage_batch: Vec<UsageEvent> = (0..400)
         .map(|i| UsageEvent {
@@ -277,7 +262,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
 
     let (qs0, qsv0, cold_qs) = http_get_json(addr, "/api/quota/summary?window=5m").await;
     assert_eq!(qs0, 200);
-    assert!(qsv0["quota_buckets"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(qsv0["quota_profiles"].as_array().is_some_and(|a| !a.is_empty()));
     let mut qs_times = Vec::new();
     for _ in 0..10 {
         let (code, _, dt) = http_get_json(addr, "/api/quota/summary?window=5m").await;
@@ -307,7 +292,7 @@ async fn api_usage_history_and_state_meet_p50_budget_with_strict_write_freshness
     let (cb, vb, _) =
         http_get_json(addr, "/api/usage/series?window=24h&bucket=primary:bucket-0").await;
     assert_eq!(cb, 200);
-    assert_eq!(vb["quota_buckets"].as_array().map(Vec::len), Some(1));
+    assert_eq!(vb["quota_profiles"].as_array().map(Vec::len), Some(1));
 
     // Strict write freshness #1: inserting a new Store node immediately shows up on /api/state!
     let _ = store
@@ -850,27 +835,38 @@ async fn api_state_large_store_excludes_internal_state_nodes_and_preserves_obser
         "ordinary POST /api/node and POST /api/commit must not invalidate observatory cache"
     );
 
-    // An observatory-relevant write (`quota_buckets` upsert) still invalidates immediately.
-    upsert_quota_bucket(
+    // An observatory-relevant write (`quota_profiles` upsert) still invalidates immediately.
+    impromptu_telemetry::ingest_quota(
         &store,
         &caller,
-        QuotaBucket {
+        &[impromptu_telemetry::QuotaProfile {
             bucket_key: "primary:b-fresh".into(),
             provider: "provider-a".into(),
             surface: "api-v1".into(),
             bucket_id: "b-fresh".into(),
             display_name: "Fresh Bucket".into(),
-            sharing_scope: "shared".into(),
-            remaining_fraction: Some(0.9),
-            meta: json!({}),
+            sharing_scope: impromptu_telemetry::SharingScope::SharedPool,
+            constraints: vec![impromptu_telemetry::QuotaConstraint::RollingBudget {
+                id: "pool".into(),
+                window_ms: 18_000_000,
+                unit: "percent".into(),
+                remaining_fraction: Some(0.9),
+                remaining_units: None,
+                limit_units: None,
+                reset_at_ms: None,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
             updated_ms: now,
             ..Default::default()
-        },
+        }],
+        &[],
     )
     .unwrap();
     let (sc3, sv3, _) = http_get_json(addr, "/api/state").await;
     assert_eq!(sc3, 200);
-    assert!(sv3["quota_buckets"]
+    assert!(sv3["quota_profiles"]
         .as_array()
         .unwrap()
         .iter()
@@ -919,25 +915,32 @@ async fn quota_summary_cold_post_invalidation_stays_under_15ms_with_heavy_models
         .collect();
     upsert_models_for_provider(&store, &caller, "provider-a", &models, now).unwrap();
 
-    for i in 0..8 {
-        upsert_quota_bucket(
-            &store,
-            &caller,
-            QuotaBucket {
-                bucket_key: format!("primary:bucket-{i}"),
-                provider: "provider-a".into(),
-                surface: "api-v1".into(),
-                bucket_id: format!("bucket-{i}"),
-                display_name: format!("Bucket {i}"),
-                sharing_scope: "shared".into(),
+    let slot_profiles: Vec<impromptu_telemetry::QuotaProfile> = (0..8)
+        .map(|i| impromptu_telemetry::QuotaProfile {
+            bucket_key: format!("primary:bucket-{i}"),
+            provider: "provider-a".into(),
+            surface: "api-v1".into(),
+            bucket_id: format!("bucket-{i}"),
+            display_name: format!("Bucket {i}"),
+            pool_kind: impromptu_telemetry::QuotaPoolKind::Slot,
+            sharing_scope: impromptu_telemetry::SharingScope::SharedPool,
+            constraints: vec![impromptu_telemetry::QuotaConstraint::RollingBudget {
+                id: "pool".into(),
+                window_ms: 18_000_000,
+                unit: "percent".into(),
                 remaining_fraction: Some(0.85),
-                meta: json!({ "poolKind": "slot" }),
-                updated_ms: now,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+                remaining_units: None,
+                limit_units: None,
+                reset_at_ms: None,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            updated_ms: now,
+            ..Default::default()
+        })
+        .collect();
+    impromptu_telemetry::ingest_quota(&store, &caller, &slot_profiles, &[]).unwrap();
 
     for i in 0..8 {
         store
@@ -969,39 +972,53 @@ async fn quota_summary_cold_post_invalidation_stays_under_15ms_with_heavy_models
     // First cold call builds `models_projection` without hitting `/api/state` (so `cached_obs` is None).
     let (c0, v0, dt0) = http_get_json(addr, "/api/quota/summary?window=5m").await;
     assert_eq!(c0, 200);
-    assert_eq!(v0["quota_buckets"].as_array().map(Vec::len), Some(8));
+    assert_eq!(v0["quota_profiles"].as_array().map(Vec::len), Some(8));
 
-    // Invalidate ONLY `quota_buckets` (keeping `ObservatorySlot` cold / uncached) and measure cold
+    // Invalidate ONLY `quota_profiles` (keeping `ObservatorySlot` cold / uncached) and measure cold
     // post-invalidation rebuild across 5 cycles — `models_projection` avoids re-parsing 2.5 MB.
     let mut cold_post_inval = Vec::with_capacity(5);
     for step in 0..5 {
-        upsert_quota_bucket(
+        impromptu_telemetry::ingest_quota(
             &store,
             &caller,
-            QuotaBucket {
+            &[impromptu_telemetry::QuotaProfile {
                 bucket_key: "primary:bucket-0".into(),
                 provider: "provider-a".into(),
                 surface: "api-v1".into(),
                 bucket_id: "bucket-0".into(),
                 display_name: "Bucket 0".into(),
-                sharing_scope: "shared".into(),
-                remaining_fraction: Some(0.80 - (step as f64) * 0.05),
-                meta: json!({ "poolKind": "slot" }),
+                pool_kind: impromptu_telemetry::QuotaPoolKind::Slot,
+                sharing_scope: impromptu_telemetry::SharingScope::SharedPool,
+                constraints: vec![impromptu_telemetry::QuotaConstraint::RollingBudget {
+                    id: "pool".into(),
+                    window_ms: 18_000_000,
+                    unit: "percent".into(),
+                    remaining_fraction: Some(0.80 - (step as f64) * 0.05),
+                    remaining_units: None,
+                    limit_units: None,
+                    reset_at_ms: None,
+                    burn_pct_per_hr: None,
+                    eta_to_exhaust_ms: None,
+                    scopes_sharing_cap: vec![],
+                }],
                 updated_ms: now + (step as i64 + 1) * 1_000,
                 ..Default::default()
-            },
+            }],
+            &[],
         )
         .unwrap();
         let (code, val, dt) = http_get_json(addr, "/api/quota/summary?window=5m").await;
         assert_eq!(code, 200);
-        let b0 = val["quota_buckets"]
+        let b0 = val["quota_profiles"]
             .as_array()
             .unwrap()
             .iter()
             .find(|b| b["bucket_key"] == "primary:bucket-0")
             .unwrap();
         assert!(
-            (b0["remaining_fraction"].as_f64().unwrap() - (0.80 - (step as f64) * 0.05)).abs()
+            (b0["constraints"][0]["remaining_fraction"].as_f64().unwrap()
+                - (0.80 - (step as f64) * 0.05))
+            .abs()
                 < 1e-6
         );
         cold_post_inval.push(dt);

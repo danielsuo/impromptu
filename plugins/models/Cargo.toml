@@ -43,6 +43,7 @@ tokio-util.workspace = true
 [dev-dependencies]
 agent_test_common.workspace = true
 impromptu_tape.workspace = true
+impromptu_telemetry.workspace = true
 impromptu_turn.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

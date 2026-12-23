@@ -465,9 +465,8 @@ function compactReason(raw, fallbackTarget) {
 }
 /**
  * Resolves each `ProjectedModel` against its linked `ProjectedBucket` (preserving provider isolation).
- * When a model carries an `unmetered` or `unknown` surface base bucket alongside `slotId`,
- * prefers the linked `slot:<slotId>` bucket so shared-slot guardrail headroom/status stays visible,
- * while preserving any explicit metered (`windowed_pool` / `rate_ceiling`) bucket.
+ * When a model binds multiple quota profiles (`model.bucketKeys`) or an `unmetered` surface
+ * profile alongside a shared-slot guardrail, returns the governing metered profile.
  */
 export function resolveModelBucket(model, byKey, byProvId, bySlot) {
     const primary = (model.explicitBucketKey
@@ -477,11 +476,20 @@ export function resolveModelBucket(model, byKey, byProvId, bySlot) {
             ? byProvId.get(providerBucketIdKey(model.provider, model.bucketId))
             : undefined) ??
         null;
+    let bestMetered = primary !== null && primary.hasMeteredConstraint && !primary.isUnmetered ? primary : null;
+    for (const key of model.bucketKeys) {
+        const cand = byKey.get(key);
+        if (!cand || cand === bestMetered || cand.isUnmetered || !cand.hasMeteredConstraint)
+            continue;
+        if (bestMetered === null || cand.sortRank < bestMetered.sortRank) {
+            bestMetered = cand;
+        }
+    }
+    if (bestMetered !== null)
+        return bestMetered;
     const slotHit = model.slotId ? (bySlot.get(model.slotId) ?? null) : null;
     if (slotHit !== null &&
-        (primary === null ||
-            primary.regime === 'unmetered' ||
-            primary.regime === 'unknown')) {
+        (primary === null || primary.isUnmetered || !primary.hasMeteredConstraint)) {
         return slotHit;
     }
     return primary;
@@ -508,8 +516,8 @@ export function projectModelEndpoints(snapshot) {
         let headroomText = MISSING_VALUE;
         let headroomTone = 'neutral';
         let headroomMode = 'unknown';
-        if (bucket?.regime === 'unmetered' ||
-            (m.noLimit && (!bucket || bucket.regime === 'unknown'))) {
+        if (bucket?.isUnmetered === true ||
+            (m.noLimit && (!bucket || !bucket.hasMeteredConstraint))) {
             headroomText = 'Unmetered';
             headroomMode = 'unmetered';
         }
@@ -534,7 +542,12 @@ export function projectModelEndpoints(snapshot) {
                 headroomText = bucket.remainingText;
                 headroomMode = 'usage5m';
             }
-            else if (bucket.regime === 'rate_ceiling' &&
+            else if (bucket.bindingConstraint?.remainingPct != null) {
+                headroomPct = bucket.bindingConstraint.remainingPct;
+                headroomText = bucket.remainingText;
+                headroomMode = 'remaining';
+            }
+            else if (bucket.constraints.some((c) => c.kind === 'rate_limit') &&
                 bucket.utilizationPct15m !== null) {
                 headroomPct = Math.max(0, 100 - bucket.utilizationPct15m);
                 headroomText = bucket.remainingText;
@@ -832,9 +845,10 @@ export function filterModelEndpoints(rows, opts) {
                             (r.bucket?.bucketKey.toLowerCase().includes(val) ?? false));
                 continue;
             }
-            if (key === 'regime') {
-                preds.push((r) => (r.bucket?.regime ??
-                    (r.model.noLimit ? 'unmetered' : 'unknown')) === val);
+            if (key === 'constraint') {
+                preds.push((r) => r.bucket
+                    ? r.bucket.constraints.some((c) => c.kind === val)
+                    : r.model.noLimit && val === 'unmetered');
                 continue;
             }
             if (key === 'model') {

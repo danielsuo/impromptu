@@ -1,6 +1,6 @@
 //! Deterministic, zero-LLM runtime efficiency auditor for `[flywheel.health]` (`suite_id = "runtime-efficiency"`).
 //!
-//! Reads canonical Store `usage_events`, `quota_profiles`, `quota_snapshots`, `quota_buckets`,
+//! Reads canonical Store `usage_events`, `quota_profiles`, `quota_snapshots`,
 //! `models`, and flywheel task/review/dispatch/promotion records directly via `impromptu_store`
 //! (zero sibling L2 crate dependencies, zero DDL mutations, zero fabricated metrics) and emits a
 //! canonical [`HealthReport`] (`schema_version = 1`, `kind = "runtime"`) across four dimensions:

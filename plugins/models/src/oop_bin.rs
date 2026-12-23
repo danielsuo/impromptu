@@ -811,7 +811,7 @@ async fn resolve_oop_virtual_call(
             marks.insert(k.clone(), v.clone());
         }
     }
-    let store_buckets = crate::policy::read_normalized_store_buckets(
+    let store_profiles = crate::policy::read_normalized_store_profiles(
         open_store,
         &vm.candidates,
         now_ms,
@@ -822,14 +822,14 @@ async fn resolve_oop_virtual_call(
     let is_healthy = |id: &str| {
         let clr = cleared.get(id).copied().unwrap_or(0);
         !marks.get(id).is_some_and(|m| m.is_active(now_ms))
-            && store_buckets
+            && store_profiles
                 .get(id)
-                .filter(|b| {
+                .filter(|p| {
                     !(clr > 0
-                        && b.updated_ms > 0
-                        && u64::try_from(b.updated_ms).ok().is_some_and(|u| u <= clr))
+                        && p.updated_ms > 0
+                        && u64::try_from(p.updated_ms).ok().is_some_and(|u| u <= clr))
                 })
-                .and_then(|b| b.active_block_until_ms(now_i64, def_cd_i64))
+                .and_then(|p| p.routing_block_until_ms(now_i64, def_cd_i64))
                 .is_none()
     };
 
@@ -1438,20 +1438,20 @@ fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuil
                         }
                     }
                     let eval_now_ms = crate::policy::now_epoch_ms();
-                    let store_buckets = crate::policy::read_normalized_store_buckets(
+                    let store_profiles = crate::policy::read_normalized_store_profiles(
                         open_store.as_ref(),
                         &check,
                         eval_now_ms,
                         eval_policy.default_cooldown_ms,
                     );
                     let mut dec = eval_policy
-                        .evaluate_with_buckets(
+                        .evaluate_with_profiles(
                             &ev.kind,
                             &payload,
                             budget,
                             crate::policy::QuotaEvalCtx {
                                 marks: &marks,
-                                buckets: &store_buckets,
+                                profiles: &store_profiles,
                                 cleared: &cleared,
                                 now_ms: eval_now_ms,
                             },
@@ -1853,7 +1853,10 @@ pub async fn run_models_plugin_stdio() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::models::list_active_models;
-    use crate::quota::{list_quota_buckets, query_quota_history};
+    use impromptu_telemetry::{
+        query_quota_profiles, query_quota_snapshots, QuotaConstraint, QuotaPoolKind, QuotaProfile,
+        RateAxisLimit, RateLimitSource,
+    };
     use impromptu_core::plugin::{
         HelloParams, HostContext, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
     };
@@ -2001,9 +2004,7 @@ mod tests {
 
     #[tokio::test]
     async fn oop_models_catalog_delta_refresh_and_rehello_store_target_switch() {
-        use crate::catalog_rpc::{
-            CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
-        };
+        use crate::catalog_rpc::{CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
         let tmp = tempfile::tempdir().unwrap();
         let db_a = tmp.path().join("a.db");
         let db_b = tmp.path().join("b.db");
@@ -2016,15 +2017,28 @@ mod tests {
         )
         .await;
 
-        // catalog.delta completion payload -> writes models, quota_buckets, quota_samples into db_a.
-        let bucket = CatalogBucketEntry {
+        // catalog.delta completion payload -> writes models, quota_profiles, quota_snapshots into db_a.
+        let profile = QuotaProfile {
             bucket_key: "gemini:127.0.0.1:rpm-bucket".into(),
             provider: "gemini".into(),
             surface: "127.0.0.1".into(),
             bucket_id: "rpm-bucket".into(),
             display_name: "RPM Bucket".into(),
-            sharing_scope: Some("isolated".into()),
-            remaining_fraction: Some(0.75),
+            pool_kind: QuotaPoolKind::default(),
+            constraints: vec![QuotaConstraint::RateLimit {
+                id: "rpm".into(),
+                window_ms: 60_000,
+                axes: vec![RateAxisLimit {
+                    unit: "rpm".into(),
+                    remaining: Some(75.0),
+                    limit: 100.0,
+                    reset_at_ms: None,
+                    burndown_multiplier: None,
+                }],
+                retry_after_ms: None,
+                source: RateLimitSource::ResponseHeaders,
+            }],
+            errors_429_tracked: true,
             ..Default::default()
         };
         let delta = CatalogDelta {
@@ -2044,7 +2058,7 @@ mod tests {
                 quota_pct: Some(75.0),
                 ..Default::default()
             }],
-            buckets: vec![bucket],
+            quota_profiles: vec![profile],
             health_events: vec![CatalogHealthEvent {
                 model_id: "gemini/gemini-2.5-flash".into(),
                 bare_model: "gemini-2.5-flash".into(),
@@ -2072,12 +2086,11 @@ mod tests {
         let store_a = open_store_path(&db_a).unwrap();
         let models_a = list_active_models(&store_a, 0).unwrap();
         assert!(models_a.iter().any(|m| m.record.id == "gemini/gemini-2.5-flash"));
-        let buckets_a = list_quota_buckets(&store_a).unwrap();
-        assert_eq!(buckets_a.len(), 1);
-        let samples_a =
-            query_quota_history(&store_a, Some(&buckets_a[0].record.bucket_key), 0, Some(10))
-                .unwrap();
-        assert_eq!(samples_a.len(), 1);
+        let profiles_a = query_quota_profiles(&store_a).unwrap();
+        assert_eq!(profiles_a.len(), 1);
+        let snaps_a =
+            query_quota_snapshots(&store_a, Some(&profiles_a[0].bucket_key), 0, 10).unwrap();
+        assert_eq!(snaps_a.len(), 1);
 
         // Re-hello with new store_target db_b -> clears stale Store cache and writes into db_b!
         send_hello(

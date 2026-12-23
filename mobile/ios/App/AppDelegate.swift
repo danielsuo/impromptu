@@ -5,21 +5,17 @@ import UIKit
 /// Runtime configuration resolved from `Info.plist` (populated via `Config/Signing.xcconfig`).
 struct AppConfiguration: Sendable {
     let bundleIdentifier: String
-    let appGroupIdentifier: String
     let keychainService: String
     let appVersion: String
 
     static func current(bundle: Bundle = .main) -> AppConfiguration {
         let bundleId = nonEmpty(bundle.bundleIdentifier) ?? ImpromptuConstants.defaultBundleIdentifier
-        let appGroup = nonEmpty(bundle.object(forInfoDictionaryKey: "IMPAppGroupIdentifier") as? String)
-            ?? ImpromptuConstants.defaultAppGroupIdentifier
         let keychainService = nonEmpty(bundle.object(forInfoDictionaryKey: "IMPKeychainService") as? String)
             ?? "\(bundleId).pairing.v1"
         let version = nonEmpty(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             ?? ImpromptuConstants.defaultAppVersion
         return AppConfiguration(
             bundleIdentifier: bundleId,
-            appGroupIdentifier: appGroup,
             keychainService: keychainService,
             appVersion: version
         )

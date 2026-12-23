@@ -4322,9 +4322,9 @@ max_calls_per_turn = 4
             ui["capabilities"]["reads"],
             serde_json::json!([
                 "models",
-                "quota_buckets",
-                "quota_samples",
-                "usage",
+                "quota_profiles",
+                "quota_snapshots",
+                "usage_events",
                 "agents",
                 "config"
             ]),
@@ -4414,22 +4414,27 @@ max_calls_per_turn = 4
     }
 
     #[test]
-    fn quota_metric_5m_normalizes_fractional_burst_blocked_idle_and_meta_overlay() {
-        use impromptu_models::{
-            QuotaBucketMeta, QuotaMetric5m, QuotaWindow, SlotWindowSummary, TRAILING_5M_WINDOW_MS,
+    fn quota_metric_5m_normalizes_3series_fractional_burst_blocked_idle_and_meta_overlay() {
+        use impromptu_models::QuotaWindow;
+        use impromptu_telemetry::{
+            GuardrailSeriesPoint, QuotaMetric5m, QuotaProfileMeta, SlotWindowSummary,
+            TRAILING_5M_WINDOW_MS,
         };
 
         assert_eq!(TRAILING_5M_WINDOW_MS, 300_000);
 
-        // 2.5% share of a 25% allowed level -> 10% of level (ratio 0.10), not blocked.
+        // 2.5% account share of a 25% allowed level -> 10% of level (ratio 0.10), not blocked,
+        // while keeping local_mine (1_200) and account_mine (2_500) strictly separate.
         let m10 = QuotaMetric5m {
             id: " input_tps ".into(),
             label: " Input tok/s ".into(),
-            usage: Some(2_500.0),
+            local_mine: Some(1_200.0),
+            account_mine: Some(2_500.0),
             level: Some(25_000.0),
             unit: Some(" tok/s ".into()),
             share_limit: Some(0.25),
             share_usage: Some(0.025),
+            share_from_local_fallback: None,
             pool: Some(100_000.0),
             min_floor: Some(1_000.0),
             ts_ms: Some(1_800_000_000_000),
@@ -4439,6 +4444,8 @@ max_calls_per_turn = 4
         assert_eq!(m10.id, "input_tps");
         assert_eq!(m10.label, "Input tok/s");
         assert_eq!(m10.unit.as_deref(), Some("tok/s"));
+        assert_eq!(m10.local_mine, Some(1_200.0));
+        assert_eq!(m10.account_mine, Some(2_500.0));
         assert!(!m10.is_blocked_level());
         assert!((m10.usage_of_level_ratio().unwrap() - 0.10).abs() < 1e-9);
 
@@ -4446,11 +4453,13 @@ max_calls_per_turn = 4
         let burst = QuotaMetric5m {
             id: "output_tps".into(),
             label: "Output tok/s".into(),
-            usage: Some(300.0),
+            local_mine: None,
+            account_mine: Some(300.0),
             level: Some(250.0),
             unit: Some("tok/s".into()),
             share_limit: Some(0.25),
             share_usage: Some(0.30),
+            share_from_local_fallback: None,
             pool: Some(1_000.0),
             min_floor: None,
             ts_ms: Some(1_800_000_000_000),
@@ -4463,11 +4472,13 @@ max_calls_per_turn = 4
         let blocked = QuotaMetric5m {
             id: "qps".into(),
             label: "QPS".into(),
-            usage: Some(0.0),
+            local_mine: None,
+            account_mine: Some(0.0),
             level: Some(0.0),
             unit: Some("req/s".into()),
             share_limit: Some(0.0),
             share_usage: Some(0.0),
+            share_from_local_fallback: None,
             pool: Some(10.0),
             min_floor: None,
             ts_ms: Some(1_800_000_000_000),
@@ -4477,16 +4488,18 @@ max_calls_per_turn = 4
         assert!(blocked.is_blocked_level());
         assert_eq!(blocked.usage_of_level_ratio(), None);
 
-        // Idle shared pool (pool=0, usage=0, share_limit=0.25) is NOT blocked and reports verified 0.0;
-        // missing pool denominator (pool=None, usage=0.5, level=None) reports honest None.
+        // Idle shared pool (pool=0, account_mine=0, share_limit=0.25) is NOT blocked and reports verified 0.0;
+        // missing pool denominator (pool=None, account_mine=0.5, level=None) reports honest None.
         let idle = QuotaMetric5m {
             id: "qps".into(),
             label: "QPS".into(),
-            usage: Some(0.0),
+            local_mine: None,
+            account_mine: Some(0.0),
             level: Some(0.0),
             unit: Some("req/s".into()),
             share_limit: Some(0.25),
             share_usage: None,
+            share_from_local_fallback: None,
             pool: Some(0.0),
             min_floor: None,
             ts_ms: Some(1_800_000_000_000),
@@ -4500,11 +4513,13 @@ max_calls_per_turn = 4
         let zero_pool = QuotaMetric5m {
             id: "qps".into(),
             label: "QPS".into(),
-            usage: Some(0.5),
+            local_mine: Some(0.5),
+            account_mine: None,
             level: None,
             unit: Some("req/s".into()),
             share_limit: Some(0.25),
             share_usage: None,
+            share_from_local_fallback: None,
             pool: Some(0.0),
             min_floor: None,
             ts_ms: Some(1_800_000_000_000),
@@ -4517,11 +4532,13 @@ max_calls_per_turn = 4
         let unknown = QuotaMetric5m {
             id: "qps".into(),
             label: "QPS".into(),
-            usage: Some(0.5),
+            local_mine: None,
+            account_mine: Some(0.5),
             level: None,
             unit: Some("req/s".into()),
             share_limit: Some(0.25),
             share_usage: None,
+            share_from_local_fallback: None,
             pool: None,
             min_floor: None,
             ts_ms: Some(1_800_000_000_000),
@@ -4530,89 +4547,82 @@ max_calls_per_turn = 4
         .unwrap();
         assert_eq!(unknown.usage_of_level_ratio(), None);
 
-        // Rejects empty id and non-finite/negative numbers; supports w5m window key and overlay clearing.
+        // Rejects empty id and non-finite/negative numbers; supports w5m window key and 3-series keys.
         assert!(QuotaMetric5m { id: "  ".into(), ..m10.clone() }.normalized().is_err());
-        assert!(QuotaMetric5m { usage: Some(f64::NAN), ..m10.clone() }.normalized().is_err());
+        assert!(QuotaMetric5m { account_mine: Some(f64::NAN), ..m10.clone() }.normalized().is_err());
         assert_eq!(
             serde_json::to_string(&QuotaWindow::W5m).unwrap(),
             "\"w5m\""
         );
         let w5 = SlotWindowSummary {
             ts_ms: Some(1_800_000_000_000),
-            mine_requests: 12.0,
+            local_mine_requests: Some(4.0),
+            account_mine_requests: Some(12.0),
             pool_requests: 480.0,
             request_share_pct: Some(2.5),
             ..Default::default()
         };
         let v = serde_json::to_value(&w5).unwrap();
+        assert_eq!(v["localMineRequests"], 4.0);
+        assert_eq!(v["accountMineRequests"], 12.0);
         assert_eq!(v["requestSharePct"], 2.5);
-        assert!(v.get("mineTokensCached").is_none());
-        assert!(v.get("mineUncachedIn").is_none());
+        assert!(v.get("accountMineTokensCached").is_none());
+        assert!(v.get("accountMineUncachedIn").is_none());
         assert!(v.get("poolUncachedIn").is_none());
 
         let w_unc = SlotWindowSummary {
-            mine_tokens_in: 1_000.0,
+            local_mine_tokens_in: Some(400.0),
+            account_mine_tokens_in: Some(1_000.0),
             pool_tokens_in: 100_000.0,
-            mine_tokens_cached: Some(1_000.0),
-            mine_uncached_in: Some(0.0),
+            account_mine_tokens_cached: Some(1_000.0),
+            account_mine_uncached_in: Some(0.0),
             pool_uncached_in: Some(20_000.0),
             ..Default::default()
         }
         .normalized()
         .unwrap();
         let vu = serde_json::to_value(&w_unc).unwrap();
-        assert_eq!(vu["mineTokensCached"], 1_000.0);
-        assert_eq!(vu["mineUncachedIn"], 0.0);
+        assert_eq!(vu["localMineTokensIn"], 400.0);
+        assert_eq!(vu["accountMineTokensCached"], 1_000.0);
+        assert_eq!(vu["accountMineUncachedIn"], 0.0);
         assert_eq!(vu["poolUncachedIn"], 20_000.0);
         assert_eq!(serde_json::from_value::<SlotWindowSummary>(vu).unwrap(), w_unc);
-        assert!(SlotWindowSummary { mine_uncached_in: Some(-1.0), ..Default::default() }
+        assert!(SlotWindowSummary { account_mine_uncached_in: Some(-1.0), ..Default::default() }
             .normalized()
             .is_err());
 
-        let sp = impromptu_models::GuardrailSeriesPoint {
+        let sp = GuardrailSeriesPoint {
             ts_ms: 1_800_000_000_000,
-            mine_uncached_in_tps: Some(0.0),
+            local_mine_qps: Some(0.2),
+            account_mine_qps: Some(0.8),
+            pool_qps: 10.0,
+            account_mine_uncached_in_tps: Some(0.0),
             pool_uncached_in_tps: Some(50_000.0),
             ..Default::default()
         }
         .normalized()
         .unwrap();
         let sp_v = serde_json::to_value(&sp).unwrap();
-        assert_eq!(sp_v["mineUncachedInTps"], 0.0);
+        assert_eq!(sp_v["localMineQps"], 0.2);
+        assert_eq!(sp_v["accountMineQps"], 0.8);
+        assert_eq!(sp_v["accountMineUncachedInTps"], 0.0);
         assert_eq!(sp_v["poolUncachedInTps"], 50_000.0);
-        assert_eq!(
-            serde_json::from_value::<impromptu_models::GuardrailSeriesPoint>(sp_v).unwrap(),
-            sp
-        );
-        let sp_legacy: impromptu_models::GuardrailSeriesPoint =
-            serde_json::from_value(serde_json::json!({
-                "tsMs": 1_800_000_000_000_i64,
-                "mineQps": 0.0, "poolQps": 1.0,
-                "mineInTps": 0.0, "poolInTps": 100.0,
-                "mineOutTps": 0.0, "poolOutTps": 10.0
-            }))
-            .unwrap();
-        assert_eq!(sp_legacy.mine_uncached_in_tps, None);
-        assert_eq!(sp_legacy.pool_uncached_in_tps, None);
-        assert!(impromptu_models::GuardrailSeriesPoint {
-            mine_uncached_in_tps: Some(f64::NAN),
+        assert_eq!(serde_json::from_value::<GuardrailSeriesPoint>(sp_v).unwrap(), sp);
+        assert!(GuardrailSeriesPoint {
+            account_mine_uncached_in_tps: Some(f64::NAN),
             ..Default::default()
         }
         .normalized()
         .is_err());
 
-        let mut base = QuotaBucketMeta { metrics_5m: vec![m10.clone()], ..Default::default() }
+        let base = QuotaProfileMeta { metrics_5m: vec![m10.clone()], ..Default::default() }
             .normalized()
             .unwrap();
         let raw = serde_json::to_value(&base).unwrap();
+        assert_eq!(raw["metrics5m"][0]["localMine"], 1_200.0);
+        assert_eq!(raw["metrics5m"][0]["accountMine"], 2_500.0);
         assert_eq!(raw["metrics5m"][0]["shareLimit"], 0.25);
         assert_eq!(raw["metrics5m"][0]["shareUsage"], 0.025);
-
-        // Omitting metrics5m preserves existing metrics; explicit [] or null clears them.
-        base.overlay_from_raw(&QuotaBucketMeta::default(), &serde_json::json!({}));
-        assert_eq!(base.metrics_5m.len(), 1);
-        base.overlay_from_raw(&QuotaBucketMeta::default(), &serde_json::json!({ "metrics5m": [] }));
-        assert!(base.metrics_5m.is_empty());
     }
 
     #[test]

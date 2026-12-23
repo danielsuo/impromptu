@@ -666,26 +666,17 @@ public final class InMemoryRegistryStore: RegistryStore, @unchecked Sendable {
     }
 }
 
-/// App Group `UserDefaults`-backed Tier 2 `InstanceRegistry` store (`imp.instances.v1`).
+/// `UserDefaults`-backed Tier 2 `InstanceRegistry` store (`imp.instances.v1`)
+/// using the app's standard sandbox container by default.
 public final class UserDefaultsRegistryStore: RegistryStore, @unchecked Sendable {
     private let lock = NSLock()
     private let defaults: UserDefaults
     private let key: String
 
     public init(
-        appGroupIdentifier: String? = ImpromptuConstants.defaultAppGroupIdentifier,
+        defaults: UserDefaults = .standard,
         key: String = ImpromptuConstants.registryStorageKey
     ) {
-        if let appGroupIdentifier, !appGroupIdentifier.isEmpty,
-           let suite = UserDefaults(suiteName: appGroupIdentifier) {
-            self.defaults = suite
-        } else {
-            self.defaults = .standard
-        }
-        self.key = key
-    }
-
-    public init(defaults: UserDefaults, key: String = ImpromptuConstants.registryStorageKey) {
         self.defaults = defaults
         self.key = key
     }

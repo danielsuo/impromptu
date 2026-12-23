@@ -72,29 +72,26 @@ store_table! {
 store_table! {
     #[derive(Default, Serialize, Deserialize)]
     #[serde(default)]
-    struct TestQuotaBucketRow {
-        table: "quota_buckets",
+    struct TestQuotaProfileRow {
+        table: "quota_profiles",
         pk: bucket_key,
         versioned: true,
         columns: {
             bucket_key: Text,
-            provider: Text,
-            surface: Text,
+            provider: Option<Text>,
+            surface: Option<Text>,
+            bucket_id: Option<Text>,
             rollup_group: Option<Text>,
-            bucket_id: Text,
             display_name: Text,
+            pool_kind: Text,
             sharing_scope: Text,
-            capacity: Option<Real>,
-            capacity_unit: Option<Text>,
-            window: Option<Text>,
-            no_limit: Bool,
-            remaining_fraction: Option<Real>,
-            remaining_units_est: Option<Real>,
-            reset_time_ms: Option<Int>,
-            burn_pct_per_hr: Option<Real>,
-            delta_pct: Option<Real>,
-            meta: Json,
+            stale_after_ms: Int,
             updated_ms: Int,
+            errors_429_tracked: Bool,
+            circuit_open_until_ms: Option<Int>,
+            constraints: Json,
+            health_signals: Option<Json>,
+            meta: Option<Json>,
         },
         indexes: [],
     }
@@ -424,18 +421,19 @@ fn detects_rework_waste_landing_bottlenecks_review_bounce_and_provider_imbalance
             ..Default::default()
         },
     );
-    tel.ensure_record_table::<TestQuotaBucketRow>().unwrap();
+    tel.ensure_record_table::<TestQuotaProfileRow>().unwrap();
     tel.table_put(
         &caller,
-        &TestQuotaBucketRow {
+        &TestQuotaProfileRow {
             bucket_key: "b-slot-b".into(),
-            provider: "acme".into(),
-            surface: "api".into(),
-            bucket_id: "b-slot-b".into(),
+            provider: Some("acme".into()),
+            surface: Some("api".into()),
+            bucket_id: Some("b-slot-b".into()),
             display_name: "Slot B".into(),
+            pool_kind: "model".into(),
             sharing_scope: "shared_pool".into(),
-            no_limit: true,
-            remaining_fraction: Some(1.0),
+            stale_after_ms: 900_000,
+            constraints: json!([{ "kind": "unmetered", "id": "unmetered" }]),
             updated_ms: now,
             ..Default::default()
         },

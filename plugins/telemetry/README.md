@@ -47,14 +47,13 @@ helpers, and `stats()` JSONL telemetry summary for `impromptu`.
     `eval_q_ast`)**: Boolean/facet query AST, model/slot/regime index, and
     record-grouping primitives.
 -   **`rollups` (`build_slot_and_endpoint_rollups`,
-    `build_slot_and_endpoint_rollups_with_buckets`,
-    `project_quota_bucket_rollups`, `RollupBundle`,
+    `build_slot_and_endpoint_rollups_with_profiles`,
+    `project_quota_profile_rollups`, `RollupBundle`,
     `DEFAULT_QUOTA_STALE_AFTER_MS`, `COARSE_QUOTA_STALE_AFTER_MS`)**:
-    Pure vendor-neutral `slot_family`, endpoint/surface, and normalized
-    `quota_buckets` (`QuotaBucketMeta`: `regime`, `poolKind`, `staleAfterMs`,
-    `guardrail`, `errors429Tracked`, post-reset expiry) rollup builder
-    comparing local (`mine`) vs aggregate (`all_users_1h`) metrics without
-    alias double-counting.
+    Pure vendor-neutral `slot_family`, endpoint/surface, and compositional
+    `quota_profiles` (`Vec<QuotaConstraint>`, `HealthSignals`, post-reset
+    expiry) + `quota_snapshots` rollup builder comparing `local_mine`,
+    `account_mine`, and `pool_total` metrics without alias double-counting.
 -   **`views` (`QuotaWindow`, `UsageQuery`, `UsageReport`,
     `query_usage_summary`, `query_usage_series`, `agent_model_map`)**:
     Store-usage aggregation, `per_store_agent` recent-rate windows, and

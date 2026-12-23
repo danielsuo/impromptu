@@ -2269,7 +2269,7 @@ fn validate_manifest_tables_validates_sibling_file_names() {
         "demo",
         vec![
             TableItem::Access(TableAccessDecl {
-                name: "quota_buckets".into(),
+                name: "quota_profiles".into(),
                 access: TableAccess::Read,
                 file: Some("telemetry.db".into()),
             }),
@@ -2295,7 +2295,7 @@ fn validate_manifest_tables_validates_sibling_file_names() {
             validate_manifest_tables(
                 "demo",
                 vec![TableItem::Access(TableAccessDecl {
-                    name: "quota_buckets".into(),
+                    name: "quota_profiles".into(),
                     access: TableAccess::Read,
                     file: Some(bad.into()),
                 })],

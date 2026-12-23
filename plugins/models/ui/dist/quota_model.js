@@ -2,9 +2,11 @@
 // @generated
 // Pure capability-driven quota risk, hysteresis, topbar pill & KPI projection (specs/workbench.md §§4.2-4.4).
 import { MISSING_VALUE, formatDate, formatNumber, formatPercent, formatSI } from '@imp/core/format.js';
-import { BURN_WINDOW_MS, DEFAULT_DIAL_DANGER_PCT, DEFAULT_DIAL_WARN_PCT, DEFAULT_QUOTA_STALE_AFTER_MS, DIM_KEYS, DIM_LABELS, HEALTH_RANK, RESET_PASSED_LABEL, UNAVAILABLE_STATUSES, USAGE_5M_DANGER_PCT, USAGE_5M_WARN_PCT, WINDOW_5M_MS, WINDOW_5M_SKEW_MS, WINDOW_15M_MS, WINDOW_24H_MS, WINDOW_MS, boolOf, buildQuotaTarget, cleanNonNegCount, cleanPercent, cleanUnitFraction, compareBucketsByRisk, computeBurnPctPerHr1h, finiteNum, formatAgeText, formatCompactPct, formatPct1, formatShortDuration, isBetterMetric5m, isRecord, isSafeRecordKey, makePillState, nonNegNum, normalizeWindowId, parseGuardrail, parseJsonRecord, parseMetrics5m, parseQuotaDialSignal, pillMarkers, posTimestamp, projectBucketCapProximity, projectBucketMetrics5m, projectQuotaDialSignal, providerBucketIdKey, resolveConfiguredPillOverride, resolvePoolKind, resolveQuotaRegime, resolveSharingScope, round2, round4, sanitizeHttpUrl, sanitizeSourceLinks, strOf, } from './quota_schema.js';
+import { BURN_WINDOW_MS, DEFAULT_DIAL_DANGER_PCT, DEFAULT_DIAL_WARN_PCT, DEFAULT_QUOTA_STALE_AFTER_MS, DIM_KEYS, DIM_LABELS, HEALTH_RANK, RESET_PASSED_LABEL, UNAVAILABLE_STATUSES, USAGE_5M_DANGER_PCT, USAGE_5M_WARN_PCT, WINDOW_5M_MS, WINDOW_5M_SKEW_MS, WINDOW_15M_MS, WINDOW_24H_MS, WINDOW_MS, boolOf, buildQuotaTarget, cleanNonNegCount, cleanPercent, compareBucketsByRisk, formatAgeText, formatCompactPct, formatPct1, formatShortDuration, isBetterMetric5m, isRecord, isSafeRecordKey, makePillState, mergeGuardrailFromConstraint, nonNegNum, normalizeWindowId, parseGuardrail, parseJsonRecord, parseMetrics5m, parseQuotaDialSignal, pillMarkers, posTimestamp, projectBucketCapProximity, projectBucketMetrics5m, projectQuotaDialSignal, providerBucketIdKey, resolveConfiguredPillOverride, resolvePoolKind, resolveSharingScope, round2, round4, sanitizeHttpUrl, sanitizeSourceLinks, strOf, } from './quota_schema.js';
+import { capValue, extractModelBucketKeys, findSharedGuardrailConstraint, hasConstraintKind, isUnmeteredOnlyProfile, parseQuotaProfileRow, parseQuotaSnapshotRow, projectProfileConstraints, selectBindingConstraint, selectPrimaryBudgetRow, unwrapPayloadRecord, } from './quota_constraints.js';
 import { indexAgentModelCounts, parseModelEndpointMeta } from './quota_endpoints.js';
 import { collectModelSlotsAndSynthesizeBuckets, isSlotUserTelemetryKnown, resolveBucketSlotDetail, } from './quota_slots.js';
+export * from './quota_constraints.js';
 export * from './quota_schema.js';
 export * from './quota_slots.js';
 export * from './quota_endpoints.js';
@@ -26,11 +28,18 @@ function healthToTone(h) {
         return 'ok';
     return 'neutral';
 }
-function scopeLabelOf(poolKind, scope, regime) {
-    if (poolKind === 'slot' || regime === 'shared_guardrail')
+function scopeLabelOf(poolKind, scope, constraints) {
+    if (poolKind === 'slot' || hasConstraintKind(constraints, 'shared_pool_guardrail'))
         return 'Shared slot';
-    if (regime === 'rate_ceiling')
+    if (hasConstraintKind(constraints, 'local_capacity'))
+        return 'Local server';
+    if (hasConstraintKind(constraints, 'provisioned_capacity'))
+        return 'Provisioned';
+    if (hasConstraintKind(constraints, 'rate_limit') &&
+        !hasConstraintKind(constraints, 'rolling_budget') &&
+        !hasConstraintKind(constraints, 'credit_balance')) {
         return scope === 'shared_pool' ? 'Shared rate' : 'Rate limit';
+    }
     if (scope === 'shared_pool')
         return 'Shared pool';
     if (scope === 'shared_user')
@@ -97,83 +106,92 @@ function unwrapRow(raw) {
     const fields = raw['fields'];
     return isRecord(fields) ? fields : raw;
 }
+function escalateHealth(cur, cand) {
+    return HEALTH_RANK[cand] < HEALTH_RANK[cur] ? cand : cur;
+}
 function classifyBucketHealth(args) {
-    const { regime, isStale, windowExpired, remainingPct, resetHrs, burnPctPerHr, etaHrs, projectedAtResetPct } = args;
-    if (regime === 'unmetered')
+    const { constraintRows, isStale, windowExpired, remainingPct, projectedAtResetPct } = args;
+    if (args.isUnmetered)
         return { health: 'unmetered', severity: 'ok' };
-    // Active guardrail trip, circuit-open cooldown, or blocked `0%` / `0` level always wins top priority.
-    // Stale `wouldTrigger` snapshots without an active `circuitOpenUntilMs` cooldown fall through to stale
-    // (static policy `clampHours` is never treated as an active remaining cooldown timer).
     const freshGuardrailTrip = args.guardrail?.wouldTrigger === true &&
         (args.maxMetric5m !== null || (!args.hasStale5mOnly && !isStale));
-    if (args.circuitActive || freshGuardrailTrip || args.maxMetric5m?.state === 'blocked') {
+    const blockedConstraint = constraintRows.some((r) => r.health === 'blocked');
+    if (args.circuitActive || freshGuardrailTrip || blockedConstraint || args.maxMetric5m?.state === 'blocked') {
         return { health: 'blocked', severity: 'danger' };
     }
-    // Once the reset window has rolled over since the last sample, never claim exhausted/danger.
-    if (windowExpired)
+    // Evaluate every non-expired metered constraint compositionally (worst constraint wins).
+    const activeMetered = constraintRows.filter((r) => r.kind !== 'unmetered' && !r.windowExpired);
+    if (windowExpired && activeMetered.length === 0) {
         return { health: 'stale', severity: 'stale' };
-    if (regime === 'unknown') {
+    }
+    if (!args.hasMeteredConstraint) {
         return isStale ? { health: 'stale', severity: 'stale' } : { health: 'ok', severity: 'ok' };
     }
     let health = 'ok';
     let burnOnlyEscalation = false;
-    if (regime === 'windowed_pool') {
-        const u429Danger = (args.user429Count1h ?? 0) >= 3 && (args.user429Pct1h ?? 0) >= 5.0;
-        const u429Warn = (args.user429Count1h ?? 0) >= 2 && (args.user429Pct1h ?? 0) >= 2.0;
-        const burnDanger = remainingPct !== null &&
-            remainingPct <= 25.0 &&
-            resetHrs !== null &&
-            resetHrs >= 0.25 &&
-            etaHrs !== null &&
-            etaHrs <= Math.min(1.0, 0.5 * resetHrs);
-        const burnWarn = resetHrs !== null &&
-            resetHrs >= 0.25 &&
-            burnPctPerHr !== null &&
-            burnPctPerHr >= 2.0 &&
-            projectedAtResetPct !== null &&
-            projectedAtResetPct < 5.0;
-        if (remainingPct !== null && remainingPct <= 0) {
-            health = 'exhausted';
+    for (const row of activeMetered) {
+        if (row.health === 'stale')
+            continue;
+        // Shared-pool guardrail uses fresh 5m metrics when available (checked below).
+        if (row.kind === 'shared_pool_guardrail' && (args.maxMetric5m !== null || args.hasStale5mOnly)) {
+            continue;
         }
-        else if ((remainingPct !== null && remainingPct <= 10.0) || u429Danger) {
-            health = 'danger';
+        if (row.kind === 'rolling_budget' &&
+            row.health === 'warn' &&
+            (row.remainingPct === null || row.remainingPct > 25.0)) {
+            if (isStale)
+                continue;
+            if (health === 'ok')
+                burnOnlyEscalation = true;
         }
-        else if (burnDanger && !isStale) {
-            health = 'danger';
+        if (row.kind === 'rolling_budget' &&
+            row.health === 'danger' &&
+            row.remainingPct !== null &&
+            row.remainingPct > 10.0 &&
+            isStale) {
+            health = escalateHealth(health, 'warn');
+            continue;
         }
-        else if ((remainingPct !== null && remainingPct <= 25.0) || u429Warn) {
-            health = 'warn';
+        health = escalateHealth(health, row.health);
+    }
+    const hasRolling = constraintRows.some((r) => r.kind === 'rolling_budget' || r.kind === 'credit_balance');
+    const hasGuardrail = constraintRows.some((r) => r.kind === 'shared_pool_guardrail');
+    const hasRate = constraintRows.some((r) => r.kind === 'rate_limit');
+    if (hasRolling) {
+        if ((args.user429Count1h ?? 0) >= 3 && (args.user429Pct1h ?? 0) >= 5.0) {
+            health = escalateHealth(health, 'danger');
+            burnOnlyEscalation = false;
         }
-        else if (burnWarn) {
-            health = isStale ? 'stale' : 'warn';
-            burnOnlyEscalation = true;
+        else if ((args.user429Count1h ?? 0) >= 2 && (args.user429Pct1h ?? 0) >= 2.0) {
+            health = escalateHealth(health, 'warn');
+            burnOnlyEscalation = false;
         }
     }
-    else if (regime === 'shared_guardrail') {
+    if (hasGuardrail) {
         const pct5m = args.maxMetric5m?.pctOfLevel ?? null;
         if ((pct5m !== null && pct5m >= USAGE_5M_DANGER_PCT) ||
             (args.mineRequests15m >= 5 && args.userThrottlePct15m >= 10.0)) {
-            health = 'danger';
+            health = escalateHealth(health, 'danger');
         }
         else if ((pct5m !== null && pct5m >= USAGE_5M_WARN_PCT) ||
             (args.guardrail?.endpointOverloaded === true && args.mineRequests15m > 0 && pct5m !== null) ||
             (args.mineRequests15m >= 5 && args.userThrottlePct15m >= 2.0)) {
-            health = 'warn';
+            health = escalateHealth(health, 'warn');
         }
-        else if (args.hasStale5mOnly) {
+        else if (args.hasStale5mOnly && health === 'ok') {
             health = 'stale';
         }
     }
-    else if (regime === 'rate_ceiling') {
+    if (hasRate) {
         const pct5m = args.maxMetric5m?.pctOfLevel ?? null;
         if ((pct5m !== null && pct5m >= USAGE_5M_DANGER_PCT) ||
             (args.mineRequests15m >= 5 && args.userThrottlePct15m >= 10.0 && args.user429Count15m >= 3)) {
-            health = 'danger';
+            health = escalateHealth(health, 'danger');
         }
         else if ((pct5m !== null && pct5m >= USAGE_5M_WARN_PCT) ||
             (args.utilizationPct15m !== null && args.utilizationPct15m >= 80.0) ||
             (args.mineRequests15m >= 5 && args.userThrottlePct15m >= 2.0 && args.user429Count15m >= 2)) {
-            health = 'warn';
+            health = escalateHealth(health, 'warn');
         }
     }
     // Anti-flicker hysteresis within the same reset window (specs/workbench.md §4.3 & §6.2 #5f).
@@ -184,29 +202,30 @@ function classifyBucketHealth(args) {
         args.resetTimeMs > prior.resetTimeMs;
     if (prior && !crossedReset && !burnOnlyEscalation) {
         if (prior.severity === 'danger' && (health === 'warn' || health === 'ok')) {
-            if (regime === 'windowed_pool' && remainingPct !== null && remainingPct < 12.0) {
+            if (hasRolling && remainingPct !== null && remainingPct < 12.0) {
                 health = 'danger';
             }
-            else if (regime === 'shared_guardrail' && (args.maxProximity ?? 0) >= 0.95) {
+            else if (hasGuardrail && (args.maxProximity ?? 0) >= 0.95) {
                 health = 'danger';
             }
         }
         if ((prior.severity === 'warn' || prior.severity === 'danger') && health === 'ok') {
-            if (regime === 'windowed_pool' &&
+            if (hasRolling &&
                 remainingPct !== null &&
                 (remainingPct < 28.0 || (!isStale && projectedAtResetPct !== null && projectedAtResetPct < 10.0))) {
                 health = 'warn';
             }
-            else if (regime === 'shared_guardrail' && (args.maxProximity ?? 0) >= 0.75) {
+            else if (hasGuardrail && (args.maxProximity ?? 0) >= 0.75) {
                 health = 'warn';
             }
-            else if (regime === 'rate_ceiling' && args.utilizationPct15m !== null && args.utilizationPct15m >= 75.0) {
+            else if (hasRate && args.utilizationPct15m !== null && args.utilizationPct15m >= 75.0) {
                 health = 'warn';
             }
         }
     }
-    if (health === 'ok' && isStale)
+    if (health === 'ok' && (isStale || constraintRows.some((r) => r.health === 'stale'))) {
         health = 'stale';
+    }
     return { health, severity: healthToSeverity(health) };
 }
 // Precedence: (1) explicit `models.quota_dial` (`'default'` or plugin `dial.source`/provider),
@@ -222,8 +241,8 @@ function resolveQuotaPillState(buckets, opts) {
     const { dialSource, nonHidden } = pre;
     const eligible = nonHidden.filter((b) => b.topbarEligible);
     const sortedEligible = [...eligible].sort(compareBucketsByRisk);
-    const capCandidates = nonHidden.filter((b) => b.regime !== 'unmetered' &&
-        b.regime !== 'unknown' &&
+    const capCandidates = nonHidden.filter((b) => !b.isUnmetered &&
+        b.hasMeteredConstraint &&
         isActive(b) &&
         (b.topbarEligible || b.scopeCategory === 'shared-slot'));
     const freshCap = capCandidates
@@ -245,7 +264,10 @@ function resolveQuotaPillState(buckets, opts) {
         if (!st || st.err < 3)
             return false;
         const rate = st.req > 0 ? (st.err / st.req) * 100 : 100;
-        return (st.req >= 5 && rate >= 10) || (b.regime !== 'rate_ceiling' && rate >= 5);
+        const rateOnly = hasConstraintKind(b.constraints, 'rate_limit') &&
+            !hasConstraintKind(b.constraints, 'rolling_budget') &&
+            !hasConstraintKind(b.constraints, 'shared_pool_guardrail');
+        return (st.req >= 5 && rate >= 10) || (!rateOnly && rate >= 5);
     }) ?? null;
     const dangerEl = sortedEligible.find((b) => b.severity === 'danger') ?? null;
     const warnEl = sortedEligible.find((b) => b.severity === 'warn') ?? null;
@@ -254,7 +276,9 @@ function resolveQuotaPillState(buckets, opts) {
         const win = freshCap[0];
         const maxPct = win.capProximityPct;
         const isBlocked = blocked !== null || win.health === 'blocked' || win.maxMetric5m?.state === 'blocked';
-        const isExhausted = !isBlocked && (win.health === 'exhausted' || (win.regime === 'windowed_pool' && win.remainingPct === 0));
+        const isExhausted = !isBlocked &&
+            (win.health === 'exhausted' ||
+                win.constraintRows.some((r) => r.kind === 'rolling_budget' && r.remainingPct === 0));
         const health = isBlocked ? 'blocked'
             : isExhausted ? 'exhausted'
                 : maxPct >= DEFAULT_DIAL_DANGER_PCT || err429 || dangerEl
@@ -329,7 +353,7 @@ function resolveQuotaPillState(buckets, opts) {
     }
     if (eligible.length === 0 && staleSlots.length === 0) {
         const topPools = [...nonHidden].sort(compareBucketsByRisk).slice(0, 6);
-        const hasUnknown = nonHidden.some((b) => b.regime !== 'unmetered');
+        const hasUnknown = nonHidden.some((b) => !b.isUnmetered);
         const sub = hasUnknown ? 'No usage reported' : 'No constrained active pools';
         return makePillState({
             dialSource,
@@ -342,7 +366,7 @@ function resolveQuotaPillState(buckets, opts) {
             totalBuckets,
         });
     }
-    const staleEl = sortedEligible.filter((b) => b.severity === 'stale');
+    const staleEl = sortedEligible.filter((b) => b.severity === 'stale' || b.hasStale5m);
     const stalePromoted = (sortedEligible.length === 0 && staleSlots.length > 0) ||
         (staleEl.length > 0 &&
             (staleEl.length === sortedEligible.length ||
@@ -358,7 +382,7 @@ function resolveQuotaPillState(buckets, opts) {
         if (newest !== null)
             staleAge = formatAgeText(Math.max(0, opts.nowMs - newest), opts.nowMs, newest);
     }
-    const fallbackWindow = worst.window || (worst.regime === 'shared_guardrail' ? '5m' : null);
+    const fallbackWindow = worst.window || (hasConstraintKind(worst.constraints, 'shared_pool_guardrail') ? '5m' : null);
     return makePillState({
         health,
         severity,
@@ -412,15 +436,15 @@ function buildKpiSummary(buckets) {
             blockedCount++;
         else if (b.health === 'exhausted' || b.health === 'danger' || b.health === 'warn')
             lowCount++;
-        if (b.regime === 'unmetered')
+        if (b.isUnmetered)
             unmeteredCount++;
         if (b.windowExpired)
             resetPassedCount++;
-        if (b.remainingPct !== null && !b.windowExpired && b.regime !== 'unmetered') {
+        if (b.remainingPct !== null && !b.windowExpired && !b.isUnmetered) {
             if (lowest === null || b.remainingPct < (lowest.remainingPct ?? 101))
                 lowest = b;
         }
-        if (b.regime !== 'unmetered' && b.maxMetric5m !== null && b.maxUsage5mPct !== null) {
+        if (!b.isUnmetered && b.maxMetric5m !== null && b.maxUsage5mPct !== null) {
             if (peak5mBucket === null || isBetterMetric5m(b.maxMetric5m, peak5mBucket.maxMetric5m)) {
                 peak5mBucket = b;
             }
@@ -555,7 +579,7 @@ function buildKpiSummary(buckets) {
         freshnessCompleteness,
     };
 }
-/** Projects normalized Store `quota_buckets`, `models`, `quota_samples`, `usage`, and `agents` rows into a deterministic `QuotaSnapshot`. */
+/** Projects normalized Store `quota_profiles`, `models`, `quota_snapshots`, `usage_events`, and `agents` rows into a deterministic `QuotaSnapshot`. */
 export function evaluateQuotaRisk(input, opts) {
     const rawNow = opts?.nowMs;
     const nowMs = typeof rawNow === 'number' && Number.isFinite(rawNow) && rawNow > 0 ? Math.trunc(rawNow) : Date.now();
@@ -576,18 +600,20 @@ export function evaluateQuotaRisk(input, opts) {
         const ts = posTimestamp(r['ts_ms']);
         if (ts === null)
             continue;
+        const httpStatus = nonNegNum(r['http_status']);
+        const is429Event = httpStatus === 429 || strOf(r['error_kind']) === 'rate_limit';
         const item = {
             ts_ms: ts,
             agent_id: strOf(r['agent_id']) || null,
-            provider: strOf(r['provider']) || null,
-            bucket_key: strOf(r['bucket_key']) || null,
-            model: strOf(r['model']) || null,
-            requests: nonNegNum(r['requests']),
-            tokens_in: nonNegNum(r['tokens_in']),
-            tokens_cached: nonNegNum(r['tokens_cached']),
-            tokens_out: nonNegNum(r['tokens_out']),
-            tokens_thought: nonNegNum(r['tokens_thought']),
-            errors_429: nonNegNum(r['errors_429']),
+            provider: strOf(r['provider_id']) || strOf(r['provider']) || null,
+            bucket_key: strOf(r['quota_bucket']) || strOf(r['bucket_key']) || null,
+            model: strOf(r['model_id']) || strOf(r['model']) || null,
+            requests: nonNegNum(r['requests']) ?? (r['model_id'] !== undefined ? 1 : null),
+            tokens_in: nonNegNum(r['input_tokens']) ?? nonNegNum(r['tokens_in']),
+            tokens_cached: nonNegNum(r['cached_tokens']) ?? nonNegNum(r['tokens_cached']),
+            tokens_out: nonNegNum(r['output_tokens']) ?? nonNegNum(r['tokens_out']),
+            tokens_thought: nonNegNum(r['thinking_tokens']) ?? nonNegNum(r['tokens_thought']),
+            errors_429: nonNegNum(r['errors_429']) ?? (r['model_id'] !== undefined ? (is429Event ? 1 : 0) : null),
             latency_ms: nonNegNum(r['latency_ms']),
         };
         usageRows.push(item);
@@ -606,27 +632,18 @@ export function evaluateQuotaRisk(input, opts) {
     }
     // Index active and assigned agent counts by canonical model ID.
     const { active: activeAgentsByModel, assigned: assignedAgentsByModel } = indexAgentModelCounts(input.agents, input.models, nowMs);
-    // Normalize quota_samples and index by bucket_key.
-    const sampleRows = [];
-    const samplesByBucket = new Map();
-    for (const raw of input.samples ?? []) {
-        const r = unwrapRow(raw);
-        const bucketKey = strOf(r['bucket_key']);
-        const tsMs = posTimestamp(r['ts_ms']);
-        if (!bucketKey || tsMs === null)
+    // Normalize quota_snapshots and index by bucket_key.
+    const snapshotRows = [];
+    const snapshotsByBucket = new Map();
+    for (const raw of input.snapshots ?? []) {
+        const snap = parseQuotaSnapshotRow(raw);
+        if (snap === null)
             continue;
-        const sample = {
-            bucket_key: bucketKey,
-            ts_ms: tsMs,
-            remaining_fraction: cleanUnitFraction(r['remaining_fraction']),
-            remaining_units_est: nonNegNum(r['remaining_units_est']),
-            reset_time_ms: posTimestamp(r['reset_time_ms']),
-        };
-        sampleRows.push(sample);
-        let arr = samplesByBucket.get(bucketKey);
+        snapshotRows.push(snap);
+        let arr = snapshotsByBucket.get(snap.bucket_key);
         if (!arr)
-            samplesByBucket.set(bucketKey, (arr = []));
-        arr.push(sample);
+            snapshotsByBucket.set(snap.bucket_key, (arr = []));
+        arr.push(snap);
     }
     // Project models catalog rows.
     const models = [];
@@ -655,10 +672,20 @@ export function evaluateQuotaRisk(input, opts) {
             : Array.isArray(meta['effective_bucket_keys'])
                 ? meta['effective_bucket_keys']
                 : [];
-        const effectiveBucketKeys = rawEffKeys.map((k) => strOf(k)).filter(Boolean);
+        const multiBucketKeys = extractModelBucketKeys(r, meta);
+        const effectiveBucketKeys = [
+            ...new Set([
+                ...multiBucketKeys,
+                ...rawEffKeys.map((k) => strOf(k)).filter(Boolean),
+            ]),
+        ];
         const effSlotKey = effectiveBucketKeys.find((k) => k.startsWith('slot:'));
         const effNonSlotKey = effectiveBucketKeys.find((k) => !k.startsWith('slot:'));
-        const explicitBucketKey = strOf(meta['bucket_key']) || strOf(r['bucket_key']) || effNonSlotKey || null;
+        const explicitBucketKey = strOf(meta['bucket_key']) ||
+            strOf(r['bucket_key']) ||
+            strOf(r['quota_bucket']) ||
+            effNonSlotKey ||
+            null;
         const bucketKey = explicitBucketKey ?? bucketId;
         const slotId = strOf(meta['slot_id']) ||
             strOf(r['slot_id']) ||
@@ -729,6 +756,7 @@ export function evaluateQuotaRisk(input, opts) {
             bucketId,
             explicitBucketKey,
             bucketKey,
+            bucketKeys: effectiveBucketKeys,
             slotId,
             inConfig: boolOf(r['in_config']) === true || boolOf(meta['in_config']) === true || isDefault || isFallback || isVirtualTarget,
             isDefault,
@@ -789,83 +817,121 @@ export function evaluateQuotaRisk(input, opts) {
                 arr.push(projected);
         }
     }
-    // Project quota_buckets rows.
+    // Project quota_profiles rows (compositional constraints + CapabilityValue provenance).
     const rawBuckets = [];
     const disabledBucketKeys = new Set();
     const usage5mErrByBucket = new Map();
     const nextHysteresis = Object.create(null);
     const hasModelsCatalog = models.length > 0;
-    const { buckets: effectiveInputBuckets, detailBySlot } = collectModelSlotsAndSynthesizeBuckets(input.buckets ?? [], input.models ?? [], nowMs);
+    const { buckets: effectiveInputBuckets, detailBySlot } = collectModelSlotsAndSynthesizeBuckets(input.profiles ?? [], input.models ?? [], nowMs);
     for (const raw of effectiveInputBuckets) {
-        const r = unwrapRow(raw);
-        const bucketKey = strOf(r['bucket_key']);
-        if (!bucketKey)
+        const profile = parseQuotaProfileRow(raw, DEFAULT_QUOTA_STALE_AFTER_MS);
+        if (profile === null)
             continue;
-        const metaRaw = parseJsonRecord(r['meta']);
-        const guardrail = parseGuardrail(metaRaw['guardrail'] ?? r['guardrail']);
-        const slotLookupId = guardrail?.slotId || (bucketKey.startsWith('slot:') ? bucketKey.slice(5) : '');
+        const r = unwrapPayloadRecord(raw);
+        const bucketKey = profile.bucketKey;
+        const metaRaw = profile.meta;
+        const constraints = profile.constraints;
+        const guardrailConstraint = findSharedGuardrailConstraint(constraints);
+        const metaGuardrail = parseGuardrail(metaRaw['guardrail'] ?? r['guardrail']);
+        const guardrail = mergeGuardrailFromConstraint(guardrailConstraint, metaGuardrail, profile.updatedMs, metaRaw, bucketKey);
+        const slotLookupId = metaGuardrail?.slotId ||
+            (bucketKey.startsWith('slot:') ? bucketKey.slice(5) : '') ||
+            guardrailConstraint?.poolId ||
+            '';
         const slotDetail = resolveBucketSlotDetail(metaRaw, guardrail, slotLookupId ? detailBySlot.get(slotLookupId) : undefined);
-        const poolKind = resolvePoolKind(bucketKey, metaRaw, guardrail !== null, r['poolKind']);
-        const regime = resolveQuotaRegime(r, metaRaw, guardrail !== null);
-        const noLimit = regime === 'unmetered';
-        const provider = strOf(r['provider']) || 'default';
-        const explicitEnabled = boolOf(r['provider_enabled']) ?? boolOf(r['providerEnabled']);
+        const poolKind = resolvePoolKind(bucketKey, metaRaw, guardrail !== null, r['pool_kind'] ?? r['poolKind']);
+        const isUnmetered = isUnmeteredOnlyProfile(constraints);
+        const hasGuardrail = guardrailConstraint !== null || guardrail !== null;
+        const earlyMetrics5m = parseMetrics5m(metaRaw['metrics5m'] ?? metaRaw['metrics_5m'] ?? r['metrics_5m']);
+        const hasMeteredConstraint = constraints.some((c) => c.kind !== 'unmetered') ||
+            hasGuardrail ||
+            earlyMetrics5m.length > 0 ||
+            isRecord(metaRaw['dial'] ?? r['dial']);
+        const noLimit = isUnmetered;
+        const provider = profile.provider || 'default';
+        const explicitEnabled = boolOf(r['provider_enabled']) ??
+            boolOf(r['providerEnabled']) ??
+            boolOf(metaRaw['provider_enabled']);
         const providerEnabled = explicitEnabled !== false && !disabledProviders.has(provider.toLowerCase());
         const hidden = (boolOf(metaRaw['hidden']) ?? boolOf(r['hidden'])) === true;
-        const sharingScope = resolveSharingScope(strOf(r['sharing_scope']), poolKind);
-        const scopeCategory = poolKind === 'slot' || sharingScope === 'shared_pool' || regime === 'shared_guardrail'
+        const sharingScope = resolveSharingScope(profile.sharingScope, poolKind);
+        const scopeCategory = poolKind === 'slot' || sharingScope === 'shared_pool' || hasGuardrail
             ? 'shared-slot'
             : 'per-user';
-        const bucketId = strOf(r['bucket_id']) || bucketKey;
-        const displayName = strOf(r['display_name']) || bucketId;
-        const capacity = noLimit ? null : nonNegNum(r['capacity']);
-        const capacityUnit = strOf(r['capacity_unit']);
-        const window = noLimit && strOf(r['window']).toLowerCase() === 'no_limit' ? '' : strOf(r['window']);
-        const staleRaw = finiteNum(metaRaw['staleAfterMs']) ?? finiteNum(r['staleAfterMs']);
-        const staleAfterMs = staleRaw !== null && staleRaw > 0 ? Math.trunc(staleRaw) : DEFAULT_QUOTA_STALE_AFTER_MS;
-        const updatedMs = posTimestamp(r['updated_ms']) ?? 0;
+        const bucketId = profile.bucketId;
+        const displayName = profile.displayName;
+        const staleAfterMs = profile.staleAfterMs;
+        const updatedMs = profile.updatedMs;
         const ageMs = updatedMs > 0 ? Math.max(0, nowMs - updatedMs) : null;
         const isStale = noLimit && updatedMs <= 0 ? false : updatedMs <= 0 || (ageMs !== null && ageMs > staleAfterMs);
-        const resetTimeMs = noLimit ? null : posTimestamp(r['reset_time_ms']);
-        const windowExpired = resetTimeMs !== null && resetTimeMs <= nowMs && updatedMs <= resetTimeMs;
-        const resetInMs = resetTimeMs !== null && resetTimeMs > nowMs ? resetTimeMs - nowMs : null;
-        const rawUnits = noLimit || windowExpired ? null : nonNegNum(r['remaining_units_est']);
-        const explicitUsed = noLimit || windowExpired ? null : nonNegNum(r['used_units_est']);
-        const explicitRem = noLimit ? null : cleanUnitFraction(r['remaining_fraction']);
-        const derivedRem = noLimit || capacity === null || capacity <= 0
+        const bucketSnapshots = snapshotsByBucket.get(bucketKey) ?? [];
+        const constraintRows = projectProfileConstraints(constraints, bucketSnapshots, nowMs, isStale);
+        const bindingConstraint = selectBindingConstraint(constraintRows);
+        const primaryBudget = selectPrimaryBudgetRow(constraintRows);
+        const capacity = noLimit ? null : (primaryBudget?.limitUnits ?? null);
+        const capacityUnit = primaryBudget && primaryBudget.unit !== 'fraction' ? primaryBudget.unit : '';
+        const window = primaryBudget?.windowLabel ||
+            bindingConstraint?.windowLabel ||
+            '';
+        const resetTimeMs = noLimit
             ? null
-            : rawUnits !== null
-                ? Math.min(1, Math.max(0, rawUnits / capacity))
-                : explicitUsed !== null
-                    ? Math.min(1, Math.max(0, 1 - explicitUsed / capacity))
-                    : null;
-        const rawRem = explicitRem ?? derivedRem;
-        const remainingFraction = windowExpired ? null : rawRem;
-        const remainingPct = remainingFraction !== null ? round2(remainingFraction * 100) : null;
-        const remainingUnitsEst = rawUnits ??
-            (explicitUsed !== null && capacity !== null
-                ? Math.max(0, Math.round(capacity - explicitUsed))
-                : capacity !== null && remainingFraction !== null
-                    ? Math.round(capacity * remainingFraction)
-                    : null);
-        const bucketSamples = samplesByBucket.get(bucketKey) ?? [];
-        const sampleBurn = computeBurnPctPerHr1h(bucketSamples, nowMs);
-        const storedBurn = nonNegNum(r['burn_pct_per_hr']);
-        const burnPctPerHr = noLimit || windowExpired ? null : sampleBurn ?? (storedBurn !== null && storedBurn > 0 ? round2(storedBurn) : null);
-        const etaHrs = remainingPct !== null && burnPctPerHr !== null && burnPctPerHr >= 0.5
-            ? remainingPct / burnPctPerHr
-            : null;
+            : (primaryBudget?.resetAtMs ?? bindingConstraint?.resetAtMs ?? null);
+        const budgetRows = constraintRows.filter((cr) => cr.kind === 'rolling_budget' || cr.kind === 'credit_balance');
+        const windowExpired = budgetRows.length > 0 &&
+            budgetRows.every((cr) => cr.windowExpired) &&
+            (resetTimeMs === null || updatedMs <= resetTimeMs);
+        const resetInMs = resetTimeMs !== null && resetTimeMs > nowMs ? resetTimeMs - nowMs : null;
+        const rawUnits = noLimit || windowExpired ? null : (primaryBudget?.remainingUnits ?? null);
+        const explicitUsed = noLimit || windowExpired || primaryBudget?.constraint.kind !== 'rolling_budget'
+            ? null
+            : capValue(primaryBudget.constraint.used);
+        const rawRem = noLimit
+            ? null
+            : primaryBudget?.constraint.kind === 'rolling_budget'
+                ? (capValue(primaryBudget.constraint.remainingFraction) ?? primaryBudget.remainingFraction)
+                : (primaryBudget?.remainingFraction ?? null);
+        const remainingFraction = windowExpired ? null : (primaryBudget?.remainingFraction ?? null);
+        const remainingPct = windowExpired ? null : (primaryBudget?.remainingPct ?? null);
+        const remainingUnitsEst = rawUnits !== null
+            ? Math.round(rawUnits)
+            : capacity !== null && remainingFraction !== null
+                ? Math.round(capacity * remainingFraction)
+                : null;
+        const burnPctPerHr = noLimit || windowExpired ? null : (primaryBudget?.burnPctPerHr ?? null);
+        const etaHrs = noLimit || windowExpired ? null : (primaryBudget?.etaHrs ?? null);
         const resetHrs = resetInMs !== null ? resetInMs / 3_600_000 : null;
-        const projectedAtResetPct = remainingPct !== null && burnPctPerHr !== null && resetHrs !== null && etaHrs !== null
-            ? round2(remainingPct - burnPctPerHr * resetHrs)
-            : null;
-        const circuitOpenUntilMs = posTimestamp(metaRaw['circuitOpenUntilMs']);
+        const projectedAtResetPct = noLimit || windowExpired ? null : (primaryBudget?.projectedAtResetPct ?? null);
+        const circuitOpenUntilMs = profile.circuitOpenUntilMs ??
+            posTimestamp(metaRaw['circuitOpenUntilMs'] ?? metaRaw['circuit_open_until_ms']);
         const circuitActive = circuitOpenUntilMs !== null && circuitOpenUntilMs > nowMs;
         const circuitRemainingMs = circuitActive && circuitOpenUntilMs !== null ? circuitOpenUntilMs - nowMs : null;
-        const rpmLimit = nonNegNum(metaRaw['rpmLimit']);
-        const tpmLimit = nonNegNum(metaRaw['tpmLimit']);
-        const utilizationPct15m = cleanPercent(metaRaw['utilizationPct15m']);
-        const capacity429Pct1h = cleanPercent(metaRaw['capacity429Pct1h'] ?? r['capacity429Pct1h']);
+        let rateRpm = null;
+        let rateTpm = null;
+        let rateQps = null;
+        for (const c of constraints) {
+            if (c.kind !== 'rate_limit')
+                continue;
+            for (const ax of c.axes) {
+                const lim = capValue(ax.limit);
+                if (lim === null)
+                    continue;
+                if (ax.axis === 'rpm')
+                    rateRpm = rateRpm === null ? lim : Math.min(rateRpm, lim);
+                else if (ax.axis === 'tpm' || ax.axis === 'itpm') {
+                    rateTpm = rateTpm === null ? lim : Math.min(rateTpm, lim);
+                }
+                else if (ax.axis === 'qps') {
+                    rateQps = rateQps === null ? lim : Math.min(rateQps, lim);
+                }
+            }
+        }
+        const rpmLimit = rateRpm ?? nonNegNum(metaRaw['rpmLimit'] ?? metaRaw['rpm_limit']);
+        const tpmLimit = rateTpm ?? nonNegNum(metaRaw['tpmLimit'] ?? metaRaw['tpm_limit']);
+        const utilizationPct15m = cleanPercent(metaRaw['utilizationPct15m'] ?? metaRaw['utilization_pct_15m']);
+        const hs = profile.healthSignals;
+        const capacity429Pct1h = cleanPercent(hs?.capacity429Pct1h) ??
+            cleanPercent(metaRaw['capacity429Pct1h'] ?? metaRaw['capacity_429_pct_1h'] ?? r['capacity429Pct1h']);
         // Link member models by exact meta.bucket_key, provider-scoped bucket_id (only when meta.bucket_key
         // is unset so multi-env/multi-provider buckets sharing a short bucket_id never cross-contaminate),
         // or guardrail slotId (deduplicated).
@@ -893,13 +959,18 @@ export function evaluateQuotaRisk(input, opts) {
                 addUsage(uStats, row, nowMs, winMs);
         }
         // Verified 1h user-quota 429s: strictly when errors429Tracked === true (never fabricate 0 from false/omitted).
-        const trackedFlag = boolOf(metaRaw['errors429Tracked']) ?? boolOf(r['errors429Tracked']);
-        const errors429Tracked = trackedFlag === true;
+        const trackedFlag = profile.errors429Tracked ||
+            boolOf(metaRaw['errors429Tracked'] ?? metaRaw['errors_429_tracked']) === true;
+        const errors429Tracked = trackedFlag;
         let userQuota429Count1h = null;
         let userQuota429Pct1h = null;
         if (errors429Tracked) {
-            const explicitCnt = cleanNonNegCount(metaRaw['userQuota429Count1h'] ?? r['userQuota429Count1h']);
-            const explicitPct = cleanPercent(metaRaw['userQuota429Pct1h'] ?? r['userQuota429Pct1h']);
+            const hsErr = hs ? cleanNonNegCount(capValue(hs.errors429)) : null;
+            const explicitCnt = cleanNonNegCount(hs?.userQuota429Count1h) ??
+                hsErr ??
+                cleanNonNegCount(metaRaw['userQuota429Count1h'] ?? metaRaw['user_quota_429_count_1h'] ?? r['userQuota429Count1h']);
+            const explicitPct = cleanPercent(hs?.userQuota429Pct1h) ??
+                cleanPercent(metaRaw['userQuota429Pct1h'] ?? metaRaw['user_quota_429_pct_1h'] ?? r['userQuota429Pct1h']);
             const hasUsage1h = uStats.has1h || (covers1h && uStats.req24h > 0);
             userQuota429Count1h = explicitCnt ?? (hasUsage1h ? Math.trunc(uStats.err1h) : null);
             if (explicitPct !== null) {
@@ -937,7 +1008,8 @@ export function evaluateQuotaRisk(input, opts) {
                     }))
                     : [];
         const metrics5m = projectBucketMetrics5m({
-            regime,
+            constraints,
+            isUnmetered,
             window,
             capacity,
             capacityUnit,
@@ -948,9 +1020,11 @@ export function evaluateQuotaRisk(input, opts) {
             staleAfterMs,
             rpmLimit,
             tpmLimit,
+            qpsLimit: rateQps,
             guardrail: slotUserKnown ? guardrail : null,
             rawMetrics5m,
-            bucketSamples: samplesByBucket.get(bucketKey) ?? [],
+            bucketSnapshots,
+            primaryConstraintId: primaryBudget?.id ?? null,
             uStats,
             nowMs,
         });
@@ -985,7 +1059,7 @@ export function evaluateQuotaRisk(input, opts) {
                 }
             }
         }
-        if (maxProximity === null && regime === 'shared_guardrail' && maxUsage5mPct !== null) {
+        if (maxProximity === null && hasGuardrail && maxUsage5mPct !== null) {
             maxProximity = round4(maxUsage5mPct / 100);
         }
         const slotW1h = guardrail?.windows?.w1h;
@@ -1028,7 +1102,6 @@ export function evaluateQuotaRisk(input, opts) {
             !guardrail.wouldTrigger &&
             mineRequests15m === 0 &&
             !hasGuardrailMine;
-        const rollupGroup = strOf(r['rollup_group']) || null;
         const rawDial = parseQuotaDialSignal(metaRaw['dial']);
         const dial = projectQuotaDialSignal(rawDial, {
             bucketKey,
@@ -1038,26 +1111,37 @@ export function evaluateQuotaRisk(input, opts) {
             window,
             nowMs,
         });
-        const capProj = projectBucketCapProximity({
-            regime,
-            isStale,
-            windowExpired,
-            hasStale5m,
-            window,
-            capacity,
-            capacityUnit,
-            remainingFraction,
-            rawUnits,
-            explicitUsed,
-            rpmLimit,
-            tpmLimit,
-            utilizationPct15m,
-            maxMetric5m,
-            maxProximity,
-            dominantDim,
-        });
+        const capProj = hasUnknown5mOnly
+            ? {
+                pct: null,
+                fraction: null,
+                pairText: null,
+                summaryText: null,
+                metricLabel: null,
+                windowLabel: '5m',
+                blocked: false,
+            }
+            : projectBucketCapProximity({
+                constraintRows,
+                isUnmetered,
+                hasMeteredConstraint,
+                isStale,
+                windowExpired,
+                hasStale5m,
+                window,
+                capacity,
+                capacityUnit,
+                remainingFraction,
+                rawUnits,
+                explicitUsed,
+                rpmLimit,
+                tpmLimit,
+                utilizationPct15m,
+                maxMetric5m,
+                maxProximity,
+                dominantDim,
+            });
         const meta = {
-            regime,
             poolKind,
             staleAfterMs,
             ...(hidden ? { hidden: true } : {}),
@@ -1068,13 +1152,15 @@ export function evaluateQuotaRisk(input, opts) {
             ...(userQuota429Count1h !== null ? { userQuota429Count1h } : {}),
             ...(userQuota429Pct1h !== null ? { userQuota429Pct1h } : {}),
             ...(capacity429Pct1h !== null ? { capacity429Pct1h } : {}),
-            ...(trackedFlag !== undefined ? { errors429Tracked } : {}),
+            ...(errors429Tracked ? { errors429Tracked: true } : {}),
             ...(guardrail ? { guardrail } : {}),
             ...(rawMetrics5m.length > 0 ? { metrics5m: rawMetrics5m } : {}),
             ...(rawDial ? { dial: rawDial } : {}),
         };
         const rawHealth = classifyBucketHealth({
-            regime,
+            constraintRows,
+            isUnmetered,
+            hasMeteredConstraint,
             isStale,
             windowExpired,
             remainingPct,
@@ -1118,21 +1204,22 @@ export function evaluateQuotaRisk(input, opts) {
                 }
             }
         }
-        // Human-readable, tabular-nums display strings (zero fake 0% or fake 0 429s).
-        const usage5mText = regime === 'unmetered' ? 'Unmetered'
+        // Human-readable, tabular-nums display strings (zero fake 0% or fake 0 429s; explicit UnavailableReason).
+        const usage5mText = isUnmetered ? 'Unmetered'
             : maxMetric5m !== null ? maxMetric5m.pctText
                 : MISSING_VALUE;
-        const usage5mDetailText = regime === 'unmetered'
-            ? 'Unmetered'
+        const usage5mDetailText = isUnmetered
+            ? (bindingConstraint?.secondaryText ?? 'Unmetered')
             : maxMetric5m !== null
                 ? `${maxMetric5m.label} · ${maxMetric5m.summaryText}`
                 : hasStale5mOnly
                     ? `Stale · no sample in last 5m`
                     : windowExpired
                         ? RESET_PASSED_LABEL
-                        : MISSING_VALUE;
+                        : (bindingConstraint?.unavailableText ? `N/A · ${bindingConstraint.unavailableText}` : MISSING_VALUE);
+        const hasRate = hasConstraintKind(constraints, 'rate_limit');
         let remainingText = MISSING_VALUE;
-        if (regime === 'unmetered') {
+        if (isUnmetered) {
             remainingText = 'Unmetered';
         }
         else if (windowExpired) {
@@ -1144,19 +1231,22 @@ export function evaluateQuotaRisk(input, opts) {
                 : '';
             remainingText = `${formatPct1(remainingPct)}${unitPart}`;
         }
-        else if (regime === 'shared_guardrail' && maxMetric5m !== null) {
+        else if (hasGuardrail && maxMetric5m !== null) {
             remainingText = `${maxMetric5m.summaryText} · ${maxMetric5m.label}`;
         }
-        else if (regime === 'shared_guardrail' && hasStale5mOnly) {
+        else if (hasGuardrail && hasStale5mOnly) {
             remainingText = MISSING_VALUE;
         }
-        else if (regime === 'rate_ceiling' && maxMetric5m !== null) {
+        else if (hasRate && maxMetric5m !== null) {
             remainingText = `${maxMetric5m.summaryText}`;
         }
-        else if (regime === 'rate_ceiling' && utilizationPct15m !== null) {
+        else if (hasRate && utilizationPct15m !== null) {
             remainingText = `${formatPct1(Math.max(0, 100 - utilizationPct15m))} headroom`;
         }
-        const resetText = regime === 'unmetered' ? MISSING_VALUE
+        else if (bindingConstraint !== null) {
+            remainingText = bindingConstraint.primaryText;
+        }
+        const resetText = isUnmetered ? MISSING_VALUE
             : windowExpired ? 'Reset passed'
                 : resetInMs !== null
                     ? burnPctPerHr !== null
@@ -1172,6 +1262,9 @@ export function evaluateQuotaRisk(input, opts) {
             const clamp = guardrail.clampHours != null && guardrail.clampHours > 0 ? ` · ${formatNumber(guardrail.clampHours, { maxDecimals: 1 })}h clamp` : '';
             guardrailText = `Guardrail tripped${clamp}`;
         }
+        else if (bindingConstraint?.retryAfterMs != null && bindingConstraint.retryAfterMs > 0) {
+            guardrailText = bindingConstraint.primaryText;
+        }
         else if (maxMetric5m?.state === 'blocked') {
             guardrailText = `${maxMetric5m.summaryText} · ${maxMetric5m.label}`;
         }
@@ -1183,22 +1276,27 @@ export function evaluateQuotaRisk(input, opts) {
                 ? `Pool overloaded · ${maxMetric5m.pctText} ${maxMetric5m.label}`
                 : 'Pool overloaded';
         }
-        else if (regime === 'shared_guardrail' && maxMetric5m !== null && maxMetric5m.pctOfLevel !== null) {
+        else if (hasGuardrail && maxMetric5m !== null && maxMetric5m.pctOfLevel !== null) {
             const prefix = maxMetric5m.pctOfLevel >= USAGE_5M_DANGER_PCT ? 'Critical'
                 : maxMetric5m.pctOfLevel >= USAGE_5M_WARN_PCT ? 'Approaching'
                     : 'Normal';
             guardrailText = `${prefix} · ${maxMetric5m.pctText} ${maxMetric5m.label}`;
         }
-        else if (regime === 'shared_guardrail' && hasStale5mOnly) {
+        else if (hasGuardrail && hasStale5mOnly) {
             guardrailText = 'Stale · >5m old';
         }
-        else if (rpmLimit !== null || tpmLimit !== null) {
+        else if (rpmLimit !== null || tpmLimit !== null || rateQps !== null) {
             const lims = [];
+            if (rateQps !== null)
+                lims.push(`${formatSI(rateQps)} QPS`);
             if (rpmLimit !== null)
                 lims.push(`${formatSI(rpmLimit)} RPM`);
             if (tpmLimit !== null)
                 lims.push(`${formatSI(tpmLimit)} TPM`);
             guardrailText = lims.join(' · ');
+        }
+        else if (constraintRows.length > 1) {
+            guardrailText = `${formatNumber(constraintRows.length)} constraints`;
         }
         let errors429Text = MISSING_VALUE;
         if (errors429Tracked && userQuota429Count1h !== null) {
@@ -1216,6 +1314,9 @@ export function evaluateQuotaRisk(input, opts) {
         }
         else if (guardrail?.wouldTrigger) {
             reasonParts.push('guardrail tripped');
+        }
+        else if (bindingConstraint?.retryAfterMs != null && bindingConstraint.retryAfterMs > 0) {
+            reasonParts.push(bindingConstraint.primaryText.toLowerCase());
         }
         else if (maxMetric5m?.state === 'blocked') {
             reasonParts.push(`blocked (${maxMetric5m.label} ${maxMetric5m.levelText})`);
@@ -1237,8 +1338,11 @@ export function evaluateQuotaRisk(input, opts) {
         else if (maxProximity !== null && dominantDim !== null) {
             reasonParts.push(`${formatNumber(maxProximity, { decimals: 2 })}× ${DIM_LABELS[dominantDim]} cap`);
         }
-        else if (regime === 'unmetered') {
+        else if (isUnmetered) {
             reasonParts.push('unmetered');
+        }
+        else if (bindingConstraint !== null) {
+            reasonParts.push(bindingConstraint.primaryText);
         }
         if (userQuota429Count1h !== null && userQuota429Count1h > 0) {
             reasonParts.push(`${formatNumber(userQuota429Count1h)} 429s (1h)`);
@@ -1246,21 +1350,25 @@ export function evaluateQuotaRisk(input, opts) {
         if (isStale && !windowExpired)
             reasonParts.push(`Stale · ${ageLabel}`);
         const reasonText = reasonParts.join(' · ') || freshnessText;
-        const eligibleRegime = regime === 'windowed_pool' || regime === 'shared_guardrail' || regime === 'rate_ceiling';
-        const topbarEligible = providerEnabled && !hidden && eligibleRegime && isActive;
+        const topbarEligible = providerEnabled && !hidden && hasMeteredConstraint && !isUnmetered && isActive;
         rawBuckets.push({
             bucketKey,
             bucketId,
             displayName,
             provider,
-            surface: strOf(r['surface']),
-            rollupGroup,
+            surface: profile.surface,
+            rollupGroup: profile.rollupGroup,
             providerEnabled,
-            regime,
+            constraints,
+            constraintRows,
+            bindingConstraint,
+            healthSignals: hs,
+            isUnmetered,
+            hasMeteredConstraint,
             poolKind,
             sharingScope,
             scopeCategory,
-            scopeLabel: scopeLabelOf(poolKind, sharingScope, regime),
+            scopeLabel: scopeLabelOf(poolKind, sharingScope, constraints),
             hidden,
             noLimit,
             capacity,
@@ -1364,7 +1472,7 @@ export function evaluateQuotaRisk(input, opts) {
     const perUser = visibleBuckets.filter((b) => b.scopeCategory === 'per-user').length;
     const sharedSlot = visibleBuckets.filter((b) => b.scopeCategory === 'shared-slot').length;
     const guardrails = visibleBuckets.filter((b) => b.guardrail !== null ||
-        b.regime === 'shared_guardrail' ||
+        hasConstraintKind(b.constraints, 'shared_pool_guardrail') ||
         b.slotDetail != null ||
         b.scopeCategory === 'shared-slot').length;
     const availableFilters = ['shared-slot', 'models'];
@@ -1377,7 +1485,7 @@ export function evaluateQuotaRisk(input, opts) {
         hiddenCount,
         idleCount,
         models,
-        samples: sampleRows,
+        snapshots: snapshotRows,
         usage: usageRows,
         scopes: { total: visibleBuckets.length, perUser, sharedSlot, guardrails, availableFilters },
         pill: resolveQuotaPillState(buckets, {
@@ -1394,13 +1502,13 @@ export function evaluateQuotaRisk(input, opts) {
     };
 }
 /**
- * Returns true when at least one visible bucket represents a real shared slot or guardrail pool
- * (not merely a `poolKind: 'model'` bucket tagged `shared_pool`), so bare `?view=quota` lands on
+ * Returns true when at least one visible profile represents a real shared slot or guardrail pool
+ * (not merely a `poolKind: 'model'` profile tagged `shared_pool`), so bare `?view=quota` lands on
  * the compact `Slots` tab only when slot/guardrail telemetry is actually present.
  */
 export function hasSharedSlotDefault(snap) {
     return snap.visibleBuckets.some((b) => b.poolKind === 'slot' ||
-        b.regime === 'shared_guardrail' ||
+        hasConstraintKind(b.constraints, 'shared_pool_guardrail') ||
         b.guardrail !== null ||
         b.slotDetail != null);
 }

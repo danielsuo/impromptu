@@ -391,24 +391,22 @@ deliver_leading_edge = false
     );
 
     // Also verify OOP `spare_quota` over live `rpc_server` periodic `cron.tick` +
-    // `table:quota_buckets?file=telemetry.db`: register a near-reset bucket (70% left, resets in
+    // `table:quota_profiles?file=telemetry.db`: register a near-reset profile (70% left, resets in
     // 5m) in sibling `telemetry.db` and a P4 backlog task -> automatic periodic `cron.tick` wakes
     // idle `agent:w1` once and records `trace.spare_quota_dispatch`.
     {
         use impromptu_store::{store_table, StoreRecord};
         use impromptu_swarm::{now_epoch_ms, EVENT_TRACE_SPARE_QUOTA_DISPATCH};
         store_table! {
-            pub struct LiveQuotaBucket {
-                table: "quota_buckets",
+            pub struct LiveQuotaProfile {
+                table: "quota_profiles",
                 pk: bucket_key,
                 versioned: true,
                 columns: {
                     bucket_key: Text,
                     provider: Text,
                     surface: Text,
-                    no_limit: Bool,
-                    remaining_fraction: Option<Real>,
-                    reset_time_ms: Option<Int>,
+                    constraints: Json,
                     meta: Json,
                     updated_ms: Int,
                 },
@@ -420,16 +418,21 @@ deliver_leading_edge = false
             .open_sibling("telemetry.db")
             .unwrap()
             .expect("sqlite store must resolve sibling telemetry.db");
-        ts.ensure_table(&LiveQuotaBucket::SCHEMA).unwrap();
+        ts.ensure_table(&LiveQuotaProfile::SCHEMA).unwrap();
         ts.table_put(
             sc,
-            &LiveQuotaBucket {
+            &LiveQuotaProfile {
                 bucket_key: "gemini/flash-pool".into(),
                 provider: "gemini".into(),
                 surface: "gemini".into(),
-                no_limit: false,
-                remaining_fraction: Some(0.70),
-                reset_time_ms: Some(now_ms + 5 * 60 * 1_000),
+                constraints: json!([{
+                    "kind": "rolling_budget",
+                    "id": "pool",
+                    "window_ms": 18_000_000,
+                    "unit": "percent",
+                    "remaining_fraction": 0.70,
+                    "reset_at_ms": now_ms + 5 * 60 * 1_000,
+                }]),
                 meta: json!({ "models": ["gemini/gemini-2.5-flash"] }),
                 updated_ms: now_ms,
             },
@@ -479,7 +482,7 @@ deliver_leading_edge = false
         }
         assert!(
             dispatched,
-            "live OOP impromptu-swarm must dispatch spare-quota backlog via table:quota_buckets on periodic cron.tick"
+            "live OOP impromptu-swarm must dispatch spare-quota backlog via table:quota_profiles on periodic cron.tick"
         );
     }
     drop(st);

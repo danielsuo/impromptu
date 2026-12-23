@@ -131,8 +131,9 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`models`** (`plugins/models/`): Single consolidated OSS models plugin
     (`impromptu-models`, `plugin.toml`) with decoupled `[[groups]]` (`models`,
     `gemini`, `quota_guard`), `impromptu_models::gemini` (`Gemini`,
-    `GeminiRuntime`, `gemini_discover`), `models` / `quota_buckets`
-    (`QuotaBucketMeta`) / `quota_samples` ORM tables, virtual-model & `advisor`
+    `GeminiRuntime`, `gemini_discover`), `models` / `quota_profiles`
+    (`Vec<QuotaConstraint>`) / `quota_snapshots` tables, provider quota
+    adapters, virtual-model & `advisor`
     routing, and the unified `CatalogDelta` applier.
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,

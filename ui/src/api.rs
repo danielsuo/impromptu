@@ -157,9 +157,7 @@ fn stamp_sync_meta_headers(resp: &mut Response, meta: &StoreSyncMeta) {
 fn is_telemetry_sibling_table(table: &str) -> bool {
     matches!(
         table,
-        "quota_buckets"
-            | "quota_samples"
-            | "usage"
+        "usage"
             | "usage_events"
             | "quota_profiles"
             | "quota_snapshots"
@@ -173,8 +171,6 @@ fn is_lazy_builtin_table(table: &str) -> bool {
         table,
         "models"
             | "catalog"
-            | "quota_buckets"
-            | "quota_samples"
             | "usage"
             | "usage_events"
             | "quota_profiles"
@@ -2369,8 +2365,8 @@ mod telemetry_fallback_tests {
     use impromptu_store::{ColDef, ColType, CommitOp, SqlVal, TableQuery, TableSchema};
     use std::collections::BTreeMap;
 
-    const QUOTA_BUCKETS_SCHEMA: TableSchema = TableSchema {
-        name: "quota_buckets",
+    const QUOTA_PROFILES_SCHEMA: TableSchema = TableSchema {
+        name: "quota_profiles",
         primary_key: "bucket_key",
         columns: &[
             ColDef { name: "bucket_key", ty: ColType::Text, nullable: false },
@@ -2390,20 +2386,20 @@ mod telemetry_fallback_tests {
                     .unwrap_or_else(|| "/tmp".into()),
             )
             .expect("tempdir");
-        // Primary `store.db` has `quota_buckets` registered (0 rows) and `models` unregistered.
+        // Primary `store.db` has `quota_profiles` registered (0 rows) and `models` unregistered.
         let primary = impromptu_store::open_store_path(tmp.path().join("store.db"))
             .expect("open store.db");
         primary
-            .ensure_table(&QUOTA_BUCKETS_SCHEMA)
-            .expect("ensure empty quota_buckets on store.db");
+            .ensure_table(&QUOTA_PROFILES_SCHEMA)
+            .expect("ensure empty quota_profiles on store.db");
 
-        // Sibling `telemetry.db` holds the real `quota_buckets` row.
+        // Sibling `telemetry.db` holds the real `quota_profiles` row.
         let tel = impromptu_store::open_store_path(
             tmp.path().join(impromptu_telemetry::TELEMETRY_DB_FILENAME),
         )
         .expect("open telemetry.db");
-        tel.ensure_table(&QUOTA_BUCKETS_SCHEMA)
-            .expect("ensure quota_buckets on telemetry.db");
+        tel.ensure_table(&QUOTA_PROFILES_SCHEMA)
+            .expect("ensure quota_profiles on telemetry.db");
         let values = BTreeMap::from([
             ("bucket_key".to_string(), SqlVal::Text("anthropic:api:opus".to_string())),
             ("remaining_fraction".to_string(), SqlVal::Real(0.74)),
@@ -2411,7 +2407,7 @@ mod telemetry_fallback_tests {
         tel.commit(
             &[],
             &[CommitOp::TablePut {
-                table: "quota_buckets".to_string(),
+                table: "quota_profiles".to_string(),
                 pk: SqlVal::Text("anthropic:api:opus".to_string()),
                 values,
                 actor: "test".to_string(),
@@ -2421,14 +2417,14 @@ mod telemetry_fallback_tests {
         .expect("insert quota row in telemetry.db");
 
         // Mixed Snapshot hits the `Err` branch (because `models` is unregistered) and must still
-        // fall back to `telemetry.db` for the registered-but-empty `quota_buckets` read.
+        // fall back to `telemetry.db` for the registered-but-empty `quota_profiles` read.
         let reads = vec![
             StoreRead::TableQuery {
                 table: "models".to_string(),
                 query: TableQuery::default(),
             },
             StoreRead::TableQuery {
-                table: "quota_buckets".to_string(),
+                table: "quota_profiles".to_string(),
                 query: TableQuery::default(),
             },
         ];
@@ -2451,7 +2447,7 @@ mod telemetry_fallback_tests {
                     Some(&SqlVal::Real(0.74))
                 );
             }
-            other => panic!("expected TableRows for quota_buckets, got {other:?}"),
+            other => panic!("expected TableRows for quota_profiles, got {other:?}"),
         }
     }
 }

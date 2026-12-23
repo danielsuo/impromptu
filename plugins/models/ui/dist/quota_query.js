@@ -93,7 +93,7 @@ function matchesStatusToken(b, token) {
         case 'constrained':
             return b.severity !== 'ok' || b.isStale || b.windowExpired;
         case 'unmetered':
-            return b.regime === 'unmetered';
+            return b.isUnmetered;
         case 'ok':
         case 'healthy':
             return (b.health === 'ok' || b.health === 'unmetered') && !b.isStale && !b.windowExpired;
@@ -138,8 +138,8 @@ export function filterQuotaBuckets(snapshot, opts) {
                 filters.push((b) => matchesStatusToken(b, val));
                 continue;
             }
-            if (prefix === 'regime') {
-                filters.push((b) => b.regime === val);
+            if (prefix === 'constraint') {
+                filters.push((b) => b.constraints.some((c) => c.kind === val));
                 continue;
             }
             if (prefix === 'model') {
@@ -256,7 +256,7 @@ export function buildQuotaPlotSpec(snapshot, visibleBuckets, opts) {
     const preferHourly = snapshot.windowId === '7d';
     const visibleMap = new Map(visibleBuckets.map((b) => [b.bucketKey, b]));
     const visibleModelIds = new Set(visibleBuckets.flatMap((b) => b.models.map((m) => m.id)));
-    const remPts = snapshot.samples
+    const remPts = snapshot.snapshots
         .filter((s) => {
         const b = visibleMap.get(s.bucket_key);
         return b !== undefined && !b.noLimit && s.remaining_fraction != null && s.ts_ms >= cutoff && s.ts_ms <= snapshot.nowMs;
@@ -334,13 +334,27 @@ export function buildQuotaPlotSpec(snapshot, visibleBuckets, opts) {
     const requested = opts?.metric;
     const metric = requested && availableMetrics.includes(requested) ? requested : availableMetrics[0];
     if (metric === 'remaining') {
+        const cidsByBucket = new Map();
+        for (const p of remPts) {
+            let s = cidsByBucket.get(p.bucket_key);
+            if (!s)
+                cidsByBucket.set(p.bucket_key, (s = new Set()));
+            s.add(p.constraint_id);
+        }
         const xs = [];
         const ys = [];
         const series = [];
         for (const p of remPts) {
+            const b = visibleMap.get(p.bucket_key);
+            const multi = (cidsByBucket.get(p.bucket_key)?.size ?? 0) > 1;
+            const cLabel = multi
+                ? (b.constraints.find((c) => c.id === p.constraint_id)?.label ?? p.constraint_id)
+                : null;
             xs.push(p.ts_ms);
             ys.push(round2((p.remaining_fraction ?? 0) * 100));
-            series.push(visibleMap.get(p.bucket_key).displayName);
+            series.push(cLabel !== null
+                ? (visibleBuckets.length === 1 ? cLabel : `${b.displayName} · ${cLabel}`)
+                : b.displayName);
         }
         return {
             metric,
@@ -544,7 +558,7 @@ function modelHealthAndBadge(model, bucket) {
         if (bucket.health === 'stale') {
             return { health: 'stale', badge: `${def}${bucket.windowExpired ? RESET_PASSED_LABEL : bucket.freshnessText}`, rankTier: 1, scoreBoost: 20 };
         }
-        if (bucket.regime === 'unmetered' || model.noLimit) {
+        if (bucket.isUnmetered || model.noLimit) {
             return { health: 'unmetered', badge: `${def}Unmetered`, rankTier: 0, scoreBoost: 150 + boost };
         }
         const rem = bucket.remainingPct !== null
@@ -723,7 +737,13 @@ export function createModelsOmniboxProvider(getSnapshot, opts) {
                     cmds.push({
                         id: `models.bucket:${b.bucketKey}`,
                         label: b.displayName || b.bucketId,
-                        description: [b.provider, statusTxt, b.regime].filter(Boolean).join(' · '),
+                        description: [
+                            b.provider,
+                            statusTxt,
+                            ...new Set(b.constraintRows.map((c) => c.kindLabel)),
+                        ]
+                            .filter(Boolean)
+                            .join(' · '),
                         category: b.guardrail ? 'Guardrails' : 'Quota Pools',
                         icon: 'gauge',
                         badge,

@@ -4,10 +4,7 @@
 mod common;
 
 use common::{upsert_agent, Ui};
-use impromptu_models::{
-    ensure_model_tables, model_from_json, upsert_models_for_provider, upsert_quota_bucket,
-    QuotaBucket,
-};
+use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
 use impromptu_store::{Caller, Store};
 use impromptu_telemetry::{
     ensure_usage_events_tables, ingest_usage, CallOutcome, ModelTargetRef, ObservationProvenance,
@@ -329,19 +326,23 @@ fn seed_slot_pool_detail_store(store: &Store, now_ms: i64) {
         .unwrap();
         primary_models.push(m);
 
-        upsert_quota_bucket(
+        impromptu_telemetry::ingest_quota(
             store,
             &caller,
-            QuotaBucket {
+            &[impromptu_telemetry::QuotaProfile {
                 bucket_key: format!("primary:{endpoint}:{slot_id}"),
                 provider: "primary".into(),
                 surface: (*endpoint).into(),
                 bucket_id: (*slot_id).into(),
                 display_name: (*slot_label).into(),
-                no_limit: true,
+                constraints: vec![impromptu_telemetry::QuotaConstraint::Unmetered {
+                    id: "unmetered".into(),
+                    reason: impromptu_telemetry::UnmeteredReason::default(),
+                }],
                 updated_ms: now_ms,
                 ..Default::default()
-            },
+            }],
+            &[],
         )
         .unwrap();
 
@@ -422,7 +423,7 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
 
     // Warm /api/quota/summary and /api/usage/series caches
     let qs1 = u.req("GET", "/api/quota/summary?window=24h", None, 200).await;
-    assert!(qs1["quota_buckets"].is_array());
+    assert!(qs1["quota_profiles"].is_array());
     let m1 = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
     let m1_slots: Vec<&serde_json::Value> = m1["slot_rollups"]
         .as_array()
@@ -498,6 +499,6 @@ async fn quota_history_and_models_force_refresh_bypasses_cache_test() {
 
     let qs2 = u.req("GET", "/api/quota/summary?window=24h&force=true", None, 200).await;
     assert_eq!(qs2["ok"], true);
-    assert!(qs2["quota_buckets"].is_array());
+    assert!(qs2["quota_profiles"].is_array());
 }
 

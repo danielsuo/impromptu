@@ -633,6 +633,7 @@ fn compositional_quota_profiles_and_snapshots_roundtrip_with_stale_guard() {
                 id: "1m_headers".into(),
                 window_ms: 60_000,
                 source: RateLimitSource::ResponseHeaders,
+                retry_after_ms: None,
                 axes: vec![
                     RateAxisLimit {
                         unit: "rpm".into(),
@@ -658,6 +659,8 @@ fn compositional_quota_profiles_and_snapshots_roundtrip_with_stale_guard() {
                 overload_error_rate: Some(0.01),
                 volume_floor_met: Some(true),
                 would_trigger: Some(false),
+                sample_ts_ms: None,
+                clamp_hours: None,
                 completeness: GuardrailCompleteness::LocalOnly,
                 upstream_lag_ms: None,
                 axes: vec![GuardrailAxis {
@@ -701,6 +704,7 @@ fn compositional_quota_profiles_and_snapshots_roundtrip_with_stale_guard() {
                 queue_depth: Some(1),
                 kv_cache_util_pct: Some(48.0),
                 prefix_cache_hit_pct: Some(72.0),
+                loaded_vram_bytes: None,
                 decode_tok_per_s: Some(85.0),
             },
             QuotaConstraint::Unmetered {
@@ -713,7 +717,9 @@ fn compositional_quota_profiles_and_snapshots_roundtrip_with_stale_guard() {
             latency_p50_ms: CapabilityValue::reported(420, ts),
             errors_429_tracked: true,
             overflow_policy: Some(OverflowPolicy::Reject429),
+            ..Default::default()
         }),
+        ..Default::default()
     };
 
     let snapshots = vec![

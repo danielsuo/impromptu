@@ -140,8 +140,11 @@ fn query_ast_filters_and_summarize_per_store_agent() {
         json!({ "id": "cloud_a:gemini-2.5-pro", "slot_family": "pro-thinking", "bucket_key": "canary:pro" }),
         json!({ "id": "cloud_a:gemini-2.5-flash", "slot_family": "flash" }),
     ];
-    let buckets = vec![json!({ "bucket_key": "canary:pro", "window": "20h" })];
-    let lookup = ModelMetaLookup::from_models_and_buckets(&models, &buckets);
+    let buckets = vec![json!({
+        "bucket_key": "canary:pro",
+        "constraints": [{ "kind": "rolling_budget", "id": "20h", "window_ms": 72_000_000 }]
+    })];
+    let lookup = ModelMetaLookup::from_models_and_profiles(&models, &buckets);
 
     let ast = parse_q_ast("slot:pro-thinking AND -agent:beta").unwrap();
     let r1 = sample_ev(SampleSpec {
@@ -243,7 +246,7 @@ fn summarize_store_usage_groups_and_filters_by_source() {
     assert_eq!(canonical_usage_source(&recs[4]), "gemini_cli");
     ingest_usage(&store, &caller, &recs).unwrap();
 
-    let lookup = ModelMetaLookup::from_models_and_buckets(&[], &[]);
+    let lookup = ModelMetaLookup::from_models_and_profiles(&[], &[]);
     let amap = agent_model_map(&[]);
     assert_eq!(UsageGroupBy::parse(Some("source")).unwrap(), UsageGroupBy::Source);
 
@@ -379,7 +382,7 @@ fn active_agents_now_and_per_slot_by_source_respect_live_status_and_5m_window() 
         json!({ "id": "provider_a:slot-1", "slot_family": "slot-1" }),
         json!({ "id": "provider_a:slot-2", "slot_family": "slot-2" }),
     ];
-    let lookup = ModelMetaLookup::from_models_and_buckets(&models, &[]);
+    let lookup = ModelMetaLookup::from_models_and_profiles(&models, &[]);
     let amap = agent_model_map(&[]);
     let report = query_usage_summary(UsageQuery {
         store: &store,
@@ -505,7 +508,7 @@ fn slot_and_summary_by_source_clamp_to_24h_on_7d_and_preserve_collector_24h_on_1
             }
         }
     })];
-    let lookup = ModelMetaLookup::from_models_and_buckets(&models, &[]);
+    let lookup = ModelMetaLookup::from_models_and_profiles(&models, &[]);
     let amap = agent_model_map(&[]);
 
     let rep_7d = query_usage_summary(UsageQuery {
@@ -595,7 +598,7 @@ fn empty_store_collector_only_my_usage_preserves_fresh_active_now_and_expires_st
     };
 
     let fresh_models = mk_models(now_ms - 60_000);
-    let lookup = ModelMetaLookup::from_models_and_buckets(&fresh_models, &[]);
+    let lookup = ModelMetaLookup::from_models_and_profiles(&fresh_models, &[]);
     let empty_summary = query_usage_summary(UsageQuery {
         store: &store,
         since_ms: now_ms - 86_400_000,
@@ -694,7 +697,7 @@ fn quota_window_5m_vs_1h_vs_24h_and_slot_mine_5m_strict_filtering() {
             }
         }),
     ];
-    let lookup = ModelMetaLookup::from_models_and_buckets(&models, &[]);
+    let lookup = ModelMetaLookup::from_models_and_profiles(&models, &[]);
     let run_win = |w: QuotaWindow| {
         query_usage_series(UsageQuery {
             store: &store,

@@ -1,4 +1,4 @@
-//! Query AST parsing, facet matching, and model/slot/regime metadata index for usage views.
+//! Query AST parsing, facet matching, and model/slot/constraint metadata index for usage views.
 
 use crate::events::UsageEvent;
 use crate::rollups_store::UsageRollupRow;
@@ -74,8 +74,8 @@ impl UsageGroupBy {
 pub struct ModelMetaLookup {
     pub slots: HashMap<String, String>,
     pub buckets: HashMap<String, String>,
-    pub model_regimes: HashMap<String, String>,
-    pub bucket_regimes: HashMap<String, String>,
+    pub model_constraints: HashMap<String, Vec<String>>,
+    pub bucket_constraints: HashMap<String, Vec<String>>,
 }
 
 pub fn has_guardrail_signals(v: Option<&Value>) -> bool {
@@ -87,66 +87,66 @@ pub fn has_guardrail_signals(v: Option<&Value>) -> bool {
         || gb.get("slot_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
 
-pub fn classify_regime(model: Option<&Value>, bucket: Option<&Value>) -> &'static str {
-    let m_meta = model.and_then(|v| v.get("meta"));
-    let gb = model
-        .and_then(|v| {
-            v.get("guardrail_bounds").or_else(|| m_meta.and_then(|mm| mm.get("guardrail_bounds")))
-        })
-        .or_else(|| bucket.and_then(|b| b.get("guardrail_bounds")));
-    if has_guardrail_signals(gb) {
-        return "shared_guardrail";
+/// Extracts distinct compositional [`crate::events::QuotaConstraint`] `kind` tags for a model and
+/// its associated [`crate::events::QuotaProfile`].
+pub fn extract_constraint_kinds(model: Option<&Value>, profile: Option<&Value>) -> Vec<String> {
+    fn push(out: &mut Vec<String>, k: &str) {
+        let s = k.trim();
+        if !s.is_empty() && !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
     }
-    let cap = bucket
-        .and_then(|b| b.get("capacity"))
-        .and_then(Value::as_f64)
-        .filter(|c| c.is_finite() && *c > 0.0);
-    let win_str = bucket.and_then(|b| b.get("window")).and_then(Value::as_str).unwrap_or("");
-    let cap_unit =
-        bucket.and_then(|b| b.get("capacity_unit")).and_then(Value::as_str).unwrap_or("");
-    let win_lc = win_str.to_ascii_lowercase();
-    let unit_lc = cap_unit.to_ascii_lowercase();
-    let is_per_sec_or_min = ["1m", "rpm", "qps", "tps", "tpm", "sec"]
-        .iter()
-        .any(|k| win_lc == *k || win_lc.contains(k))
-        || ["/min", "/s", "/sec", "rpm", "qps", "tps", "tpm"].iter().any(|k| unit_lc.contains(k));
-    let b_no_limit =
-        bucket.and_then(|b| b.get("no_limit")).and_then(Value::as_bool).unwrap_or(false);
-    let m_no_limit = model
-        .and_then(|m| m.get("no_limit").or_else(|| m_meta.and_then(|mm| mm.get("no_limit"))))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_windowed = !b_no_limit
-        && (bucket.is_some_and(|b| {
-            b.get("remaining_fraction").is_some_and(|x| !x.is_null())
-                || b.get("remaining_pct").is_some_and(|x| !x.is_null())
-                || b.get("reset_time_ms").is_some_and(|x| !x.is_null())
-                || b.get("burn_pct_per_hr").is_some_and(|x| !x.is_null())
-                || b.get("eta_exhaust_ms").is_some_and(|x| !x.is_null())
-        }) || model.is_some_and(|m| {
-            m.get("quota_pct")
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = profile.and_then(|p| p.get("constraints")).and_then(Value::as_array) {
+        for c in arr {
+            if let Some(kind) = c.get("kind").and_then(Value::as_str) {
+                push(&mut out, kind);
+            }
+        }
+    }
+    if let Some(m) = model {
+        let m_meta = m.get("meta");
+        let gb =
+            m.get("guardrail_bounds").or_else(|| m_meta.and_then(|mm| mm.get("guardrail_bounds")));
+        if has_guardrail_signals(gb) {
+            push(&mut out, "shared_pool_guardrail");
+        }
+        if out.is_empty() {
+            let unthrottled = profile
+                .and_then(|p| p.get("sharing_scope"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "unmetered")
+                || m.get("no_limit")
+                    .or_else(|| m_meta.and_then(|mm| mm.get("no_limit")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if unthrottled {
+                push(&mut out, "unmetered");
+            } else if m
+                .get("quota_pct")
                 .or_else(|| m_meta.and_then(|mm| mm.get("quota_pct")))
                 .is_some_and(|x| !x.is_null())
-        }) || (cap.is_some() && !win_lc.is_empty() && !is_per_sec_or_min));
-    let agg_429 = model
-        .and_then(|m| {
-            m.get("aggregate_capacity_429_pct")
+            {
+                push(&mut out, "rolling_budget");
+            } else if m
+                .get("aggregate_capacity_429_pct")
                 .or_else(|| m_meta.and_then(|mm| mm.get("aggregate_capacity_429_pct")))
-        })
-        .and_then(Value::as_f64);
-    if is_per_sec_or_min && (cap.is_some() || agg_429.is_some()) {
-        return "rate_ceiling";
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v > 0.0)
+            {
+                push(&mut out, "rate_limit");
+            }
+        }
+    } else if out.is_empty()
+        && profile
+            .and_then(|p| p.get("sharing_scope"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "unmetered")
+    {
+        push(&mut out, "unmetered");
     }
-    if has_windowed && !is_per_sec_or_min {
-        return "windowed_pool";
-    }
-    if !b_no_limit && !m_no_limit && cap.is_some() {
-        return "rate_ceiling";
-    }
-    if !b_no_limit && !m_no_limit && agg_429.is_some_and(|v| v > 0.0) {
-        return "rate_ceiling";
-    }
-    "unmetered"
+    out.sort();
+    out
 }
 
 pub fn model_bucket_key(m: &Value) -> Option<String> {
@@ -160,20 +160,19 @@ pub fn model_bucket_key(m: &Value) -> Option<String> {
 }
 
 impl ModelMetaLookup {
-    pub fn from_models_and_buckets(models: &[Value], quota_buckets: &[Value]) -> Self {
+    pub fn from_models_and_profiles(models: &[Value], quota_profiles: &[Value]) -> Self {
         let mut out = Self::default();
-        let mut bucket_map: HashMap<String, &Value> = HashMap::new();
-        for b in quota_buckets {
-            if let Some(bk) = b
+        let mut profile_map: HashMap<String, &Value> = HashMap::new();
+        for p in quota_profiles {
+            if let Some(bk) = p
                 .get("bucket_key")
-                .or_else(|| b.get("bucketKey"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                bucket_map.insert(bk.to_string(), b);
-                out.bucket_regimes
-                    .insert(bk.to_string(), classify_regime(None, Some(b)).to_string());
+                profile_map.insert(bk.to_string(), p);
+                out.bucket_constraints
+                    .insert(bk.to_string(), extract_constraint_kinds(None, Some(p)));
             }
         }
         let mut guardrail_slots: HashSet<String> = HashSet::new();
@@ -206,12 +205,14 @@ impl ModelMetaLookup {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let bucket = model_bucket_key(m);
-            let bucket_val = bucket.as_deref().and_then(|bk| bucket_map.get(bk).copied());
-            let regime = if slot.as_ref().is_some_and(|s| guardrail_slots.contains(s)) {
-                "shared_guardrail".to_string()
-            } else {
-                classify_regime(Some(m), bucket_val).to_string()
-            };
+            let profile_val = bucket.as_deref().and_then(|bk| profile_map.get(bk).copied());
+            let mut constraints = extract_constraint_kinds(Some(m), profile_val);
+            if slot.as_ref().is_some_and(|s| guardrail_slots.contains(s))
+                && !constraints.iter().any(|c| c == "shared_pool_guardrail")
+            {
+                constraints.push("shared_pool_guardrail".to_string());
+                constraints.sort();
+            }
             let mut keys: Vec<String> = Vec::new();
             for k in ["id", "slug", "display_name"] {
                 if let Some(v) =
@@ -243,7 +244,7 @@ impl ModelMetaLookup {
                 if let Some(ref b) = bucket {
                     out.buckets.entry(k.clone()).or_insert_with(|| b.clone());
                 }
-                out.model_regimes.entry(k).or_insert_with(|| regime.clone());
+                out.model_constraints.entry(k).or_insert_with(|| constraints.clone());
             }
         }
         out
@@ -263,13 +264,15 @@ impl ModelMetaLookup {
             .map(String::as_str)
     }
 
-    pub fn regime_for(&self, model: &str, bucket: &str) -> &str {
-        self.model_regimes
+    pub fn constraints_for(&self, model: &str, bucket: &str) -> &[String] {
+        self.model_constraints
             .get(model)
-            .or_else(|| model.split_once(':').and_then(|(_, bare)| self.model_regimes.get(bare)))
-            .or_else(|| self.bucket_regimes.get(bucket))
-            .map(String::as_str)
-            .unwrap_or("unmetered")
+            .or_else(|| {
+                model.split_once(':').and_then(|(_, bare)| self.model_constraints.get(bare))
+            })
+            .or_else(|| self.bucket_constraints.get(bucket))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -846,9 +849,15 @@ fn eval_q_ast_view(ast: &QAst, v: &FacetView<'_>, lookup: &ModelMetaLookup) -> b
                 "session_id" => {
                     vals.iter().any(|w| match_facet_val(v.session_id, w, *op, false, false))
                 }
-                "regime" => {
-                    let reg = lookup.regime_for(v.model, v.bk);
-                    vals.iter().any(|w| match_facet_val(reg, w, *op, false, false))
+                "constraint" => {
+                    let kinds = lookup.constraints_for(v.model, v.bk);
+                    if kinds.is_empty() {
+                        vals.iter().any(|w| match_facet_val("unmetered", w, *op, false, false))
+                    } else {
+                        vals.iter().any(|w| {
+                            kinds.iter().any(|k| match_facet_val(k, w, *op, false, false))
+                        })
+                    }
                 }
                 _ => {
                     let lc = value.to_ascii_lowercase();
@@ -952,11 +961,11 @@ pub fn eval_q_ast_rollup(
 
 pub fn collect_guardrail_sets(
     models: &[Value],
-    quota_buckets: &[Value],
+    quota_profiles: &[Value],
 ) -> (HashSet<String>, HashSet<String>) {
-    let bucket_keys: HashSet<String> = quota_buckets
+    let bucket_keys: HashSet<String> = quota_profiles
         .iter()
-        .filter_map(|b| b.get("bucket_key").and_then(Value::as_str).map(|s| s.to_string()))
+        .filter_map(|p| p.get("bucket_key").and_then(Value::as_str).map(|s| s.to_string()))
         .collect();
     let mut guardrail_buckets = HashSet::new();
     let mut guardrail_slots = HashSet::new();

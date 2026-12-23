@@ -3,13 +3,13 @@
 //! live in `impromptu_telemetry`.
 
 use crate::api::QuotaWindow;
-use crate::multistore::MountedStore;
-use crate::services::ObservatoryCacheEntry;
-use crate::ServerConfig;
-use impromptu_models::{
-    compute_burn_pct_per_hr_1h, effective_model_health, list_quota_buckets, telemetry_store,
-    QuotaBucket, QuotaSample,
+pub(crate) use crate::api_observatory_usage::{
+    collect_usage_events_json, collect_usage_query_bytes_swr, OwnedUsageQueryParams,
 };
+use crate::multistore::MountedStore;
+use crate::services::{ConstraintSnapshotWindow, ObservatoryCacheEntry};
+use crate::ServerConfig;
+use impromptu_models::effective_model_health;
 use impromptu_store::{
     Filter, NodeQuery, OrderBy, RowData, SqlVal, Store, StoreRead, StoreReadResult, StoreRecord,
     TableQuery, VersionedRow,
@@ -17,13 +17,14 @@ use impromptu_store::{
 use impromptu_swarm::{actor_to_ui_json, agent_list, is_roster_visible_actor};
 use impromptu_telemetry::query::model_bucket_key;
 pub(crate) use impromptu_telemetry::query::{ModelMetaLookup, UsageGroupBy};
-use impromptu_telemetry::rollups::build_slot_and_endpoint_rollups_with_buckets;
+use impromptu_telemetry::rollups::build_slot_and_endpoint_rollups_with_profiles;
 use impromptu_telemetry::views::{
-    agent_effective_model, agent_model_map, query_usage_summary, round4, UsageQuery,
+    agent_effective_model, agent_model_map, query_usage_summary, UsageQuery,
     DEFAULT_USAGE_WINDOW_MS,
 };
-pub(crate) use crate::api_observatory_usage::{
-    collect_usage_events_json, collect_usage_query_bytes_swr, OwnedUsageQueryParams,
+use impromptu_telemetry::{
+    overlay_local_mine_from_rollups, telemetry_store, QuotaConstraint, QuotaPoolKind, QuotaProfile,
+    QuotaProfileRecord, QuotaSnapshot, QuotaSnapshotRecord, QUOTA_BURN_WINDOW_MS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,11 +33,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-const BOUNDED_BURN_LOOKBACK_MS: i64 = 60 * 60 * 1000;
+const BOUNDED_BURN_LOOKBACK_MS: i64 = QUOTA_BURN_WINDOW_MS;
 const LOW_HEADROOM_THRESHOLD: f64 = 0.15;
 const CRITICAL_HEADROOM_THRESHOLD: f64 = 0.05;
 const HEALTHY_ALT_HEADROOM: f64 = 0.50;
-const MAX_ETA_EXHAUST_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
 fn find_model_entry<'a>(models: &'a [Value], needle: &str) -> Option<&'a Value> {
     let matches_alias = |m: &&Value| {
@@ -73,79 +73,59 @@ pub(super) fn round_pct(fraction: Option<f64>) -> Option<f64> {
     fraction.map(|f| (f.clamp(0.0, 1.0) * 1000.0).round() / 10.0)
 }
 
-pub(super) fn compute_burn_pct_per_hr(samples: &[QuotaSample], now_ms: i64) -> Option<f64> {
-    compute_burn_pct_per_hr_1h(samples, now_ms)
+fn profile_is_unmetered(profile: &QuotaProfile) -> bool {
+    !profile.constraints.is_empty()
+        && profile.constraints.iter().all(|c| matches!(c, QuotaConstraint::Unmetered { .. }))
 }
 
-fn compute_eta_exhaust_ms(
-    no_limit: bool,
-    rem_pct: Option<f64>,
-    burn_pct_per_hr: Option<f64>,
-    delta_pct: Option<f64>,
-) -> Option<i64> {
-    if no_limit {
-        return None;
+fn profile_sort_headroom(profile: &QuotaProfile, now_ms: i64) -> f64 {
+    if profile_is_unmetered(profile) {
+        1.0
+    } else if let Some(p) = profile.headline_pressure_at(now_ms) {
+        p.remaining_fraction.clamp(0.0, 1.0)
+    } else {
+        0.5
     }
-    let rp = rem_pct?;
-    let rate = burn_pct_per_hr.and_then(|r| {
-        if r > 0.001 {
-            Some(r)
-        } else if r < -0.001 && delta_pct.is_some_and(|d| d < 0.0) {
-            Some(r.abs())
-        } else {
-            None
-        }
-    })?;
-    Some(if rp <= 0.0 { 0 } else { (((rp / rate) * 3_600_000.0).round() as i64).min(MAX_ETA_EXHAUST_MS) })
 }
 
-fn enrich_quota_bucket(
-    row: &VersionedRow<QuotaBucket>,
-    active_counts: &HashMap<String, usize>,
-    assigned_counts: &HashMap<String, usize>,
-    derived_burn: Option<f64>,
-    prefer_derived: bool,
+pub(super) fn enrich_quota_profile(
+    row: &VersionedRow<QuotaProfile>,
+    counts: &BucketAgentCounts,
     now_ms: i64,
 ) -> Value {
-    let b = &row.record;
-    let rem_pct = if b.no_limit { Some(100.0) } else { round_pct(b.remaining_fraction) };
-    let used_pct = rem_pct.map(|p| ((100.0 - p) * 10.0).round() / 10.0);
-    let used_units_est = match (b.capacity, b.remaining_units_est) {
-        (Some(cap), Some(rem)) => Some((cap - rem).max(0.0)),
-        _ => None,
-    };
-    let is_stale = now_ms.saturating_sub(b.updated_ms) > impromptu_models::QUOTA_BURN_WINDOW_MS;
-    let burn_pct_per_hr = if b.no_limit {
-        None
-    } else if prefer_derived || is_stale {
-        derived_burn
-    } else {
-        match b.burn_pct_per_hr {
-            Some(r) if r >= 0.0 => Some(r),
-            Some(neg) => derived_burn.or_else(|| Some((-neg).max(0.0))),
-            None => derived_burn,
+    let p = &row.record;
+    let mut val = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("stale_after_ms".into(), json!(p.effective_stale_after_ms()));
+        obj.insert("is_stale".into(), json!(p.is_stale_at(now_ms)));
+        obj.insert("updated_at".into(), json!(row.updated_at));
+        obj.insert("version".into(), json!(row.version));
+        if let Some(until) = p.active_block_until_ms(now_ms) {
+            obj.insert("active_block_until_ms".into(), json!(until));
         }
-    };
-    let eta_exhaust_ms = compute_eta_exhaust_ms(b.no_limit, rem_pct, burn_pct_per_hr, b.delta_pct);
-    json!({
-        "bucket_key": b.bucket_key, "provider": b.provider, "surface": b.surface,
-        "rollup_group": b.rollup_group,
-        "bucket_id": b.bucket_id, "display_name": b.display_name, "sharing_scope": b.sharing_scope,
-        "capacity": b.capacity, "capacity_unit": b.capacity_unit, "window": b.window, "no_limit": b.no_limit,
-        "remaining_fraction": b.remaining_fraction, "remaining_pct": rem_pct, "used_pct": used_pct,
-        "remaining_units_est": b.remaining_units_est, "used_units_est": used_units_est,
-        "reset_time_ms": b.reset_time_ms, "reset_in_ms": b.reset_time_ms.map(|ts| (ts - now_ms).max(0)),
-        "burn_pct_per_hr": burn_pct_per_hr, "eta_exhaust_ms": eta_exhaust_ms, "delta_pct": b.delta_pct,
-        "active_agents_count": active_counts.get(&b.bucket_key).copied().unwrap_or(0),
-        "assigned_agents_count": assigned_counts.get(&b.bucket_key).copied().unwrap_or(0),
-        "meta": b.meta, "updated_ms": b.updated_ms, "updated_at": row.updated_at, "version": row.version,
-    })
+        if let Some(pressure) = p.headline_pressure_at(now_ms) {
+            obj.insert("headline_pressure".into(), json!(pressure));
+        }
+        obj.insert(
+            "assigned_agents".into(),
+            json!(counts.assigned.get(&p.bucket_key).copied().unwrap_or(0)),
+        );
+        obj.insert(
+            "active_agents".into(),
+            json!(counts.active.get(&p.bucket_key).copied().unwrap_or(0)),
+        );
+        obj.insert(
+            "working_agents".into(),
+            json!(counts.working.get(&p.bucket_key).copied().unwrap_or(0)),
+        );
+    }
+    val
 }
 
 struct SwitchCandidate<'a> {
     score: (u8, i64, u8, u8),
     model: &'a Value,
-    bucket: Option<&'a QuotaBucket>,
+    profile: Option<&'a QuotaProfile>,
     headroom_pct: Option<f64>,
 }
 
@@ -154,9 +134,9 @@ fn pick_switch_candidate<'a>(
     cur_provider: Option<&str>,
     cur_fraction: Option<f64>,
     models: &'a [Value],
-    bucket_by_key: &HashMap<String, &'a QuotaBucket>,
+    profile_by_key: &HashMap<String, &'a QuotaProfile>,
     now_ms: i64,
-) -> Option<(&'a Value, Option<&'a QuotaBucket>, Option<f64>)> {
+) -> Option<(&'a Value, Option<&'a QuotaProfile>, Option<f64>)> {
     let mut best: Option<SwitchCandidate<'a>> = None;
     for cand in models {
         let cand_id = cand
@@ -164,18 +144,28 @@ fn pick_switch_candidate<'a>(
             .and_then(Value::as_str)
             .or_else(|| cand.get("id").and_then(Value::as_str))
             .unwrap_or("");
-        let is_low = cand.get("status").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("low"));
-        if cand_id.is_empty() || cand_id == cur_model_name || is_low || !model_is_healthy(cand, now_ms) {
+        let is_low = cand
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("low"));
+        if cand_id.is_empty()
+            || cand_id == cur_model_name
+            || is_low
+            || !model_is_healthy(cand, now_ms)
+        {
             continue;
         }
         let bkey = model_bucket_key(cand);
-        let bucket = bkey.as_deref().and_then(|k| bucket_by_key.get(k).copied());
-        let (no_limit, rem_frac) = match bucket {
-            Some(b) if b.no_limit => (true, Some(1.0)),
-            Some(b) => (false, b.remaining_fraction),
+        let profile = bkey.as_deref().and_then(|k| profile_by_key.get(k).copied());
+        if profile.is_some_and(|p| p.active_block_until_ms(now_ms).is_some()) {
+            continue;
+        }
+        let (unthrottled, rem_frac) = match profile {
+            Some(p) if profile_is_unmetered(p) => (true, Some(1.0)),
+            Some(p) => (false, p.headline_pressure_at(now_ms).map(|h| h.remaining_fraction)),
             None => (false, None),
         };
-        if !no_limit {
+        if !unthrottled {
             if let Some(f) = rem_frac {
                 if (f < HEALTHY_ALT_HEADROOM && cur_fraction.is_some_and(|cf| f <= cf + 0.15))
                     || f <= LOW_HEADROOM_THRESHOLD
@@ -189,8 +179,11 @@ fn pick_switch_candidate<'a>(
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case("live")),
         );
-        let headroom_bps =
-            if no_limit { 10_000 } else { (rem_frac.unwrap_or(0.5) * 10_000.0).round() as i64 };
+        let headroom_bps = if unthrottled {
+            10_000
+        } else {
+            (rem_frac.unwrap_or(0.5) * 10_000.0).round() as i64
+        };
         let in_cfg = u8::from(
             cand.get("in_config")
                 .and_then(Value::as_bool)
@@ -207,12 +200,12 @@ fn pick_switch_candidate<'a>(
             best = Some(SwitchCandidate {
                 score,
                 model: cand,
-                bucket,
+                profile,
                 headroom_pct: round_pct(rem_frac),
             });
         }
     }
-    best.map(|c| (c.model, c.bucket, c.headroom_pct))
+    best.map(|c| (c.model, c.profile, c.headroom_pct))
 }
 
 #[derive(Serialize)]
@@ -233,13 +226,16 @@ struct SwitchRecommendation {
 pub(crate) fn build_switch_plan(
     agents: &[Value],
     models: &[Value],
-    bucket_rows: &[VersionedRow<QuotaBucket>],
+    profile_rows: &[VersionedRow<QuotaProfile>],
     now_ms: i64,
 ) -> Vec<Value> {
-    let bucket_by_key: HashMap<String, &QuotaBucket> =
-        bucket_rows.iter().map(|r| (r.record.bucket_key.clone(), &r.record)).collect();
-    let bucket_by_id: HashMap<String, &QuotaBucket> =
-        bucket_rows.iter().map(|r| (r.record.bucket_id.clone(), &r.record)).collect();
+    let profile_by_key: HashMap<String, &QuotaProfile> =
+        profile_rows.iter().map(|r| (r.record.bucket_key.clone(), &r.record)).collect();
+    let profile_by_id: HashMap<String, &QuotaProfile> = profile_rows
+        .iter()
+        .filter(|r| !r.record.bucket_id.is_empty())
+        .map(|r| (r.record.bucket_id.clone(), &r.record))
+        .collect();
 
     let mut recs = Vec::new();
     for agent in agents {
@@ -251,26 +247,31 @@ pub(crate) fn build_switch_plan(
         };
         let cur_entry = find_model_entry(models, &cur_model_name);
         let cur_bucket_key = cur_entry.and_then(model_bucket_key);
-        let cur_bucket = cur_bucket_key
+        let cur_profile = cur_bucket_key
             .as_deref()
-            .and_then(|k| bucket_by_key.get(k).or_else(|| bucket_by_id.get(k)))
+            .and_then(|k| profile_by_key.get(k).or_else(|| profile_by_id.get(k)))
             .copied();
 
-        let is_unavailable = cur_entry.is_some_and(|m| !model_is_healthy(m, now_ms));
+        let is_unavailable = cur_entry.is_some_and(|m| !model_is_healthy(m, now_ms))
+            || cur_profile.is_some_and(|p| p.active_block_until_ms(now_ms).is_some());
         let recent_429 = agent
             .get("meta")
             .and_then(|m| m.get("recent_429_count"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let cur_frac =
-            cur_bucket.and_then(|b| if b.no_limit { Some(1.0) } else { b.remaining_fraction });
+        let unthrottled = cur_profile.is_some_and(profile_is_unmetered);
+        let cur_pressure = cur_profile.and_then(|p| p.headline_pressure_at(now_ms));
+        let cur_frac = if unthrottled {
+            Some(1.0)
+        } else {
+            cur_pressure.as_ref().map(|h| h.remaining_fraction)
+        };
         let status_low = cur_entry
             .and_then(|m| m.get("status"))
             .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("low"));
         let low_headroom = status_low
-            || (cur_bucket.is_some_and(|b| !b.no_limit)
-                && cur_frac.is_some_and(|f| f <= LOW_HEADROOM_THRESHOLD));
+            || (!unthrottled && cur_frac.is_some_and(|f| f <= LOW_HEADROOM_THRESHOLD));
 
         if !is_unavailable && recent_429 == 0 && !low_headroom {
             continue;
@@ -281,6 +282,7 @@ pub(crate) fn build_switch_plan(
             let status = cur_entry
                 .and_then(|m| m.get("status"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.eq_ignore_ascii_case("live"))
                 .unwrap_or("unavailable");
             reasons.push(format!("model status is {status}"));
         }
@@ -289,7 +291,11 @@ pub(crate) fn build_switch_plan(
         }
         if low_headroom {
             let pct = round_pct(cur_frac).unwrap_or(0.0);
-            reasons.push(format!("bucket headroom {pct:.1}%"));
+            if let Some(ref cp) = cur_pressure {
+                reasons.push(format!("constraint {} headroom {pct:.1}%", cp.constraint_id));
+            } else {
+                reasons.push(format!("bucket headroom {pct:.1}%"));
+            }
         }
 
         let severity = if is_unavailable
@@ -302,37 +308,30 @@ pub(crate) fn build_switch_plan(
         };
 
         let cur_provider = cur_entry.and_then(|m| m.get("provider")).and_then(Value::as_str);
-        let alt = pick_switch_candidate(
+        let picked = pick_switch_candidate(
             &cur_model_name,
             cur_provider,
             cur_frac,
             models,
-            &bucket_by_key,
+            &profile_by_key,
             now_ms,
         );
-        let (rec_model, rec_bucket, rec_pct) = match alt {
-            Some((m, b, pct)) => (
-                m.get("slug")
-                    .and_then(Value::as_str)
-                    .or_else(|| m.get("id").and_then(Value::as_str))
-                    .map(str::to_string),
-                b.map(|bk| bk.bucket_key.clone()),
-                pct,
-            ),
-            None => (None, None, None),
-        };
-
         let rec = SwitchRecommendation {
             store_id: agent.get("store_id").and_then(Value::as_str).map(str::to_string),
             agent_id: agent_id.to_string(),
             current_model: cur_model_name,
-            current_bucket: cur_bucket.map(|b| b.bucket_key.clone()).or(cur_bucket_key),
+            current_bucket: cur_profile.map(|p| p.bucket_key.clone()).or(cur_bucket_key),
             current_headroom_pct: round_pct(cur_frac),
             reason: reasons.join("; "),
             severity,
-            recommended_model: rec_model,
-            recommended_bucket: rec_bucket,
-            recommended_headroom_pct: rec_pct,
+            recommended_model: picked.and_then(|(m, _, _)| {
+                m.get("slug")
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
+            recommended_bucket: picked.and_then(|(_, p, _)| p.map(|x| x.bucket_key.clone())),
+            recommended_headroom_pct: picked.and_then(|(_, _, pct)| pct),
         };
         if let Ok(v) = serde_json::to_value(rec) {
             recs.push(v);
@@ -426,19 +425,20 @@ fn model_slot_id(m: &Value) -> Option<&str> {
         })
 }
 
-fn bucket_slot_id(b: &QuotaBucket) -> Option<&str> {
-    b.bucket_key
+fn profile_slot_id(p: &QuotaProfile) -> Option<&str> {
+    p.bucket_key
         .strip_prefix("slot:")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             non_empty_str(
-                b.meta
-                    .get("guardrail")
-                    .and_then(|g| g.get("slotId").or_else(|| g.get("slot_id"))),
+                p.meta.as_ref().and_then(|m| m.get("slotId").or_else(|| m.get("slot_id"))),
             )
         })
-        .or_else(|| non_empty_str(b.meta.get("slot_id").or_else(|| b.meta.get("slotId"))))
+        .or_else(|| {
+            (p.pool_kind == QuotaPoolKind::Slot && !p.bucket_id.trim().is_empty())
+                .then(|| p.bucket_id.trim())
+        })
 }
 
 fn agent_model_candidates<'a>(
@@ -599,7 +599,7 @@ fn classify_agent_for_bucket_counts(agent: &Value, tags: &[&str]) -> (bool, bool
     (true, true, is_working)
 }
 
-struct BucketAgentCounts {
+pub(super) struct BucketAgentCounts {
     working: HashMap<String, usize>,
     active: HashMap<String, usize>,
     assigned: HashMap<String, usize>,
@@ -707,7 +707,7 @@ fn resolve_agent_bucket_keys(
 fn count_bucket_agents(
     agents: &[Value],
     models: &[Value],
-    bucket_rows: &[VersionedRow<QuotaBucket>],
+    bucket_rows: &[VersionedRow<QuotaProfile>],
     default_model: Option<&str>,
 ) -> BucketAgentCounts {
     let mut counts = BucketAgentCounts {
@@ -730,7 +730,7 @@ fn count_bucket_agents(
                 .or_default()
                 .push(b.bucket_key.as_str());
         }
-        if let Some(sid) = bucket_slot_id(b) {
+        if let Some(sid) = profile_slot_id(b) {
             by_slot_id.entry(sid).or_default().push(b.bucket_key.as_str());
         }
     }
@@ -830,7 +830,7 @@ fn count_bucket_agents(
     counts
 }
 
-fn sort_quota_bucket_rows(rows: &mut [VersionedRow<QuotaBucket>]) {
+fn sort_quota_profile_rows(rows: &mut [VersionedRow<QuotaProfile>]) {
     rows.sort_by(|a, b| {
         (
             a.record.provider.to_ascii_lowercase(),
@@ -845,20 +845,47 @@ fn sort_quota_bucket_rows(rows: &mut [VersionedRow<QuotaBucket>]) {
     });
 }
 
-fn list_quota_buckets_readonly(store: &Store) -> Result<Vec<VersionedRow<QuotaBucket>>, String> {
+fn decode_versioned_profile_row(
+    row: VersionedRow<QuotaProfileRecord>,
+) -> Result<VersionedRow<QuotaProfile>, String> {
+    Ok(VersionedRow {
+        record: row.record.into_profile()?,
+        version: row.version,
+        updated_at: row.updated_at,
+    })
+}
+
+pub(super) fn list_quota_profiles_readonly(
+    store: &Store,
+) -> Result<Vec<VersionedRow<QuotaProfile>>, String> {
     let target = telemetry_store(store)?;
-    let mut rows = target.try_table_query_versioned::<QuotaBucket>(TableQuery::new().limit(2000))?;
-    sort_quota_bucket_rows(&mut rows);
+    let raw = target.try_table_query_versioned::<QuotaProfileRecord>(TableQuery::new().limit(5000))?;
+    let mut rows =
+        raw.into_iter().map(decode_versioned_profile_row).collect::<Result<Vec<_>, String>>()?;
+    sort_quota_profile_rows(&mut rows);
     Ok(rows)
 }
 
-fn normalize_introspected_quota_bucket_row(mut r: RowData) -> RowData {
-    if let Some(v) = r.columns.get_mut("no_limit") {
+fn normalize_introspected_profile_row(mut r: RowData) -> RowData {
+    if let Some(v) = r.columns.get_mut("errors_429_tracked") {
         if let SqlVal::Int(n) = *v {
             *v = SqlVal::Bool(n != 0);
         }
     }
-    if let Some(v) = r.columns.get_mut("meta") {
+    for json_col in ["constraints", "health_signals", "meta"] {
+        if let Some(v) = r.columns.get_mut(json_col) {
+            if let SqlVal::Text(ref s) = *v {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    *v = SqlVal::Json(parsed);
+                }
+            }
+        }
+    }
+    r
+}
+
+fn normalize_introspected_snapshot_row(mut r: RowData) -> RowData {
+    if let Some(v) = r.columns.get_mut("payload") {
         if let SqlVal::Text(ref s) = *v {
             if let Ok(parsed) = serde_json::from_str::<Value>(s) {
                 *v = SqlVal::Json(parsed);
@@ -868,89 +895,104 @@ fn normalize_introspected_quota_bucket_row(mut r: RowData) -> RowData {
     r
 }
 
-type QuotaBucketsAndMarker = (Vec<VersionedRow<QuotaBucket>>, Option<(i64, String, u64)>);
+type QuotaProfilesAndMarker = (Vec<VersionedRow<QuotaProfile>>, Option<(i64, String, u64)>);
 
-fn try_parse_buckets_and_samples_snapshot(
-    bucket_raw: &[RowData],
-    sample_raw: &[RowData],
-) -> Result<QuotaBucketsAndMarker, String> {
-    let mut rows = bucket_raw
+fn try_parse_profiles_and_snapshots_snapshot(
+    profile_raw: &[RowData],
+    snapshot_raw: &[RowData],
+) -> Result<QuotaProfilesAndMarker, String> {
+    let mut rows = profile_raw
         .iter()
         .map(|r| {
-            let norm = normalize_introspected_quota_bucket_row(r.clone());
+            let norm = normalize_introspected_profile_row(r.clone());
+            let rec = QuotaProfileRecord::from_row(&norm)?;
             Ok(VersionedRow {
-                record: QuotaBucket::from_row(&norm)?,
+                record: rec.into_profile()?,
                 version: norm.version.unwrap_or(1),
                 updated_at: norm.updated_at.unwrap_or(0),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    sort_quota_bucket_rows(&mut rows);
-    let sample_marker = sample_raw
+    sort_quota_profile_rows(&mut rows);
+    let snap_marker = snapshot_raw
         .first()
-        .map(QuotaSample::from_row)
+        .map(|r| QuotaSnapshotRecord::from_row(&normalize_introspected_snapshot_row(r.clone())))
         .transpose()?
         .as_ref()
-        .map(crate::services::quota_sample_marker_from_row);
-    Ok((rows, sample_marker))
+        .map(crate::services::quota_snapshot_marker_from_row);
+    Ok((rows, snap_marker))
 }
 
-fn read_quota_buckets_and_samples_marker(
+fn read_quota_profiles_and_snapshots_marker(
     store: &Store,
-) -> Result<QuotaBucketsAndMarker, String> {
+) -> Result<QuotaProfilesAndMarker, String> {
     let target = telemetry_store(store)?;
     if let Ok(snap) = target.read_snapshot(vec![
         StoreRead::TableQuery {
-            table: QuotaBucket::SCHEMA.name.to_string(),
-            query: TableQuery::new().limit(2000),
+            table: QuotaProfileRecord::SCHEMA.name.to_string(),
+            query: TableQuery::new().limit(5000),
         },
         StoreRead::TableQuery {
-            table: QuotaSample::SCHEMA.name.to_string(),
+            table: QuotaSnapshotRecord::SCHEMA.name.to_string(),
             query: TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1),
         },
     ]) {
-        if let [StoreReadResult::TableRows(bucket_raw), StoreReadResult::TableRows(sample_raw)] =
+        if let [StoreReadResult::TableRows(profile_raw), StoreReadResult::TableRows(snapshot_raw)] =
             snap.results.as_slice()
         {
-            if let Ok(parsed) = try_parse_buckets_and_samples_snapshot(bucket_raw, sample_raw) {
+            if let Ok(parsed) =
+                try_parse_profiles_and_snapshots_snapshot(profile_raw, snapshot_raw)
+            {
                 return Ok(parsed);
             }
         }
     }
-    let rows = list_quota_buckets_readonly(store)?;
-    let sample_marker = crate::services::query_quota_samples_marker(store);
-    Ok((rows, sample_marker))
+    let rows = list_quota_profiles_readonly(store)?;
+    let snap_marker = crate::services::query_quota_snapshots_marker(store);
+    Ok((rows, snap_marker))
 }
 
-fn query_quota_samples_since_readonly(
+pub(super) fn query_quota_snapshots_since_readonly(
     store: &Store,
+    bucket_key: Option<&str>,
     since_ms: i64,
-) -> Result<Vec<QuotaSample>, String> {
+    until_ms: Option<i64>,
+) -> Result<Vec<QuotaSnapshot>, String> {
     const PAGE: usize = 5000;
     const CAP: usize = 100_000;
     let target = telemetry_store(store)?;
     let mut out = Vec::new();
-    let mut cursor_ts = since_ms;
+    let mut cursor_ts = since_ms.max(0);
     let mut prev_key: Option<(i64, String)> = None;
+    let bk_filter = bucket_key.map(str::trim).filter(|s| !s.is_empty());
     while out.len() < CAP {
-        let q = TableQuery::new()
+        if until_ms.is_some_and(|u| cursor_ts > u) {
+            break;
+        }
+        let mut q = TableQuery::new()
             .filter(Filter::gte("ts_ms", cursor_ts))
             .order_by(OrderBy::asc("ts_ms"))
             .order_by(OrderBy::asc("id"))
             .limit(PAGE);
-        let batch = target.try_table_query::<QuotaSample>(q)?;
+        if let Some(u) = until_ms {
+            q = q.filter(Filter::lte("ts_ms", u));
+        }
+        if let Some(bk) = bk_filter {
+            q = q.filter(Filter::eq("bucket_key", bk));
+        }
+        let batch = target.try_table_query::<QuotaSnapshotRecord>(q)?;
         let raw_len = batch.len();
         if raw_len == 0 {
             break;
         }
         let last_key = batch.last().map(|s| (s.ts_ms, s.id.clone()));
-        for s in batch {
+        for rec in batch {
             if let Some(ref pk) = prev_key {
-                if (s.ts_ms, s.id.clone()) <= *pk {
+                if (rec.ts_ms, rec.id.clone()) <= *pk {
                     continue;
                 }
             }
-            out.push(s);
+            out.push(rec.into_snapshot()?);
             if out.len() >= CAP {
                 break;
             }
@@ -968,90 +1010,132 @@ fn query_quota_samples_since_readonly(
     Ok(out)
 }
 
-fn resolve_missing_bucket_burns(
+/// Hydrates reset-epoch `burn_pct_per_hr` + `eta_to_exhaust_ms` on every `RollingBudget` constraint
+/// (when unset, stale, or `prefer_derived`) from the incremental 1h `quota_snapshots` window cache,
+/// and overlays real-time `local_mine` trailing-window rates from local `usage_rollups_1m` onto
+/// `SharedPoolGuardrail` axes without touching `account_mine` or `pool_total`.
+pub(super) fn hydrate_profile_rows_readonly(
     cfg: &ServerConfig,
     store: &Store,
     store_path: &Path,
-    bucket_rows: &[VersionedRow<QuotaBucket>],
-    samples_marker: Option<Option<(i64, String, u64)>>,
+    rows: &mut [VersionedRow<QuotaProfile>],
+    snapshots_marker: Option<Option<(i64, String, u64)>>,
+    prefer_derived: bool,
     now_ms: i64,
-) -> Result<HashMap<String, Option<f64>>, String> {
-    let missing: Vec<&str> = bucket_rows
-        .iter()
-        .filter(|r| {
-            !r.record.no_limit
-                && (r.record.burn_pct_per_hr.is_none_or(|v| v < 0.0)
-                    || now_ms.saturating_sub(r.record.updated_ms)
-                        > impromptu_models::QUOTA_BURN_WINDOW_MS)
-        })
-        .map(|r| r.record.bucket_key.as_str())
-        .collect();
-    if missing.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut burn_map =
-        cfg.caches.as_ref().map(|c| c.0.snapshot_burn_map(store_path)).unwrap_or_default();
-    if samples_marker != Some(None) {
-        let floor = (now_ms - BOUNDED_BURN_LOOKBACK_MS).max(0);
-        let since_ms = if missing.iter().any(|k| !burn_map.contains_key(*k)) {
-            floor
-        } else {
-            missing
-                .iter()
-                .filter_map(|k| burn_map.get(*k))
-                .map(|b| b.last_sample_ts_ms.unwrap_or(b.checked_at_ms))
-                .min()
-                .unwrap_or(now_ms)
-                .saturating_sub(60_000)
-                .max(floor)
-        };
-        let mut new_samples = query_quota_samples_since_readonly(store, since_ms)?;
-        new_samples.sort_by_key(|s| s.ts_ms);
-        for s in &new_samples {
-            if let Some(frac) = s.remaining_fraction {
-                burn_map.entry(s.bucket_key.clone()).or_default().push_sample(s.ts_ms, frac);
+) -> Result<(), String> {
+    let mut needed: Vec<(String, String)> = Vec::new();
+    let mut has_missing_local_mine = false;
+    for r in rows.iter_mut() {
+        let is_stale = now_ms.saturating_sub(r.record.updated_ms) > QUOTA_BURN_WINDOW_MS;
+        for c in &mut r.record.constraints {
+            match c {
+                QuotaConstraint::RollingBudget {
+                    id,
+                    remaining_fraction,
+                    burn_pct_per_hr,
+                    eta_to_exhaust_ms,
+                    ..
+                } => {
+                    if prefer_derived || is_stale || burn_pct_per_hr.is_none_or(|v| v < 0.0) {
+                        needed.push((r.record.bucket_key.clone(), id.clone()));
+                    } else if eta_to_exhaust_ms.is_none() {
+                        *eta_to_exhaust_ms = impromptu_telemetry::compute_eta_to_exhaust_ms(
+                            *remaining_fraction,
+                            burn_pct_per_hr.map(|b| b / 100.0),
+                        );
+                    }
+                }
+                QuotaConstraint::SharedPoolGuardrail { axes, .. } => {
+                    if axes.iter().any(|a| a.local_mine.is_unavailable()) {
+                        has_missing_local_mine = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
-    for k in &missing {
-        burn_map.entry((*k).to_string()).or_default().checked_at_ms = now_ms;
+    if !needed.is_empty() {
+        let mut burn_map: HashMap<(String, String), ConstraintSnapshotWindow> =
+            cfg.caches.as_ref().map(|c| c.0.snapshot_burn_map(store_path)).unwrap_or_default();
+        if snapshots_marker != Some(None) {
+            let floor = now_ms.saturating_sub(BOUNDED_BURN_LOOKBACK_MS).max(0);
+            let since_ms = if needed.iter().any(|k| !burn_map.contains_key(k)) {
+                floor
+            } else {
+                needed
+                    .iter()
+                    .filter_map(|k| burn_map.get(k))
+                    .map(|w| w.last_ts_ms)
+                    .min()
+                    .unwrap_or(now_ms)
+                    .saturating_sub(60_000)
+                    .max(floor)
+            };
+            let new_snaps = query_quota_snapshots_since_readonly(store, None, since_ms, None)?;
+            for snap in new_snaps {
+                let key = (snap.bucket_key.clone(), snap.constraint_id.clone());
+                burn_map.entry(key).or_default().ingest(snap, now_ms);
+            }
+        }
+        for r in rows.iter_mut() {
+            let is_stale = now_ms.saturating_sub(r.record.updated_ms) > QUOTA_BURN_WINDOW_MS;
+            let bkey = r.record.bucket_key.clone();
+            for c in &mut r.record.constraints {
+                if let QuotaConstraint::RollingBudget {
+                    id,
+                    burn_pct_per_hr,
+                    eta_to_exhaust_ms,
+                    ..
+                } = c
+                {
+                    let want =
+                        prefer_derived || is_stale || burn_pct_per_hr.is_none_or(|v| v < 0.0);
+                    if !want {
+                        continue;
+                    }
+                    let key = (bkey.clone(), id.clone());
+                    if let Some(win) = burn_map.get(&key) {
+                        win.apply_to(c, now_ms);
+                    } else if is_stale || prefer_derived {
+                        *burn_pct_per_hr = None;
+                        *eta_to_exhaust_ms = None;
+                    }
+                }
+            }
+        }
+        for k in needed {
+            burn_map.entry(k).or_default();
+        }
+        if let Some(ref c) = cfg.caches {
+            c.0.store_burn_map(store_path, burn_map);
+        }
     }
-    let out = missing
-        .iter()
-        .map(|k| ((*k).to_string(), burn_map.get(*k).and_then(|b| b.burn_pct_per_hr_at(now_ms))))
-        .collect();
-    if let Some(ref c) = cfg.caches {
-        c.0.store_burn_map(store_path, burn_map);
+    if has_missing_local_mine {
+        let target = telemetry_store(store)?;
+        let mut profiles: Vec<QuotaProfile> = rows.iter().map(|r| r.record.clone()).collect();
+        overlay_local_mine_from_rollups(&target, &mut profiles, now_ms)?;
+        for (row, hydrated) in rows.iter_mut().zip(profiles) {
+            row.record = hydrated;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
-pub(super) fn enrich_sorted_quota_buckets(
-    bucket_rows: &[VersionedRow<QuotaBucket>],
+pub(super) fn enrich_sorted_quota_profiles(
+    profile_rows: &[VersionedRow<QuotaProfile>],
     agents: &[Value],
     models: &[Value],
     default_model: Option<&str>,
-    derived_burns: &HashMap<String, Option<f64>>,
-    prefer_derived: bool,
     now_ms: i64,
 ) -> Vec<Value> {
-    let counts = count_bucket_agents(agents, models, bucket_rows, default_model);
-    let mut enriched: Vec<(usize, f64, String, Value)> = bucket_rows
+    let counts = count_bucket_agents(agents, models, profile_rows, default_model);
+    let mut enriched: Vec<(usize, f64, String, Value)> = profile_rows
         .iter()
         .map(|row| {
-            let active = counts.working.get(&row.record.bucket_key).copied().unwrap_or(0);
-            let rem =
-                if row.record.no_limit { 1.0 } else { row.record.remaining_fraction.unwrap_or(0.0) };
-            let burn = derived_burns.get(&row.record.bucket_key).copied().flatten();
-            let val = enrich_quota_bucket(
-                row,
-                &counts.working,
-                &counts.assigned,
-                burn,
-                prefer_derived,
-                now_ms,
-            );
-            (active, rem, row.record.bucket_key.clone(), val)
+            let working = counts.working.get(&row.record.bucket_key).copied().unwrap_or(0);
+            let rem = profile_sort_headroom(&row.record, now_ms);
+            let val = enrich_quota_profile(row, &counts, now_ms);
+            (working, rem, row.record.bucket_key.clone(), val)
         })
         .collect();
     enriched.sort_by(|a, b| {
@@ -1067,6 +1151,17 @@ fn hash_str_map(h: &mut std::collections::hash_map::DefaultHasher, m: &HashMap<S
     pairs.hash(h);
 }
 
+fn hash_str_vec_map(
+    h: &mut std::collections::hash_map::DefaultHasher,
+    m: &HashMap<String, Vec<String>>,
+) {
+    use std::hash::Hash;
+    let mut pairs: Vec<(&str, &[String])> =
+        m.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    pairs.sort_unstable_by_key(|(k, _)| *k);
+    pairs.hash(h);
+}
+
 fn usage_summary_meta_digest(
     agent_models: &HashMap<String, String>,
     model_lookup: &ModelMetaLookup,
@@ -1077,8 +1172,8 @@ fn usage_summary_meta_digest(
     hash_str_map(&mut h, agent_models);
     hash_str_map(&mut h, &model_lookup.slots);
     hash_str_map(&mut h, &model_lookup.buckets);
-    hash_str_map(&mut h, &model_lookup.model_regimes);
-    hash_str_map(&mut h, &model_lookup.bucket_regimes);
+    hash_str_vec_map(&mut h, &model_lookup.model_constraints);
+    hash_str_vec_map(&mut h, &model_lookup.bucket_constraints);
     let mut working: Vec<(&str, bool)> =
         store_working.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     working.sort_unstable();
@@ -1184,7 +1279,7 @@ fn build_observatory_snapshot(
     }
     // Only serialize behind `observatory_flight_lock` when no stale `usage_summary` can satisfy
     // a fast foreground rebuild; otherwise a 24h background usage scan would stall foreground
-    // `models`/`quota_buckets` refreshes.
+    // `models`/`quota_profiles` refreshes.
     let can_fast_reuse_usage = allow_stale_usage
         && cfg
             .caches
@@ -1216,22 +1311,27 @@ fn build_observatory_snapshot(
             (Cow::Owned(roster), Cow::Owned(all_json))
         }
     };
-    let bucket_rows = list_quota_buckets(store)?;
-    let derived_burns =
-        resolve_missing_bucket_burns(cfg, store, store_path, &bucket_rows, None, now_ms)?;
-    let quota_buckets = enrich_sorted_quota_buckets(
-        &bucket_rows,
+    let mut profile_rows = list_quota_profiles_readonly(store)?;
+    hydrate_profile_rows_readonly(
+        cfg,
+        store,
+        store_path,
+        &mut profile_rows,
+        None,
+        false,
+        now_ms,
+    )?;
+    let quota_profiles = enrich_sorted_quota_profiles(
+        &profile_rows,
         &agents,
         &cat.models,
         cat.default_model.as_deref(),
-        &derived_burns,
-        false,
         now_ms,
     );
-    let switch_plan = build_switch_plan(&agents, &cat.models, &bucket_rows, now_ms);
+    let switch_plan = build_switch_plan(&agents, &cat.models, &profile_rows, now_ms);
     let since_ms = (now_ms - DEFAULT_USAGE_WINDOW_MS).max(0);
     let agent_models = agent_model_map(&usage_agents);
-    let model_lookup = ModelMetaLookup::from_models_and_buckets(&cat.models, &quota_buckets);
+    let model_lookup = ModelMetaLookup::from_models_and_profiles(&cat.models, &quota_profiles);
     let meta_digest = if tel_stamp.is_some() && cfg.caches.is_some() {
         let working = impromptu_telemetry::views::live_store_agent_working(store, now_ms);
         Some(usage_summary_meta_digest(&agent_models, &model_lookup, &working))
@@ -1300,10 +1400,12 @@ fn build_observatory_snapshot(
             }
         }
     };
-    let rollups = build_slot_and_endpoint_rollups_with_buckets(
+    let typed_profiles: Vec<QuotaProfile> =
+        profile_rows.iter().map(|r| r.record.clone()).collect();
+    let rollups = build_slot_and_endpoint_rollups_with_profiles(
         &cat.models,
         &usage_summary,
-        &quota_buckets,
+        &typed_profiles,
         None,
     );
     let slim_slot_rollups: Vec<Value> = rollups
@@ -1317,10 +1419,10 @@ fn build_observatory_snapshot(
         .filter(|sr| sr.get("guardrail_bounds").is_some_and(Value::is_object))
         .filter_map(|sr| non_empty_str(sr.get("slot_id")).map(str::to_string))
         .collect();
-    let slim_quota_buckets: Vec<Value> = quota_buckets.iter().map(slim_quota_bucket).collect();
+    let slim_quota_profiles: Vec<Value> = quota_profiles.iter().map(slim_quota_profile).collect();
     // Strip heavy time-series arrays (`guardrail_bounds.series_24h` and
     // `slot_telemetry.series_7d`) from cached `models` after precomputing `totals_24h` so
-    // `/api/state` serves `slim_models`, `slim_quota_buckets`, and `slim_slot_rollups`
+    // `/api/state` serves `slim_models`, `slim_quota_profiles`, and `slim_slot_rollups`
     // (full series remain on `/api/usage/series`).
     for m in &mut cat.models {
         if let Some(gb) = m.get_mut("guardrail_bounds").and_then(Value::as_object_mut) {
@@ -1338,9 +1440,9 @@ fn build_observatory_snapshot(
         models: cat.models,
         slim_models,
         default_model: cat.default_model,
-        quota_buckets,
-        slim_quota_buckets,
-        bucket_rows,
+        quota_profiles,
+        slim_quota_profiles,
+        profile_rows,
         switch_plan,
         usage_summary,
         usage_stale,
@@ -1394,7 +1496,7 @@ pub(crate) fn spawn_observatory_bg_refresh(cfg: &ServerConfig, store: &Store, st
 }
 
 /// Stale-while-revalidate Observatory lookup for `/api/state`: returns the
-/// cached snapshot immediately whenever `models`/`quota_buckets` haven't changed, triggering at
+/// cached snapshot immediately whenever `models`/`quota_profiles` haven't changed, triggering at
 /// most one background refresh when TTL elapses or usage/quota/agent activity ticked.
 pub(crate) fn get_or_refresh_observatory_snapshot_swr_at(
     cfg: &ServerConfig,
@@ -1438,14 +1540,10 @@ fn slim_slot_rollup(item: &Value) -> Value {
     cloned
 }
 
-fn slim_quota_bucket(bucket: &Value) -> Value {
-    let mut cloned = bucket.clone();
-    if let Some(g) = cloned
-        .get_mut("meta")
-        .and_then(|m| m.get_mut("guardrail"))
-        .and_then(Value::as_object_mut)
-    {
-        g.remove("series24h");
+fn slim_quota_profile(profile: &Value) -> Value {
+    let mut cloned = profile.clone();
+    if let Some(meta) = cloned.get_mut("meta").and_then(Value::as_object_mut) {
+        meta.remove("series24h");
     }
     cloned
 }
@@ -1532,174 +1630,6 @@ impl QuotaSummaryParams {
     }
 }
 
-fn opt_f64(v: Option<&Value>) -> Option<f64> {
-    v.and_then(Value::as_f64).filter(|n| n.is_finite())
-}
-
-fn build_axis_entry(
-    axis: &str,
-    mine: Option<f64>,
-    pool: Option<f64>,
-    min_floor: Option<f64>,
-    limit_share: Option<f64>,
-    explicit_ceiling: Option<f64>,
-    explicit_proximity: Option<f64>,
-) -> Value {
-    let effective_ceiling = explicit_ceiling.or_else(|| match (min_floor, limit_share, pool) {
-        (Some(f), Some(s), Some(p)) => Some(f.max(s * p)),
-        (None, Some(s), Some(p)) => Some(s * p),
-        (Some(f), _, _) => Some(f),
-        _ => None,
-    });
-    let share = match (mine, pool) {
-        (Some(m), Some(p)) if p > 0.0 => Some(round4(m / p)),
-        _ => None,
-    };
-    let proximity = explicit_proximity.or_else(|| match (mine, effective_ceiling) {
-        (Some(m), Some(c)) if c > 0.0 => Some(round4(m / c)),
-        _ => None,
-    });
-    json!({
-        "axis": axis,
-        "local_mine": Value::Null,
-        "account_mine": mine,
-        "pool_total": pool,
-        "share": share,
-        "limit_share": limit_share,
-        "min_floor": min_floor,
-        "effective_ceiling": effective_ceiling,
-        "proximity": proximity,
-    })
-}
-
-fn extract_guardrail_summary_fields(
-    meta: &Value,
-) -> (Vec<Value>, Option<Value>, Vec<Value>) {
-    let mut axes: Vec<Value> = Vec::new();
-    let mut uncached_axis: Option<Value> = None;
-    let mut metrics5m: Vec<Value> = meta
-        .get("metrics5m")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let gr = meta.get("guardrail");
-    let dims = gr.and_then(|g| g.get("dims")).and_then(Value::as_object);
-    let latest_series = gr
-        .and_then(|g| g.get("series24h"))
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.last());
-    let w5m = gr
-        .and_then(|g| g.get("windows"))
-        .and_then(|w| w.get("w5m"))
-        .and_then(Value::as_object);
-
-    if let Some(dmap) = dims {
-        for axis in ["qps", "input_tps", "uncached_input_tps", "output_tps"] {
-            if let Some(dim) = dmap.get(axis).and_then(Value::as_object) {
-                let entry = build_axis_entry(
-                    axis,
-                    opt_f64(dim.get("mine")),
-                    opt_f64(dim.get("pool")),
-                    opt_f64(dim.get("minFloor").or_else(|| dim.get("min_floor"))),
-                    opt_f64(dim.get("shareFraction").or_else(|| dim.get("share_fraction"))),
-                    opt_f64(dim.get("effectiveCeiling").or_else(|| dim.get("effective_ceiling"))),
-                    opt_f64(dim.get("proximity")),
-                );
-                if axis == "uncached_input_tps" {
-                    uncached_axis = Some(entry.clone());
-                }
-                axes.push(entry);
-            }
-        }
-    }
-
-    if uncached_axis.is_none() {
-        let m5_unc = metrics5m
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some("uncached_input_tps"));
-        let in_dim = dims.and_then(|d| d.get("input_tps")).and_then(Value::as_object);
-        let fallback_share = in_dim.and_then(|d| {
-            opt_f64(d.get("shareFraction").or_else(|| d.get("share_fraction")))
-        });
-        let fallback_floor =
-            in_dim.and_then(|d| opt_f64(d.get("minFloor").or_else(|| d.get("min_floor"))));
-        let (mine_u, pool_u, floor_u, share_u, ceil_u) = if let Some(m5) = m5_unc {
-            (
-                opt_f64(m5.get("usage")),
-                opt_f64(m5.get("pool")),
-                opt_f64(m5.get("minFloor").or_else(|| m5.get("min_floor"))).or(fallback_floor),
-                opt_f64(m5.get("shareLimit").or_else(|| m5.get("share_limit")))
-                    .or(fallback_share),
-                opt_f64(m5.get("level")),
-            )
-        } else if let Some(pt) = latest_series {
-            (
-                opt_f64(pt.get("mineUncachedInTps").or_else(|| pt.get("mine_uncached_in_tps"))),
-                opt_f64(pt.get("poolUncachedInTps").or_else(|| pt.get("pool_uncached_in_tps"))),
-                fallback_floor,
-                fallback_share,
-                None,
-            )
-        } else if let Some(w) = w5m {
-            let mu = opt_f64(w.get("mineUncachedIn").or_else(|| w.get("mine_uncached_in")))
-                .map(|v| round4(v / 300.0));
-            let pu = opt_f64(w.get("poolUncachedIn").or_else(|| w.get("pool_uncached_in")))
-                .map(|v| round4(v / 300.0));
-            (mu, pu, fallback_floor, fallback_share, None)
-        } else {
-            (None, None, None, None, None)
-        };
-        if mine_u.is_some() || pool_u.is_some() {
-            let entry = build_axis_entry(
-                "uncached_input_tps",
-                mine_u,
-                pool_u,
-                floor_u,
-                share_u,
-                ceil_u,
-                None,
-            );
-            uncached_axis = Some(entry.clone());
-            // Insert after input_tps (or at end) so axes keep canonical order.
-            let pos = axes
-                .iter()
-                .position(|a| a.get("axis").and_then(Value::as_str) == Some("output_tps"))
-                .unwrap_or(axes.len());
-            axes.insert(pos, entry);
-            if m5_unc.is_none() {
-                let mut m5_obj = serde_json::Map::new();
-                m5_obj.insert("id".into(), json!("uncached_input_tps"));
-                m5_obj.insert("label".into(), json!("Uncached input tok/s"));
-                m5_obj.insert("unit".into(), json!("tok/s"));
-                if let Some(mu) = mine_u {
-                    m5_obj.insert("usage".into(), json!(mu));
-                }
-                if let Some(pu) = pool_u {
-                    m5_obj.insert("pool".into(), json!(pu));
-                }
-                if let Some(su) = share_u {
-                    m5_obj.insert("shareLimit".into(), json!(su));
-                }
-                if let Some(fu) = floor_u {
-                    m5_obj.insert("minFloor".into(), json!(fu));
-                }
-                if let Some(ce) = ceil_u.or_else(|| match (floor_u, share_u, pool_u) {
-                    (Some(f), Some(s), Some(p)) => Some(f.max(s * p)),
-                    (None, Some(s), Some(p)) => Some(s * p),
-                    (Some(f), _, _) => Some(f),
-                    _ => None,
-                }) {
-                    m5_obj.insert("level".into(), json!(ce));
-                }
-                metrics5m.push(Value::Object(m5_obj));
-            }
-        }
-    }
-
-    (axes, uncached_axis, metrics5m)
-}
-
 fn active_guardrail_window_key(win: QuotaWindow) -> &'static str {
     match win {
         QuotaWindow::W5m | QuotaWindow::W15m => "w5m",
@@ -1711,13 +1641,14 @@ fn active_guardrail_window_key(win: QuotaWindow) -> &'static str {
     }
 }
 
-fn prune_summary_bucket_meta(meta: &mut Value, win: QuotaWindow, metrics5m: Vec<Value>) {
+fn prune_summary_profile_meta(meta: &mut Value, win: QuotaWindow) {
     let Some(meta_obj) = meta.as_object_mut() else {
         return;
     };
     for key in [
-        "source_links",
+        "series24h",
         "sourceLinks",
+        "source_links",
         "surface_aggregate_totals",
         "how_usage_affects_quota",
         "mechanics",
@@ -1728,58 +1659,21 @@ fn prune_summary_bucket_meta(meta: &mut Value, win: QuotaWindow, metrics5m: Vec<
     ] {
         meta_obj.remove(key);
     }
-    if let Some(g) = meta_obj.get_mut("guardrail").and_then(Value::as_object_mut) {
-        g.remove("series24h");
-        g.remove("sourceLinks");
-        g.remove("source_links");
-        let keep_win = active_guardrail_window_key(win);
-        if let Some(wins) = g.get_mut("windows").and_then(Value::as_object_mut) {
-            wins.retain(|k, _| k == "w5m" || k == keep_win);
-        }
-    }
-    if !metrics5m.is_empty() {
-        meta_obj.insert("metrics5m".into(), Value::Array(metrics5m));
+    let keep_win = active_guardrail_window_key(win);
+    if let Some(wins) = meta_obj.get_mut("windows").and_then(Value::as_object_mut) {
+        wins.retain(|k, _| k == "w5m" || k == keep_win);
     }
 }
 
-fn enrich_quota_summary_bucket(
-    row: &VersionedRow<QuotaBucket>,
+fn enrich_quota_summary_profile(
+    row: &VersionedRow<QuotaProfile>,
     counts: &BucketAgentCounts,
-    derived_burn: Option<f64>,
-    prefer_derived: bool,
     win: QuotaWindow,
     now_ms: i64,
 ) -> Value {
-    let mut val = enrich_quota_bucket(
-        row,
-        &counts.working,
-        &counts.assigned,
-        derived_burn,
-        prefer_derived,
-        now_ms,
-    );
-    let bkey = &row.record.bucket_key;
-    let assigned = counts.assigned.get(bkey).copied().unwrap_or(0);
-    let active = counts.active.get(bkey).copied().unwrap_or(0);
-    let working = counts.working.get(bkey).copied().unwrap_or(0);
-    let (guardrail_axes, uncached_input_tps, metrics5m) =
-        extract_guardrail_summary_fields(&row.record.meta);
-    if let Some(obj) = val.as_object_mut() {
-        obj.remove("active_agents_count");
-        obj.remove("assigned_agents_count");
-        obj.remove("reset_in_ms");
-        obj.insert("assigned_agents".into(), json!(assigned));
-        obj.insert("active_agents".into(), json!(active));
-        obj.insert("working_agents".into(), json!(working));
-        if !guardrail_axes.is_empty() {
-            obj.insert("guardrail_axes".into(), Value::Array(guardrail_axes));
-        }
-        if let Some(unc) = uncached_input_tps {
-            obj.insert("uncached_input_tps".into(), unc);
-        }
-        if let Some(meta) = obj.get_mut("meta") {
-            prune_summary_bucket_meta(meta, win, metrics5m);
-        }
+    let mut val = enrich_quota_profile(row, counts, now_ms);
+    if let Some(meta) = val.as_object_mut().and_then(|obj| obj.get_mut("meta")) {
+        prune_summary_profile_meta(meta, win);
     }
     val
 }
@@ -1796,34 +1690,36 @@ fn strip_model_for_summary_projection(mut m: Value) -> Value {
 }
 
 struct PreloadedQuotaSummaryInputs {
-    bucket_rows: Vec<VersionedRow<QuotaBucket>>,
-    qb_marker: u64,
+    profile_rows: Vec<VersionedRow<QuotaProfile>>,
+    qp_marker: u64,
     head_seq: u64,
     db_stamp: crate::services::DbFileStamp,
-    samples_marker: Option<(i64, String, u64)>,
+    snapshots_marker: Option<(i64, String, u64)>,
 }
 
-/// Builds the slim `GET /api/quota/summary` payload WITHOUT scanning the raw `usage` table.
-/// Strictly read-only (never mutates `store.head_seq()`).
+/// Builds the slim `GET /api/quota/summary` payload of enriched [`QuotaProfile`] rows without
+/// scanning raw `usage_events`. Strictly read-only (never mutates `store.head_seq()`).
 fn collect_quota_summary_inner(
     cfg: &ServerConfig,
     m: &MountedStore,
     p: &QuotaSummaryParams,
-    preloaded_buckets: Option<Vec<VersionedRow<QuotaBucket>>>,
-    samples_marker: Option<Option<(i64, String, u64)>>,
+    preloaded_profiles: Option<Vec<VersionedRow<QuotaProfile>>>,
+    snapshots_marker: Option<Option<(i64, String, u64)>>,
     now_ms: i64,
 ) -> Result<(Value, u64), String> {
-    let cached_obs = if preloaded_buckets.is_some() {
+    let cached_obs = if preloaded_profiles.is_some() {
         None
     } else {
         cfg.caches.as_ref().and_then(|c| c.0.try_get_observatory(&m.store, &m.store_path))
     };
-    let (models, default_model, all_bucket_rows) = match cached_obs.as_ref() {
-        Some(obs) => (obs.slim_models.clone(), obs.default_model.clone(), obs.bucket_rows.clone()),
+    let (models, default_model, all_profile_rows) = match cached_obs.as_ref() {
+        Some(obs) => {
+            (obs.slim_models.clone(), obs.default_model.clone(), obs.profile_rows.clone())
+        }
         None => {
-            let bucket_rows = match preloaded_buckets {
+            let profile_rows = match preloaded_profiles {
                 Some(rows) => rows,
-                None => list_quota_buckets_readonly(&m.store)?,
+                None => list_quota_profiles_readonly(&m.store)?,
             };
             let cached_proj = cfg.caches.as_ref().and_then(|c| {
                 c.0.try_get_models_summary_projection(
@@ -1853,7 +1749,7 @@ fn collect_quota_summary_inner(
                     (proj, cat.default_model)
                 }
             };
-            (models, default_model, bucket_rows)
+            (models, default_model, profile_rows)
         }
     };
     let agents = match cfg.caches.as_ref().and_then(|c| {
@@ -1873,7 +1769,7 @@ fn collect_quota_summary_inner(
             a
         }
     };
-    let filtered_rows: Vec<_> = all_bucket_rows
+    let mut filtered_rows: Vec<_> = all_profile_rows
         .iter()
         .filter(|r| {
             let b = &r.record;
@@ -1889,42 +1785,39 @@ fn collect_quota_summary_inner(
         })
         .cloned()
         .collect();
-    let derived_burns = resolve_missing_bucket_burns(
+    let prefer_derived = p.win.duration_ms().is_none_or(|d| d >= QUOTA_BURN_WINDOW_MS);
+    hydrate_profile_rows_readonly(
         cfg,
         &m.store,
         &m.store_path,
-        &filtered_rows,
-        samples_marker,
+        &mut filtered_rows,
+        snapshots_marker,
+        prefer_derived,
         now_ms,
     )?;
-    let counts = count_bucket_agents(&agents, &models, &all_bucket_rows, default_model.as_deref());
-    let prefer_derived = p
-        .win
-        .duration_ms()
-        .is_none_or(|d| d >= impromptu_models::QUOTA_BURN_WINDOW_MS);
+    let counts =
+        count_bucket_agents(&agents, &models, &all_profile_rows, default_model.as_deref());
 
     let mut ranked: Vec<(usize, f64, String, Value)> = filtered_rows
         .iter()
         .map(|row| {
             let bkey = &row.record.bucket_key;
             let working = counts.working.get(bkey).copied().unwrap_or(0);
-            let rem =
-                if row.record.no_limit { 1.0 } else { row.record.remaining_fraction.unwrap_or(0.0) };
-            let burn = derived_burns.get(bkey).copied().flatten();
-            let val = enrich_quota_summary_bucket(row, &counts, burn, prefer_derived, p.win, now_ms);
+            let rem = profile_sort_headroom(&row.record, now_ms);
+            let val = enrich_quota_summary_profile(row, &counts, p.win, now_ms);
             (working, rem, bkey.clone(), val)
         })
         .collect();
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
     });
-    let quota_buckets: Vec<Value> = ranked.into_iter().map(|e| e.3).collect();
+    let quota_profiles: Vec<Value> = ranked.into_iter().map(|e| e.3).collect();
 
     let matching_keys: HashSet<&str> =
         filtered_rows.iter().map(|r| r.record.bucket_key.as_str()).collect();
     let mut switch_plan = match cached_obs.as_ref() {
         Some(obs) => obs.switch_plan.clone(),
-        None => build_switch_plan(&agents, &models, &all_bucket_rows, now_ms),
+        None => build_switch_plan(&agents, &models, &all_profile_rows, now_ms),
     };
     if p.provider.is_some() || p.surface.is_some() || p.bucket_key.is_some() {
         switch_plan.retain(|rec| {
@@ -1935,17 +1828,17 @@ fn collect_quota_summary_inner(
         });
     }
 
-    let qb_marker = crate::services::quota_buckets_marker_from_rows(&all_bucket_rows);
+    let qp_marker = crate::services::quota_profiles_marker_from_rows(&all_profile_rows);
     Ok((
         json!({
             "ok": true,
             "store_id": m.store_id,
             "window": p.win.as_str(),
             "default_model": default_model,
-            "quota_buckets": quota_buckets,
+            "quota_profiles": quota_profiles,
             "switch_plan": switch_plan,
         }),
-        qb_marker,
+        qp_marker,
     ))
 }
 
@@ -1956,33 +1849,33 @@ fn build_and_cache_quota_summary_bytes(
     preloaded: Option<PreloadedQuotaSummaryInputs>,
     now_ms: i64,
 ) -> Result<(axum::body::Bytes, Option<axum::body::Bytes>), String> {
-    let (head_seq, db_stamp, samples_marker, preloaded_buckets, precomputed_qb_marker) =
+    let (head_seq, db_stamp, snapshots_marker, preloaded_profiles, precomputed_qp_marker) =
         match preloaded {
             Some(pre) => (
                 pre.head_seq,
                 pre.db_stamp,
-                pre.samples_marker,
-                Some(pre.bucket_rows),
-                Some(pre.qb_marker),
+                pre.snapshots_marker,
+                Some(pre.profile_rows),
+                Some(pre.qp_marker),
             ),
             None => {
-                let (rows, sm) = read_quota_buckets_and_samples_marker(&m.store)?;
-                let qb = crate::services::quota_buckets_marker_from_rows(&rows);
+                let (rows, sm) = read_quota_profiles_and_snapshots_marker(&m.store)?;
+                let qp = crate::services::quota_profiles_marker_from_rows(&rows);
                 (
                     m.store.head_seq().unwrap_or(0),
                     crate::services::db_file_stamp(&m.store_path),
                     sm,
                     Some(rows),
-                    Some(qb),
+                    Some(qp),
                 )
             }
         };
-    let (val, qb_marker) = collect_quota_summary_inner(
+    let (val, qp_marker) = collect_quota_summary_inner(
         cfg,
         m,
         params,
-        preloaded_buckets,
-        Some(samples_marker.clone()),
+        preloaded_profiles,
+        Some(snapshots_marker.clone()),
         now_ms,
     )?;
     let bytes = axum::body::Bytes::from(
@@ -1996,8 +1889,8 @@ fn build_and_cache_quota_summary_bytes(
                 key: params.cache_key(m),
                 head_seq,
                 db_stamp,
-                silent_marker: (None, samples_marker),
-                quota_buckets_marker: Some(precomputed_qb_marker.unwrap_or(qb_marker)),
+                silent_marker: (None, snapshots_marker),
+                quota_profiles_marker: Some(precomputed_qp_marker.unwrap_or(qp_marker)),
                 body: bytes.clone(),
                 gzip_body: gz.clone(),
             },
@@ -2063,9 +1956,22 @@ pub(crate) fn collect_quota_summary_bytes_swr(
                 pair,
                 ttl_expired,
             } => {
-                let (bucket_rows, samples_marker) = read_quota_buckets_and_samples_marker(&m.store)?;
-                let qb_marker = crate::services::quota_buckets_marker_from_rows(&bucket_rows);
-                if qb_marker == prev_qb_marker && samples_marker == prev_samples_marker {
+                let (profile_rows, snapshots_marker) =
+                    read_quota_profiles_and_snapshots_marker(&m.store)?;
+                let qp_marker = crate::services::quota_profiles_marker_from_rows(&profile_rows);
+                let has_local_mine_overlay = profile_rows.iter().any(|r| {
+                    r.record.constraints.iter().any(|c| {
+                        matches!(
+                            c,
+                            QuotaConstraint::SharedPoolGuardrail { axes, .. }
+                                if axes.iter().any(|a| a.local_mine.is_unavailable())
+                        )
+                    })
+                });
+                if !has_local_mine_overlay
+                    && qp_marker == prev_qb_marker
+                    && snapshots_marker == prev_samples_marker
+                {
                     cache.0.touch_quota_summary_telemetry_stamp(&key);
                     if ttl_expired {
                         spawn_quota_summary_bg_refresh(cfg, m, params, &cache.0, &key);
@@ -2077,11 +1983,11 @@ pub(crate) fn collect_quota_summary_bytes_swr(
                     m,
                     params,
                     Some(PreloadedQuotaSummaryInputs {
-                        bucket_rows,
-                        qb_marker,
+                        profile_rows,
+                        qp_marker,
                         head_seq,
                         db_stamp,
-                        samples_marker,
+                        snapshots_marker,
                     }),
                     now_ms,
                 );

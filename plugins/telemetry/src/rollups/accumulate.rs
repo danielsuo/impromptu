@@ -23,15 +23,16 @@ pub(super) struct ModelRollupCtx<'a> {
     pub tot: &'a mut TotalsAcc,
 }
 
-pub(super) fn attach_bucket_surface_totals(
+pub(super) fn attach_profile_surface_totals(
     eps: &mut BTreeMap<String, EpAcc>,
-    quota_buckets: &[Value],
+    quota_profiles: &[crate::events::QuotaProfile],
     endpoint_filter: Option<&str>,
 ) {
-    for b in quota_buckets {
-        let Some(surf_map) = b
-            .get("meta")
-            .and_then(|m| m.get("surface_aggregate_totals"))
+    for p in quota_profiles {
+        let Some(surf_map) = p
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("surface_aggregate_totals").or_else(|| m.get("surfaceAggregateTotals")))
             .and_then(Value::as_object)
         else {
             continue;

@@ -63,7 +63,7 @@ const {
   cleanPercent,
   cleanUnitFraction,
   computeBurnPctPerHr1h,
-  evaluateQuotaRisk,
+  evaluateQuotaRisk: rawEvaluateQuotaRisk,
   evaluateSlotMetrics,
   normalizeWindowId,
   parseJsonRecord,
@@ -109,6 +109,237 @@ const NOW = 1_800_000_000_000;
 const MIN = 60_000;
 const HR = 3_600_000;
 
+/** Builds a strict canonical `QuotaProfile` wire row (`constraints: [...]`) matching `impromptu_turn::quota_contract`. */
+function mkProfile(row: Record<string, unknown>): Record<string, unknown> {
+  if (Array.isArray(row['constraints'])) return row;
+  const metaRaw = row['meta'];
+  let meta: Record<string, unknown> = {};
+  if (typeof metaRaw === 'string' && metaRaw.length > 0) {
+    try {
+      const parsed = JSON.parse(metaRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) meta = { ...parsed };
+    } catch {
+      return row;
+    }
+  } else if (metaRaw && typeof metaRaw === 'object' && !Array.isArray(metaRaw)) {
+    meta = { ...(metaRaw as Record<string, unknown>) };
+  }
+  const asOf =
+    typeof row['updated_ms'] === 'number' && Number.isFinite(row['updated_ms'])
+      ? Math.trunc(row['updated_ms'])
+      : NOW;
+  const constraints: Record<string, unknown>[] = [];
+  const winStr = typeof row['window'] === 'string' ? row['window'] : '';
+  const winMsMap: Record<string, number> = {
+    '1s': 1_000, '1m': 60_000, '5m': 300_000, '15m': 900_000,
+    '1h': HR, '4h': 4 * HR, '5h': 5 * HR, '6h': 6 * HR,
+    '20h': 20 * HR, '24h': 24 * HR, '7d': 7 * 24 * HR, '30d': 30 * 24 * HR,
+  };
+  const winMs = winMsMap[winStr] ?? 24 * HR;
+  const cap = typeof row['capacity'] === 'number' && Number.isFinite(row['capacity']) ? row['capacity'] : null;
+  const remFrac =
+    typeof row['remaining_fraction'] === 'number' && Number.isFinite(row['remaining_fraction'])
+      ? Math.max(0, Math.min(1, row['remaining_fraction']))
+      : null;
+  const usedEst =
+    typeof row['used_units_est'] === 'number' && Number.isFinite(row['used_units_est']) && row['used_units_est'] >= 0
+      ? row['used_units_est']
+      : null;
+  const remUnits =
+    cap !== null && usedEst !== null ? Math.max(0, cap - usedEst) : cap !== null && remFrac !== null ? cap * remFrac : null;
+  const effRemFrac =
+    remFrac !== null ? remFrac : cap !== null && cap > 0 && remUnits !== null ? Math.max(0, Math.min(1, remUnits / cap)) : null;
+  const unit = typeof row['capacity_unit'] === 'string' && row['capacity_unit'] ? row['capacity_unit'] : 'requests';
+  const resetMs =
+    typeof row['reset_time_ms'] === 'number' && Number.isFinite(row['reset_time_ms']) && row['reset_time_ms'] > 0
+      ? Math.trunc(row['reset_time_ms'])
+      : null;
+  const burn =
+    typeof row['burn_pct_per_hr'] === 'number' && Number.isFinite(row['burn_pct_per_hr'])
+      ? row['burn_pct_per_hr']
+      : null;
+  const noLimit = row['no_limit'] === true || meta['regime'] === 'unmetered';
+  const gr = meta['guardrail'] as Record<string, unknown> | undefined;
+  const rpmLimit =
+    typeof meta['rpmLimit'] === 'number' ? meta['rpmLimit'] : typeof meta['rpm_limit'] === 'number' ? meta['rpm_limit'] : null;
+  const tpmLimit =
+    typeof meta['tpmLimit'] === 'number' ? meta['tpmLimit'] : typeof meta['tpm_limit'] === 'number' ? meta['tpm_limit'] : null;
+  const utilPct =
+    typeof meta['utilizationPct15m'] === 'number'
+      ? meta['utilizationPct15m']
+      : typeof meta['utilization_pct_15m'] === 'number'
+        ? meta['utilization_pct_15m']
+        : null;
+
+  if (noLimit) {
+    constraints.push({ kind: 'unmetered', id: 'unmetered', reason: 'local_hardware' });
+  } else if (gr && typeof gr === 'object') {
+    const grTs = typeof gr['updatedMs'] === 'number' ? Math.trunc(gr['updatedMs']) : asOf;
+    const unavail = { origin: 'unavailable', reason: 'provider_does_not_report' };
+    const dims = (gr['dims'] && typeof gr['dims'] === 'object' ? gr['dims'] : {}) as Record<string, Record<string, unknown>>;
+    const axes: Record<string, unknown>[] = [];
+    for (const axName of ['qps', 'input_tps', 'uncached_input_tps', 'output_tps', 'weighted_tps']) {
+      const d = dims[axName];
+      if (!d || typeof d !== 'object') continue;
+      const mine = typeof d['mine'] === 'number' && Number.isFinite(d['mine']) ? d['mine'] : null;
+      const pool = typeof d['pool'] === 'number' && Number.isFinite(d['pool']) ? d['pool'] : null;
+      const sf = typeof d['shareFraction'] === 'number' && Number.isFinite(d['shareFraction']) ? d['shareFraction'] : null;
+      const mf = typeof d['minFloor'] === 'number' && Number.isFinite(d['minFloor']) ? d['minFloor'] : null;
+      axes.push({
+        axis: axName,
+        local_mine: unavail,
+        account_mine: mine !== null ? { origin: 'reported', value: mine, as_of_ms: grTs } : unavail,
+        pool_total: pool !== null ? { origin: 'reported', value: pool, as_of_ms: grTs } : unavail,
+        share:
+          mine !== null && pool !== null && pool > 0
+            ? { origin: 'reported', value: mine / pool, as_of_ms: grTs }
+            : unavail,
+        ...(sf !== null ? { limit_share: sf } : {}),
+        ...(mf !== null ? { min_floor: mf } : {}),
+      });
+    }
+    if (Array.isArray(gr['sourceLinks']) && !meta['source_links']) meta['source_links'] = gr['sourceLinks'];
+    if (Array.isArray(gr['series24h']) && !meta['series24h']) meta['series24h'] = gr['series24h'];
+    if (gr['windows'] && typeof gr['windows'] === 'object' && !meta['windows']) meta['windows'] = gr['windows'];
+    if (gr['health'] && typeof gr['health'] === 'object' && !meta['guardrailHealth']) meta['guardrailHealth'] = gr['health'];
+    if (typeof gr['slotId'] === 'string' && !meta['slot_id']) meta['slot_id'] = gr['slotId'];
+    const grSampleTs = typeof gr['sampleTsMs'] === 'number' ? Math.trunc(gr['sampleTsMs']) : grTs;
+    constraints.push({
+      kind: 'shared_pool_guardrail',
+      id: 'guardrail',
+      window_ms: 300_000,
+      require_overload: gr['requireOverload'] !== false,
+      endpoint_overloaded: gr['endpointOverloaded'] === true,
+      volume_floor_met: gr['volumeFloorMet'] === true,
+      would_trigger: gr['wouldTrigger'] === true,
+      sample_ts_ms: grSampleTs,
+      ...(typeof gr['clampHours'] === 'number' ? { clamp_hours: gr['clampHours'] } : {}),
+      completeness: 'upstream_only',
+      axes,
+    });
+  } else if (rpmLimit !== null || tpmLimit !== null || unit === 'rpm' || unit === 'tpm' || unit === 'qpm' || meta['regime'] === 'rate_ceiling') {
+    const axes: Record<string, unknown>[] = [];
+    const remRatio = utilPct !== null ? Math.max(0, Math.min(1, 1 - utilPct / 100)) : remFrac;
+    if (rpmLimit !== null && rpmLimit > 0) {
+      axes.push({
+        unit: 'rpm',
+        limit: rpmLimit,
+        ...(remRatio !== null ? { remaining: rpmLimit * remRatio } : {}),
+        ...(resetMs !== null ? { reset_at_ms: resetMs } : {}),
+      });
+    }
+    if (tpmLimit !== null && tpmLimit > 0) {
+      axes.push({
+        unit: 'tpm',
+        limit: tpmLimit,
+        ...(remRatio !== null ? { remaining: tpmLimit * remRatio } : {}),
+        ...(resetMs !== null ? { reset_at_ms: resetMs } : {}),
+      });
+    }
+    if (axes.length === 0 && cap !== null && cap > 0) {
+      axes.push({
+        unit: unit === 'rpm' || unit === 'tpm' || unit === 'qpm' ? unit : 'rpm',
+        limit: cap,
+        ...(remRatio !== null ? { remaining: cap * remRatio } : {}),
+        ...(resetMs !== null ? { reset_at_ms: resetMs } : {}),
+      });
+    }
+    constraints.push({
+      kind: 'rate_limit',
+      id: 'rate',
+      window_ms: winStr ? winMs : 60_000,
+      source: 'provider_api',
+      axes,
+    });
+  } else if (effRemFrac !== null || remUnits !== null || cap !== null || resetMs !== null || burn !== null) {
+    constraints.push({
+      kind: 'rolling_budget',
+      id: 'primary',
+      window_ms: winMs,
+      unit,
+      ...(effRemFrac !== null ? { remaining_fraction: effRemFrac } : {}),
+      ...(cap !== null ? { limit_units: cap } : {}),
+      ...(remUnits !== null ? { remaining_units: remUnits } : {}),
+      ...(usedEst !== null ? { used_units: usedEst } : {}),
+      ...(resetMs !== null ? { reset_at_ms: resetMs } : {}),
+      ...(burn !== null ? { burn_pct_per_hr: burn } : {}),
+    });
+  }
+
+  const staleAfter =
+    typeof row['stale_after_ms'] === 'number'
+      ? row['stale_after_ms']
+      : typeof meta['staleAfterMs'] === 'number'
+        ? meta['staleAfterMs']
+        : typeof meta['stale_after_ms'] === 'number'
+          ? meta['stale_after_ms']
+          : undefined;
+  const poolKind = row['pool_kind'] ?? meta['poolKind'] ?? meta['pool_kind'] ?? (gr ? 'slot' : 'model');
+  const circuitOpen =
+    row['circuit_open_until_ms'] ??
+    (typeof meta['circuitOpenUntilMs'] === 'number'
+      ? meta['circuitOpenUntilMs']
+      : meta['circuitOpen'] === true
+        ? asOf + 10 * MIN
+        : undefined);
+  const cap429 = typeof meta['capacity429Pct1h'] === 'number' ? meta['capacity429Pct1h'] : undefined;
+  const uq429 = typeof meta['userQuota429Count1h'] === 'number' ? meta['userQuota429Count1h'] : undefined;
+  const uq429Pct = typeof meta['userQuota429Pct1h'] === 'number' ? meta['userQuota429Pct1h'] : undefined;
+  const tracked429 =
+    typeof row['errors_429_tracked'] === 'boolean'
+      ? row['errors_429_tracked']
+      : typeof meta['errors429Tracked'] === 'boolean'
+        ? meta['errors429Tracked']
+        : typeof meta['errors_429_tracked'] === 'boolean'
+          ? meta['errors_429_tracked']
+          : uq429 !== undefined;
+  const healthSignals =
+    cap429 !== undefined || uq429 !== undefined || uq429Pct !== undefined
+      ? {
+          errors_429:
+            uq429 !== undefined
+              ? { origin: 'reported', value: uq429, as_of_ms: asOf }
+              : { origin: 'unavailable', reason: tracked429 ? 'no_requests' : 'transcript_omits_429_retries' },
+          latency_p50_ms: { origin: 'unavailable', reason: 'timing_not_recorded' },
+          errors_429_tracked: tracked429,
+          ...(cap429 !== undefined ? { capacity_429_pct_1h: cap429 } : {}),
+          ...(uq429 !== undefined ? { user_quota_429_count_1h: uq429 } : {}),
+          ...(uq429Pct !== undefined ? { user_quota_429_pct_1h: uq429Pct } : {}),
+        }
+      : undefined;
+  delete meta['regime'];
+  delete meta['guardrail'];
+  const bk = String(row['bucket_key'] ?? '');
+  const out: Record<string, unknown> = {
+    ...row,
+    bucket_key: bk,
+    provider: row['provider'] ?? (bk.split(':')[0] || 'unknown'),
+    pool_kind: poolKind,
+    sharing_scope: row['sharing_scope'] ?? (poolKind === 'slot' ? 'shared_pool' : 'isolated'),
+    errors_429_tracked: tracked429,
+    constraints,
+    ...(staleAfter !== undefined ? { stale_after_ms: staleAfter } : {}),
+    ...(circuitOpen !== undefined ? { circuit_open_until_ms: circuitOpen } : {}),
+    ...(healthSignals !== undefined ? { health_signals: healthSignals } : {}),
+  };
+  for (const k of ['remaining_fraction', 'remaining_units_est', 'used_units_est', 'capacity', 'capacity_unit', 'reset_time_ms', 'burn_pct_per_hr', 'no_limit', 'window']) {
+    delete out[k];
+  }
+  if (Object.keys(meta).length > 0) out['meta'] = meta;
+  else if (typeof metaRaw !== 'string') delete out['meta'];
+  return out;
+}
+
+function evaluateQuotaRisk(input: Record<string, unknown>, opts?: Record<string, unknown>) {
+  const next = { ...input };
+  if (Array.isArray(next['profiles'])) {
+    next['profiles'] = (next['profiles'] as Record<string, unknown>[]).map((r) =>
+      r && typeof r === 'object' && !('fields' in r) ? mkProfile(r) : r,
+    );
+  }
+  return rawEvaluateQuotaRisk(next, opts);
+}
+
 function makeGuardrail(overrides = {}) {
   return {
     slotId: 'slot-alpha',
@@ -147,7 +378,7 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
   it('classifies windowed_pool, shared_guardrail, rate_ceiling, unmetered, and unknown without fake 0%', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:pro',
             display_name: 'Alpha Pro',
@@ -207,21 +438,21 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     );
 
     const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
-    assert.equal(byKey.get('alpha:pro').regime, 'windowed_pool');
+    assert.equal(byKey.get('alpha:pro').constraints[0]?.kind, 'rolling_budget');
     assert.equal(byKey.get('alpha:pro').remainingPct, 64);
     assert.equal(byKey.get('alpha:pro').health, 'ok');
 
-    assert.equal(byKey.get('slot:alpha').regime, 'shared_guardrail');
+    assert.equal(byKey.get('slot:alpha').constraints[0]?.kind, 'shared_pool_guardrail');
     assert.equal(byKey.get('slot:alpha').poolKind, 'slot');
     assert.equal(byKey.get('slot:alpha').scopeCategory, 'shared-slot');
     assert.equal(byKey.get('slot:alpha').health, 'ok');
 
-    assert.equal(byKey.get('gamma:rpm').regime, 'rate_ceiling');
+    assert.equal(byKey.get('gamma:rpm').constraints[0]?.kind, 'rate_limit');
     assert.equal(byKey.get('gamma:rpm').health, 'ok');
     assert.match(byKey.get('gamma:rpm').remainingText, /65% headroom/);
 
     const unm = byKey.get('local:unlimited');
-    assert.equal(unm.regime, 'unmetered');
+    assert.equal(unm.constraints[0]?.kind, 'unmetered');
     assert.equal(unm.health, 'unmetered');
     assert.equal(unm.remainingFraction, null);
     assert.equal(unm.resetTimeMs, null);
@@ -230,7 +461,7 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     assert.equal(unm.topbarEligible, false);
 
     const unk = byKey.get('delta:mystery');
-    assert.equal(unk.regime, 'unknown');
+    assert.equal(unk.constraints.length, 0);
     assert.equal(unk.remainingFraction, null);
     assert.equal(unk.remainingText, '—');
     assert.equal(unk.resetText, '—');
@@ -249,7 +480,7 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
 
   it('always exposes only Slots and Models scope tabs even for single-scope workspaces', () => {
     const single = evaluateQuotaRisk(
-      { buckets: [{ bucket_key: 'a:one', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN }] },
+      { profiles: [{ bucket_key: 'a:one', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN }] },
       { nowMs: NOW },
     );
     assert.deepEqual(single.scopes.availableFilters, ['shared-slot', 'models']);
@@ -260,7 +491,7 @@ describe('Edge case 2: reset boundary rollover (reset_time_ms <= now_ms)', () =>
   it('marks pre-reset exhausted sample as stale/awaiting refresh instead of 0% exhausted', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:expired',
             display_name: 'Alpha Expired',
@@ -296,7 +527,7 @@ describe('Edge case 3: freshness SLAs (default 15m, coarse 45m) & stale escalati
     assert.equal(COARSE_QUOTA_STALE_AFTER_MS, 2_700_000);
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'a:exact',
             display_name: 'Exact 15m',
@@ -356,7 +587,7 @@ describe('Edge case 3: freshness SLAs (default 15m, coarse 45m) & stale escalati
   it('suppresses burn-only escalation when stale, while keeping hard <=10% danger', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'a:stale-burn',
             provider: 'a',
@@ -438,10 +669,10 @@ describe('Edge case 4: 1h burn-rate gating & pre-reset discard', () => {
   it('escalates windowed_pool to warn/danger on verified depletion before reset', () => {
     const warnSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'a:burn', provider: 'a', remaining_fraction: 0.4, reset_time_ms: NOW + 3 * HR, updated_ms: NOW - MIN },
         ],
-        samples: [
+        snapshots: [
           { bucket_key: 'a:burn', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.5 },
           { bucket_key: 'a:burn', ts_ms: NOW - MIN, remaining_fraction: 0.4 },
         ],
@@ -453,10 +684,10 @@ describe('Edge case 4: 1h burn-rate gating & pre-reset discard', () => {
 
     const dangerSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'a:fast', provider: 'a', remaining_fraction: 0.15, reset_time_ms: NOW + 4 * HR, updated_ms: NOW - MIN },
         ],
-        samples: [
+        snapshots: [
           { bucket_key: 'a:fast', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.3 },
           { bucket_key: 'a:fast', ts_ms: NOW - MIN, remaining_fraction: 0.15 },
         ],
@@ -473,7 +704,7 @@ describe('Edge case 5: anti-flicker hysteresis across updates & immediate reset 
     const reset1 = NOW + 2 * HR;
     const mk = (frac, reset = reset1, prev) =>
       evaluateQuotaRisk(
-        { buckets: [{ bucket_key: 'a:osc', provider: 'a', remaining_fraction: frac, reset_time_ms: reset, updated_ms: NOW }] },
+        { profiles: [{ bucket_key: 'a:osc', provider: 'a', remaining_fraction: frac, reset_time_ms: reset, updated_ms: NOW }] },
         { nowMs: NOW, previous: prev },
       );
 
@@ -504,7 +735,7 @@ describe('Edge case 6: verified user-quota 429s vs untracked sources vs capacity
   it('never fabricates 0 for untracked sources and never conflates capacity429Pct1h into user 429s', () => {
     const untracked = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'a:untracked',
             provider: 'a',
@@ -533,7 +764,7 @@ describe('Edge case 6: verified user-quota 429s vs untracked sources vs capacity
     // Partial tracking (1 tracked with 4 user-quota 429s / 8.0%, 1 untracked)
     const partial = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'a:tracked',
             provider: 'a',
@@ -564,7 +795,7 @@ describe('Edge case 7: shared-slot guardrails, floor protection & idle pool over
   it('distinguishes tripped, approaching, floor-protected, and 0%-yours pool overload', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:tripped',
             display_name: 'Slot Tripped',
@@ -640,7 +871,7 @@ describe('Edge case 7: shared-slot guardrails, floor protection & idle pool over
 
     // Idle overloaded slot alone never lights up the topbar pill.
     const idleOnly = evaluateQuotaRisk(
-      { buckets: [{ bucket_key: 'slot:idle-overload', provider: 'beta', updated_ms: NOW - MIN, meta: { guardrail: idle.guardrail } }] },
+      { profiles: [{ bucket_key: 'slot:idle-overload', provider: 'beta', updated_ms: NOW - MIN, meta: { guardrail: idle.guardrail } }] },
       { nowMs: NOW },
     );
     assert.equal(idleOnly.pill.severity, 'ok');
@@ -652,7 +883,7 @@ describe('Edge case 8: hidden pools, disabled providers & circuit-open fallback 
   it('excludes hidden and disabled/idle pools from topbar and suppresses unpinned circuitOpen with healthy sibling fallback', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'a:hidden-zero',
             display_name: 'Hidden Exhausted',
@@ -751,8 +982,8 @@ describe('Edge case 9: URL scheme & JSON prototype-pollution sanitization', () =
     ]);
     assert.deepEqual(links, [{ label: 'Good', url: 'https://status.example.com/a' }]);
 
-    const rec = parseJsonRecord('{"regime":"windowed_pool","__proto__":{"polluted":true},"constructor":1,"prototype":2}');
-    assert.equal(rec.regime, 'windowed_pool');
+    const rec = parseJsonRecord('{"kind":"rolling_budget","__proto__":{"polluted":true},"constructor":1,"prototype":2}');
+    assert.equal(rec.kind, 'rolling_budget');
     assert.equal(Object.hasOwn(rec, '__proto__'), false);
     assert.equal(Object.hasOwn(rec, 'constructor'), false);
     assert.equal(Object.hasOwn(rec, 'prototype'), false);
@@ -764,7 +995,7 @@ describe('Edge case 9: URL scheme & JSON prototype-pollution sanitization', () =
 describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash routing & controller', () => {
   const mixedSnap = evaluateQuotaRisk(
     {
-      buckets: [
+      profiles: [
         { bucket_key: 'p:healthy', display_name: 'Healthy Pool', provider: 'alpha', remaining_fraction: 0.88, updated_ms: NOW - MIN },
         { bucket_key: 'p:low', display_name: 'Low Pool', provider: 'alpha', remaining_fraction: 0.18, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
         { bucket_key: 'p:zero', display_name: 'Zero Pool', provider: 'beta', remaining_fraction: 0.0, reset_time_ms: NOW + HR, updated_ms: NOW - MIN },
@@ -836,8 +1067,8 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     // Real samples -> valid line plot with warn/danger threshold rules
     const withSamples = evaluateQuotaRisk(
       {
-        buckets: [{ bucket_key: 'p:healthy', display_name: 'Healthy Pool', provider: 'alpha', remaining_fraction: 0.7, updated_ms: NOW }],
-        samples: [
+        profiles: [{ bucket_key: 'p:healthy', display_name: 'Healthy Pool', provider: 'alpha', remaining_fraction: 0.7, updated_ms: NOW }],
+        snapshots: [
           { bucket_key: 'p:healthy', ts_ms: NOW - 2 * HR, remaining_fraction: 0.9 },
           { bucket_key: 'p:healthy', ts_ms: NOW - HR, remaining_fraction: 0.8 },
           { bucket_key: 'p:healthy', ts_ms: NOW, remaining_fraction: 0.7 },
@@ -937,16 +1168,16 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
             { id: 'alpha:one', provider: 'alpha', bucket_id: 'alpha:pool' },
             { id: 'alpha:two', provider: 'alpha', bucket_id: 'alpha:pool' },
           ],
-          buckets: [
-            {
+          profiles: [
+            mkProfile({
               bucket_key: 'alpha:pool',
               display_name: 'Alpha Pool',
               provider: 'alpha',
               remaining_fraction: 0.2,
               updated_ms: NOW,
-            },
+            }),
           ],
-          samples: [
+          snapshots: [
             { bucket_key: 'alpha:pool', ts_ms: NOW - HR, remaining_fraction: 0.4 },
             { bucket_key: 'alpha:pool', ts_ms: NOW - 5 * MIN, remaining_fraction: 0.2 },
           ],
@@ -1006,7 +1237,7 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
 
   it('enforces shared-guardrail hysteresis, 15m rate-ceiling throttling & pinned circuit-open escalation', () => {
     const mkSlot = (prox: number, wouldTrigger: boolean) => ({
-      buckets: [
+      profiles: [
         {
           bucket_key: 'slot:s1',
           display_name: 'Slot 1',
@@ -1044,7 +1275,7 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     // Rate-ceiling 15m throttle escalation: >= 5 req, >= 10% throttle, >= 3 429s -> danger.
     const rc = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:rpm',
             display_name: 'Alpha RPM',
@@ -1057,7 +1288,7 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
       },
       { nowMs: NOW },
     );
-    assert.equal(rc.visibleBuckets[0].regime, 'rate_ceiling');
+    assert.equal(rc.visibleBuckets[0].constraints[0]?.kind, 'rate_limit');
     assert.equal(rc.pill.severity, 'danger');
     assert.equal(rc.visibleBuckets[0].userQuota429Count1h, 3);
     assert.equal(rc.visibleBuckets[0].userQuota429Pct1h, 15);
@@ -1130,7 +1361,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
   it('P1-1(a): isolates multi-env & multi-provider buckets sharing bucket_id when meta.bucket_key is explicit', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:prod:pro',
             bucket_id: 'pro',
@@ -1198,7 +1429,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
   it('P1-1(b/c): joins bucket_id-only models by provider+bucket_id and picks worse health when paired with a blocked slot', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'gemini:api:pro',
             bucket_id: 'pro',
@@ -1291,7 +1522,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
   it('P1-2: omnibox omits commandId when onSelect callbacks are supplied, emits {model} when standalone, and clamps readOnly', async () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'gemini:pro',
             bucket_id: 'pro',
@@ -1373,14 +1604,14 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
         'ui.read',
         'ui.navigate',
         'state.read:models',
-        'state.read:quota_buckets',
-        'state.read:quota_samples',
-        'state.read:usage',
+        'state.read:quota_profiles',
+        'state.read:quota_snapshots',
+        'state.read:usage_events',
         'state.read:agents',
         'state.read:config',
         'plugin.action:models',
       ],
-      reads: ['models', 'quota_buckets', 'quota_samples', 'usage', 'agents', 'config'],
+      reads: ['models', 'quota_profiles', 'quota_snapshots', 'usage_events', 'agents', 'config'],
     };
     assert.equal(checkManifestCeiling(MODELS_QUOTA_PILL_MANIFEST.capabilities, hostUiCeiling), null);
     assert.equal(checkManifestCeiling(MODELS_QUOTA_VIEW_MANIFEST.capabilities, hostUiCeiling), null);
@@ -1390,7 +1621,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
     const snap = evaluateQuotaRisk(
       {
         window: '1h',
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:rolled',
             display_name: 'Alpha Rolled',
@@ -1485,7 +1716,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('Edge case 1: normalizes fractional levels (2.5% of 25% = 10%, not 2.5%) + 75/90% tone boundaries + floor protection', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:frac',
             bucket_id: 'frac',
@@ -1554,7 +1785,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     const evalShare = (rawShare: number) =>
       evaluateQuotaRisk(
         {
-          buckets: [
+          profiles: [
             {
               bucket_key: 'slot:b',
               display_name: 'Bound Slot',
@@ -1606,7 +1837,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Floor-protected slot: raw share 62.5% > 25% shareLimit, but minFloor=1.0 req/s protects user (0.5/1.0 = 50% ok).
     const floorSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:floor',
             display_name: 'Floor Slot',
@@ -1644,7 +1875,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('Edge case 2: clamps over-level bursts (>100%, e.g. 24% on 20% = 120%) to gaugeFraction=1 while displaying unclamped 120%', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:burst',
             display_name: 'Burst Slot',
@@ -1690,7 +1921,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('Edge case 3: handles zero level (Blocked, no NaN/Infinity), missing/unmetered, and stale (>5m) samples cleanly', () => {
     const zeroSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:zero-share',
             display_name: 'Zero Share Slot',
@@ -1749,7 +1980,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Idle shared pool (pool=0, usage=0, shareLimit=0.25) is 0% ok (NOT blocked); missing denominator is unknown (—).
     const idleAndUnknown = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:idle-pool',
             display_name: 'Idle Pool',
@@ -1808,7 +2039,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Exact 5m freshness boundary: age === 5m is fresh; age === 5m + 1ms (and 10m) is stale & never reported as active 0%!
     const boundaryFresh = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:5m-exact',
             display_name: 'Boundary Slot',
@@ -1829,7 +2060,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
 
     const staleSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:stale-5m',
             display_name: 'Stale 5m Slot',
@@ -1861,7 +2092,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('Edge case 4: normalizes multi-metric buckets independently, surfaces max metric on bucket+topbar, excludes hidden/disabled, and supports 5m window routes', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:multi',
             bucket_id: 'multi',
@@ -1970,7 +2201,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('Exact owner oracle: Slot A [4%, 10%, 6%] of 25% + Slot B 7% (+ 12m-old 96% spike) -> green 10% dial, plus dynamic levels, 80%/95%/120% & 0% vs null', () => {
     const ownerSnap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:a',
             bucket_id: 'slot-a',
@@ -2049,7 +2280,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     const evalLevel = (shareUsage: number, shareLimit: number) =>
       evaluateQuotaRisk(
         {
-          buckets: [
+          profiles: [
             {
               bucket_key: 'slot:dyn',
               display_name: 'Dynamic Slot',
@@ -2105,7 +2336,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Unreported null usage -> neutral unfilled gauge + '—' (never fake 0%).
     const unreported = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:null',
             display_name: 'Unreported Slot',
@@ -2127,7 +2358,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
   it('R2 P1-4 & P1-5: stale >5m wouldTrigger + static clampHours does not pin Blocked, and pool=0 + usage>0 never fabricates 400%', () => {
     const staleTripAndHealthy = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:stale-trip',
             bucket_id: 'stale-trip',
@@ -2185,7 +2416,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Even a 7m-old wouldTrigger (within 15m staleAfterMs, >5m sampleTsMs) without circuitOpenUntilMs expires to stale.
     const stale7mOnly = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:stale-7m',
             bucket_id: 'stale-7m',
@@ -2224,7 +2455,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
     // Missing pool denominator alone stays unknown (`—`), never 400%.
     const zeroPoolOnly = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:zero-pool',
             bucket_id: 'zero-pool',
@@ -2485,7 +2716,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
   it('synthesizes shared-slot buckets from live models.meta.{slot_telemetry,guardrail_bounds} with all 5 metrics across 5m/1h/24h/7d', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'alpha:pro',
             display_name: 'Alpha Pro',
@@ -2657,7 +2888,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     }));
     const wrappedBuckets = [
       {
-        table: 'quota_buckets',
+        table: 'quota_profiles',
         pk: 'alpha:internal',
         fields: { bucket_key: 'alpha:internal', display_name: 'Internal', provider: 'alpha', no_limit: 1, updated_ms: NOW - MIN },
         version: 1,
@@ -2676,7 +2907,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
   it('deduplicates against explicit slot quota_buckets, never invents 25% when bounds absent, and tracks enforcement + transitions', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:shared-slot-1',
             bucket_id: 'shared-slot-1',
@@ -2805,7 +3036,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
 
     const ossOnly = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
           { bucket_key: 'p2:rpm', display_name: 'Provider 2', provider: 'p2', updated_ms: NOW - MIN, meta: { regime: 'rate_ceiling', rpmLimit: 60 } },
         ],
@@ -2820,7 +3051,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     // Plain model-kind shared_pool buckets do not trigger the compact Slots default.
     const plainSharedModel = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
           { bucket_key: 'p2:shared', display_name: 'Provider 2 Shared', provider: 'p2', sharing_scope: 'shared_pool', remaining_fraction: 0.62, updated_ms: NOW - MIN, meta: { poolKind: 'model' } },
         ],
@@ -2833,7 +3064,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     // Hidden slot buckets do not trigger the default; visible slot/guardrail buckets do.
     const hiddenSlot = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'slot:hidden-1', display_name: 'Hidden Slot', provider: 'router', sharing_scope: 'shared_pool', updated_ms: NOW - MIN, meta: { poolKind: 'slot', hidden: true } },
         ],
       },
@@ -2842,7 +3073,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     assert.equal(hasSharedSlotDefault(hiddenSlot), false);
     const visibleSlot = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
           { bucket_key: 'slot:alpha-1', display_name: 'Slot Alpha 1', provider: 'router', sharing_scope: 'shared_pool', updated_ms: NOW - MIN, meta: { poolKind: 'slot', regime: 'shared_guardrail' } },
         ],
@@ -3175,7 +3406,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
           { id: 'gemini-2.5-pro', provider: 'gemini', bucket_id: 'pro', available: true },
           { id: 'local-llama', provider: 'ollama', bucket_id: 'local', available: true },
         ],
-        buckets: [
+        profiles: [
           {
             bucket_key: 'anthropic:daily',
             bucket_id: 'daily',
@@ -3259,7 +3490,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     const evalUsed = (used: number, cap: number) =>
       evaluateQuotaRisk({
         models: [{ id: 'm1', provider: 'openai', bucket_id: 'p1', available: true, is_default: true }],
-        buckets: [
+        profiles: [
           {
             bucket_key: 'openai:p1',
             bucket_id: 'p1',
@@ -3306,7 +3537,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     // Expired reset window never reports stale cap-proximity as live usage.
     const expired = evaluateQuotaRisk({
       models: [{ id: 'm1', provider: 'openai', bucket_id: 'p1', available: true, is_default: true }],
-      buckets: [
+      profiles: [
         {
           bucket_key: 'openai:p1',
           bucket_id: 'p1',
@@ -3327,7 +3558,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
 
     const unmeteredOnly = evaluateQuotaRisk({
       models: [{ id: 'local', provider: 'ollama', bucket_id: 'local', available: true }],
-      buckets: [
+      profiles: [
         {
           bucket_key: 'ollama:local',
           bucket_id: 'local',
@@ -3377,7 +3608,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
 
     // Multi-endpoint selection: Slot 3 Input tok/s at 62% beats Slot 1 QPS at 18% and stale Slot 2 Output tok/s at 97%.
     const mid = evaluateQuotaRisk({
-      buckets: [
+      profiles: [
         slotBucket('ep-1', 'Endpoint Slot 1', {
           value: 0.9,
           cap: 5.0,
@@ -3437,7 +3668,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
 
     // 0% idle, 78% warn, 125% burst (>=100% clamped arc), blocked 0-cap, custom thresholds, all-stale, unavailable & bad route.
     const idle = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 50_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      profiles: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 50_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(idle.capProximityPct, 0);
@@ -3445,7 +3676,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.equal(idle.tone, 'ok');
 
     const warn = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 78_000, cap: 100_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      profiles: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 78_000, cap: 100_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(warn.capProximityPct, 78);
@@ -3453,7 +3684,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.equal(warn.marker, 'triangle');
 
     const burst = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-4', 'Endpoint Slot 4', { value: 25_000, cap: 20_000, label: 'Output tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      profiles: [slotBucket('ep-4', 'Endpoint Slot 4', { value: 25_000, cap: 20_000, label: 'Output tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(burst.capProximityPct, 125);
@@ -3464,7 +3695,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
 
     // Custom plugin thresholds (warnPct: 60, dangerPct: 80) + unsafe route sanitization.
     const customThresh = evaluateQuotaRisk({
-      buckets: [
+      profiles: [
         slotBucket('ep-1', 'Endpoint Slot 1', {
           ratio: 0.65,
           label: 'QPS',
@@ -3481,7 +3712,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.doesNotMatch(customThresh.targetUrl, /[?&]focus=/);
 
     const blocked = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 0, label: 'QPS', unit: 'req/s', tsMs: NOW - 10_000 })],
+      profiles: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 0, label: 'QPS', unit: 'req/s', tsMs: NOW - 10_000 })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(blocked.health, 'blocked');
@@ -3490,7 +3721,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.equal(blocked.gaugeFraction, 1);
 
     const allStale = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 70_000, cap: 80_000, label: 'Input tok/s', unit: 'tok/s', tsMs: NOW - 8 * MIN })],
+      profiles: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 70_000, cap: 80_000, label: 'Input tok/s', unit: 'tok/s', tsMs: NOW - 8 * MIN })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(allStale.health, 'stale');
@@ -3502,7 +3733,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.equal(allStale.headlineText, '\u2014');
 
     const unavailable = evaluateQuotaRisk({
-      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: null, cap: null, ratio: null, label: null, tsMs: null })],
+      profiles: [slotBucket('ep-1', 'Endpoint Slot 1', { value: null, cap: null, ratio: null, label: null, tsMs: null })],
       routing: { quotaDial: 'slot-max' },
     }, { nowMs: NOW }).pill;
     assert.equal(unavailable.health, 'ok');
@@ -3514,7 +3745,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     assert.match(unavailable.subheadlineText, /No usage reported/);
 
     const missingSource = evaluateQuotaRisk({
-      buckets: [
+      profiles: [
         {
           bucket_key: 'openai:p1',
           bucket_id: 'p1',
@@ -3544,7 +3775,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
         { id: 'beta-coder', provider: 'beta', bucket_id: 'credits', available: true, meta: { in_config: true } },
         { id: 'claude-opus-4-6', provider: 'anthropic', bucket_id: 'daily', available: true, meta: { in_config: true } },
       ],
-      buckets: [
+      profiles: [
         {
           bucket_key: 'slot:ep-3',
           bucket_id: 'ep-3',
@@ -3676,7 +3907,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     // (a) Null-ETA buckets sort by remainingPct ascending (0.4 before 0.9), not input order (no Infinity - Infinity NaN).
     const remSorted = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'p:high', bucket_id: 'high', display_name: 'High', provider: 'p', remaining_fraction: 0.9, updated_ms: NOW - 5_000 },
           { bucket_key: 'p:low', bucket_id: 'low', display_name: 'Low', provider: 'p', remaining_fraction: 0.4, updated_ms: NOW - 5_000 },
         ],
@@ -3688,7 +3919,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     // (b) Both etaHrs === null and remainingPct === null (unmetered & rate_ceiling) still sort by secondary displayName / 5m usage.
     const unmeteredSorted = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'p:z', bucket_id: 'z', display_name: 'Zeta', provider: 'p', no_limit: true, updated_ms: NOW - 5_000 },
           { bucket_key: 'p:a', bucket_id: 'a', display_name: 'Alpha', provider: 'p', no_limit: true, updated_ms: NOW - 5_000 },
         ],
@@ -3701,7 +3932,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
     const oneSided = evaluateQuotaRisk(
       {
         models: [{ id: 'ep-1-m', provider: 'gateway', bucket_id: 'ep-1', available: true, is_default: true }],
-        buckets: [
+        profiles: [
           {
             bucket_key: 'gateway:ep-1',
             bucket_id: 'ep-1',
@@ -3728,7 +3959,7 @@ describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)'
           { id: 'dial-only', provider: 'gateway', bucket_id: 'd1', available: true, is_default: true },
           { id: 'oss-m', provider: 'openai', bucket_id: 't1', available: true, meta: { in_config: true } },
         ],
-        buckets: [
+        profiles: [
           {
             bucket_key: 'gateway:d1',
             bucket_id: 'd1',
@@ -3776,7 +4007,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
   it('Item 1: topbar pill & overview navigation never auto-open slide-over drawer via focus param', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:live-1',
             bucket_id: 'live-1',
@@ -3805,7 +4036,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     // Healthy collector refreshed 45s ago; remote aligned 5m bin ended 6.5m ago -> still fresh.
     const liveRollover = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:rollover-live',
             bucket_id: 'rollover-live',
@@ -3832,7 +4063,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     // Same 6.5m-old bin, but collector itself has NOT refreshed in 6.5m -> strictly stale.
     const stalledCollector = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:rollover-stalled',
             bucket_id: 'rollover-stalled',
@@ -3903,7 +4134,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     const { projectModelEndpoints, summarizeModelEndpoints, filterModelEndpoints } = await import('../dist/quota_endpoints.js');
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'alpha:pro', bucket_id: 'pro', display_name: 'Alpha Pro Pool', provider: 'alpha', remaining_fraction: 0.72, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
           { bucket_key: 'beta:free', bucket_id: 'free', display_name: 'Beta Free', provider: 'beta', no_limit: true, updated_ms: NOW - MIN },
         ],
@@ -4017,7 +4248,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     const { projectModelEndpoints, summarizeModelEndpoints } = await import('../dist/quota_endpoints.js');
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           { bucket_key: 'router:base-unmetered', bucket_id: 'base-unmetered', display_name: 'Base Unmetered', provider: 'router', no_limit: true, updated_ms: NOW - MIN },
           { bucket_key: 'cli:base-unknown', bucket_id: 'base-unknown', display_name: 'Base Unknown', provider: 'cli', no_limit: false, remaining_fraction: null, updated_ms: NOW - MIN },
           { bucket_key: 'alpha:metered', bucket_id: 'metered', display_name: 'Alpha Metered Pool', provider: 'alpha', no_limit: false, remaining_fraction: 0.65, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
@@ -4309,7 +4540,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
 
     // Repro: 5m plugin dial is 1.18% QPS (rounds to 1%), while 1h/6h/24h/7d slot-card peaks reach 2.8%/5.4%/8.9%/9.3% Input.
     const input = {
-      buckets: [
+      profiles: [
         mkWindowedSlot('s1', { dial5mRatio: 0, w1hInPct: 0.4, w6hInPct: 0.4, w24hInPct: 0.5, w24hQpsPct: 0.3, w7dInPct: 0.5 }),
         mkWindowedSlot('s2', { dial5mRatio: 0, w1hInPct: 0, w6hInPct: 0, w24hInPct: 0, w24hQpsPct: 0, w7dInPct: 0 }),
         mkWindowedSlot('s3', { dial5mRatio: 0.0118, w1hInPct: 2.8, w6hInPct: 5.4, w24hInPct: 8.9, w24hQpsPct: 7.2, w7dInPct: 9.3 }),
@@ -4359,7 +4590,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
 
     // Generic default mode (no plugin dial) also stays pinned to 5m across every selected window.
     const defInput = {
-      buckets: [mkWindowedSlot('s3', { dial5mRatio: 0.01, w1hInPct: 2.8, w6hInPct: 5.4, w24hInPct: 8.9, w7dInPct: 9.3, withDial: false })],
+      profiles: [mkWindowedSlot('s3', { dial5mRatio: 0.01, w1hInPct: 2.8, w6hInPct: 5.4, w24hInPct: 8.9, w7dInPct: 9.3, withDial: false })],
     };
     const def5m = evaluateQuotaRisk(defInput, { nowMs: NOW, window: '5m' });
     assert.equal(def5m.pill.dialMode, 'default');
@@ -4377,7 +4608,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     // warn, 100%, >100% clamped arc, 0% blocked cap, tripped/throttled 5m, mixed missing-24h/stale, stale-only, empty.
     for (const win of allWindows) {
       const zeroSnap = evaluateQuotaRisk(
-        { buckets: [mkWindowedSlot('z', { dial5mRatio: 0, w24hInPct: 8.9, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } },
+        { profiles: [mkWindowedSlot('z', { dial5mRatio: 0, w24hInPct: 8.9, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } },
         { nowMs: NOW, window: win },
       );
       assert.equal(zeroSnap.pill.capProximityPct, 0);
@@ -4387,7 +4618,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
       assert.match(zeroSnap.pill.tooltip, /0% of cap.*\(5m\)/);
 
       const missingPlugin = evaluateQuotaRisk(
-        { buckets: [mkWindowedSlot('m', { dial5mRatio: null, dialTsMs: null, w24hInPct: 8.9, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } },
+        { profiles: [mkWindowedSlot('m', { dial5mRatio: null, dialTsMs: null, w24hInPct: 8.9, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } },
         { nowMs: NOW, window: win },
       );
       assert.equal(missingPlugin.pill.capProximityPct, null);
@@ -4399,7 +4630,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
       assert.match(missingPlugin.pill.ariaLabel, /no usage reported for Shared m \(5m\)/);
 
       const missingDefault = evaluateQuotaRisk(
-        { buckets: [mkWindowedSlot('md', { dial5mRatio: null, missing5m: true, withDial: false, w24hInPct: 8.9, w24hQpsPct: 5, w7dInPct: 9.3 })] },
+        { profiles: [mkWindowedSlot('md', { dial5mRatio: null, missing5m: true, withDial: false, w24hInPct: 8.9, w24hQpsPct: 5, w7dInPct: 9.3 })] },
         { nowMs: NOW, window: win },
       );
       assert.equal(missingDefault.pill.capProximityPct, null);
@@ -4409,7 +4640,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
       assert.equal(missingDefault.pill.windowLabel, '5m');
 
       const overSnap = evaluateQuotaRisk(
-        { buckets: [mkWindowedSlot('o', { dial5mRatio: 1.25, w24hInPct: 2, w7dInPct: 1.5 })], routing: { quotaDial: 'slot-max' } },
+        { profiles: [mkWindowedSlot('o', { dial5mRatio: 1.25, w24hInPct: 2, w7dInPct: 1.5 })], routing: { quotaDial: 'slot-max' } },
         { nowMs: NOW, window: win },
       );
       assert.equal(overSnap.pill.capProximityPct, 125);
@@ -4420,7 +4651,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
       assert.match(overSnap.pill.tooltip, /125% of cap.*\(5m\)/);
     }
 
-    const sub1Snap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('sub', { dial5mRatio: 0.003, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
+    const sub1Snap = evaluateQuotaRisk({ profiles: [mkWindowedSlot('sub', { dial5mRatio: 0.003, w7dInPct: 9.3 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
     assert.equal(sub1Snap.pill.capProximityPct, 0.3);
     assert.equal(sub1Snap.pill.gaugeFraction, 0.003);
     assert.equal(formatDialPctNumber(0), '0');
@@ -4429,7 +4660,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.equal(formatDialPctNumber(0.8), '1');
 
     const warnSnap = evaluateQuotaRisk({
-      buckets: [
+      profiles: [
         mkWindowedSlot('low5m-high7d', { dial5mRatio: 0.01, w24hInPct: 95, w7dInPct: 95 }),
         mkWindowedSlot('w', { dial5mRatio: 0.8, w24hInPct: 2, w7dInPct: 2 }),
       ],
@@ -4441,14 +4672,14 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.equal(warnSnap.pill.tone, 'warn');
     assert.equal(warnSnap.pill.marker, 'triangle');
 
-    const fullSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('f', { dial5mRatio: 1, w7dInPct: 2 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
+    const fullSnap = evaluateQuotaRisk({ profiles: [mkWindowedSlot('f', { dial5mRatio: 1, w7dInPct: 2 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
     assert.equal(fullSnap.pill.capProximityPct, 100);
     assert.equal(fullSnap.pill.gaugeFraction, 1);
     assert.equal(fullSnap.pill.tone, 'danger');
     assert.equal(formatDialPctNumber(100), '100');
     assert.equal(formatDialPctNumber(125), '125');
 
-    const blkSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('b', { dial5mRatio: null, dialCap: 0, w7dInPct: 2, share: 0, minFloorIn: 0 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
+    const blkSnap = evaluateQuotaRisk({ profiles: [mkWindowedSlot('b', { dial5mRatio: null, dialCap: 0, w7dInPct: 2, share: 0, minFloorIn: 0 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
     assert.equal(blkSnap.pill.health, 'blocked');
     assert.equal(blkSnap.pill.tone, 'danger');
     assert.equal(blkSnap.pill.marker, 'blocked');
@@ -4456,7 +4687,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.equal(blkSnap.pill.windowLabel, '5m');
     assert.equal(formatDialPctNumber(50, true), '100');
 
-    const trippedSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('t', { dial5mRatio: 1.1, wouldTrigger: true, w7dInPct: 2 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
+    const trippedSnap = evaluateQuotaRisk({ profiles: [mkWindowedSlot('t', { dial5mRatio: 1.1, wouldTrigger: true, w7dInPct: 2 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
     assert.equal(trippedSnap.pill.health, 'blocked');
     assert.equal(trippedSnap.pill.tone, 'danger');
     assert.equal(trippedSnap.pill.gaugeFraction, 1);
@@ -4465,7 +4696,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.match(trippedSnap.pill.tooltip, /Blocked · 110% of cap.*\(5m\)/);
 
     const mixedSnap = evaluateQuotaRisk({
-      buckets: [
+      profiles: [
         mkWindowedSlot('s-ok', { dial5mRatio: 0.01, w24hInPct: 8.9, w7dInPct: 9.3 }),
         mkWindowedSlot('s-no24', { dial5mRatio: 0.5, includeW24h: false }),
         mkWindowedSlot('s-stale', { dial5mRatio: 0.9, w24hInPct: 95, w7dInPct: 95, updatedMs: NOW - 20 * MIN }),
@@ -4477,7 +4708,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.equal(mixedSnap.pill.windowLabel, '5m');
     assert.equal(mixedSnap.pill.hasStale, true);
 
-    const staleOnly = evaluateQuotaRisk({ buckets: [mkWindowedSlot('st', { dial5mRatio: 0.5, w7dInPct: 50, updatedMs: NOW - 20 * MIN })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
+    const staleOnly = evaluateQuotaRisk({ profiles: [mkWindowedSlot('st', { dial5mRatio: 0.5, w7dInPct: 50, updatedMs: NOW - 20 * MIN })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '7d' });
     assert.equal(staleOnly.pill.health, 'stale');
     assert.equal(staleOnly.pill.gaugeFraction, null);
     assert.equal(staleOnly.pill.windowLabel, '5m');
@@ -4699,7 +4930,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     };
 
     const snap = evaluateQuotaRisk(
-      { buckets: [explicitBucket, missingBucket, legacyExplicitBucket], models: [modelBacked] },
+      { profiles: [explicitBucket, missingBucket, legacyExplicitBucket], models: [modelBacked] },
       { nowMs: NOW, window: '5m' },
     );
     const b = snap.buckets.find((x) => x.bucketKey === `slot:${slotId}`)!;
@@ -4776,7 +5007,7 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
   it('counts standing, ephemeral pool, and prefix-forked agents on slot:* buckets while excluding idle from active and exited/stale ephemerals (task-94)', () => {
     const snap = evaluateQuotaRisk(
       {
-        buckets: [
+        profiles: [
           {
             bucket_key: 'prov:prod:shared',
             provider: 'prov',
@@ -4897,7 +5128,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
 
     const writes: string[] = [];
     let curLoading = false;
-    let curSnap: { buckets: unknown[]; models: unknown[] } = { buckets: [], models: [] };
+    let curSnap: { profiles: unknown[]; models: unknown[] } = { profiles: [], models: [] };
     const fakeView: Record<string, unknown> = {
       readOnly: false,
       refreshing: false,
@@ -4907,7 +5138,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
       get loading() { return curLoading; },
       set loading(v: boolean) { curLoading = v; writes.push(`loading:${v}`); },
       get snapshot() { return curSnap; },
-      set snapshot(v: { buckets: unknown[]; models: unknown[] }) {
+      set snapshot(v: { profiles: unknown[]; models: unknown[] }) {
         curSnap = v;
         writes.push(`snap:${v.buckets.length}/${v.models.length}`);
       },
@@ -4930,7 +5161,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     const state = {
       sync: syncSig,
       queryTable: (spec: { table: string }) =>
-        spec.table === 'quota_buckets' ? bucketsSig : spec.table === 'models' ? modelsSig : emptySig,
+        spec.table === 'quota_profiles' ? bucketsSig : spec.table === 'models' ? modelsSig : emptySig,
       mutate: async () => ({ ok: true }),
       local: <T,>(_s: string, _k: string, fb: T) => signal(fb),
     };
@@ -4990,7 +5221,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
       transport: {
         load: async () => {
           await gate;
-          return { buckets: [{ bucket_key: 'alpha:b1', provider: 'alpha', remaining_fraction: 0.5, updated_ms: NOW }] };
+          return { profiles: [{ bucket_key: 'alpha:b1', provider: 'alpha', remaining_fraction: 0.5, updated_ms: NOW }] };
         },
         refresh: async () => {},
       },
@@ -5001,7 +5232,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     ctl.bindView({
       refreshing: false, error: '', window: '24h',
       set loading(v: boolean) { ctlWrites.push(`loading:${v}`); },
-      set snapshot(v: { buckets: unknown[] }) { ctlWrites.push(`snap:${v.buckets.length}`); },
+      set snapshot(v: { profiles: unknown[] }) { ctlWrites.push(`snap:${v.buckets.length}`); },
       addEventListener() {},
     } as never, ctlAc.signal);
     const p = ctl.reload();
@@ -5030,12 +5261,12 @@ describe('HTTP Quota Summary Transport & Regression Gates', () => {
       async json<T>(url: string, init?: RequestInit): Promise<T> {
         calls.push({ url, cache: init?.cache });
         if (url.startsWith('/api/quota/summary')) {
-          return { ok: true, window: '5m', default_model: 'm1', quota_buckets: [], switch_plan: [] } as T;
+          return { ok: true, window: '5m', default_model: 'm1', quota_profiles: [], switch_plan: [] } as T;
         }
         if (url.startsWith('/api/models/catalog')) {
           return { models: [], default_model: 'm1' } as T;
         }
-        return { samples: [], quota_buckets: [] } as T;
+        return { quota_snapshots: [], quota_profiles: [] } as T;
       },
       fetch: async () => new Response('{}', { status: 200 }),
     } as unknown as Parameters<typeof createHttpQuotaTransport>[0]['client'];
@@ -5054,7 +5285,7 @@ describe('HTTP Quota Summary Transport & Regression Gates', () => {
     const snap = evaluateQuotaRisk(
       {
         window: '24h',
-        buckets: [
+        profiles: [
           {
             bucket_key: 'slot:multi',
             provider: 'prov',
@@ -5131,5 +5362,391 @@ describe('HTTP Quota Summary Transport & Regression Gates', () => {
     assert.equal(Array.isArray(gr['series24h']), true);
     const wins = gr['windows'] as Record<string, unknown>;
     assert.deepEqual(Object.keys(wins).sort(), ['w1h', 'w24h', 'w5m']);
+  });
+});
+
+describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cutover', () => {
+  it('deletes QuotaRegime/synthesizeConstraintsFromLegacy and ignores legacy-only flat bucket fields', async () => {
+    const cMod = (await import('../dist/quota_constraints.js')) as Record<string, unknown>;
+    const mMod = (await import('../dist/index.js')) as Record<string, unknown>;
+    for (const removed of [
+      'LEGACY_REGIME_SYNTHESIS_USED',
+      'resetLegacyRegimeSynthesisFlag',
+      'synthesizeConstraintsFromLegacy',
+      'resolveQuotaRegime',
+      'QUOTA_REGIMES',
+    ]) {
+      assert.equal(cMod[removed], undefined, `${removed} must be deleted from quota_constraints`);
+      assert.equal(mMod[removed], undefined, `${removed} must be deleted from index`);
+    }
+
+    // Passing unmigrated legacy-only flat fields without `constraints` never synthesizes fake budgets or 0%.
+    const snap = rawEvaluateQuotaRisk(
+      {
+        profiles: [
+          {
+            bucket_key: 'legacy:flat',
+            display_name: 'Unmigrated Flat Row',
+            provider: 'openai',
+            remaining_fraction: 0.42,
+            capacity: 1000,
+            regime: 'windowed_pool',
+            updated_ms: NOW,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(snap.visibleBuckets.length, 1);
+    const b = snap.visibleBuckets[0]!;
+    assert.equal((b as Record<string, unknown>)['regime'], undefined);
+    assert.equal(b.constraints.length, 0);
+    assert.equal(b.remainingFraction, null);
+    assert.equal(b.remainingText, '—');
+    assert.equal(b.hasMeteredConstraint, false);
+  });
+
+  it('evaluates multi-constraint profiles (Anthropic 5h+7d+rate, OpenAI rate+credit, local vLLM, provisioned PTU) compositionally', () => {
+    const snap = rawEvaluateQuotaRisk(
+      {
+        models: [
+          {
+            id: 'anthropic:claude-opus-4-6',
+            provider: 'anthropic',
+            bucket_keys: ['anthropic:sub:5h', 'anthropic:api:tier4'],
+            available: true,
+            is_default: true,
+          },
+          { id: 'openai:gpt-5', provider: 'openai', bucket_keys: ['openai:api:org'], available: true },
+          { id: 'vllm:qwen3-coder', provider: 'vllm', bucket_keys: ['vllm:local:gpu0'], available: true },
+          { id: 'vertex:gemini-ptu', provider: 'vertex', bucket_keys: ['vertex:ptu:us-central1'], available: true },
+        ],
+        profiles: [
+          {
+            bucket_key: 'anthropic:sub:5h',
+            provider: 'anthropic',
+            surface: 'subscription',
+            display_name: 'Anthropic Subscription',
+            pool_kind: 'model',
+            sharing_scope: 'shared_user',
+            updated_ms: NOW - MIN,
+            constraints: [
+              {
+                kind: 'rolling_budget',
+                id: '5h',
+                label: '5h session',
+                window_ms: 5 * HR,
+                unit: 'fraction',
+                remaining_fraction: 0.72,
+                reset_at_ms: NOW + 3 * HR,
+              },
+              {
+                kind: 'rolling_budget',
+                id: '7d',
+                label: '7d weekly',
+                window_ms: 7 * 24 * HR,
+                unit: 'fraction',
+                remaining_fraction: 0.14,
+                reset_at_ms: NOW + 48 * HR,
+              },
+            ],
+          },
+          {
+            bucket_key: 'anthropic:api:tier4',
+            provider: 'anthropic',
+            surface: 'api',
+            display_name: 'Anthropic API Tier 4',
+            pool_kind: 'model',
+            sharing_scope: 'isolated',
+            updated_ms: NOW - MIN,
+            constraints: [
+              {
+                kind: 'rate_limit',
+                id: 'headers',
+                label: 'API rate limits',
+                window_ms: 60_000,
+                source: 'response_headers',
+                axes: [
+                  { unit: 'rpm', limit: 4_000, remaining: 3_600, reset_at_ms: NOW + 30_000 },
+                  { unit: 'itpm', limit: 2_000_000, remaining: 1_800_000, reset_at_ms: NOW + 30_000 },
+                  { unit: 'otpm', limit: 400_000, remaining: 360_000, reset_at_ms: NOW + 30_000 },
+                ],
+              },
+            ],
+          },
+          {
+            bucket_key: 'openai:api:org',
+            provider: 'openai',
+            surface: 'api',
+            display_name: 'OpenAI Org',
+            pool_kind: 'model',
+            sharing_scope: 'org',
+            updated_ms: NOW - MIN,
+            constraints: [
+              {
+                kind: 'rate_limit',
+                id: 'x-ratelimit',
+                window_ms: 60_000,
+                source: 'response_headers',
+                axes: [
+                  { unit: 'rpm', limit: 10_000, remaining: 9_200, reset_at_ms: NOW + 20_000 },
+                  { unit: 'tpm', limit: 30_000_000, remaining: 27_000_000, reset_at_ms: NOW + 20_000 },
+                ],
+              },
+              {
+                kind: 'credit_balance',
+                id: 'prepaid',
+                unit: 'USD',
+                limit: 500,
+                remaining: 312.5,
+                spend_window_ms: 30 * 24 * HR,
+              },
+            ],
+          },
+          {
+            bucket_key: 'vllm:local:gpu0',
+            provider: 'vllm',
+            surface: 'local',
+            display_name: 'Local vLLM GPU 0',
+            pool_kind: 'model',
+            sharing_scope: 'isolated',
+            updated_ms: NOW - 15_000,
+            constraints: [
+              {
+                kind: 'local_capacity',
+                id: 'gpu0',
+                kv_cache_util_pct: 62,
+                concurrency_limit: 32,
+                running_requests: 12,
+                queue_depth: 0,
+                loaded_vram_bytes: 58_000_000_000,
+                decode_tok_per_s: 142.5,
+              },
+            ],
+            meta: { vram_total_bytes: 80_000_000_000 },
+          },
+          {
+            bucket_key: 'vertex:ptu:us-central1',
+            provider: 'vertex',
+            surface: 'vertex',
+            display_name: 'Vertex PTU us-central1',
+            pool_kind: 'model',
+            sharing_scope: 'org',
+            updated_ms: NOW - 30_000,
+            constraints: [
+              {
+                kind: 'provisioned_capacity',
+                id: 'ptu',
+                unit_name: 'PTU',
+                allocated_units: 100,
+                utilization_pct: 81,
+                overflow_policy: 'spillover_paygo',
+              },
+            ],
+          },
+        ],
+        snapshots: [
+          // Pre-reset epoch sample (different reset_at_ms) must NOT corrupt current-epoch burn slope.
+          { bucket_key: 'anthropic:sub:5h', constraint_id: '5h', ts_ms: NOW - 2 * HR, remaining_fraction: 0.05, reset_at_ms: NOW - 90 * MIN },
+          { bucket_key: 'anthropic:sub:5h', constraint_id: '5h', ts_ms: NOW - HR, remaining_fraction: 0.82, reset_at_ms: NOW + 3 * HR },
+          { bucket_key: 'anthropic:sub:5h', constraint_id: '5h', ts_ms: NOW - MIN, remaining_fraction: 0.72, reset_at_ms: NOW + 3 * HR },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    // 7d weekly (14% remaining, warn) beats 5h session (72% remaining, ok) as binding constraint.
+    const anthSub = byKey.get('anthropic:sub:5h')!;
+    assert.equal(anthSub.constraintRows.length, 2);
+    assert.equal(anthSub.bindingConstraint?.id, '7d');
+    assert.equal(anthSub.health, 'warn');
+    // 5h epoch burn is ~10%/hr (0.82 -> 0.72 over 59m), ignoring pre-reset 0.05 sample.
+    const row5h = anthSub.constraintRows.find((r) => r.id === '5h')!;
+    assert.ok(row5h.burnPctPerHr !== null && row5h.burnPctPerHr > 9 && row5h.burnPctPerHr < 11, `expected ~10%/hr, got ${row5h.burnPctPerHr}`);
+
+    const openai = byKey.get('openai:api:org')!;
+    assert.equal(openai.constraintRows.length, 2);
+    assert.deepEqual(openai.constraintRows.map((r) => r.kind), ['rate_limit', 'credit_balance']);
+    assert.equal(openai.health, 'ok');
+
+    const vllm = byKey.get('vllm:local:gpu0')!;
+    assert.equal(vllm.constraintRows[0]?.kind, 'local_capacity');
+    assert.equal(vllm.health, 'ok');
+    assert.equal(vllm.constraintRows[0]?.proximityPct, 72.5); // max(62% KV, 37.5% conc, 72.5% VRAM)
+
+    const ptu = byKey.get('vertex:ptu:us-central1')!;
+    assert.equal(ptu.constraintRows[0]?.kind, 'provisioned_capacity');
+    assert.equal(ptu.constraintRows[0]?.proximityPct, 81);
+    assert.equal(ptu.health, 'warn');
+  });
+
+  it('preserves 3-series GuardrailAxis separation (local_mine / account_mine / pool_total) and explicit UnavailableReason', () => {
+    const snap = rawEvaluateQuotaRisk(
+      {
+        profiles: [
+          {
+            bucket_key: 'slot:alpha-sc',
+            provider: 'router',
+            surface: 'shared-sc',
+            display_name: 'Shared Pool Alpha (-sc)',
+            pool_kind: 'slot',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 30_000,
+            constraints: [
+              {
+                kind: 'shared_pool_guardrail',
+                id: 'guardrail',
+                window_ms: 300_000,
+                require_overload: true,
+                endpoint_overloaded: false,
+                volume_floor_met: true,
+                would_trigger: false,
+                completeness: 'local_only',
+                sample_ts_ms: NOW - 30_000,
+                axes: [
+                  {
+                    axis: 'input_tps',
+                    limit_share: 0.25,
+                    local_mine: { origin: 'reported', value: 12_000 },
+                    account_mine: { origin: 'unavailable', reason: 'collector_only' },
+                    pool_total: { origin: 'reported', value: 200_000 },
+                    share: { origin: 'derived', value: 0.06, formula: 'account_fallback_to_local_mine' },
+                  },
+                  {
+                    axis: 'output_tps',
+                    limit_share: 0.25,
+                    local_mine: { origin: 'unavailable', reason: 'no_samples_in_epoch' },
+                    account_mine: { origin: 'unavailable', reason: 'stale_or_unreachable' },
+                    pool_total: { origin: 'unavailable', reason: 'dynamic_shared_quota_no_static_cap' },
+                    share: { origin: 'unavailable', reason: 'stale_or_unreachable' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const b = snap.visibleBuckets[0]!;
+    const subs = b.constraintRows[0]!.subRows;
+    assert.equal(subs.length, 2);
+    const inSub = subs.find((s) => s.id === 'input_tps')!;
+    assert.match(inSub.localText ?? '', /12/);
+    assert.match(inSub.accountText ?? '', /N\/A \(Collector-only telemetry\)/);
+    assert.match(inSub.poolText ?? '', /200/);
+    assert.equal(inSub.isDerived, true);
+    assert.equal(inSub.proximityPct, 24);
+
+    // Unavailable axis renders explicit UnavailableReason — NEVER fake 0%.
+    const outSub = subs.find((s) => s.id === 'output_tps')!;
+    assert.equal(outSub.proximityPct, null);
+    assert.equal(outSub.unavailableReason, 'stale_or_unreachable');
+    assert.match(outSub.accountText ?? '', /N\/A \(Stale or unreachable\)/);
+    assert.match(outSub.poolText ?? '', /N\/A \(Dynamic shared quota \(no static cap\)\)/);
+    assert.doesNotMatch(outSub.valueText, /^0%/);
+    // Compact slot card & 5m metrics also render `—` (never fake `0` / `0%`) on an all-unavailable axis.
+    assert.equal(b.metrics5m.find((m) => m.id === 'output_tps'), undefined);
+    const slotEval = evaluateSlotMetrics(b, '5m');
+    const outMetric = slotEval.find((m) => m.key === 'output_tps')!;
+    assert.equal(outMetric.state, 'unavailable');
+    assert.equal(outMetric.mineRate, null);
+    assert.equal(outMetric.poolRate, null);
+    assert.equal(outMetric.pctOfLevel, null);
+  });
+
+  it('preserves server burn_pct_per_hr=0.0 and camelCase meta.slotId/meta.sourceLinks across the wire', () => {
+    const resetAtMs = NOW + 3 * HR;
+    const snap = rawEvaluateQuotaRisk(
+      {
+        profiles: [
+          {
+            bucket_key: 'anthropic:api.anthropic.com:claude',
+            provider: 'anthropic',
+            surface: 'api.anthropic.com',
+            bucket_id: 'claude',
+            display_name: 'Anthropic Claude',
+            pool_kind: 'subscription',
+            sharing_scope: 'account',
+            stale_after_ms: 900_000,
+            updated_ms: NOW,
+            constraints: [
+              {
+                kind: 'rolling_budget',
+                id: 'rolling_5h',
+                label: '5h rolling',
+                window_ms: 5 * HR,
+                unit: 'percent',
+                remaining_fraction: 0.72,
+                reset_at_ms: resetAtMs,
+                burn_pct_per_hr: 0.0,
+              },
+            ],
+          },
+          {
+            bucket_key: 'slot:pool-slot-7',
+            provider: 'router',
+            surface: 'slot',
+            bucket_id: 'pool-slot-7',
+            display_name: 'Slot 7',
+            pool_kind: 'slot',
+            sharing_scope: 'shared_pool',
+            stale_after_ms: 900_000,
+            updated_ms: NOW,
+            constraints: [
+              {
+                kind: 'shared_pool_guardrail',
+                id: 'guardrail',
+                window_ms: 300_000,
+                require_overload: true,
+                endpoint_overloaded: false,
+                volume_floor_met: true,
+                would_trigger: false,
+                sample_ts_ms: NOW,
+                axes: [],
+              },
+            ],
+            meta: {
+              slotId: 'pool-slot-7',
+              sourceLinks: [{ label: 'Metrics', url: 'https://example.test/metrics' }],
+            },
+          },
+        ],
+        // Even if older local snapshots exist in the same epoch, authoritative server 0.0%/hr wins.
+        snapshots: [
+          {
+            bucket_key: 'anthropic:api.anthropic.com:claude',
+            constraint_id: 'rolling_5h',
+            ts_ms: NOW - 30 * MIN,
+            remaining_fraction: 0.9,
+            reset_at_ms: resetAtMs,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    const idle = byKey.get('anthropic:api.anthropic.com:claude')!;
+    const rb = idle.constraints[0]!;
+    assert.equal(rb.kind, 'rolling_budget');
+    assert.equal(rb.burnRatePerHour.origin, 'derived');
+    assert.equal(rb.burnRatePerHour.value, 0);
+    assert.equal(rb.burnRatePerHour.formula, 'quota_slope_within_reset_epoch');
+    const rbRow = idle.constraintRows[0]!;
+    assert.equal(rbRow.burnPctPerHr, 0);
+    assert.equal(rbRow.etaHrs, null);
+
+    // Rust `QuotaProfileMeta` serializes `slotId` and `sourceLinks` in camelCase.
+    const guard = byKey.get('slot:pool-slot-7')!;
+    const gc = guard.constraints[0]!;
+    assert.equal(gc.kind, 'shared_pool_guardrail');
+    assert.equal(gc.poolId, 'pool-slot-7');
+    assert.deepEqual(gc.sourceLinks, [{ label: 'Metrics', url: 'https://example.test/metrics' }]);
+    assert.deepEqual(guard.sourceLinks, [
+      { label: 'Metrics', url: 'https://example.test/metrics' },
+    ]);
   });
 });

@@ -5,9 +5,10 @@
 mod common;
 
 use common::{run_cdp_python_script_exclusive, upsert_agent, with_tape_plugin, Ui};
-use impromptu_models::{
-    append_quota_sample, ensure_model_tables, model_from_json, upsert_models_for_provider,
-    upsert_quota_bucket, QuotaBucket, QuotaSample,
+use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
+use impromptu_telemetry::{
+    ingest_quota, CapabilityValue, GuardrailAxis, GuardrailAxisKind, QuotaConstraint,
+    QuotaPoolKind, QuotaProfile, QuotaSnapshot, SharingScope,
 };
 use impromptu_store::{Caller, Store};
 use impromptu_telemetry::{
@@ -57,25 +58,28 @@ fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
     // - pool-a: steady downward slope on unaligned timestamps
     // - pool-b: sharp reset drop (0.20 -> 0.92) so `[data-mdet-qplot]` emits multi-segment M paths
     // - pool-iso: isolated singleton sample so `<circle>` marker renders cleanly
-    for b in [
-        QuotaBucket {
+    let seed_profiles = vec![
+        QuotaProfile {
             bucket_key: "primary:prod:pool-a".into(),
             provider: "primary".into(),
             surface: "primary:prod".into(),
-            rollup_group: None,
             bucket_id: "pool-a".into(),
             display_name: "Primary Prod Pool A".into(),
-            sharing_scope: "shared_account".into(),
-            capacity: Some(1000.0),
-            capacity_unit: Some("units".into()),
-            window: Some("20h".into()),
-            no_limit: false,
-            remaining_fraction: Some(0.60),
-            remaining_units_est: Some(600.0),
-            reset_time_ms: Some(now_ms + 3_600_000),
-            burn_pct_per_hr: Some(12.0),
-            delta_pct: Some(-2.0),
-            meta: json!({
+            sharing_scope: SharingScope::SharedUser,
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "20h".into(),
+                window_ms: 72_000_000,
+                unit: "units".into(),
+                remaining_fraction: Some(0.60),
+                remaining_units: Some(600.0),
+                limit_units: Some(1000.0),
+                reset_at_ms: Some(now_ms + 3_600_000),
+                burn_pct_per_hr: Some(12.0),
+                eta_to_exhaust_ms: Some(5 * 3_600_000),
+                scopes_sharing_cap: vec![],
+            }],
+            errors_429_tracked: true,
+            meta: Some(json!({
                 "shared_model_count": 2,
                 "est_weighted_units_1h": 14.5,
                 "est_weighted_units_24h": 92.0,
@@ -88,54 +92,58 @@ fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
                 "aggregate_user_quota_429_pct": 5.0,
                 "aggregate_errors_5xx_1h": 150.0,
                 "aggregate_errors_5xx_pct": 15.0
-            }),
+            })),
             updated_ms: now_ms,
+            ..Default::default()
         },
-        QuotaBucket {
+        QuotaProfile {
             bucket_key: "primary:edge:pool-b".into(),
             provider: "primary".into(),
             surface: "primary:edge".into(),
-            rollup_group: None,
             bucket_id: "pool-b".into(),
             display_name: "Primary Edge Pool B".into(),
-            sharing_scope: "isolated".into(),
-            capacity: Some(500.0),
-            capacity_unit: Some("units".into()),
-            window: Some("20h".into()),
-            no_limit: false,
-            remaining_fraction: Some(0.88),
-            remaining_units_est: Some(440.0),
-            reset_time_ms: Some(now_ms + 3_600_000),
-            burn_pct_per_hr: Some(2.4),
-            delta_pct: Some(-0.8),
-            meta: json!({ "shared_model_count": 1, "burn_window_label": "1h" }),
+            sharing_scope: SharingScope::Isolated,
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "20h".into(),
+                window_ms: 72_000_000,
+                unit: "units".into(),
+                remaining_fraction: Some(0.88),
+                remaining_units: Some(440.0),
+                limit_units: Some(500.0),
+                reset_at_ms: Some(now_ms + 3_600_000),
+                burn_pct_per_hr: Some(2.4),
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            meta: Some(json!({ "shared_model_count": 1, "burn_window_label": "1h" })),
             updated_ms: now_ms,
+            ..Default::default()
         },
-        QuotaBucket {
+        QuotaProfile {
             bucket_key: "primary:iso:pool-c".into(),
             provider: "primary".into(),
             surface: "primary:iso".into(),
-            rollup_group: None,
             bucket_id: "pool-c".into(),
             display_name: "Primary Iso Singleton".into(),
-            sharing_scope: "isolated".into(),
-            capacity: Some(200.0),
-            capacity_unit: Some("REQ".into()),
-            window: Some("20h".into()),
-            no_limit: false,
-            remaining_fraction: Some(0.77),
-            remaining_units_est: Some(154.0),
-            reset_time_ms: Some(now_ms + 3_600_000),
-            burn_pct_per_hr: None,
-            delta_pct: None,
-            meta: json!({ "shared_model_count": 1 }),
+            sharing_scope: SharingScope::Isolated,
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "20h".into(),
+                window_ms: 72_000_000,
+                unit: "REQ".into(),
+                remaining_fraction: Some(0.77),
+                remaining_units: Some(154.0),
+                limit_units: Some(200.0),
+                reset_at_ms: Some(now_ms + 3_600_000),
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            meta: Some(json!({ "shared_model_count": 1 })),
             updated_ms: now_ms,
+            ..Default::default()
         },
-    ] {
-        upsert_quota_bucket(store, &caller, b).unwrap();
-    }
-
-    for (bk, mins_ago, rf) in [
+    ];
+    let seed_snaps: Vec<QuotaSnapshot> = [
         ("primary:prod:pool-a", 35i64, 0.72),
         ("primary:prod:pool-a", 25, 0.68),
         ("primary:prod:pool-a", 15, 0.64),
@@ -145,22 +153,18 @@ fn seed_reconciliation_store(store: &Store, _db: &Path, now_ms: i64) {
         ("primary:edge:pool-b", 12, 0.92),
         ("primary:edge:pool-b", 2, 0.88),
         ("primary:iso:pool-c", 18, 0.77),
-    ] {
-        let ts = now_ms - mins_ago * 60_000;
-        append_quota_sample(
-            store,
-            &caller,
-            QuotaSample {
-                id: format!("{bk}:{ts}"),
-                ts_ms: ts,
-                bucket_key: bk.into(),
-                remaining_fraction: Some(rf),
-                ..Default::default()
-            },
-            now_ms,
-        )
-        .unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(bk, mins_ago, rf)| QuotaSnapshot {
+        bucket_key: bk.into(),
+        constraint_id: "20h".into(),
+        ts_ms: now_ms - mins_ago * 60_000,
+        remaining_fraction: Some(rf),
+        reset_at_ms: Some(now_ms + 3_600_000),
+        ..Default::default()
+    })
+    .collect();
+    ingest_quota(store, &caller, &seed_profiles, &seed_snaps).unwrap();
 
     // Store trace records for `slot1-pro-high` across two agents and four age buckets:
     // - t-5m: 2 reqs (`agent_alpha`, 1 x 429) -> 15m = 2 (0.13 req/min, NOT w1h/15)
@@ -664,29 +668,32 @@ async fn models_workbench_dark_cls_and_sse_stability_cdp() {
             {
                 for tick in 1..=3i64 {
                     let ts = store_bg.now_ms();
-                    upsert_quota_bucket(
+                    ingest_quota(
                         &store_bg,
                         &caller,
-                        QuotaBucket {
+                        &[QuotaProfile {
                             bucket_key: "primary:prod:pool-a".into(),
                             provider: "primary".into(),
                             surface: "primary:prod".into(),
-                            rollup_group: None,
                             bucket_id: "pool-a".into(),
                             display_name: "Primary Prod Pool A".into(),
-                            sharing_scope: "shared_account".into(),
-                            capacity: Some(1000.0),
-                            capacity_unit: Some("req".into()),
-                            window: Some("5h".into()),
-                            no_limit: false,
-                            remaining_fraction: Some(0.70 - (tick as f64) * 0.05),
-                            remaining_units_est: Some(700.0 - (tick as f64) * 50.0),
-                            reset_time_ms: Some(ts + 3_600_000),
-                            burn_pct_per_hr: Some(4.0 + tick as f64),
-                            delta_pct: Some(-1.0),
-                            meta: json!({}),
+                            sharing_scope: SharingScope::SharedUser,
+                            constraints: vec![QuotaConstraint::RollingBudget {
+                                id: "5h".into(),
+                                window_ms: 18_000_000,
+                                unit: "req".into(),
+                                remaining_fraction: Some(0.70 - (tick as f64) * 0.05),
+                                remaining_units: Some(700.0 - (tick as f64) * 50.0),
+                                limit_units: Some(1000.0),
+                                reset_at_ms: Some(ts + 3_600_000),
+                                burn_pct_per_hr: Some(4.0 + tick as f64),
+                                eta_to_exhaust_ms: None,
+                                scopes_sharing_cap: vec![],
+                            }],
                             updated_ms: ts,
-                        },
+                            ..Default::default()
+                        }],
+                        &[],
                     )
                     .unwrap();
                     store_bg
@@ -889,129 +896,128 @@ fn write_quota_refresh_snapshot(
     let pool_cap = 1_000.0;
     let pool_rem = (remaining_fraction * pool_cap).round();
     let per_user_usage = ((1.0 - remaining_fraction) * 100.0).round();
-    upsert_quota_bucket(
-        store,
-        &caller,
-        QuotaBucket {
-            bucket_key: "primary:prod:pool-live".into(),
-            provider: "primary".into(),
-            surface: "primary:prod".into(),
-            rollup_group: None,
-            bucket_id: "pool-live".into(),
-            display_name: "Primary Live Pool".into(),
-            sharing_scope: "per_user".into(),
-            capacity: Some(pool_cap),
-            capacity_unit: Some("requests".into()),
-            window: Some("5h".into()),
-            no_limit: false,
-            remaining_fraction: Some(remaining_fraction),
-            remaining_units_est: Some(pool_rem),
-            reset_time_ms: Some(sample_ts_ms + 3 * 3_600_000),
-            burn_pct_per_hr: Some(8.0),
-            delta_pct: Some(-1.0),
-            meta: json!({
-                "quota_regime": "windowed_pool",
-                "shared_model_count": 1,
-                "metrics_5m": [{
-                    "id": "requests",
-                    "label": "Requests",
-                    "unit": "req",
-                    "usage": per_user_usage,
-                    "level": 100.0,
-                    "ts_ms": sample_ts_ms,
-                }],
-            }),
-            updated_ms: sample_ts_ms,
-        },
-    )
-    .unwrap();
-    append_quota_sample(
-        store,
-        &caller,
-        QuotaSample {
-            id: format!("qs:pool-live:{sample_ts_ms}"),
-            bucket_key: "primary:prod:pool-live".into(),
-            ts_ms: sample_ts_ms,
-            remaining_fraction: Some(remaining_fraction),
-            ..Default::default()
-        },
-        sample_ts_ms,
-    )
-    .unwrap();
-
     let ep_in_tps = 100_000.0;
     let share = slot_in_tps / ep_in_tps;
     let share_limit = 0.25;
-    upsert_quota_bucket(
+    let mk_axis = |axis: GuardrailAxisKind, unit: &str, acct: f64, pool: f64, floor: f64| {
+        GuardrailAxis::from_series(
+            axis,
+            Some(unit.into()),
+            CapabilityValue::unavailable(impromptu_telemetry::UnavailableReason::NoSamplesInEpoch),
+            CapabilityValue::reported(acct, sample_ts_ms),
+            CapabilityValue::reported(pool, sample_ts_ms),
+            Some(share_limit),
+            Some(floor),
+        )
+    };
+    ingest_quota(
         store,
         &caller,
-        QuotaBucket {
-            bucket_key: "shared:guardrail:slot-alpha".into(),
-            provider: "shared".into(),
-            surface: "shared:prod".into(),
-            rollup_group: None,
-            bucket_id: "slot-alpha".into(),
-            display_name: "Slot Alpha · Pro".into(),
-            sharing_scope: "shared".into(),
-            capacity: None,
-            capacity_unit: Some("share".into()),
-            window: Some("5m".into()),
-            no_limit: false,
-            remaining_fraction: Some((1.0 - (share / share_limit)).clamp(0.0, 1.0)),
-            remaining_units_est: None,
-            reset_time_ms: None,
-            burn_pct_per_hr: None,
-            delta_pct: None,
-            meta: json!({
-                "quota_regime": "dynamic_guardrail",
-                "slot_id": "slot-alpha",
-                "slot_family": "slot-alpha",
-                "metrics_5m": [{
-                    "id": "input_tps",
-                    "label": "Input TPS",
-                    "unit": "tok/s",
-                    "usage": slot_in_tps,
-                    "pool_total": ep_in_tps,
-                    "share_limit": share_limit,
-                    "level": ep_in_tps * share_limit,
-                    "ts_ms": sample_ts_ms,
+        &[
+            QuotaProfile {
+                bucket_key: "primary:prod:pool-live".into(),
+                provider: "primary".into(),
+                surface: "primary:prod".into(),
+                bucket_id: "pool-live".into(),
+                display_name: "Primary Live Pool".into(),
+                sharing_scope: SharingScope::Isolated,
+                constraints: vec![QuotaConstraint::RollingBudget {
+                    id: "5h".into(),
+                    window_ms: 18_000_000,
+                    unit: "requests".into(),
+                    remaining_fraction: Some(remaining_fraction),
+                    remaining_units: Some(pool_rem),
+                    limit_units: Some(pool_cap),
+                    reset_at_ms: Some(sample_ts_ms + 3 * 3_600_000),
+                    burn_pct_per_hr: Some(8.0),
+                    eta_to_exhaust_ms: None,
+                    scopes_sharing_cap: vec![],
                 }],
-                "guardrail": impromptu_models::QuotaGuardrail {
-                    slot_id: "slot-alpha".into(),
-                    updated_ms: sample_ts_ms,
+                meta: Some(json!({
+                    "shared_model_count": 1,
+                    "metrics5m": [{
+                        "id": "requests",
+                        "label": "Requests",
+                        "unit": "req",
+                        "accountMine": per_user_usage,
+                        "level": 100.0,
+                        "tsMs": sample_ts_ms,
+                    }],
+                })),
+                updated_ms: sample_ts_ms,
+                ..Default::default()
+            },
+            QuotaProfile {
+                bucket_key: "shared:guardrail:slot-alpha".into(),
+                provider: "shared".into(),
+                surface: "shared:prod".into(),
+                bucket_id: "slot-alpha".into(),
+                display_name: "Slot Alpha · Pro".into(),
+                pool_kind: QuotaPoolKind::Slot,
+                sharing_scope: SharingScope::SharedPool,
+                constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                    id: "slot-alpha".into(),
+                    window_ms: 300_000,
                     sample_ts_ms: Some(sample_ts_ms),
                     require_overload: true,
-                    volume_floor_met: true,
-                    dims: impromptu_models::QuotaGuardrailDims {
-                        qps: impromptu_models::GuardrailDim::compute(0.5, 50.0, 1.0, share_limit).unwrap(),
-                        input_tps: impromptu_models::GuardrailDim::compute(
+                    endpoint_overloaded: None,
+                    overload_error_rate: None,
+                    clamp_hours: None,
+                    upstream_lag_ms: None,
+                    volume_floor_met: Some(true),
+                    would_trigger: Some(false),
+                    completeness: impromptu_telemetry::GuardrailCompleteness::Complete,
+                    axes: vec![
+                        mk_axis(GuardrailAxisKind::Qps, "req/s", 0.5, 50.0, 1.0),
+                        mk_axis(
+                            GuardrailAxisKind::InputTps,
+                            "tok/s",
                             slot_in_tps,
                             ep_in_tps,
                             1_000.0,
-                            share_limit,
-                        )
-                        .unwrap(),
-                        output_tps: impromptu_models::GuardrailDim::compute(200.0, 20_000.0, 500.0, share_limit).unwrap(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            }),
-            updated_ms: sample_ts_ms,
-        },
-    )
-    .unwrap();
-    append_quota_sample(
-        store,
-        &caller,
-        QuotaSample {
-            id: format!("qs:slot-alpha:{sample_ts_ms}"),
-            bucket_key: "shared:guardrail:slot-alpha".into(),
-            ts_ms: sample_ts_ms,
-            remaining_fraction: Some((1.0 - (share / share_limit)).clamp(0.0, 1.0)),
-            ..Default::default()
-        },
-        sample_ts_ms,
+                        ),
+                        mk_axis(GuardrailAxisKind::OutputTps, "tok/s", 200.0, 20_000.0, 500.0),
+                    ],
+                }],
+                meta: Some(json!({
+                    "slotId": "slot-alpha",
+                    "metrics5m": [{
+                        "id": "input_tps",
+                        "label": "Input TPS",
+                        "unit": "tok/s",
+                        "accountMine": slot_in_tps,
+                        "pool": ep_in_tps,
+                        "shareLimit": share_limit,
+                        "shareUsage": share,
+                        "level": ep_in_tps * share_limit,
+                        "tsMs": sample_ts_ms,
+                    }],
+                })),
+                updated_ms: sample_ts_ms,
+                ..Default::default()
+            },
+        ],
+        &[
+            QuotaSnapshot {
+                bucket_key: "primary:prod:pool-live".into(),
+                constraint_id: "5h".into(),
+                ts_ms: sample_ts_ms,
+                remaining_fraction: Some(remaining_fraction),
+                remaining_units: Some(pool_rem),
+                limit_units: Some(pool_cap),
+                reset_at_ms: Some(sample_ts_ms + 3 * 3_600_000),
+                ..Default::default()
+            },
+            QuotaSnapshot {
+                bucket_key: "shared:guardrail:slot-alpha".into(),
+                constraint_id: "slot-alpha".into(),
+                ts_ms: sample_ts_ms,
+                remaining_fraction: Some((1.0 - (share / share_limit)).clamp(0.0, 1.0)),
+                account_mine: Some(slot_in_tps),
+                pool_total: Some(ep_in_tps),
+                ..Default::default()
+            },
+        ],
     )
     .unwrap();
 

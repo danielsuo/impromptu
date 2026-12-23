@@ -69,6 +69,8 @@ pub const TABLE_USAGE_SOURCE_CURSORS: &str = "usage_source_cursors";
 
 pub const METHOD_TELEMETRY_INGEST_USAGE: &str = "telemetry.ingest_usage";
 pub const METHOD_TELEMETRY_INGEST_QUOTA: &str = "telemetry.ingest_quota";
+pub const METHOD_TELEMETRY_QUOTA_PROFILES: &str = "telemetry.quota_profiles";
+pub const METHOD_TELEMETRY_QUOTA_SNAPSHOTS: &str = "telemetry.quota_snapshots";
 
 pub const CONSUMED_EVENTS: &[&str] = &["app.*", "turn.*", "step.*", "tool.*", "model.*"];
 pub const EMITTED_EVENTS: &[&str] = &[EVENT_IO_STDOUT];
@@ -202,6 +204,47 @@ pub struct IngestQuotaResult {
     pub snapshots_upserted: usize,
 }
 
+/// Typed `telemetry.quota_profiles` request payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaProfilesParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_ms: Option<i64>,
+}
+
+/// Typed `telemetry.quota_profiles` response payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct QuotaProfilesResult {
+    pub now_ms: i64,
+    pub profiles: Vec<QuotaProfile>,
+}
+
+/// Typed `telemetry.quota_snapshots` request payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaSnapshotsParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Typed `telemetry.quota_snapshots` response payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct QuotaSnapshotsResult {
+    pub snapshots: Vec<QuotaSnapshot>,
+}
+
 // ── Manifest-synced callback & table declarations ───────────────────────────────────────────────
 
 /// Canonical callback declarations matching `plugins/telemetry/plugin.toml`.
@@ -290,6 +333,12 @@ pub fn telemetry_plugin_methods() -> Vec<MethodSpec> {
             .expect("core plugin contract missing METHOD_EVENT_OBSERVE"),
         MethodSpec::rpc::<IngestUsageParams, IngestUsageResult>(METHOD_TELEMETRY_INGEST_USAGE),
         MethodSpec::rpc::<IngestQuotaParams, IngestQuotaResult>(METHOD_TELEMETRY_INGEST_QUOTA),
+        MethodSpec::rpc::<QuotaProfilesParams, QuotaProfilesResult>(
+            METHOD_TELEMETRY_QUOTA_PROFILES,
+        ),
+        MethodSpec::rpc::<QuotaSnapshotsParams, QuotaSnapshotsResult>(
+            METHOD_TELEMETRY_QUOTA_SNAPSHOTS,
+        ),
         MethodSpec::rpc::<(), Vec<MethodSpec>>(RPC_METHODS_METHOD),
         MethodSpec::notify::<CancelParams>(RPC_CANCEL_METHOD),
     ]

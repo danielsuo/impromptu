@@ -1133,17 +1133,17 @@ pub fn query_rollup_tier_rows_versioned(
         }
         let batch: Vec<(UsageRollupRow, u64)> = match tier {
             RollupTier::M1 => target
-                .table_query_versioned::<UsageRollup1mRecord>(tq)?
+                .try_table_query_versioned::<UsageRollup1mRecord>(tq)?
                 .into_iter()
                 .map(|v| (v.record.into(), v.version))
                 .collect(),
             RollupTier::H1 => target
-                .table_query_versioned::<UsageRollup1hRecord>(tq)?
+                .try_table_query_versioned::<UsageRollup1hRecord>(tq)?
                 .into_iter()
                 .map(|v| (v.record.into(), v.version))
                 .collect(),
             RollupTier::D1 => target
-                .table_query_versioned::<UsageRollup1dRecord>(tq)?
+                .try_table_query_versioned::<UsageRollup1dRecord>(tq)?
                 .into_iter()
                 .map(|v| (v.record.into(), v.version))
                 .collect(),

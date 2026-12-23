@@ -466,7 +466,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         const summarySec = doc.createElement('section');
         summarySec.setAttribute('data-part', 'section');
         summarySec.append(sectionHeading(doc, 'Quota & telemetry'));
-        if (bucket.remainingPct !== null && !bucket.windowExpired && bucket.regime !== 'unmetered') {
+        if (bucket.remainingPct !== null && !bucket.windowExpired && !bucket.isUnmetered) {
             const meter = doc.createElement('imp-meter');
             meter.min = 0;
             meter.max = 100;
@@ -477,7 +477,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         }
         const dl = doc.createElement('dl');
         dl.setAttribute('data-part', 'kv-grid');
-        if (bucket.regime !== 'unmetered') {
+        if (!bucket.isUnmetered) {
             const max5mVal = bucket.maxMetric5m !== null
                 ? `${bucket.maxMetric5m.summaryText} · ${bucket.maxMetric5m.label}`
                 : bucket.hasStale5m
@@ -485,10 +485,10 @@ export class ImpModelsQuotaDrawer extends ImpElement {
                     : MISSING_VALUE;
             dl.append(kvRow(doc, 'Max 5m / level', max5mVal));
         }
-        if (bucket.regime === 'unmetered' || bucket.remainingPct !== null || bucket.windowExpired || bucket.maxMetric5m === null) {
+        if (bucket.isUnmetered || bucket.remainingPct !== null || bucket.windowExpired || bucket.maxMetric5m === null) {
             dl.append(kvRow(doc, 'Remaining', bucket.remainingText));
         }
-        if (bucket.regime !== 'unmetered') {
+        if (!bucket.isUnmetered) {
             dl.append(kvRow(doc, 'Reset', bucket.resetText, bucket.resetExactText || undefined));
         }
         if (bucket.burnPctPerHr !== null) {
@@ -512,6 +512,80 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         dl.append(kvRow(doc, 'Freshness', bucket.freshnessText, `Stale after ${formatShortDuration(bucket.staleAfterMs)}`));
         summarySec.append(dl);
         sections.push(summarySec);
+        // 1b. Compositional constraints stack (every constraint on the profile rendered honestly).
+        if (bucket.constraintRows.length > 0) {
+            const cSec = doc.createElement('section');
+            cSec.setAttribute('data-part', 'section');
+            cSec.setAttribute('data-constraint-stack', String(bucket.constraintRows.length));
+            cSec.append(sectionHeading(doc, bucket.constraintRows.length === 1
+                ? 'Constraint'
+                : `Constraints (${formatNumber(bucket.constraintRows.length)})`));
+            for (const cr of bucket.constraintRows) {
+                const card = doc.createElement('div');
+                card.setAttribute('data-part', 'constraint-card');
+                card.setAttribute('data-constraint-kind', cr.kind);
+                card.setAttribute('data-constraint-id', cr.id);
+                if (cr.unavailableReason !== null) {
+                    card.setAttribute('data-unavailable-reason', cr.unavailableReason);
+                }
+                if (cr.isDerived)
+                    card.setAttribute('data-derived', 'true');
+                const head = doc.createElement('div');
+                head.setAttribute('data-part', 'flag-strip');
+                const nameEl = doc.createElement('strong');
+                nameEl.textContent = cr.label;
+                const kindBadge = doc.createElement('imp-badge');
+                kindBadge.setAttribute('size', 'sm');
+                kindBadge.setAttribute('variant', 'outline');
+                kindBadge.textContent = cr.kindLabel;
+                const valBadge = doc.createElement('imp-badge');
+                valBadge.setAttribute('size', 'sm');
+                valBadge.setAttribute('tone', cr.tone);
+                valBadge.textContent = cr.primaryText;
+                head.append(nameEl, kindBadge, valBadge);
+                if (cr.isDerived && cr.derivedLabel) {
+                    const derBadge = doc.createElement('imp-badge');
+                    derBadge.setAttribute('size', 'sm');
+                    derBadge.setAttribute('variant', 'outline');
+                    derBadge.textContent = `Derived · ${cr.derivedLabel}`;
+                    head.append(derBadge);
+                }
+                card.append(head);
+                if (cr.gaugeFraction !== null && cr.kind !== 'unmetered') {
+                    const m = doc.createElement('imp-meter');
+                    m.min = 0;
+                    m.max = 100;
+                    m.value =
+                        cr.remainingPct !== null && (cr.kind === 'rolling_budget' || cr.kind === 'credit_balance')
+                            ? cr.remainingPct
+                            : Math.min(100, Math.max(0, cr.gaugeFraction * 100));
+                    m.tone = cr.tone === 'neutral' ? 'ok' : cr.tone;
+                    m.label = cr.label;
+                    card.append(m);
+                }
+                const metaBits = [cr.secondaryText, cr.resetText, cr.burnText, cr.etaText].filter((s) => s !== null && s.length > 0);
+                if (metaBits.length > 0) {
+                    const p = doc.createElement('p');
+                    p.setAttribute('data-part', 'subtitle');
+                    p.textContent = metaBits.join(' · ');
+                    card.append(p);
+                }
+                if (cr.subRows.length > 0) {
+                    const subDl = doc.createElement('dl');
+                    subDl.setAttribute('data-part', 'kv-grid');
+                    for (const sr of cr.subRows) {
+                        const tri = sr.localText !== undefined && sr.accountText !== undefined && sr.poolText !== undefined
+                            ? `Local ${sr.localText} · Account ${sr.accountText} · Pool ${sr.poolText}`
+                            : null;
+                        const note = [tri, sr.detailText].filter(Boolean).join(' · ') || undefined;
+                        subDl.append(kvRow(doc, sr.label, sr.valueText, note));
+                    }
+                    card.append(subDl);
+                }
+                cSec.append(card);
+            }
+            sections.push(cSec);
+        }
         // 2. Shared-slot guardrail inspector (strictly capability-driven when guardrail exists).
         if (bucket.guardrail) {
             const g = bucket.guardrail;

@@ -27,12 +27,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.configuration = configuration
         let partitionManager = WebKitPartitionManager()
         let credentialStore = KeychainCredentialStore(
-            service: configuration.keychainService,
-            accessGroup: configuration.appGroupIdentifier
+            service: configuration.keychainService
         )
-        let registryStore = UserDefaultsRegistryStore(
-            appGroupIdentifier: configuration.appGroupIdentifier
-        )
+        let registryStore = UserDefaultsRegistryStore()
         let apiClient = ImpromptuAPIClient(appVersion: configuration.appVersion)
         self.coordinator = PairingCoordinator(
             apiClient: apiClient,

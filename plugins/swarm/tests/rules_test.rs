@@ -1616,8 +1616,8 @@ async fn spare_quota_drains_backlog_near_reset_yields_to_p0_and_marks_and_dedups
     };
 
     store_table! {
-        pub struct TestQuotaBucket {
-            table: "quota_buckets",
+        pub struct TestQuotaProfile {
+            table: "quota_profiles",
             pk: bucket_key,
             versioned: true,
             columns: {
@@ -1626,9 +1626,7 @@ async fn spare_quota_drains_backlog_near_reset_yields_to_p0_and_marks_and_dedups
                 surface: Text,
                 rollup_group: Option<Text>,
                 bucket_id: Text,
-                no_limit: Bool,
-                remaining_fraction: Option<Real>,
-                reset_time_ms: Option<Int>,
+                constraints: Json,
                 meta: Json,
                 updated_ms: Int,
             },
@@ -1643,17 +1641,29 @@ async fn spare_quota_drains_backlog_near_reset_yields_to_p0_and_marks_and_dedups
                       rem: Option<f64>,
                       reset_ms: Option<i64>,
                       models: &[&str]| {
+        let constraints = if no_limit {
+            json!([{ "kind": "unmetered", "id": "unmetered" }])
+        } else if rem.is_some() || reset_ms.is_some() {
+            json!([{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": rem,
+                "reset_at_ms": reset_ms,
+            }])
+        } else {
+            json!([])
+        };
         st.table_put(
             &sc,
-            &TestQuotaBucket {
+            &TestQuotaProfile {
                 bucket_key: key.into(),
                 provider: provider.into(),
                 surface: provider.into(),
                 rollup_group: Some(key.into()),
                 bucket_id: key.into(),
-                no_limit,
-                remaining_fraction: rem,
-                reset_time_ms: reset_ms,
+                constraints,
                 meta: json!({ "models": models }),
                 updated_ms: 1_000_000,
             },
@@ -1668,7 +1678,7 @@ async fn spare_quota_drains_backlog_near_reset_yields_to_p0_and_marks_and_dedups
         .open_sibling("telemetry.db")
         .unwrap()
         .expect("in-memory store must resolve sibling telemetry.db");
-    ts.ensure_table(&TestQuotaBucket::SCHEMA).unwrap();
+    ts.ensure_table(&TestQuotaProfile::SCHEMA).unwrap();
     st.install_hook_plugin(&Swarm {
         spare_quota: SpareQuota {
             reset_horizon_ms: 30 * 60 * 1_000,
@@ -4582,8 +4592,8 @@ async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldo
     };
 
     store_table! {
-        pub struct DreamTestQuotaBucket {
-            table: "quota_buckets",
+        pub struct DreamTestQuotaProfile {
+            table: "quota_profiles",
             pk: bucket_key,
             versioned: true,
             columns: {
@@ -4592,9 +4602,7 @@ async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldo
                 surface: Text,
                 rollup_group: Option<Text>,
                 bucket_id: Text,
-                no_limit: Bool,
-                remaining_fraction: Option<Real>,
-                reset_time_ms: Option<Int>,
+                constraints: Json,
                 meta: Json,
                 updated_ms: Int,
             },
@@ -4607,7 +4615,7 @@ async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldo
         .open_sibling("telemetry.db")
         .unwrap()
         .expect("in-memory store must resolve sibling telemetry.db");
-    ts.ensure_table(&DreamTestQuotaBucket::SCHEMA).unwrap();
+    ts.ensure_table(&DreamTestQuotaProfile::SCHEMA).unwrap();
     st.install_hook_plugin(&Swarm {
         spare_quota: SpareQuota {
             reset_horizon_ms: 30 * 60 * 1_000,
@@ -4624,15 +4632,20 @@ async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldo
     // Start with healthy spare headroom near reset.
     ts.table_put(
         &sc,
-        &DreamTestQuotaBucket {
+        &DreamTestQuotaProfile {
             bucket_key: "gemini/flash".into(),
             provider: "gemini".into(),
             surface: "gemini".into(),
             rollup_group: Some("gemini/flash".into()),
             bucket_id: "gemini/flash".into(),
-            no_limit: false,
-            remaining_fraction: Some(0.60),
-            reset_time_ms: Some(t0 + 10 * 60 * 1_000),
+            constraints: json!([{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.60,
+                "reset_at_ms": t0 + 10 * 60 * 1_000,
+            }]),
             meta: json!({ "models": ["flash"] }),
             updated_ms: 1_000_000,
         },
@@ -4790,15 +4803,20 @@ async fn spare_quota_dreaming_consolidates_when_idle_respects_headroom_p0_cooldo
     let t_after_cooldown = t0 + 2 * 60 * 60 * 1_000;
     ts.table_put(
         &sc,
-        &DreamTestQuotaBucket {
+        &DreamTestQuotaProfile {
             bucket_key: "gemini/flash".into(),
             provider: "gemini".into(),
             surface: "gemini".into(),
             rollup_group: Some("gemini/flash".into()),
             bucket_id: "gemini/flash".into(),
-            no_limit: false,
-            remaining_fraction: Some(0.60),
-            reset_time_ms: Some(t_after_cooldown + 10 * 60 * 1_000),
+            constraints: json!([{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.60,
+                "reset_at_ms": t_after_cooldown + 10 * 60 * 1_000,
+            }]),
             meta: json!({ "models": ["flash"] }),
             updated_ms: 1_000_001,
         },
@@ -4866,8 +4884,8 @@ async fn r1_p1_spare_quota_dream_atomic_watermark_and_dismissal_not_truncated() 
     };
 
     store_table! {
-        pub struct R1DreamQuotaBucket {
-            table: "quota_buckets",
+        pub struct R1DreamQuotaProfile {
+            table: "quota_profiles",
             pk: bucket_key,
             versioned: true,
             columns: {
@@ -4876,9 +4894,7 @@ async fn r1_p1_spare_quota_dream_atomic_watermark_and_dismissal_not_truncated() 
                 surface: Text,
                 rollup_group: Option<Text>,
                 bucket_id: Text,
-                no_limit: Bool,
-                remaining_fraction: Option<Real>,
-                reset_time_ms: Option<Int>,
+                constraints: Json,
                 meta: Json,
                 updated_ms: Int,
             },
@@ -4888,7 +4904,7 @@ async fn r1_p1_spare_quota_dream_atomic_watermark_and_dismissal_not_truncated() 
     let sc = Caller::store();
     let st = hooked_store();
     let ts = st.open_sibling("telemetry.db").unwrap().unwrap();
-    ts.ensure_table(&R1DreamQuotaBucket::SCHEMA).unwrap();
+    ts.ensure_table(&R1DreamQuotaProfile::SCHEMA).unwrap();
 
     let sq = SpareQuota {
         reset_horizon_ms: 30 * 60 * 1_000,
@@ -4904,15 +4920,20 @@ async fn r1_p1_spare_quota_dream_atomic_watermark_and_dismissal_not_truncated() 
     let t0: i64 = 90_000_000;
     ts.table_put(
         &sc,
-        &R1DreamQuotaBucket {
+        &R1DreamQuotaProfile {
             bucket_key: "gemini/flash".into(),
             provider: "gemini".into(),
             surface: "gemini".into(),
             rollup_group: Some("gemini/flash".into()),
             bucket_id: "gemini/flash".into(),
-            no_limit: false,
-            remaining_fraction: Some(0.75),
-            reset_time_ms: Some(t0 + 10 * 60 * 1_000),
+            constraints: json!([{
+                "kind": "rolling_budget",
+                "id": "pool",
+                "window_ms": 18_000_000,
+                "unit": "percent",
+                "remaining_fraction": 0.75,
+                "reset_at_ms": t0 + 10 * 60 * 1_000,
+            }]),
             meta: json!({ "models": ["flash"] }),
             updated_ms: 1_000_000,
         },
@@ -5316,8 +5337,8 @@ async fn spare_quota_scale_down_integrates_pool_caps_dispatch_snapshot_priority_
     use std::collections::HashSet;
 
     store_table! {
-        pub struct ScaleBucketRow {
-            table: "quota_buckets",
+        pub struct ScaleProfileRow {
+            table: "quota_profiles",
             pk: bucket_key,
             versioned: true,
             columns: {
@@ -5326,9 +5347,7 @@ async fn spare_quota_scale_down_integrates_pool_caps_dispatch_snapshot_priority_
                 surface: Text,
                 rollup_group: Option<Text>,
                 bucket_id: Text,
-                no_limit: Bool,
-                remaining_fraction: Option<Real>,
-                reset_time_ms: Option<Int>,
+                constraints: Json,
                 meta: Json,
                 updated_ms: Int,
             },
@@ -5385,7 +5404,7 @@ model = "beta-high"
 
     let st = hooked_store();
     let ts = st.open_sibling("telemetry.db").unwrap().unwrap();
-    ts.ensure_table(&ScaleBucketRow::SCHEMA).unwrap();
+    ts.ensure_table(&ScaleProfileRow::SCHEMA).unwrap();
     st.ensure_table(&ScaleModelRow::SCHEMA).unwrap();
     let sc = Caller::store();
     let owner = human("owner");
@@ -5438,15 +5457,24 @@ model = "beta-high"
                       updated_ms: i64| {
         ts.table_put(
             &sc,
-            &ScaleBucketRow {
+            &ScaleProfileRow {
                 bucket_key: key.into(),
                 provider: "prov".into(),
                 surface: surface.into(),
                 rollup_group: Some("prov".into()),
                 bucket_id: bid.into(),
-                no_limit: false,
-                remaining_fraction: rem,
-                reset_time_ms: reset_ms,
+                constraints: if rem.is_some() || reset_ms.is_some() {
+                    json!([{
+                        "kind": "rolling_budget",
+                        "id": "pool",
+                        "window_ms": 18_000_000,
+                        "unit": "percent",
+                        "remaining_fraction": rem,
+                        "reset_at_ms": reset_ms,
+                    }])
+                } else {
+                    json!([])
+                },
                 meta,
                 updated_ms,
             },
@@ -5546,7 +5574,7 @@ model = "beta-high"
         Some(0.60),
         Some(soon_reset),
         json!({
-            "metrics5m": [{ "id": "qps", "usage": 96.0, "level": 100.0, "tsMs": t1 }]
+            "metrics5m": [{ "id": "qps", "accountMine": 96.0, "level": 100.0, "tsMs": t1 }]
         }),
         t1,
     );
@@ -5585,7 +5613,7 @@ model = "beta-high"
         "alpha",
         Some(0.60),
         Some(soon_reset),
-        json!({ "metrics5m": [{ "id": "qps", "usage": 97.0, "level": 100.0, "tsMs": t2 }] }),
+        json!({ "metrics5m": [{ "id": "qps", "accountMine": 97.0, "level": 100.0, "tsMs": t2 }] }),
         t2,
     );
     st.dispatch_store_event(Event::new(EVENT_CRON_TICK, json!({ "now_ms": t2 }))).await.unwrap();
@@ -5733,4 +5761,200 @@ model = "beta-high"
         .await
         .unwrap();
     assert!(load_quota_scale_state(&st_off).unwrap().is_none());
+
+    // 9. Canonical `QuotaProfile` / `QuotaConstraint` wire shapes in `SpareQuotaProfileRow`:
+    //    (a) Full serialized `QuotaProfile` with `SharedPoolGuardrail` (`Reported` + `Derived` +
+    //        `Unavailable` `{"origin":...}` axes and NO `meta.metrics5m`);
+    //    (b) `LocalCapacity` takes `min(kv_headroom, concurrency_headroom)` and handles
+    //        concurrency-only saturation without `kv_cache_util_pct`;
+    //    (c) `Unmetered` with and without explicit `reason` returns `(None, None)`.
+    use impromptu_swarm::SpareQuotaProfileRow;
+    use impromptu_turn::quota_contract::{
+        CapabilityValue, DerivationKind, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness,
+        QuotaConstraint, QuotaPoolKind, QuotaProfile, SharingScope, UnavailableReason,
+        UnmeteredReason,
+    };
+    let guardrail_profile = QuotaProfile {
+        bucket_key: "slot:test".into(),
+        provider: "router".into(),
+        surface: "slot".into(),
+        rollup_group: None,
+        bucket_id: "test".into(),
+        display_name: "Slot Test".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        stale_after_ms: 900_000,
+        updated_ms: t0,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "slot-guard".into(),
+            window_ms: 300_000,
+            require_overload: true,
+            endpoint_overloaded: Some(true),
+            overload_error_rate: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(false),
+            clamp_hours: Some(4.0),
+            completeness: GuardrailCompleteness::Complete,
+            upstream_lag_ms: None,
+            sample_ts_ms: Some(t0),
+            axes: vec![
+                // Reported axis: ceil = max(0.10*40=4.0, min_floor=2.0) = 4.0 -> prox = 0.50
+                GuardrailAxis {
+                    axis: GuardrailAxisKind::Qps,
+                    unit: Some("req/s".into()),
+                    local_mine: CapabilityValue::unavailable(
+                        UnavailableReason::ProviderDoesNotReport,
+                    ),
+                    account_mine: CapabilityValue::reported(2.0, t0),
+                    pool_total: CapabilityValue::reported(40.0, t0),
+                    share: CapabilityValue::reported(0.05, t0),
+                    limit_share: Some(0.10),
+                    min_floor: Some(2.0),
+                },
+                // Derived axis (tighter): local_mine derived=75, pool=400, share=0.25 -> ceil=100, prox=0.75 -> rem=0.25
+                GuardrailAxis {
+                    axis: GuardrailAxisKind::InputTps,
+                    unit: Some("tps".into()),
+                    local_mine: CapabilityValue::derived(
+                        75.0,
+                        DerivationKind::AccountFallbackToLocalMine,
+                        t0,
+                    ),
+                    account_mine: CapabilityValue::unavailable(UnavailableReason::CollectorOnly),
+                    pool_total: CapabilityValue::reported(400.0, t0),
+                    share: CapabilityValue::derived(
+                        0.1875,
+                        DerivationKind::AccountFallbackToLocalMine,
+                        t0,
+                    ),
+                    limit_share: Some(0.25),
+                    min_floor: None,
+                },
+                // Unavailable axis: ignored without masking Reported/Derived axes or faking 0%.
+                GuardrailAxis {
+                    axis: GuardrailAxisKind::OutputTps,
+                    unit: Some("tps".into()),
+                    local_mine: CapabilityValue::unavailable(UnavailableReason::StaleOrUnreachable),
+                    account_mine: CapabilityValue::unavailable(
+                        UnavailableReason::StaleOrUnreachable,
+                    ),
+                    pool_total: CapabilityValue::unavailable(
+                        UnavailableReason::ProviderDoesNotReport,
+                    ),
+                    share: CapabilityValue::unavailable(UnavailableReason::StaleOrUnreachable),
+                    limit_share: Some(0.25),
+                    min_floor: None,
+                },
+            ],
+        }],
+        health_signals: None,
+        meta: None,
+    };
+    let profile_wire = serde_json::to_value(&guardrail_profile).unwrap();
+    assert_eq!(profile_wire["constraints"][0]["axes"][0]["account_mine"]["origin"], json!("reported"));
+    assert_eq!(profile_wire["constraints"][0]["axes"][1]["local_mine"]["origin"], json!("derived"));
+    assert_eq!(profile_wire["constraints"][0]["axes"][2]["account_mine"]["origin"], json!("unavailable"));
+    let guardrail_row: SpareQuotaProfileRow = serde_json::from_value(profile_wire).unwrap();
+    let (gh, gb) = guardrail_row.effective_headroom_and_block(t0);
+    assert_eq!(gb, None);
+    let gh = gh.expect("canonical SharedPoolGuardrail CapabilityValue decoded");
+    assert_eq!(gh.bps, 2_500);
+    assert_eq!(gh.source, "guardrail.input_tps");
+
+    // Soft-clamp parity when `require_overload=true` and `endpoint_overloaded=Some(false)`:
+    // proximity >= 1.0 degrades to 5% headroom (500 bps) without hard-blocking.
+    let soft_guardrail_row = SpareQuotaProfileRow {
+        constraints: serde_json::to_value(vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "slot-guard".into(),
+            window_ms: 300_000,
+            require_overload: true,
+            endpoint_overloaded: Some(false),
+            overload_error_rate: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(false),
+            clamp_hours: None,
+            completeness: GuardrailCompleteness::LocalOnly,
+            upstream_lag_ms: None,
+            sample_ts_ms: Some(t0),
+            axes: vec![GuardrailAxis {
+                axis: GuardrailAxisKind::InputTps,
+                unit: Some("tps".into()),
+                local_mine: CapabilityValue::reported(120.0, t0),
+                account_mine: CapabilityValue::unavailable(UnavailableReason::CollectorOnly),
+                pool_total: CapabilityValue::reported(400.0, t0),
+                share: CapabilityValue::unavailable(UnavailableReason::CollectorOnly),
+                limit_share: Some(0.25), // ceil=100, prox=1.2
+                min_floor: None,
+            }],
+        }])
+        .unwrap(),
+        ..guardrail_row.clone()
+    };
+    let (sgh, sgb) = soft_guardrail_row.effective_headroom_and_block(t0);
+    assert_eq!(sgb, None);
+    assert_eq!(sgh.expect("soft guardrail headroom").bps, 500);
+
+    // `LocalCapacity`: concurrency-only saturation (8/8 -> 0 bps) and tighter concurrency (7/8 =
+    // 1250 bps) with loose KV cache (20% used = 8000 bps).
+    let local_conc_only = QuotaConstraint::LocalCapacity {
+        id: "vllm".into(),
+        running_requests: Some(8),
+        concurrency_limit: Some(8),
+        queue_depth: Some(3),
+        kv_cache_util_pct: None,
+        prefix_cache_hit_pct: None,
+        loaded_vram_bytes: None,
+        decode_tok_per_s: None,
+    };
+    assert_eq!(local_conc_only.remaining_fraction_at(t0), Some(0.0));
+    let local_row_sat = SpareQuotaProfileRow {
+        bucket_key: "vllm:local:default".into(),
+        provider: "vllm".into(),
+        surface: "local".into(),
+        bucket_id: "default".into(),
+        pool_kind: "local_engine".into(),
+        sharing_scope: "local_instance".into(),
+        stale_after_ms: 900_000,
+        updated_ms: t0,
+        constraints: serde_json::to_value(vec![local_conc_only]).unwrap(),
+        ..Default::default()
+    };
+    let (lh0, _) = local_row_sat.effective_headroom_and_block(t0);
+    assert_eq!(lh0.expect("concurrency-only saturation").bps, 0);
+
+    let local_both = QuotaConstraint::LocalCapacity {
+        id: "vllm".into(),
+        running_requests: Some(7),
+        concurrency_limit: Some(8),
+        queue_depth: Some(0),
+        kv_cache_util_pct: Some(20.0),
+        prefix_cache_hit_pct: Some(85.0),
+        loaded_vram_bytes: None,
+        decode_tok_per_s: Some(48.0),
+    };
+    assert_eq!(local_both.remaining_fraction_at(t0), Some(0.125));
+    let local_row_both = SpareQuotaProfileRow {
+        constraints: serde_json::to_value(vec![local_both]).unwrap(),
+        ..local_row_sat
+    };
+    let (lh1, _) = local_row_both.effective_headroom_and_block(t0);
+    assert_eq!(lh1.expect("tighter of KV and concurrency").bps, 1_250);
+
+    // `Unmetered`: canonical typed variant and minimal `{"kind":"unmetered","id":"u"}` wire row.
+    for unm in [
+        serde_json::to_value(vec![QuotaConstraint::Unmetered {
+            id: "free".into(),
+            reason: UnmeteredReason::default(),
+        }])
+        .unwrap(),
+        json!([{ "kind": "unmetered", "id": "u" }]),
+    ] {
+        let u_row = SpareQuotaProfileRow {
+            constraints: unm,
+            ..guardrail_row.clone()
+        };
+        assert_eq!(u_row.effective_headroom_and_block(t0), (None, None));
+    }
 }

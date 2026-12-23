@@ -252,7 +252,7 @@ impl QuotaAdmissionClass {
     }
 }
 
-/// Tightest fresh normalized headroom reading extracted from a `quota_buckets` row.
+/// Tightest fresh normalized headroom reading extracted from a `quota_profiles` row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuotaHeadroomSignal {
     pub fraction: f64,

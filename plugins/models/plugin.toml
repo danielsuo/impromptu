@@ -253,16 +253,6 @@ mode = "observe"
 name = "models"
 access = "read_write"
 
-[[tables]]
-name = "quota_buckets"
-access = "read_write"
-file = "telemetry.db"
-
-[[tables]]
-name = "quota_samples"
-access = "read_write"
-file = "telemetry.db"
-
 [state_keys]
 read = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
 write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*"]
@@ -270,8 +260,8 @@ write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "model
 [capabilities]
 allow = ["models", "tools", "events.blocking", "events.observe", "events.emit", "tables"]
 emit_allow = ["catalog.delta", "gemini.discovered", "gemini.usage", "trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "model.swap", "model.fork"]
-read_tables = ["models", "quota_buckets", "quota_samples"]
-write_tables = ["models", "quota_buckets", "quota_samples"]
+read_tables = ["models", "quota_profiles", "quota_snapshots"]
+write_tables = ["models", "quota_profiles", "quota_snapshots"]
 allow_in_subagent = true
 
 [ui]
@@ -292,14 +282,14 @@ capabilities = [
   "ui.read",
   "ui.navigate",
   "state.read:models",
-  "state.read:quota_buckets",
-  "state.read:quota_samples",
-  "state.read:usage",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
   "state.read:agents",
   "state.read:config",
   "plugin.action:models",
 ]
-reads = ["models", "quota_buckets", "quota_samples", "usage", "agents", "config"]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "config"]
 
 [[ui.chrome]]
 id = "quota"

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct RollupBundle {
     pub slot_rollups: Vec<Value>,
     pub endpoint_rollups: Vec<Value>,
-    pub quota_bucket_rollups: Vec<Value>,
+    pub quota_profile_rollups: Vec<Value>,
     pub mine_usage_summary: Value,
 }
 
@@ -336,20 +336,32 @@ pub(super) fn source_link_key(v: &Value) -> String {
     )
 }
 
-pub(super) fn build_rollup_group_index(quota_buckets: &[Value]) -> BTreeMap<String, String> {
+pub(super) fn build_rollup_group_index(
+    quota_profiles: &[crate::events::QuotaProfile],
+) -> BTreeMap<String, String> {
     let mut index = BTreeMap::new();
-    for b in quota_buckets {
-        let group = str_field(b, "rollup_group");
-        if group.is_empty() {
+    for p in quota_profiles {
+        let Some(group) = p.rollup_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
-        }
+        };
         index.entry(group.to_ascii_lowercase()).or_insert_with(|| group.to_string());
-        let surf = str_field(b, "surface");
+        let surf = p.surface.trim();
         if !surf.is_empty() {
             index.insert(surf.to_ascii_lowercase(), group.to_string());
-            if let Some((prov, rest)) = surf.split_once(':') {
+            if !p.provider.is_empty() && !surf.contains(':') {
+                let qual = format!("{}:{surf}", p.provider);
+                index.insert(qual.to_ascii_lowercase(), group.to_string());
+                if surf.contains('+') {
+                    for part in surf.split('+').filter(|x| !x.trim().is_empty()) {
+                        index.insert(
+                            format!("{}:{part}", p.provider).to_ascii_lowercase(),
+                            group.to_string(),
+                        );
+                    }
+                }
+            } else if let Some((prov, rest)) = surf.split_once(':') {
                 if rest.contains('+') {
-                    for part in rest.split('+').filter(|p| !p.trim().is_empty()) {
+                    for part in rest.split('+').filter(|x| !x.trim().is_empty()) {
                         index.insert(
                             format!("{prov}:{part}").to_ascii_lowercase(),
                             group.to_string(),
@@ -358,9 +370,12 @@ pub(super) fn build_rollup_group_index(quota_buckets: &[Value]) -> BTreeMap<Stri
                 }
             }
         }
-        if let Some(sat) = b
-            .get("meta")
-            .and_then(|m| m.get("surface_aggregate_totals"))
+        if let Some(sat) = p
+            .meta
+            .as_ref()
+            .and_then(|m| {
+                m.get("surface_aggregate_totals").or_else(|| m.get("surfaceAggregateTotals"))
+            })
             .and_then(Value::as_object)
         {
             for s_key in sat.keys() {

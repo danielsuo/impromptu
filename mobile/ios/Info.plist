@@ -33,8 +33,6 @@
   </array>
   <key>CFBundleVersion</key>
   <string>$(CURRENT_PROJECT_VERSION)</string>
-  <key>IMPAppGroupIdentifier</key>
-  <string>$(IMP_APP_GROUP_IDENTIFIER)</string>
   <key>IMPKeychainService</key>
   <string>$(IMP_KEYCHAIN_SERVICE)</string>
   <key>ITSAppUsesNonExemptEncryption</key>

@@ -17,15 +17,24 @@ export { IMP_MODELS_QUOTA_DRAWER_TAG, IMP_MODELS_QUOTA_PILL_TAG, IMP_MODELS_QUOT
 export const MODELS_QUOTA_PILL_ID = 'models.quota_pill';
 export const MODELS_QUOTA_VIEW_ID = 'models.quota';
 export const MODELS_QUOTA_TICK_MS = 30_000;
-const READ_TABLES = Object.freeze(['models', 'quota_buckets', 'quota_samples', 'usage', 'agents', 'agent', 'actor', 'config']);
+const READ_TABLES = Object.freeze([
+    'models',
+    'quota_profiles',
+    'quota_snapshots',
+    'usage_events',
+    'agents',
+    'agent',
+    'actor',
+    'config',
+]);
 export const MODELS_QUOTA_PILL_CAPABILITIES = Object.freeze({
     capabilities: Object.freeze([
         'ui.read',
         'ui.navigate',
         'state.read:models',
-        'state.read:quota_buckets',
-        'state.read:quota_samples',
-        'state.read:usage',
+        'state.read:quota_profiles',
+        'state.read:quota_snapshots',
+        'state.read:usage_events',
         'state.read:agents',
         'state.read:agent',
         'state.read:actor',
@@ -39,9 +48,9 @@ export const MODELS_QUOTA_CAPABILITIES = Object.freeze({
         'ui.read',
         'ui.navigate',
         'state.read:models',
-        'state.read:quota_buckets',
-        'state.read:quota_samples',
-        'state.read:usage',
+        'state.read:quota_profiles',
+        'state.read:quota_snapshots',
+        'state.read:usage_events',
         'state.read:agents',
         'state.read:agent',
         'state.read:actor',
@@ -116,8 +125,8 @@ export function createHttpQuotaTransport(opts = {}) {
                 fetchJsonChecked(cl, summaryUrl, { cache: 'no-cache', signal }, 'GET /api/quota/summary'),
                 fetchJsonChecked(cl, catalogUrl, { cache: 'no-cache', signal }, 'GET /api/models/catalog'),
             ]);
-            const buckets = Array.isArray(summary['quota_buckets'])
-                ? summary['quota_buckets'].filter((b) => isRecord(b))
+            const profiles = Array.isArray(summary['quota_profiles'])
+                ? summary['quota_profiles'].filter((b) => isRecord(b))
                 : [];
             const models = Array.isArray(catalog['models'])
                 ? catalog['models'].filter((m) => isRecord(m))
@@ -128,10 +137,9 @@ export function createHttpQuotaTransport(opts = {}) {
                 baseRouting?.defaultModel ||
                 null;
             return {
-                window,
-                buckets,
+                profiles,
                 models,
-                samples: [],
+                snapshots: [],
                 usage: [],
                 routing: {
                     ...baseRouting,
@@ -144,11 +152,11 @@ export function createHttpQuotaTransport(opts = {}) {
             const url = withStoreQuery('/api/usage/series', { window, bucket: bucketKey }, opts.getStoreId);
             const data = await fetchJsonChecked(cl, url, { cache: 'no-cache', signal }, 'GET /api/usage/series');
             return {
-                samples: Array.isArray(data['samples'])
-                    ? data['samples'].filter((s) => isRecord(s))
+                snapshots: Array.isArray(data['quota_snapshots'])
+                    ? data['quota_snapshots'].filter((s) => isRecord(s))
                     : [],
-                buckets: Array.isArray(data['quota_buckets'])
-                    ? data['quota_buckets'].filter((b) => isRecord(b))
+                profiles: Array.isArray(data['quota_profiles'])
+                    ? data['quota_profiles'].filter((b) => isRecord(b))
                     : [],
             };
         },
@@ -304,8 +312,8 @@ function createHttpQuotaFeedSource(opts) {
                 ]);
                 if (seq !== loadSeq || ac.signal.aborted)
                     return;
-                const nextBuckets = Array.isArray(summary['quota_buckets'])
-                    ? summary['quota_buckets'].filter((b) => isRecord(b))
+                const nextBuckets = Array.isArray(summary['quota_profiles'])
+                    ? summary['quota_profiles'].filter((b) => isRecord(b))
                     : [];
                 const nextModels = catalog && Array.isArray(catalog['models'])
                     ? catalog['models'].filter((m) => isRecord(m))
@@ -365,13 +373,13 @@ function createHttpQuotaFeedSource(opts) {
             const data = await fetchJsonChecked(opts.client, url, { cache: 'no-cache', ...(sig ? { signal: sig } : {}) }, 'GET /api/usage/series');
             if (sig?.aborted)
                 return;
-            const samples = Array.isArray(data['samples'])
-                ? data['samples'].filter((s) => isRecord(s))
+            const snapshots = Array.isArray(data['quota_snapshots'])
+                ? data['quota_snapshots'].filter((s) => isRecord(s))
                 : [];
-            const bucketRows = Array.isArray(data['quota_buckets'])
-                ? data['quota_buckets'].filter((b) => isRecord(b))
+            const bucketRows = Array.isArray(data['quota_profiles'])
+                ? data['quota_profiles'].filter((b) => isRecord(b))
                 : [];
-            historyByBucket.set(clean, { key: cacheKey, samples, bucketRows });
+            historyByBucket.set(clean, { key: cacheKey, samples: snapshots, bucketRows });
             rebuildHistorySignals();
         }
         catch {
@@ -503,10 +511,10 @@ function createStateFeed(state, lifeSignal, opts) {
         orderBy: [{ col: 'ts_ms', dir: 'desc' }],
         limit: 2000,
     };
-    const qBuckets = http ? () => null : safeQueryTable(state, 'quota_buckets', lifeSignal);
+    const qBuckets = http ? () => null : safeQueryTable(state, 'quota_profiles', lifeSignal);
     const qModels = http ? () => null : safeQueryTable(state, 'models', lifeSignal);
-    const qSamples = http ? () => null : safeQueryTable(state, 'quota_samples', lifeSignal, newestTs);
-    const qUsage = safeQueryTable(state, 'usage', lifeSignal, newestTs);
+    const qSamples = http ? () => null : safeQueryTable(state, 'quota_snapshots', lifeSignal, newestTs);
+    const qUsage = safeQueryTable(state, 'usage_events', lifeSignal, newestTs);
     const qAgents = safeQueryTable(state, 'agents', lifeSignal);
     let qAgentNodes = () => null;
     if (state.query) {
@@ -657,9 +665,9 @@ function createStateFeed(state, lifeSignal, opts) {
             }
             : undefined;
         const next = evaluateQuotaRisk({
-            buckets,
+            profiles: buckets,
             models,
-            samples,
+            snapshots: samples,
             usage,
             agents: mergedAgents,
             ...(routing ? { routing } : {}),
@@ -809,7 +817,7 @@ function newestTelemetryStamp(snap) {
         if (grMs !== null && grMs > hi)
             hi = grMs;
     }
-    for (const s of snap.samples) {
+    for (const s of snap.snapshots) {
         if (s.ts_ms > hi)
             hi = s.ts_ms;
     }

@@ -53,6 +53,7 @@ impl EfficiencyModelRow {
 
 pub(super) struct EfficiencyQuotaProfileRow {
     bucket_key: String,
+    provider: String,
     display_name: String,
     constraints: Value,
 }
@@ -61,6 +62,7 @@ impl EfficiencyQuotaProfileRow {
     fn from_row(r: &RowData) -> Self {
         Self {
             bucket_key: col_text(r, "bucket_key"),
+            provider: col_text(r, "provider"),
             display_name: col_text(r, "display_name"),
             constraints: col_json(r, "constraints"),
         }
@@ -93,26 +95,6 @@ impl EfficiencyQuotaSnapshotRow {
                 _ => None,
             }
         })
-    }
-}
-
-pub(super) struct EfficiencyQuotaBucketRow {
-    bucket_key: String,
-    provider: String,
-    display_name: String,
-    no_limit: bool,
-    remaining_fraction: Option<f64>,
-}
-
-impl EfficiencyQuotaBucketRow {
-    fn from_row(r: &RowData) -> Self {
-        Self {
-            bucket_key: col_text(r, "bucket_key"),
-            provider: col_text(r, "provider"),
-            display_name: col_text(r, "display_name"),
-            no_limit: col_bool(r, "no_limit"),
-            remaining_fraction: col_opt_f64(r, "remaining_fraction"),
-        }
     }
 }
 
@@ -157,6 +139,7 @@ fn quota_profiles_spec() -> TableSpec {
         primary_key: "bucket_key".into(),
         columns: vec![
             ColSpec::new("bucket_key", ColType::Text),
+            ColSpec::new("provider", ColType::Text),
             ColSpec::new("display_name", ColType::Text),
             ColSpec::new("constraints", ColType::Json),
         ],
@@ -184,22 +167,6 @@ fn quota_snapshots_spec() -> TableSpec {
             unique: false,
         }],
         versioned: false,
-    }
-}
-
-fn quota_buckets_spec() -> TableSpec {
-    TableSpec {
-        name: "quota_buckets".into(),
-        primary_key: "bucket_key".into(),
-        columns: vec![
-            ColSpec::new("bucket_key", ColType::Text),
-            ColSpec::new("provider", ColType::Text),
-            ColSpec::new("display_name", ColType::Text),
-            ColSpec::new("no_limit", ColType::Bool),
-            ColSpec::nullable("remaining_fraction", ColType::Real),
-        ],
-        indexes: Vec::new(),
-        versioned: true,
     }
 }
 
@@ -476,7 +443,7 @@ pub(super) fn load_models_and_headroom(
     tel_store: Option<&Store>,
     since_ms: i64,
 ) -> Result<(Vec<EfficiencyModelRow>, BTreeMap<String, BucketHeadroom>), String> {
-    let (quota_profiles, quota_snapshots, quota_buckets) = match tel_store {
+    let (quota_profiles, quota_snapshots) = match tel_store {
         Some(ts) => {
             let profiles = try_query_rows(ts, &quota_profiles_spec(), TableQuery::new())?
                 .iter()
@@ -491,20 +458,16 @@ pub(super) fn load_models_and_headroom(
                 .iter()
                 .map(EfficiencyQuotaSnapshotRow::from_row)
                 .collect();
-            let buckets = try_query_rows(ts, &quota_buckets_spec(), TableQuery::new())?
-                .iter()
-                .map(EfficiencyQuotaBucketRow::from_row)
-                .collect();
-            (profiles, snapshots, buckets)
+            (profiles, snapshots)
         }
-        None => (Vec::new(), Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new()),
     };
     let models: Vec<EfficiencyModelRow> =
         try_query_rows(store, &models_spec(), TableQuery::new())?
             .iter()
             .map(EfficiencyModelRow::from_row)
             .collect();
-    let headroom = build_bucket_headroom(&quota_profiles, &quota_snapshots, &quota_buckets);
+    let headroom = build_bucket_headroom(&quota_profiles, &quota_snapshots);
     Ok((models, headroom))
 }
 
@@ -763,18 +726,17 @@ pub(super) fn load_reviews(store: &Store) -> Result<Vec<ReviewEntry>, String> {
 fn build_bucket_headroom(
     profiles: &[EfficiencyQuotaProfileRow],
     snapshots: &[EfficiencyQuotaSnapshotRow],
-    buckets: &[EfficiencyQuotaBucketRow],
 ) -> BTreeMap<String, BucketHeadroom> {
     let mut out: BTreeMap<String, BucketHeadroom> = BTreeMap::new();
-    for b in buckets {
-        let e = out.entry(b.bucket_key.clone()).or_default();
-        e.provider = b.provider.clone();
-        e.display_name = b.display_name.clone();
-        e.no_limit = b.no_limit;
-        e.remaining_fraction = b.remaining_fraction;
-    }
     for p in profiles {
         let e = out.entry(p.bucket_key.clone()).or_default();
+        if e.provider.is_empty() {
+            e.provider = if !p.provider.is_empty() {
+                p.provider.clone()
+            } else {
+                p.bucket_key.split(':').next().unwrap_or_default().to_string()
+            };
+        }
         if e.display_name.is_empty() {
             e.display_name = p.display_name.clone();
         }

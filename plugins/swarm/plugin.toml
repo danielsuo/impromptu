@@ -149,7 +149,7 @@ read = [
     "nodes?*",
     "edges?*",
     "tag_entries:*",
-    "table:quota_buckets?file=telemetry.db",
+    "table:quota_profiles?file=telemetry.db",
     "table:models?limit=10000",
     "swarm.locks.index",
     "swarm.review.rr_cursor",
@@ -303,7 +303,7 @@ description = "Drain queued low-priority and spare-quota backlog tasks near quot
 requires = ["store"]
 on = ["cron.tick"]
 emits = ["wake.deliver", "trace.spare_quota_dispatch", "trace.spare_quota_dream", "trace.quota_scale_changed"]
-state_reads = ["table:quota_buckets?file=telemetry.db", "table:models?limit=10000", "node:*", "nodes?*", "edges?*", "swarm.spare_quota.*"]
+state_reads = ["table:quota_profiles?file=telemetry.db", "table:models?limit=10000", "node:*", "nodes?*", "edges?*", "swarm.spare_quota.*"]
 state_writes = ["swarm.spare_quota.*"]
 
 [groups.config_schema]

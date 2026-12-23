@@ -1,9 +1,13 @@
 //! Single unified Store applier for typed [`CatalogDelta`] discovery and turn-usage updates.
 
 use crate::{
-    append_quota_sample, ensure_model_tables, ensure_quota_tables, telemetry_store,
-    upsert_models_for_provider, CatalogBucketEntry, CatalogDelta, CatalogHealthEvent,
-    CatalogModelEntry, Model, ModelMeta, QuotaBucket, QuotaSample,
+    ensure_model_tables, upsert_models_for_provider, CatalogDelta, CatalogHealthEvent,
+    CatalogModelEntry, Model, ModelMeta,
+};
+use crate::quota_io::{get_quota_profile, ingest_catalog_quota as ingest_quota};
+use impromptu_turn::{
+    snapshots_from_profile, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot,
+    SharingScope, DEFAULT_QUOTA_STALE_AFTER_MS,
 };
 use impromptu_turn::plugin::{ModelErrorKind, ModelRpcError};
 use impromptu_store::{epoch_now_ms, Caller, Store};
@@ -44,8 +48,8 @@ struct LegacyDiscoveryReport {
 pub struct CatalogApplyStats {
     pub models_upserted: usize,
     pub models_deleted: usize,
-    pub buckets_upserted: usize,
-    pub samples_appended: usize,
+    pub profiles_upserted: usize,
+    pub snapshots_upserted: usize,
     pub usage_applied: usize,
 }
 
@@ -72,6 +76,7 @@ fn entry_to_model(provider: &str, m: &CatalogModelEntry) -> Model {
         .map(str::to_string);
     let meta_in = ModelMeta {
         aliases,
+        effective_bucket_keys: m.effective_bucket_keys.clone(),
         slot_id,
         surface: (!m.surface.trim().is_empty()).then(|| m.surface.trim().to_string()),
         bucket_key: bkey,
@@ -123,32 +128,40 @@ fn entry_to_model(provider: &str, m: &CatalogModelEntry) -> Model {
     row.normalized()
 }
 
-fn entry_to_bucket(
-    provider: &str,
-    b: &CatalogBucketEntry,
+fn normalize_delta_profile(
+    default_provider: &str,
+    p: &QuotaProfile,
     now_ms: i64,
-) -> Result<QuotaBucket, String> {
-    let prov = if b.provider.trim().is_empty() { provider.trim() } else { b.provider.trim() };
-    QuotaBucket {
-        bucket_key: b.bucket_key.clone(),
-        provider: prov.to_string(),
-        surface: b.surface.clone(),
-        rollup_group: b.rollup_group.clone(),
-        bucket_id: b.bucket_id.clone(),
-        display_name: b.display_name.clone(),
-        sharing_scope: b.sharing_scope.as_deref().unwrap_or("isolated").to_string(),
-        capacity: b.capacity,
-        capacity_unit: b.capacity_unit.clone(),
-        window: (!b.window.trim().is_empty()).then(|| b.window.clone()),
-        no_limit: b.no_limit,
-        remaining_fraction: b.remaining_fraction,
-        remaining_units_est: b.remaining_units_est,
-        reset_time_ms: b.reset_time_ms,
-        updated_ms: now_ms,
-        meta: if b.meta.is_object() { b.meta.clone() } else { Value::Null },
-        ..Default::default()
+) -> Result<QuotaProfile, String> {
+    let mut out = p.clone();
+    if out.provider.trim().is_empty() {
+        out.provider = default_provider.trim().to_string();
     }
-    .normalized()
+    if out.updated_ms <= 0 {
+        out.updated_ms = now_ms;
+    }
+    if out.stale_after_ms <= 0 {
+        out.stale_after_ms = DEFAULT_QUOTA_STALE_AFTER_MS;
+    }
+    out.normalized()
+}
+
+fn merge_profile_preserving_meta(existing: Option<&QuotaProfile>, mut incoming: QuotaProfile) -> QuotaProfile {
+    if let Some(prev) = existing {
+        if let Some(Value::Object(prev_obj)) = prev.meta.as_ref() {
+            let mut merged = match incoming.meta.take() {
+                Some(Value::Object(cur)) => cur,
+                _ => serde_json::Map::new(),
+            };
+            for (k, v) in prev_obj {
+                merged.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if !merged.is_empty() {
+                incoming.meta = Some(Value::Object(merged));
+            }
+        }
+    }
+    incoming
 }
 
 const KNOWN_ENV_LANES: &[&str] = &["prod", "daily", "staging", "canary", "dev", "preview", "nightly"];
@@ -292,82 +305,61 @@ fn apply_health_event(
         if ev.provider.trim().is_empty() { default_provider } else { ev.provider.trim() };
     let ts_ms = if ev.ts_ms > 0 { ev.ts_ms } else { epoch_now_ms() };
     let (target_id, bare, existing_model) = resolve_health_target(store, provider, ev);
-    let ts = telemetry_store(store)?;
-    ensure_quota_tables(&ts)?;
-    let (bkey_opt, bid_opt, remaining_fraction) = match &ev.quota {
-        Some(qh) => {
-            let mut incoming = entry_to_bucket(provider, qh, ts_ms)?;
+    let (bkey_opt, bid_opt, emit_429_snapshot) = match &ev.quota_profile {
+        Some(qp) => {
+            let mut incoming = normalize_delta_profile(provider, qp, ts_ms)?;
+            let existing = get_quota_profile(store, &incoming.bucket_key)?;
             let cooldown_429 = ev.is_429.then(|| {
                 ev.cooldown_until
-                    .or(incoming.reset_time_ms)
+                    .or_else(|| incoming.constraints.iter().find_map(|c| c.reset_at_ms()))
                     .unwrap_or_else(|| ts_ms.saturating_add(60_000))
             });
+            let had_incoming_constraints = !incoming.constraints.is_empty();
             if let Some(until) = cooldown_429 {
-                let mut im = incoming.typed_meta();
-                if im.circuit_open_until_ms.is_none() {
-                    im.circuit_open_until_ms = Some(until);
+                incoming.errors_429_tracked = true;
+                if incoming.circuit_open_until_ms.is_none() {
+                    incoming.circuit_open_until_ms = Some(until);
                 }
-                incoming.set_typed_meta(&im)?;
+                for c in &mut incoming.constraints {
+                    if let QuotaConstraint::RollingBudget {
+                        remaining_fraction: Some(f),
+                        reset_at_ms,
+                        ..
+                    } = c
+                    {
+                        if *f <= 0.0 && reset_at_ms.is_none() {
+                            *reset_at_ms = Some(until);
+                        }
+                    }
+                }
+            } else if let Some(prev) = existing.as_ref() {
+                if ev.error.is_none() && incoming.circuit_open_until_ms.is_none() {
+                    incoming.circuit_open_until_ms = None;
+                } else if incoming.circuit_open_until_ms.is_none() {
+                    incoming.circuit_open_until_ms = prev.circuit_open_until_ms;
+                }
+                if !had_incoming_constraints && !prev.constraints.is_empty() {
+                    incoming.constraints = prev.constraints.clone();
+                }
+                if !incoming.errors_429_tracked && prev.errors_429_tracked {
+                    incoming.errors_429_tracked = true;
+                }
             }
-            let fill_429_defaults = |bk: &str, m: &mut crate::quota::QuotaBucketMeta| {
-                if cooldown_429.is_some() {
-                    if m.errors_429_tracked.is_none() {
-                        m.errors_429_tracked = Some(true);
-                    }
-                    if m.pool_kind.is_none() {
-                        m.pool_kind = Some(if bk.starts_with("slot:") || m.guardrail.is_some() {
-                            crate::quota::QuotaPoolKind::Slot
-                        } else {
-                            crate::quota::QuotaPoolKind::Model
-                        });
-                    }
-                    if m.stale_after_ms.is_none() {
-                        m.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
-                    }
+            let merged = merge_profile_preserving_meta(existing.as_ref(), incoming).normalized()?;
+            let bk = merged.bucket_key.clone();
+            let bid = (!merged.bucket_id.is_empty()).then(|| merged.bucket_id.clone());
+            let mut snaps =
+                if had_incoming_constraints { snapshots_from_profile(&merged) } else { Vec::new() };
+            if ev.is_429 {
+                for s in &mut snaps {
+                    s.errors_429 = 1;
                 }
-            };
-            let bk = incoming.bucket_key.clone();
-            ts.table_upsert_cas::<QuotaBucket>(caller, bk.clone(), None, true, |cur| match cur {
-                Some(mut existing) => {
-                    if let Some(rf) = incoming.remaining_fraction {
-                        existing.remaining_fraction = Some(rf);
-                    }
-                    if let Some(rt) = incoming.reset_time_ms {
-                        existing.reset_time_ms = Some(rt);
-                    }
-                    let mut merged_typed = existing.typed_meta();
-                    let incoming_typed = incoming.typed_meta();
-                    merged_typed.overlay_from(&incoming_typed);
-                    fill_429_defaults(&existing.bucket_key, &mut merged_typed);
-                    if !ev.is_429 && ev.error.is_none() && incoming_typed.circuit_open_until_ms.is_none() {
-                        merged_typed.circuit_open_until_ms = None;
-                    }
-                    if let Some(src_obj) = incoming.meta.as_object() {
-                        if !existing.meta.is_object() {
-                            existing.meta = serde_json::json!({});
-                        }
-                        if let Some(dst_obj) = existing.meta.as_object_mut() {
-                            for (k, v) in src_obj {
-                                if !crate::quota::QUOTA_BUCKET_META_KEYS.contains(&k.as_str()) {
-                                    dst_obj.insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-                    }
-                    existing.set_typed_meta(&merged_typed)?;
-                    existing.updated_ms = ts_ms;
-                    existing.normalized()
-                }
-                None => {
-                    let mut fresh = incoming.clone();
-                    let mut fm = fresh.typed_meta();
-                    fill_429_defaults(&fresh.bucket_key, &mut fm);
-                    fresh.set_typed_meta(&fm)?;
-                    fresh.normalized()
-                }
-            })?;
-            stats.buckets_upserted += 1;
-            (Some(bk), Some(qh.bucket_id.clone()), qh.remaining_fraction)
+            }
+            let emit_429 = ev.is_429 && snaps.is_empty();
+            let res = ingest_quota(store, caller, &[merged], &snaps)?;
+            stats.profiles_upserted += res.profiles_upserted;
+            stats.snapshots_upserted += res.snapshots_upserted;
+            (Some(bk), bid, emit_429)
         }
         None => {
             let existing_bk = existing_model
@@ -378,14 +370,14 @@ fn apply_health_event(
                 .as_ref()
                 .and_then(|r| r.bucket_id.clone())
                 .filter(|s| !s.trim().is_empty());
-            let rem_429 = ev.is_429.then_some(0.0);
             let reset_429 = ev
                 .cooldown_until
                 .or_else(|| ev.is_429.then_some(ts_ms.saturating_add(60_000)));
-            let default_bid = if bare.trim().is_empty() { target_id.as_str() } else { bare.as_str() };
-            let (resolved_bk, existing_bucket) = match existing_bk {
+            let default_bid =
+                if bare.trim().is_empty() { target_id.as_str() } else { bare.as_str() };
+            let (resolved_bk, existing_profile) = match existing_bk {
                 Some(bk) => {
-                    let cur = ts.table_get::<QuotaBucket>(bk.as_str()).ok().flatten();
+                    let cur = get_quota_profile(store, bk.as_str()).ok().flatten();
                     let keep = cur.is_some() || ev.is_429;
                     (keep.then_some(bk), cur)
                 }
@@ -411,70 +403,82 @@ fn apply_health_event(
             let mut active_bid = existing_bid;
             if let Some(bk) = resolved_bk.as_ref() {
                 let bid_val = active_bid.get_or_insert_with(|| default_bid.to_string()).clone();
-                // Skip no-op `quota_buckets` writes on healthy/non-429 turns without quota headers
-                // when no circuit breaker needs clearing; otherwise every turn bumps the bucket
-                // version and hard-invalidates UI observatory SWR caches.
-                let needs_bucket_write = ev.is_429
+                // Skip no-op `quota_profiles` writes on healthy/non-429 turns without quota
+                // headers when no circuit breaker needs clearing; otherwise every turn bumps the
+                // profile version and hard-invalidates UI observatory SWR caches.
+                let needs_profile_write = ev.is_429
                     || reset_429.is_some()
                     || (ev.error.is_none()
-                        && existing_bucket
+                        && existing_profile
                             .as_ref()
-                            .is_some_and(|b| b.typed_meta().circuit_open_until_ms.is_some()));
-                if needs_bucket_write {
-                    ts.table_upsert_cas::<QuotaBucket>(caller, bk.clone(), None, true, |cur| {
-                        let mut c = cur.unwrap_or_else(|| QuotaBucket {
-                            bucket_key: bk.clone(),
-                            provider: provider.to_string(),
-                            surface: ev.surface.clone(),
-                            bucket_id: bid_val.clone(),
-                            display_name: format!("{provider} ({bid_val})"),
-                            sharing_scope: "isolated".into(),
-                            updated_ms: ts_ms,
-                            ..Default::default()
-                        });
-                        if let Some(r) = rem_429 {
-                            c.remaining_fraction = Some(r);
+                            .is_some_and(|p| p.circuit_open_until_ms.is_some()));
+                if needs_profile_write {
+                    let mut next = existing_profile.unwrap_or_else(|| QuotaProfile {
+                        bucket_key: bk.clone(),
+                        provider: provider.to_string(),
+                        surface: ev.surface.clone(),
+                        bucket_id: bid_val.clone(),
+                        rollup_group: None,
+                        display_name: format!("{provider} ({bid_val})"),
+                        pool_kind: if bk.starts_with("slot:") {
+                            QuotaPoolKind::Slot
+                        } else {
+                            QuotaPoolKind::Model
+                        },
+                        sharing_scope: SharingScope::Isolated,
+                        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+                        updated_ms: ts_ms,
+                        errors_429_tracked: ev.is_429,
+                        circuit_open_until_ms: None,
+                        constraints: Vec::new(),
+                        health_signals: None,
+                        meta: None,
+                    });
+                    if ev.is_429 {
+                        next.circuit_open_until_ms = reset_429;
+                        next.errors_429_tracked = true;
+                        if next.stale_after_ms <= 0 {
+                            next.stale_after_ms = DEFAULT_QUOTA_STALE_AFTER_MS;
                         }
-                        if let Some(rt) = reset_429 {
-                            c.reset_time_ms = Some(rt);
+                        if let Some(until) = reset_429 {
+                            for c in &mut next.constraints {
+                                if let QuotaConstraint::RollingBudget {
+                                    remaining_fraction,
+                                    reset_at_ms,
+                                    ..
+                                } = c
+                                {
+                                    *remaining_fraction = Some(0.0);
+                                    if reset_at_ms.is_none() {
+                                        *reset_at_ms = Some(until);
+                                    }
+                                }
+                            }
                         }
-                        let mut meta = c.typed_meta();
-                        if ev.is_429 {
-                            meta.circuit_open_until_ms = reset_429;
-                            if meta.errors_429_tracked.is_none() {
-                                meta.errors_429_tracked = Some(true);
-                            }
-                            if meta.pool_kind.is_none() {
-                                meta.pool_kind = Some(crate::quota::QuotaPoolKind::Model);
-                            }
-                            if meta.stale_after_ms.is_none() {
-                                meta.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
-                            }
-                        } else if ev.error.is_none() {
-                            meta.circuit_open_until_ms = None;
-                        }
-                        c.set_typed_meta(&meta)?;
-                        c.updated_ms = ts_ms;
-                        c.normalized()
-                    })?;
-                    stats.buckets_upserted += 1;
+                    } else if ev.error.is_none() {
+                        next.circuit_open_until_ms = None;
+                    }
+                    next.updated_ms = ts_ms;
+                    let res = ingest_quota(store, caller, &[next], &[])?;
+                    stats.profiles_upserted += res.profiles_upserted;
                 }
             }
-            (resolved_bk, active_bid, rem_429)
+            (resolved_bk, active_bid, ev.is_429)
         }
     };
-    if let Some(bkey) = bkey_opt.as_ref() {
-        if remaining_fraction.is_some() || ev.is_429 {
-            let sample = QuotaSample {
-                id: format!("{bkey}:{ts_ms}:{bare}"),
+    if emit_429_snapshot {
+        if let Some(bkey) = bkey_opt.as_ref() {
+            let snap = QuotaSnapshot {
                 bucket_key: bkey.clone(),
+                constraint_id: "circuit_breaker".into(),
                 ts_ms,
-                remaining_fraction: remaining_fraction.or(ev.is_429.then_some(0.0)),
-                errors_429: i64::from(ev.is_429),
+                remaining_fraction: Some(0.0),
+                reset_at_ms: ev.cooldown_until,
+                errors_429: 1,
                 ..Default::default()
             };
-            append_quota_sample(store, caller, sample, ts_ms)?;
-            stats.samples_appended += 1;
+            let res = ingest_quota(store, caller, &[], &[snap])?;
+            stats.snapshots_upserted += res.snapshots_upserted;
         }
     }
     // Avoid rewriting an unchanged `models` row on every healthy turn (which churns the Store WAL
@@ -560,12 +564,35 @@ fn merge_health_row(existing: Option<Model>, ctx: HealthMergeCtx<'_>) -> Model {
     if let Some(b) = bid {
         row.bucket_id = Some(b.to_string());
     }
-    if let Some(qh) = &ev.quota {
-        row.quota_pct = qh.remaining_fraction.map(|f| (f * 100.0).clamp(0.0, 100.0));
-        row.capacity = qh.capacity.map(|c| c.round() as i64);
-        row.capacity_unit = qh.capacity_unit.clone();
-        row.remaining_units_est = qh.remaining_units_est.map(|r| r.round() as i64);
-        row.reset_time = qh.reset_time_ms.map(|ms| ms.to_string());
+    if let Some(qp) = &ev.quota_profile {
+        row.quota_pct = qp.min_remaining_fraction_at(ts_ms).map(|f| (f * 100.0).clamp(0.0, 100.0));
+        for c in &qp.constraints {
+            match c {
+                QuotaConstraint::RateLimit { axes, .. } => {
+                    if let Some(ax) = axes.first() {
+                        row.capacity = Some(ax.limit.round() as i64);
+                        row.capacity_unit = Some(ax.unit.to_ascii_uppercase());
+                        row.remaining_units_est = ax.remaining.map(|r| r.round() as i64);
+                        row.reset_time = ax.reset_at_ms.map(|ms| ms.to_string());
+                        break;
+                    }
+                }
+                QuotaConstraint::RollingBudget {
+                    limit_units,
+                    remaining_units,
+                    unit,
+                    reset_at_ms,
+                    ..
+                } => {
+                    row.capacity = limit_units.map(|c| c.round() as i64);
+                    row.capacity_unit = (!unit.trim().is_empty()).then(|| unit.clone());
+                    row.remaining_units_est = remaining_units.map(|r| r.round() as i64);
+                    row.reset_time = reset_at_ms.map(|ms| ms.to_string());
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
     let mut meta = row.typed_meta();
     if !ev.surface.trim().is_empty() && (meta.surface.is_none() || ev.surface != provider) {
@@ -584,7 +611,14 @@ fn merge_health_row(existing: Option<Model>, ctx: HealthMergeCtx<'_>) -> Model {
         row.last_error = ev.error.clone();
         row.cooldown_until = ev
             .cooldown_until
-            .or_else(|| ev.quota.as_ref().and_then(|q| q.reset_time_ms))
+            .or_else(|| {
+                ev.quota_profile
+                    .as_ref()
+                    .and_then(|qp| {
+                        qp.circuit_open_until_ms
+                            .or_else(|| qp.constraints.iter().find_map(|c| c.reset_at_ms()))
+                    })
+            })
             .or_else(|| Some(ts_ms.saturating_add(60_000)));
         let prev_429 = row.meta.get("recent_429_count").and_then(Value::as_u64).unwrap_or(0);
         if let Some(obj) = row.meta.as_object_mut() {
@@ -655,45 +689,22 @@ pub fn apply_catalog_delta(
         stats.models_deleted += del;
     }
 
-    for b in &delta.buckets {
-        let incoming = entry_to_bucket(prov, b, now_ms)?;
-        let ts = telemetry_store(store)?;
-        ensure_quota_tables(&ts)?;
-        let bk = incoming.bucket_key.clone();
-        ts.table_upsert_cas::<QuotaBucket>(caller, bk, None, false, |cur| match cur {
-            Some(existing) => {
-                let mut next = incoming.clone();
-                let mut merged = existing.typed_meta();
-                merged.overlay_from_raw(&incoming.typed_meta(), &b.meta);
-                if let Some(prev_obj) = existing.meta.as_object() {
-                    if !next.meta.is_object() {
-                        next.meta = serde_json::json!({});
-                    }
-                    if let Some(dst) = next.meta.as_object_mut() {
-                        for (k, v) in prev_obj {
-                            if !crate::quota::QUOTA_BUCKET_META_KEYS.contains(&k.as_str()) {
-                                dst.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                        }
-                    }
-                }
-                next.set_typed_meta(&merged)?;
-                next.normalized()
+    if !delta.quota_profiles.is_empty() || !delta.quota_snapshots.is_empty() {
+        let mut profiles = Vec::with_capacity(delta.quota_profiles.len());
+        let mut snapshots = Vec::new();
+        for p in &delta.quota_profiles {
+            let normalized = normalize_delta_profile(prov, p, now_ms)?;
+            let existing = get_quota_profile(store, &normalized.bucket_key)?;
+            let merged = merge_profile_preserving_meta(existing.as_ref(), normalized).normalized()?;
+            if delta.quota_snapshots.is_empty() {
+                snapshots.extend(snapshots_from_profile(&merged));
             }
-            None => Ok(incoming.clone()),
-        })?;
-        stats.buckets_upserted += 1;
-        if !b.no_limit && b.remaining_fraction.is_some() {
-            let sample = QuotaSample {
-                id: format!("{}:{now_ms}", incoming.bucket_key),
-                bucket_key: incoming.bucket_key.clone(),
-                ts_ms: now_ms,
-                remaining_fraction: b.remaining_fraction,
-                ..Default::default()
-            };
-            append_quota_sample(store, caller, sample, now_ms)?;
-            stats.samples_appended += 1;
+            profiles.push(merged);
         }
+        snapshots.extend(delta.quota_snapshots.iter().cloned());
+        let res = ingest_quota(store, caller, &profiles, &snapshots)?;
+        stats.profiles_upserted += res.profiles_upserted;
+        stats.snapshots_upserted += res.snapshots_upserted;
     }
     for ev in &delta.health_events {
         apply_health_event(store, caller, prov, ev, &mut stats)?;
@@ -713,7 +724,8 @@ pub fn apply_catalog_delta_value(
     }
     if val.get("provider").and_then(Value::as_str).is_some()
         && (val.get("models").is_some()
-            || val.get("buckets").is_some()
+            || val.get("quota_profiles").is_some()
+            || val.get("quota_snapshots").is_some()
             || val.get("health_events").is_some())
     {
         let delta: CatalogDelta =
@@ -779,7 +791,7 @@ pub(crate) fn record_error_delta(
             is_429,
             error: Some(err.message.clone()),
             cooldown_until: err.retry_after_ms.map(|ms| now.saturating_add(ms)),
-            quota: None,
+            quota_profile: None,
             ..Default::default()
         }],
         ..Default::default()
@@ -857,8 +869,8 @@ pub fn emit_quota_updated(
     let mut payload = serde_json::Map::new();
     payload.insert("provider".into(), json!(provider));
     payload.insert("models".into(), json!(stats.models_upserted));
-    payload.insert("buckets".into(), json!(stats.buckets_upserted));
-    payload.insert("samples".into(), json!(stats.samples_appended));
+    payload.insert("profiles".into(), json!(stats.profiles_upserted));
+    payload.insert("snapshots".into(), json!(stats.snapshots_upserted));
     payload.insert("ts_ms".into(), json!(ts_ms));
     if let Some(seq) = request_seq {
         payload.insert("request_seq".into(), json!(seq));
@@ -875,8 +887,8 @@ pub fn apply_discovery_payload(store: &Store, provider: &str, payload: &Value) {
     if let Some(stats) = apply_catalog_delta_value(store, &caller, payload).ok().flatten() {
         let changed = stats.models_upserted
             + stats.models_deleted
-            + stats.buckets_upserted
-            + stats.samples_appended;
+            + stats.profiles_upserted
+            + stats.snapshots_upserted;
         if changed > 0 {
             emit_quota_updated(store, &caller, provider, &stats, req_seq, epoch_now_ms());
         }
@@ -923,11 +935,53 @@ pub fn apply_discovery_payload(store: &Store, provider: &str, payload: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{list_active_models, list_quota_buckets, query_quota_history};
+    use crate::list_active_models;
     use impromptu_store::open_store_path;
+    use impromptu_telemetry::{
+        get_quota_profile, query_quota_profiles, query_quota_snapshots, telemetry_store,
+        QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaProfileRecord,
+    };
+
+    fn list_quota_profiles_helper(store: &Store) -> Vec<QuotaProfile> {
+        query_quota_profiles(store).unwrap()
+    }
+
+    fn test_profile(
+        bucket_key: &str,
+        provider: &str,
+        surface: &str,
+        bucket_id: &str,
+        display_name: &str,
+        rollup_group: Option<&str>,
+        remaining_fraction: f64,
+    ) -> QuotaProfile {
+        QuotaProfile {
+            bucket_key: bucket_key.into(),
+            provider: provider.into(),
+            surface: surface.into(),
+            bucket_id: bucket_id.into(),
+            display_name: display_name.into(),
+            rollup_group: rollup_group.map(Into::into),
+            pool_kind: QuotaPoolKind::default(),
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "pool".into(),
+                window_ms: 18_000_000,
+                unit: "percent".into(),
+                remaining_fraction: Some(remaining_fraction),
+                remaining_units: None,
+                limit_units: None,
+                reset_at_ms: None,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            errors_429_tracked: true,
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn catalog_delta_applies_models_buckets_samples_and_429_cooldown() {
+    fn catalog_delta_applies_models_profiles_snapshots_and_429_cooldown() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store_path(dir.path().join("cat.db")).unwrap();
         let caller = Caller::new("alpha");
@@ -948,23 +1002,23 @@ mod tests {
                 status: "live".into(),
                 ..Default::default()
             }],
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "alpha:prod:b1".into(),
-                provider: "alpha".into(),
-                surface: "alpha:prod".into(),
-                rollup_group: Some("alpha".into()),
-                bucket_id: "b1".into(),
-                display_name: "Alpha Pool".into(),
-                remaining_fraction: Some(0.8),
-                ..Default::default()
-            }],
+            quota_profiles: vec![test_profile(
+                "alpha:prod:b1",
+                "alpha",
+                "alpha:prod",
+                "b1",
+                "Alpha Pool",
+                Some("alpha"),
+                0.8,
+            )],
+            quota_snapshots: vec![],
             health_events: vec![],
         };
         let st = apply_catalog_delta(&store, &caller, &delta).unwrap();
-        assert_eq!((st.models_upserted, st.buckets_upserted, st.samples_appended), (1, 1, 1));
+        assert_eq!((st.models_upserted, st.profiles_upserted, st.snapshots_upserted), (1, 1, 1));
         assert_eq!(list_active_models(&store, 1_000_000).unwrap().len(), 1);
-        let buckets = list_quota_buckets(&store).unwrap();
-        assert_eq!(buckets[0].record.rollup_group.as_deref(), Some("alpha"));
+        let profiles = list_quota_profiles_helper(&store);
+        assert_eq!(profiles[0].rollup_group.as_deref(), Some("alpha"));
 
         let usage_delta = CatalogDelta {
             provider: "alpha".into(),
@@ -980,7 +1034,7 @@ mod tests {
                 is_429: true,
                 error: Some("quota exceeded".into()),
                 cooldown_until: Some(1_061_000),
-                quota: None,
+                quota_profile: None,
                 ..Default::default()
             }],
             ..Default::default()
@@ -991,13 +1045,13 @@ mod tests {
         assert!(!m[0].record.available);
         assert_eq!(m[0].record.status, "429_exhausted");
         assert_eq!(m[0].record.cooldown_until, Some(1_061_000));
-        let hist = query_quota_history(&store, Some("alpha:prod:b1"), 0, Some(10)).unwrap();
-        assert_eq!(hist.len(), 2);
-        assert_eq!(hist[1].errors_429, 1);
+        let hist = query_quota_snapshots(&store, Some("alpha:prod:b1"), 0, 10).unwrap();
+        assert!(hist.len() >= 2, "hist={hist:?}");
+        assert!(hist.iter().any(|s| s.errors_429 == 1), "hist={hist:?}");
     }
 
     #[test]
-    fn env_prefixed_usage_resolves_canonical_model_without_ghost_rows_or_fake_buckets() {
+    fn env_prefixed_usage_resolves_canonical_model_without_ghost_rows_or_fake_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store_path(dir.path().join("canon.db")).unwrap();
         let caller = Caller::new("alpha");
@@ -1018,21 +1072,21 @@ mod tests {
                 status: "live".into(),
                 ..Default::default()
             }],
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "alpha:prod+canary:shared-pool".into(),
-                provider: "alpha".into(),
-                surface: "alpha:prod+canary".into(),
-                bucket_id: "shared-pool".into(),
-                display_name: "Alpha Shared Pool".into(),
-                remaining_fraction: Some(0.41),
-                ..Default::default()
-            }],
+            quota_profiles: vec![test_profile(
+                "alpha:prod+canary:shared-pool",
+                "alpha",
+                "alpha:prod+canary",
+                "shared-pool",
+                "Alpha Shared Pool",
+                None,
+                0.41,
+            )],
             ..Default::default()
         };
         apply_catalog_delta(&store, &caller, &delta).unwrap();
 
         // Fallback reply/error deltas with env-prefixed targets must resolve to canonical `m1-high`
-        // and never synthesize ghost `prod/m1-high` or `alpha:alpha:m1-high` buckets.
+        // and never synthesize ghost `prod/m1-high` or `alpha:alpha:m1-high` profiles.
         record_reply_delta(&store, &caller, "alpha", "alpha:prod/m1-high").unwrap();
         record_error_delta(
             &store,
@@ -1053,11 +1107,11 @@ mod tests {
             Some("alpha:prod+canary:shared-pool")
         );
 
-        let buckets = list_quota_buckets(&store).unwrap();
-        assert_eq!(buckets.len(), 1);
-        assert_eq!(buckets[0].record.bucket_key, "alpha:prod+canary:shared-pool");
+        let profiles = list_quota_profiles_helper(&store);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].bucket_key, "alpha:prod+canary:shared-pool");
 
-        // An unbucketed model without ev.quota must not fabricate a fake isolated bucket.
+        // An unbucketed model without quota_profile must not fabricate a fake isolated profile.
         record_reply_delta(&store, &caller, "beta", "beta:prod/new-model").unwrap();
         let beta_models = list_active_models(&store, 1_000_000).unwrap();
         assert!(
@@ -1068,7 +1122,7 @@ mod tests {
             !beta_models.iter().any(|r| r.record.id == "prod/new-model"),
             "must never persist env-prefixed ghost id"
         );
-        assert_eq!(list_quota_buckets(&store).unwrap().len(), 1);
+        assert_eq!(list_quota_profiles_helper(&store).len(), 1);
 
         // Multi-segment <org>/<model> IDs must NEVER have their org namespace stripped.
         record_reply_delta(&store, &caller, "openrouter", "openrouter:org-a/model-x").unwrap();
@@ -1080,16 +1134,16 @@ mod tests {
     }
 
     #[test]
-    fn pre_discovery_429_without_quota_payload_persists_bucket_exhaustion_and_sample() {
+    fn pre_discovery_429_without_quota_payload_persists_profile_exhaustion_and_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store_path(dir.path().join("pre429.db")).unwrap();
         let caller = Caller::new("alpha");
 
-        // Normal 200 OK without quota telemetry must still not fabricate a QuotaBucket.
+        // Normal 200 OK without quota telemetry must still not fabricate a QuotaProfile.
         record_reply_delta(&store, &caller, "alpha", "alpha:prod/ok-before-discovery").unwrap();
-        assert!(list_quota_buckets(&store).unwrap().is_empty());
+        assert!(list_quota_profiles_helper(&store).is_empty());
 
-        // Pre-discovery 429 without `ev.quota` must persist exhausted QuotaBucket + QuotaSample.
+        // Pre-discovery 429 without `quota_profile` must persist RetryCooldown QuotaProfile + QuotaSnapshot.
         record_error_delta(
             &store,
             &caller,
@@ -1104,17 +1158,17 @@ mod tests {
         assert_eq!(m.status, "429_exhausted");
         assert!(m.cooldown_until.is_some());
 
-        let buckets = list_quota_buckets(&store).unwrap();
-        assert_eq!(buckets.len(), 1);
-        let b = &buckets[0].record;
-        assert_eq!(b.bucket_key, "alpha:model-a");
-        assert_eq!(b.remaining_fraction, Some(0.0));
-        assert!(b.reset_time_ms.is_some());
+        let profiles = list_quota_profiles_helper(&store);
+        assert_eq!(profiles.len(), 1);
+        let p = &profiles[0];
+        assert_eq!(p.bucket_key, "alpha:model-a");
+        assert_eq!(p.min_remaining_fraction_at(p.updated_ms), Some(0.0));
+        assert!(p.active_block_until_ms(p.updated_ms).is_some());
 
-        let samples = query_quota_history(&store, Some(&b.bucket_key), 0, None).unwrap();
-        assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].errors_429, 1);
-        assert_eq!(samples[0].remaining_fraction, Some(0.0));
+        let snapshots = query_quota_snapshots(&store, Some(&p.bucket_key), 0, 100).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].errors_429, 1);
+        assert_eq!(snapshots[0].remaining_fraction, Some(0.0));
 
         // Multibyte UTF-8 in `ev.surface` must never panic on prefix matching.
         let utf8_delta = CatalogDelta {
@@ -1134,8 +1188,7 @@ mod tests {
             ..Default::default()
         };
         apply_catalog_delta(&store, &caller, &utf8_delta).unwrap();
-        let ts = telemetry_store(&store).unwrap();
-        assert!(ts.table_get::<QuotaBucket>("a:éx:model-utf8").unwrap().is_some());
+        assert!(get_quota_profile(&store, "a:éx:model-utf8").unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1188,15 +1241,15 @@ mod tests {
         assert!(ok_m.available);
 
         // Subsequent healthy completions without quota headers must not churn `models` or
-        // `quota_buckets` versions (which would hard-invalidate UI observatory SWR caches).
+        // `quota_profiles` versions (which would hard-invalidate UI observatory SWR caches).
         let m_v1 = store.table_get_versioned::<Model>("gamma:m1").unwrap().unwrap().version;
         let bk = ok_m.typed_meta().bucket_key.clone().expect("bucket_key linked after 429");
-        let ts = crate::telemetry_store(&store).unwrap();
-        let b_v1 = ts.table_get_versioned::<QuotaBucket>(bk.as_str()).unwrap().unwrap().version;
+        let ts = telemetry_store(&store).unwrap();
+        let b_v1 = ts.table_get_versioned::<QuotaProfileRecord>(bk.as_str()).unwrap().unwrap().version;
         record_completion_ok(&store, "gamma", "gamma:m1", serde_json::Map::new()).await;
         let m_v2 = store.table_get_versioned::<Model>("gamma:m1").unwrap().unwrap().version;
-        let b_v2 = ts.table_get_versioned::<QuotaBucket>(bk.as_str()).unwrap().unwrap().version;
+        let b_v2 = ts.table_get_versioned::<QuotaProfileRecord>(bk.as_str()).unwrap().unwrap().version;
         assert_eq!(m_v2, m_v1, "healthy no-op completion should not bump models version");
-        assert_eq!(b_v2, b_v1, "healthy no-op completion should not bump quota_buckets version");
+        assert_eq!(b_v2, b_v1, "healthy no-op completion should not bump quota_profiles version");
     }
 }

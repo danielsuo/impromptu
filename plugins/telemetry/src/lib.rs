@@ -4,7 +4,9 @@
 pub mod contract;
 pub mod events;
 pub mod ingest;
+pub mod provider_quota;
 pub mod query;
+pub mod quota_burn;
 pub mod quota_types;
 pub mod rollups;
 pub mod rollups_store;
@@ -16,20 +18,44 @@ pub mod views;
 use chrono::Utc;
 use contract::{
     declared_callbacks, declared_tables, parse_null_default, IngestQuotaParams, IngestQuotaResult,
-    IngestUsageParams, IngestUsageResult, TelemetryIoStdoutPayload, TelemetryJsonlEvent,
+    IngestUsageParams, IngestUsageResult, QuotaProfilesParams, QuotaProfilesResult,
+    QuotaSnapshotsParams, QuotaSnapshotsResult, TelemetryIoStdoutPayload, TelemetryJsonlEvent,
     TelemetryPluginConfig, CONFIG_SECTION, EVENT_APP_SHUTDOWN, EVENT_APP_START, EVENT_IO_STDOUT,
     EVENT_MODEL_CHUNK, EVENT_MODEL_ERROR, EVENT_MODEL_THOUGHT, EVENT_STEP_DONE, EVENT_TOOL_DONE,
     EVENT_TURN_DENIED, EVENT_TURN_DONE, EVENT_TURN_START, METHOD_TELEMETRY_INGEST_QUOTA,
-    METHOD_TELEMETRY_INGEST_USAGE, PLUGIN_NAME, PLUGIN_VERSION, TABLE_MODELS, TABLE_QUOTA_PROFILES,
-    TABLE_QUOTA_SNAPSHOTS, TABLE_USAGE_EVENTS, TABLE_USAGE_SOURCE_CURSORS,
+    METHOD_TELEMETRY_INGEST_USAGE, METHOD_TELEMETRY_QUOTA_PROFILES,
+    METHOD_TELEMETRY_QUOTA_SNAPSHOTS, PLUGIN_NAME, PLUGIN_VERSION, TABLE_MODELS,
+    TABLE_QUOTA_PROFILES, TABLE_QUOTA_SNAPSHOTS, TABLE_USAGE_EVENTS, TABLE_USAGE_SOURCE_CURSORS,
 };
 pub use events::{
-    harness_transcript_event_id, live_turn_event_id, provider_sync_event_id, CallOutcome,
-    CapabilityValue, ContextTier, CostAccounting, DerivationKind, GuardrailAxis, GuardrailAxisKind,
-    GuardrailCompleteness, ModalityTokens, ModelTargetRef, ObservationProvenance, OverflowPolicy,
-    PoolHealthSignals, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot, RateAxisLimit,
-    RateLimitSource, SharingScope, SourceKind, TokenUsage, UnavailableReason, UnmeteredReason,
-    UsageEvent, WeightedUnits,
+    canonical_quota_bucket_key, derive_guardrail_share, harness_transcript_event_id,
+    headline_pressure_across_profiles, live_turn_event_id, provider_sync_event_id,
+    split_quota_bucket_key, CallOutcome, CapabilityValue, ConstraintPressure, ContextTier,
+    CostAccounting, DerivationKind, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness,
+    ModalityTokens, ModelTargetRef, ObservationProvenance, OverflowPolicy, PoolHealthSignals,
+    QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot, RateAxisLimit, RateLimitSource,
+    SharingScope, SourceKind, TokenUsage, UnavailableReason, UnmeteredReason, UsageEvent,
+    WeightedUnits,
+};
+pub use provider_quota::{
+    anthropic_itpm_charged_tokens, classify_anthropic_context_tier, classify_openai_context_tier,
+    compute_anthropic_cost, extract_openai_response_meta, parse_anthropic_ratelimit_headers,
+    parse_duration_ms, parse_gemini_quota_response, parse_gemini_usage_metadata,
+    parse_local_prometheus_metrics, parse_ollama_completion_metrics, parse_ollama_ps_json,
+    parse_openai_ratelimit_headers, parse_provider_quota_observation, parse_ratelimit_reset_ms,
+    parse_retry_after_ms, parse_sglang_prometheus_metrics, parse_vllm_prometheus_metrics,
+    unreachable_local_engine_profile, AnthropicPricingRates, OllamaCompletionMetrics,
+    ANTHROPIC_LONG_CONTEXT_TOKENS, API_HEADER_STALE_AFTER_MS, GEMINI_LONG_CONTEXT_TOKENS,
+    LOCAL_ENGINE_STALE_AFTER_MS, OPENAI_DEFAULT_LONG_CONTEXT_TOKENS,
+};
+pub use quota_burn::{
+    apply_reset_epoch_burn, compute_eta_to_exhaust_ms, compute_reset_epoch_burn,
+    hydrate_profile_burn_from_store, overlay_local_mine_from_rollups, snapshots_from_profile,
+    ConstraintBurnEstimate, GuardrailHealth, GuardrailSeriesPoint, QuotaDialSignal, QuotaMetric5m,
+    QuotaProfileMeta, QuotaSourceLink, SlotWindowSummary, MAX_ETA_EXHAUST_MS, MAX_QUOTA_SNAPSHOTS_PER_CONSTRAINT, MAX_QUOTA_SNAPSHOT_QUERY_LIMIT,
+    QUOTA_BURN_MIN_SPAN_MS, QUOTA_BURN_WINDOW_LABEL, QUOTA_BURN_WINDOW_MS, QUOTA_DIAL_DEFAULT_MODE,
+    QUOTA_RESET_CYCLE_TOLERANCE_MS, QUOTA_RESET_JUMP_FRACTION, QUOTA_SNAPSHOT_RETENTION_MS,
+    TRAILING_5M_WINDOW_MS,
 };
 use impromptu_core::config::{opt_trimmed, resolve_path, state_dir, try_load_config_section};
 use impromptu_core::lock_or_recover;
@@ -63,12 +89,15 @@ pub use usage_cursors::{
     migrate_legacy_usage_cursors_from_primary, safe_tail_seek_offset, FileStat, UsageSourceCursor,
 };
 pub use usage_events_store::{
-    agent_model_from_row, build_live_usage_event, ensure_usage_events_tables,
-    ensure_usage_events_tables as ensure_telemetry_tables, ingest_quota, ingest_usage,
-    migrate_legacy_usage_to_events, prune_usage_events, query_quota_profiles,
-    query_quota_snapshots, query_usage_events, query_usage_events_filtered, read_str_step,
-    telemetry_store, IngestQuotaStats, IngestUsageStats, LiveEventContext, QuotaProfileRecord,
-    QuotaSnapshotRecord, UsageEventQuery, UsageEventRecord, MAX_USAGE_QUERY_LIMIT,
+    agent_model_from_row, build_live_usage_event, delete_quota_profile, drop_legacy_quota_tables,
+    ensure_usage_events_tables, ensure_usage_events_tables as ensure_telemetry_tables,
+    get_quota_profile, ingest_quota, ingest_usage, migrate_legacy_usage_to_events,
+    prune_quota_snapshots, prune_usage_events, query_quota_profiles,
+    query_quota_profiles_with_burn,
+    query_quota_snapshots, query_quota_snapshots_filtered, query_usage_events,
+    query_usage_events_filtered, read_str_step, telemetry_store, IngestQuotaStats,
+    IngestUsageStats, LiveEventContext, QuotaProfileRecord, QuotaSnapshotRecord, UsageEventQuery,
+    UsageEventRecord, MAX_USAGE_QUERY_LIMIT,
 };
 pub const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 
@@ -80,13 +109,12 @@ pub fn telemetry_db_path_for_store(store_path: &Path) -> PathBuf {
 pub use query::{ModelMetaLookup, UsageGroupBy};
 pub use quota_types::{
     compute_errors_429_cap, slot_windows_serde, BudgetRule, BudgetUnit, ContextSummary,
-    CostSummary, LatencyStats, QuotaCardState, QuotaCardView, QuotaLedger, QuotaUsageResponse,
-    QuotaWindow, RequestSummary, ResetKind, RollingBudget, SummaryReport, TokenSummary, UsageRow,
-    DEFAULT_USAGE_WINDOW_MS,
+    CostSummary, LatencyStats, QuotaLedger, QuotaUsageResponse, QuotaWindow, RequestSummary,
+    ResetKind, RollingBudget, SummaryReport, TokenSummary, UsageRow, DEFAULT_USAGE_WINDOW_MS,
 };
 pub use rollups::{
-    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_buckets,
-    project_quota_bucket_rollups, RollupBundle, COARSE_QUOTA_STALE_AFTER_MS,
+    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_profiles,
+    project_quota_profile_rollups, RollupBundle, COARSE_QUOTA_STALE_AFTER_MS,
     DEFAULT_QUOTA_STALE_AFTER_MS,
 };
 pub use rollups_store::{
@@ -327,13 +355,15 @@ impl Telemetry {
                     "model": model_val,
                     "provider": provider_val,
                     "bucket_key": p["bucket_key"],
-                    "regime": p["regime"],
+                    "constraint_id": p["constraint_id"],
+                    "constraint_kind": p["constraint_kind"],
+                    "headroom_fraction": p["headroom_fraction"],
                     "pool_kind": p["pool_kind"],
                     "status": p["status"],
                     "error_kind": p["error_kind"],
                     "cooldown_ms": p["cooldown_ms"],
                     "until_ms": p["until_ms"],
-                    "reset_time_ms": p["reset_time_ms"],
+                    "reset_at_ms": p["reset_at_ms"],
                     "errors_429_tracked": p["errors_429_tracked"],
                     "errors_429": p["errors_429"],
                     "slot_id": p["slot_id"],
@@ -643,7 +673,9 @@ fn plugin_builder_with_runtime(
     let (rt_obs, cfg_obs, slot_obs, hm_obs, utx_obs) =
         (runtime.clone(), cfg_owned.clone(), slot.clone(), host_meta.clone(), usage_tx.clone());
     let (slot_iu, hm_iu) = (slot.clone(), host_meta.clone());
-    let (slot_iq, hm_iq) = (slot.clone(), host_meta);
+    let (slot_iq, hm_iq) = (slot.clone(), host_meta.clone());
+    let (slot_qp, hm_qp) = (slot.clone(), host_meta.clone());
+    let (slot_qs, hm_qs) = (slot.clone(), host_meta);
     let (rt_ev, cfg_ev, utx_ev) = (runtime, cfg_owned, usage_tx.clone());
 
     let get_or_init = |rt: &Arc<Mutex<Option<TelemetryRuntime>>>,
@@ -725,6 +757,40 @@ fn plugin_builder_with_runtime(
                         meta.state_dir.as_deref(),
                         &params.profiles,
                         &params.snapshots,
+                    )
+                    .await
+                }
+            },
+        )
+        .rpc_method::<QuotaProfilesParams, QuotaProfilesResult, _, _>(
+            METHOD_TELEMETRY_QUOTA_PROFILES,
+            move |params: QuotaProfilesParams| {
+                let slot = slot_qp.clone();
+                let hm = hm_qp.clone();
+                async move {
+                    let meta = lock_or_recover(&hm).clone();
+                    query_quota_profiles_via_rpc_or_local(
+                        &slot,
+                        meta.store_target.as_deref(),
+                        meta.state_dir.as_deref(),
+                        params,
+                    )
+                    .await
+                }
+            },
+        )
+        .rpc_method::<QuotaSnapshotsParams, QuotaSnapshotsResult, _, _>(
+            METHOD_TELEMETRY_QUOTA_SNAPSHOTS,
+            move |params: QuotaSnapshotsParams| {
+                let slot = slot_qs.clone();
+                let hm = hm_qs.clone();
+                async move {
+                    let meta = lock_or_recover(&hm).clone();
+                    query_quota_snapshots_via_rpc_or_local(
+                        &slot,
+                        meta.store_target.as_deref(),
+                        meta.state_dir.as_deref(),
+                        params,
                     )
                     .await
                 }
@@ -965,6 +1031,7 @@ async fn persist_step_usage_via_rpc(
             }
         }
         let managed_cursors = build_managed_session_cursors(&managed_sids, ts_ms);
+        let live_quota = extract_live_provider_quota(&ev, &payload, ts_ms);
         if let Some(store_path) = local_sqlite_store_path(store_target) {
             let actor = if clean_agent.is_empty() {
                 PLUGIN_NAME.to_string()
@@ -977,6 +1044,9 @@ async fn persist_step_usage_via_rpc(
                 let store = open_store_path(&store_path)?;
                 let caller = Caller::new(&actor);
                 let out = ingest_usage(&store, &caller, &[ev])?;
+                if let Some((profile, snaps)) = live_quota {
+                    let _ = ingest_quota(&store, &caller, &[profile], &snaps);
+                }
                 if !managed_cursors.is_empty() {
                     if let Ok(target) = telemetry_store(&store) {
                         let _ = target.ensure_record_table::<UsageSourceCursor>();
@@ -1006,24 +1076,114 @@ async fn persist_step_usage_via_rpc(
                 Ok(Err(e)) => eprintln!("[telemetry] usage_events local store ingest error: {e}"),
                 Err(e) => eprintln!("[telemetry] usage_events local join error: {e}"),
             }
-        } else if let Err(e) = ingest_usage_via_rpc_peer(peer, &[ev]).await {
-            if !is_store_unattached_or_denied(&e) {
-                eprintln!("[telemetry] usage_events store ingest error: {e}");
+        } else {
+            if let Err(e) = ingest_usage_via_rpc_peer(peer, &[ev]).await {
+                if !is_store_unattached_or_denied(&e) {
+                    eprintln!("[telemetry] usage_events store ingest error: {e}");
+                }
+            } else if !managed_cursors.is_empty() {
+                for cur in &managed_cursors {
+                    if let Ok(row) = serde_json::to_value(cur) {
+                        let _ = store_table_put_in_telemetry_db(
+                            peer,
+                            TABLE_USAGE_SOURCE_CURSORS,
+                            &cur.key,
+                            row,
+                        )
+                        .await;
+                    }
+                }
             }
-        } else if !managed_cursors.is_empty() {
-            for cur in &managed_cursors {
-                if let Ok(row) = serde_json::to_value(cur) {
-                    let _ = store_table_put_in_telemetry_db(
-                        peer,
-                        TABLE_USAGE_SOURCE_CURSORS,
-                        &cur.key,
-                        row,
-                    )
-                    .await;
+            if let Some((profile, snaps)) = live_quota {
+                let _ = ingest_quota_via_rpc_peer(peer, &[profile], &snaps).await;
+            }
+        }
+    }
+}
+
+/// Extracts a live compositional [`QuotaProfile`] and its [`QuotaSnapshot`] rows from an event
+/// payload carrying OpenAI/Anthropic/Gemini rate-limit headers, vLLM/SGLang Prometheus `/metrics`,
+/// or Ollama `/api/ps` payloads (or explicit local probe failure markers).
+pub fn extract_live_provider_quota(
+    ev: &UsageEvent,
+    payload: &Value,
+    now_ms: i64,
+) -> Option<(QuotaProfile, Vec<QuotaSnapshot>)> {
+    let provider = ev.target.provider.trim();
+    if provider.is_empty() {
+        return None;
+    }
+    let surface = {
+        let s = ev.target.endpoint.trim();
+        if s.is_empty() { "api" } else { s }
+    };
+    let bk_raw = ev.target.bucket_key.trim();
+    let bucket_id = bk_raw
+        .rsplit_once(':')
+        .map(|(_, id)| id)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!ev.target.model.trim().is_empty()).then_some(ev.target.model.trim()))?;
+    let bucket_key = if bk_raw.matches(':').count() >= 2 {
+        bk_raw.to_string()
+    } else {
+        canonical_quota_bucket_key(provider, surface, bucket_id)
+    };
+    let display_name = read_str_step(payload, &["bucket_display_name"])
+        .unwrap_or_else(|| format!("{provider} ({bucket_id})"));
+
+    if let Some(metrics) = payload.get("prometheus_metrics").and_then(Value::as_str) {
+        let profile = parse_local_prometheus_metrics(metrics, &bucket_key, &display_name, now_ms)?;
+        let snaps = snapshots_from_profile(&profile);
+        return Some((profile, snaps));
+    }
+    if let Some(ps) = payload.get("ollama_ps").filter(|v| v.is_object()) {
+        let profile = parse_ollama_ps_json(ps, &bucket_key, &display_name, now_ms).ok()?;
+        let snaps = snapshots_from_profile(&profile);
+        return Some((profile, snaps));
+    }
+    if payload.get("local_probe_failed").and_then(Value::as_bool) == Some(true) {
+        let profile =
+            unreachable_local_engine_profile(provider, &bucket_key, &display_name, now_ms).ok()?;
+        let snaps = snapshots_from_profile(&profile);
+        return Some((profile, snaps));
+    }
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(raw_hdrs) =
+        payload.get("ratelimit_headers").or_else(|| payload.get("response_headers"))
+    {
+        if let Some(obj) = raw_hdrs.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    headers.push((k.clone(), s.to_string()));
+                } else if v.is_number() {
+                    headers.push((k.clone(), v.to_string()));
+                }
+            }
+        } else if let Some(arr) = raw_hdrs.as_array() {
+            for pair in arr {
+                if let Some(items) = pair.as_array() {
+                    if items.len() == 2 {
+                        if let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str()) {
+                            headers.push((k.to_string(), v.to_string()));
+                        }
+                    }
                 }
             }
         }
     }
+    let error_body = payload.get("error_body").filter(|v| v.is_object());
+    if headers.is_empty() && error_body.is_none() {
+        return None;
+    }
+    parse_provider_quota_observation(
+        &bucket_key,
+        &display_name,
+        &headers,
+        error_body,
+        ev.outcome.http_status,
+        now_ms,
+    )
 }
 
 fn build_managed_session_cursors(session_ids: &[String], ts_ms: i64) -> Vec<UsageSourceCursor> {
@@ -1494,6 +1654,223 @@ async fn ingest_quota_via_rpc_peer(
         res.snapshots_upserted += 1;
     }
     Ok(res)
+}
+
+async fn query_quota_profiles_via_rpc_or_local(
+    slot: &PluginPeerSlot,
+    store_target: Option<&str>,
+    state_dir: Option<&Path>,
+    params: QuotaProfilesParams,
+) -> Result<QuotaProfilesResult, RpcError> {
+    let now_ms = params.now_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+    let bucket_filter = params.bucket_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let local_db = local_sqlite_store_path(store_target)
+        .or_else(|| state_dir.map(|d| d.join(TELEMETRY_DB_FILENAME)));
+    if local_sqlite_store_path(store_target).is_some() {
+        if let Some(ref db_path) = local_db {
+            let db_path = db_path.clone();
+            let bf = bucket_filter.map(str::to_string);
+            let mut profiles = tokio::task::spawn_blocking(move || {
+                let store = open_store_path(&db_path)?;
+                query_quota_profiles_with_burn(&store, now_ms)
+            })
+            .await
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            if let Some(ref bk) = bf {
+                profiles.retain(|p| p.bucket_key == *bk);
+            }
+            return Ok(QuotaProfilesResult { now_ms, profiles });
+        }
+    }
+    if let Some(peer) = slot.wait().await {
+        let rpc_res = store_table_query_in_telemetry_db(peer, TABLE_QUOTA_PROFILES, 5000).await;
+        match rpc_res {
+            Ok(rows) => {
+                let mut profiles = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let rec: QuotaProfileRecord = serde_json::from_value(row)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+                    if bucket_filter.is_some_and(|bk| rec.bucket_key != bk) {
+                        continue;
+                    }
+                    let mut p = rec
+                        .into_profile()
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                    let has_rolling = p
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, QuotaConstraint::RollingBudget { .. }));
+                    if has_rolling {
+                        let since = now_ms.saturating_sub(QUOTA_BURN_WINDOW_MS).max(0);
+                        let snaps = query_quota_snapshots_via_rpc_peer(
+                            peer,
+                            Some(&p.bucket_key),
+                            None,
+                            since,
+                            Some(now_ms),
+                            MAX_QUOTA_SNAPSHOT_QUERY_LIMIT,
+                        )
+                        .await?;
+                        for c in &mut p.constraints {
+                            if matches!(c, QuotaConstraint::RollingBudget { .. }) {
+                                let cid = c.constraint_id().to_string();
+                                let filtered: Vec<QuotaSnapshot> = snaps
+                                    .iter()
+                                    .filter(|s| s.constraint_id == cid)
+                                    .cloned()
+                                    .collect();
+                                let _ = apply_reset_epoch_burn(c, &filtered, now_ms);
+                            }
+                        }
+                    }
+                    profiles.push(p);
+                }
+                profiles.sort_by(|a, b| a.bucket_key.cmp(&b.bucket_key));
+                return Ok(QuotaProfilesResult { now_ms, profiles });
+            }
+            Err(err) if is_store_method_unavailable(&err) && local_db.is_some() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(db_path) = local_db else {
+        return Err(RpcError::new(
+            RpcErrorCode::InternalError,
+            "telemetry store unavailable (no attached store RPC or state_dir)",
+        ));
+    };
+    let bf = bucket_filter.map(str::to_string);
+    let mut profiles = tokio::task::spawn_blocking(move || {
+        let store = open_store_path(&db_path)?;
+        query_quota_profiles_with_burn(&store, now_ms)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    if let Some(ref bk) = bf {
+        profiles.retain(|p| p.bucket_key == *bk);
+    }
+    Ok(QuotaProfilesResult { now_ms, profiles })
+}
+
+async fn query_quota_snapshots_via_rpc_peer(
+    peer: &impromptu_core::rpc::RpcPeer,
+    bucket_key: Option<&str>,
+    constraint_id: Option<&str>,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    limit: usize,
+) -> Result<Vec<QuotaSnapshot>, RpcError> {
+    let bk_filter = bucket_key.map(str::trim).filter(|s| !s.is_empty());
+    let cid_filter = constraint_id.map(str::trim).filter(|s| !s.is_empty());
+    let rows = store_table_query_in_telemetry_db(
+        peer,
+        TABLE_QUOTA_SNAPSHOTS,
+        MAX_QUOTA_SNAPSHOT_QUERY_LIMIT,
+    )
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let rec: QuotaSnapshotRecord = serde_json::from_value(row)
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+        if rec.ts_ms < since_ms {
+            continue;
+        }
+        if until_ms.is_some_and(|u| rec.ts_ms > u) {
+            continue;
+        }
+        if bk_filter.is_some_and(|bk| rec.bucket_key != bk) {
+            continue;
+        }
+        if cid_filter.is_some_and(|cid| rec.constraint_id != cid) {
+            continue;
+        }
+        out.push(
+            rec.into_snapshot().map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?,
+        );
+    }
+    out.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.id.cmp(&b.id)));
+    let cap = limit.clamp(1, MAX_QUOTA_SNAPSHOT_QUERY_LIMIT);
+    if out.len() > cap {
+        let drop_n = out.len() - cap;
+        out.drain(0..drop_n);
+    }
+    Ok(out)
+}
+
+async fn query_quota_snapshots_via_rpc_or_local(
+    slot: &PluginPeerSlot,
+    store_target: Option<&str>,
+    state_dir: Option<&Path>,
+    params: QuotaSnapshotsParams,
+) -> Result<QuotaSnapshotsResult, RpcError> {
+    let since_ms = params.since_ms.unwrap_or(0).max(0);
+    let until_ms = params.until_ms;
+    let limit =
+        params.limit.unwrap_or(MAX_QUOTA_SNAPSHOT_QUERY_LIMIT).clamp(1, MAX_QUOTA_SNAPSHOT_QUERY_LIMIT);
+    let local_db = local_sqlite_store_path(store_target)
+        .or_else(|| state_dir.map(|d| d.join(TELEMETRY_DB_FILENAME)));
+    if local_sqlite_store_path(store_target).is_some() {
+        if let Some(ref db_path) = local_db {
+            let db_path = db_path.clone();
+            let bk = params.bucket_key.clone();
+            let cid = params.constraint_id.clone();
+            let snapshots = tokio::task::spawn_blocking(move || {
+                let store = open_store_path(&db_path)?;
+                query_quota_snapshots_filtered(
+                    &store,
+                    bk.as_deref(),
+                    cid.as_deref(),
+                    since_ms,
+                    until_ms,
+                    limit,
+                )
+            })
+            .await
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            return Ok(QuotaSnapshotsResult { snapshots });
+        }
+    }
+    if let Some(peer) = slot.wait().await {
+        match query_quota_snapshots_via_rpc_peer(
+            peer,
+            params.bucket_key.as_deref(),
+            params.constraint_id.as_deref(),
+            since_ms,
+            until_ms,
+            limit,
+        )
+        .await
+        {
+            Ok(snapshots) => return Ok(QuotaSnapshotsResult { snapshots }),
+            Err(err) if is_store_method_unavailable(&err) && local_db.is_some() => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(db_path) = local_db else {
+        return Err(RpcError::new(
+            RpcErrorCode::InternalError,
+            "telemetry store unavailable (no attached store RPC or state_dir)",
+        ));
+    };
+    let bk = params.bucket_key;
+    let cid = params.constraint_id;
+    let snapshots = tokio::task::spawn_blocking(move || {
+        let store = open_store_path(&db_path)?;
+        query_quota_snapshots_filtered(
+            &store,
+            bk.as_deref(),
+            cid.as_deref(),
+            since_ms,
+            until_ms,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(QuotaSnapshotsResult { snapshots })
 }
 
 pub async fn run_plugin_io<R, W>(

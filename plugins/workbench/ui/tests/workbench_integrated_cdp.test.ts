@@ -548,7 +548,7 @@ async function commitOps(baseUrl: string, ops: unknown[], storeAlias?: string): 
  * - 2 resolved `knowledge` (`aux://`) artifacts (markdown design note + benchmark report)
  * - 4 chronological root messages (markdown, fenced Rust code, `@mention`, resolved `aux://` chip,
  *   unresolved `aux://kn-missing`, inline `<html-widget>` status scorecard, reply thread with 2 replies)
- * - Full `models` + sibling `telemetry.db` `quota_buckets` / `quota_samples` / `usage` regime matrix:
+ * - Full `models` + sibling `telemetry.db` `quota_profiles` / `quota_snapshots` / `usage_events` constraint matrix:
  *   metered healthy (`claude-opus-4-6`), metered tight/guardrail-blocked (`claude-sonnet-4-6`, 7%),
  *   shared-slot pool (`gemini-2.5-pro` + `gemini-2.5-flash` sharing `vertex:gemini-shared`),
  *   unmetered (`no_limit = true`, `local-qwen-coder`), unknown quota (`remaining_fraction = null`,
@@ -562,7 +562,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
   readonly docId: string;
 }> {
   // Touch `/api/quota/summary`, `/api/models/catalog`, and `/api/usage/series` once so the real Rust ORM schemas register
-  // `models` on `store.db` and `quota_buckets` + `quota_samples` + `usage_events` + `usage_rollups_*` on sibling `telemetry.db`.
+  // `models` on `store.db` and `quota_profiles` + `quota_snapshots` + `usage_events` + `usage_rollup_*` on sibling `telemetry.db`.
   const mr = await fetch(`${baseUrl}/api/models/catalog`);
   assert.equal(mr.status, 200);
   const qsr = await fetch(`${baseUrl}/api/quota/summary?window=24h`);
@@ -594,7 +594,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_id: 'opus-tier4',
       bucket_display_name: 'Anthropic Opus Tier 4',
       surface: 'api',
-      sharing_scope: 'dedicated',
+      sharing_scope: 'isolated',
       capacity: 1000,
       capacity_unit: 'requests',
       window: '5h',
@@ -614,7 +614,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_id: 'sonnet-tier4',
       bucket_display_name: 'Anthropic Sonnet Guarded',
       surface: 'api',
-      sharing_scope: 'dedicated',
+      sharing_scope: 'isolated',
       capacity: 2000,
       capacity_unit: 'requests',
       window: '5h',
@@ -679,7 +679,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_id: 'local-unlimited',
       bucket_display_name: 'Local Workstation',
       surface: 'local',
-      sharing_scope: 'dedicated',
+      sharing_scope: 'isolated',
       no_limit: true,
       meta: JSON.stringify({ context_window: 131_072, bucket_key: 'local:local:local-unlimited' }),
       max_tokens: 131_072,
@@ -695,7 +695,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_id: 'openai-unreported',
       bucket_display_name: 'OpenAI Unreported Headers',
       surface: 'api',
-      sharing_scope: 'dedicated',
+      sharing_scope: 'isolated',
       no_limit: false,
       meta: JSON.stringify({ context_window: 200_000, bucket_key: 'openai:api:openai-unreported' }),
       max_tokens: 200_000,
@@ -913,33 +913,36 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
   ];
   await commitOps(baseUrl, graphOps);
 
-  // 3. Seed sibling `telemetry.db` (`quota_buckets`, `quota_samples`, `usage`) covering every §6.2 #5 regime.
+  // 3. Seed sibling `telemetry.db` (`quota_profiles`, `quota_snapshots`, `usage_events`, `usage_rollup_1m`) covering every compositional constraint kind.
   const resetIn3h = now + 3 * 3_600_000;
   const resetIn45m = now + 45 * 60_000;
   const resetIn18h = now + 18 * 3_600_000;
-  const buckets: Record<string, unknown>[] = [
+  const profiles: Record<string, unknown>[] = [
     {
       bucket_key: 'anthropic:api:opus-tier4',
       provider: 'anthropic',
       surface: 'api',
       bucket_id: 'opus-tier4',
       display_name: 'Anthropic Opus Tier 4',
-      sharing_scope: 'dedicated',
-      capacity: 1000,
-      capacity_unit: 'requests',
-      window: '5h',
-      no_limit: false,
-      remaining_fraction: 0.74,
-      remaining_units_est: 740,
-      reset_time_ms: resetIn3h,
-      burn_pct_per_hr: 6.4,
-      delta_pct: -6.4,
-      meta: JSON.stringify({
-        regime: 'metered',
-        tracks_429: true,
-        errors_429_24h: 0,
-        member_models: ['claude-opus-4-6'],
-      }),
+      pool_kind: 'model',
+      sharing_scope: 'isolated',
+      stale_after_ms: 900_000,
+      errors_429_tracked: true,
+      constraints: JSON.stringify([
+        {
+          kind: 'rolling_budget',
+          id: 'primary',
+          window_ms: 5 * 3_600_000,
+          unit: 'requests',
+          limit_units: 1000,
+          remaining_units: 740,
+          remaining_fraction: 0.74,
+          reset_at_ms: resetIn3h,
+          burn_pct_per_hr: 6.4,
+        },
+      ]),
+      health_signals: JSON.stringify({ errors_429_tracked: true, user_quota_429_count_1h: 0 }),
+      meta: JSON.stringify({ member_models: ['claude-opus-4-6'] }),
       updated_ms: now - 30_000,
     },
     {
@@ -948,23 +951,31 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       surface: 'api',
       bucket_id: 'sonnet-tier4',
       display_name: 'Anthropic Sonnet Guarded',
-      sharing_scope: 'dedicated',
-      capacity: 2000,
-      capacity_unit: 'requests',
-      window: '5h',
-      no_limit: false,
-      remaining_fraction: 0.07,
-      remaining_units_est: 140,
-      reset_time_ms: resetIn45m,
-      burn_pct_per_hr: 18.2,
-      delta_pct: -18.2,
+      pool_kind: 'model',
+      sharing_scope: 'isolated',
+      stale_after_ms: 900_000,
+      errors_429_tracked: true,
+      constraints: JSON.stringify([
+        {
+          kind: 'rolling_budget',
+          id: 'primary',
+          window_ms: 5 * 3_600_000,
+          unit: 'requests',
+          limit_units: 2000,
+          remaining_units: 140,
+          remaining_fraction: 0.07,
+          reset_at_ms: resetIn45m,
+          burn_pct_per_hr: 18.2,
+        },
+      ]),
+      health_signals: JSON.stringify({
+        errors_429_tracked: true,
+        user_quota_429_count_1h: 3,
+      }),
       meta: JSON.stringify({
-        regime: 'metered',
         guardrail_blocked: true,
         guardrail_floor_pct: 10,
         guardrail_reason: 'Below 10% floor — auto-failover active',
-        tracks_429: true,
-        errors_429_24h: 3,
         member_models: ['claude-sonnet-4-6'],
       }),
       updated_ms: now - 25_000,
@@ -975,22 +986,25 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       surface: 'vertex',
       bucket_id: 'gemini-shared',
       display_name: 'Gemini Shared Pool',
+      pool_kind: 'model',
       sharing_scope: 'shared_pool',
-      capacity: 5000,
-      capacity_unit: 'rpm',
-      window: '1d',
-      no_limit: false,
-      remaining_fraction: 0.62,
-      remaining_units_est: 3100,
-      reset_time_ms: resetIn18h,
-      burn_pct_per_hr: 4.1,
-      delta_pct: -4.1,
-      meta: JSON.stringify({
-        regime: 'shared_pool',
-        tracks_429: true,
-        errors_429_24h: 0,
-        member_models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-      }),
+      stale_after_ms: 900_000,
+      errors_429_tracked: true,
+      constraints: JSON.stringify([
+        {
+          kind: 'rolling_budget',
+          id: 'primary',
+          window_ms: 24 * 3_600_000,
+          unit: 'rpm',
+          limit_units: 5000,
+          remaining_units: 3100,
+          remaining_fraction: 0.62,
+          reset_at_ms: resetIn18h,
+          burn_pct_per_hr: 4.1,
+        },
+      ]),
+      health_signals: JSON.stringify({ errors_429_tracked: true, user_quota_429_count_1h: 0 }),
+      meta: JSON.stringify({ member_models: ['gemini-2.5-pro', 'gemini-2.5-flash'] }),
       updated_ms: now - 20_000,
     },
     {
@@ -999,18 +1013,12 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       surface: 'local',
       bucket_id: 'local-unlimited',
       display_name: 'Local Workstation',
-      sharing_scope: 'dedicated',
-      no_limit: true,
-      remaining_fraction: null,
-      remaining_units_est: null,
-      reset_time_ms: null,
-      burn_pct_per_hr: null,
-      delta_pct: null,
-      meta: JSON.stringify({
-        regime: 'unmetered',
-        tracks_429: false,
-        member_models: ['local-qwen-coder'],
-      }),
+      pool_kind: 'model',
+      sharing_scope: 'isolated',
+      stale_after_ms: 900_000,
+      errors_429_tracked: false,
+      constraints: JSON.stringify([{ kind: 'unmetered', id: 'unmetered', reason: 'local_hardware' }]),
+      meta: JSON.stringify({ member_models: ['local-qwen-coder'] }),
       updated_ms: now - 15_000,
     },
     {
@@ -1019,69 +1027,63 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       surface: 'api',
       bucket_id: 'openai-unreported',
       display_name: 'OpenAI Unreported Headers',
-      sharing_scope: 'dedicated',
-      no_limit: false,
-      remaining_fraction: null,
-      remaining_units_est: null,
-      reset_time_ms: null,
-      burn_pct_per_hr: null,
-      delta_pct: null,
-      meta: JSON.stringify({
-        regime: 'unknown',
-        tracks_429: false,
-        member_models: ['openai-o3'],
-      }),
+      pool_kind: 'model',
+      sharing_scope: 'isolated',
+      stale_after_ms: 900_000,
+      errors_429_tracked: false,
+      constraints: JSON.stringify([]),
+      meta: JSON.stringify({ member_models: ['openai-o3'] }),
       updated_ms: now - 1_200_000, // 20m stale
     },
   ];
 
-  const samples: Record<string, unknown>[] = [];
+  const snapshots: Record<string, unknown>[] = [];
   for (let i = 0; i < 8; i++) {
     const ts = now - (7 - i) * 30 * 60_000;
-    samples.push(
+    const opusFrac = Number((0.95 - i * 0.03).toFixed(3));
+    const sonnetFrac = Number((0.63 - i * 0.08).toFixed(3));
+    const geminiFrac = Number((0.83 - i * 0.03).toFixed(3));
+    snapshots.push(
       {
         id: `smp-opus-${i}`,
         bucket_key: 'anthropic:api:opus-tier4',
+        constraint_id: 'primary',
         ts_ms: ts,
-        remaining_fraction: Number((0.95 - i * 0.03).toFixed(3)),
-        tokens_in: 24_000 + i * 2_500,
-        tokens_cached: 12_000,
-        tokens_out: 4_200 + i * 400,
-        tokens_thought: 1_100,
-        requests: 18 + i * 2,
+        remaining_fraction: opusFrac,
+        remaining_units: Math.round(opusFrac * 1000),
+        limit_units: 1000,
+        reset_at_ms: resetIn3h,
         errors_429: 0,
         latency_p50_ms: 820 + i * 15,
       },
       {
         id: `smp-sonnet-${i}`,
         bucket_key: 'anthropic:api:sonnet-tier4',
+        constraint_id: 'primary',
         ts_ms: ts,
-        remaining_fraction: Number((0.63 - i * 0.08).toFixed(3)),
-        tokens_in: 41_000 + i * 3_000,
-        tokens_cached: 18_000,
-        tokens_out: 6_800,
-        tokens_thought: 900,
-        requests: 44 + i * 5,
+        remaining_fraction: sonnetFrac,
+        remaining_units: Math.round(sonnetFrac * 2000),
+        limit_units: 2000,
+        reset_at_ms: resetIn45m,
         errors_429: i >= 5 ? 1 : 0,
         latency_p50_ms: 610 + i * 25,
       },
       {
         id: `smp-gemini-${i}`,
         bucket_key: 'gemini:vertex:gemini-shared',
+        constraint_id: 'primary',
         ts_ms: ts,
-        remaining_fraction: Number((0.83 - i * 0.03).toFixed(3)),
-        tokens_in: 58_000 + i * 4_100,
-        tokens_cached: 30_000,
-        tokens_out: 9_100,
-        tokens_thought: 2_200,
-        requests: 35 + i * 3,
+        remaining_fraction: geminiFrac,
+        remaining_units: Math.round(geminiFrac * 5000),
+        limit_units: 5000,
+        reset_at_ms: resetIn18h,
         errors_429: 0,
         latency_p50_ms: 540 + i * 10,
       },
     );
   }
 
-  const usageRows: Record<string, unknown>[] = [
+  const usageSeed = [
     {
       id: 'usg-1',
       ts_ms: now - 120_000,
@@ -1091,15 +1093,13 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_key: 'anthropic:api:opus-tier4',
       model: 'claude-opus-4-6',
       requests: 32,
-      tokens_in: 148_200,
-      tokens_cached: 84_000,
-      tokens_cache_write: 12_000,
-      tokens_out: 19_400,
-      tokens_thought: 6_200,
+      input_uncached: 148_200,
+      cache_read: 84_000,
+      cache_write_5m: 12_000,
+      output_visible: 19_400,
+      output_thought: 6_200,
       latency_ms: 890,
-      http_status: 200,
       errors_429: 0,
-      source: 'live',
     },
     {
       id: 'usg-2',
@@ -1110,15 +1110,13 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_key: 'gemini:vertex:gemini-shared',
       model: 'gemini-2.5-pro',
       requests: 48,
-      tokens_in: 214_600,
-      tokens_cached: 120_000,
-      tokens_cache_write: 15_000,
-      tokens_out: 31_850,
-      tokens_thought: 9_400,
+      input_uncached: 214_600,
+      cache_read: 120_000,
+      cache_write_5m: 15_000,
+      output_visible: 31_850,
+      output_thought: 9_400,
       latency_ms: 570,
-      http_status: 200,
       errors_429: 0,
-      source: 'live',
     },
     {
       id: 'usg-3',
@@ -1129,17 +1127,86 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
       bucket_key: 'anthropic:api:sonnet-tier4',
       model: 'claude-sonnet-4-6',
       requests: 61,
-      tokens_in: 95_400,
-      tokens_cached: 32_000,
-      tokens_cache_write: 8_000,
-      tokens_out: 11_200,
-      tokens_thought: 2_800,
+      input_uncached: 95_400,
+      cache_read: 32_000,
+      cache_write_5m: 8_000,
+      output_visible: 11_200,
+      output_thought: 2_800,
       latency_ms: 740,
-      http_status: 429,
       errors_429: 3,
-      source: 'live',
     },
   ];
+  const usageEventRows: Record<string, unknown>[] = usageSeed.map((u) => ({
+    event_id: u.id,
+    dedup_key: `dedup:${u.id}`,
+    ts_ms: u.ts_ms,
+    source_kind: 'runtime_turn',
+    source_id: 'live',
+    precedence: 3,
+    host: 'local',
+    agent_id: u.agent_id,
+    provider: u.provider,
+    endpoint: u.endpoint,
+    bucket_key: u.bucket_key,
+    model: u.model,
+    context_tier: 'standard',
+    http_attempts: u.requests,
+    completed_turns: Math.max(0, u.requests - u.errors_429),
+    errors_429: u.errors_429,
+    errors_other: 0,
+    requests_429_tracked: u.requests,
+    input_uncached: u.input_uncached,
+    cache_read: u.cache_read,
+    cache_write_total: u.cache_write_5m,
+    input_tool_use: 0,
+    output_visible: u.output_visible,
+    output_thought: u.output_thought,
+    latency_ms: u.latency_ms,
+  }));
+  const usageRollup1mRows: Record<string, unknown>[] = usageSeed.map((u) => ({
+    row_key: `rk:${u.id}`,
+    bucket_ts_ms: Math.floor(u.ts_ms / 60_000) * 60_000,
+    provider: u.provider,
+    endpoint: u.endpoint,
+    bucket_key: u.bucket_key,
+    model: u.model,
+    context_tier: 'standard',
+    source_id: 'live',
+    host: 'local',
+    agent_id: u.agent_id,
+    http_attempts: u.requests,
+    completed_turns: Math.max(0, u.requests - u.errors_429),
+    errors_429: u.errors_429,
+    errors_other: 0,
+    requests_429_tracked: u.requests,
+    latency_count: u.requests,
+    latency_sum_ms: u.latency_ms * u.requests,
+    latency_min_ms: u.latency_ms,
+    latency_max_ms: u.latency_ms,
+    ttft_count: 0,
+    ttft_sum_ms: 0,
+    input_uncached: u.input_uncached,
+    cache_read: u.cache_read,
+    cache_write_5m: u.cache_write_5m,
+    cache_write_1h: 0,
+    cache_write_other: 0,
+    input_tool_use: 0,
+    output_visible: u.output_visible,
+    output_thought: u.output_thought,
+    billed_usd: 0,
+    shadow_usd: 0,
+    weighted_units: 0,
+    unpriced_requests: 0,
+    calls_in_long_tier: 0,
+    calls_above_80pct_ctx: 0,
+    context_in_count: 0,
+    context_in_sum: 0,
+    last_ts_ms: u.ts_ms,
+    store_local_requests: u.requests,
+    latency_hist: '[]',
+    ttft_hist: '[]',
+    context_in_hist: '[]',
+  }));
 
   const telDb = new DatabaseSync(telemetryPath);
   try {
@@ -1156,12 +1223,13 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
         telDb.prepare(`INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
       }
     };
-    insertRows('quota_buckets', buckets.map((b) => ({ ...b, version: 1, updated_at: Number(b['updated_ms'] ?? now) })));
-    insertRows('quota_samples', samples);
-    insertRows('usage', usageRows);
+    insertRows('quota_profiles', profiles.map((b) => ({ ...b, version: 1, updated_at: Number(b['updated_ms'] ?? now) })));
+    insertRows('quota_snapshots', snapshots.map((s) => ({ payload: '{}', ...s })));
+    insertRows('usage_events', usageEventRows.map((u) => ({ payload: '{}', ...u })));
+    insertRows('usage_rollup_1m', usageRollup1mRows);
     telDb
       .prepare(`INSERT INTO events (kind, actor, target, payload, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run('table.put', 'seed', 'quota_buckets', '{}', now);
+      .run('table.put', 'seed', 'quota_profiles', '{}', now);
   } finally {
     telDb.close();
   }
@@ -1889,7 +1957,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       cdp,
       `document.querySelector('imp-models-quota-view') && /Anthropic Opus Tier 4/.test(document.querySelector('imp-models-quota-view').textContent || '')`,
       8_000,
-      'models.quota hydrated with models + sibling telemetry.db quota_buckets',
+      'models.quota hydrated with models + sibling telemetry.db quota_profiles',
     );
     await capturePng(cdp, '04-quota-default-light-1440');
 
@@ -5449,7 +5517,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
               bucket_id: 'std',
               bucket_display_name: 'Alpha Standard Pool',
               surface: 'api',
-              sharing_scope: 'dedicated',
+              sharing_scope: 'isolated',
               capacity: 1000,
               capacity_unit: 'requests',
               window: '5h',
@@ -5475,18 +5543,35 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         surface: 'shared',
         bucket_id: `shared-slot-${idx}`,
         display_name: `shared-slot-${idx} (pool-alpha-${idx})`,
+        pool_kind: 'slot',
         sharing_scope: 'shared_pool',
-        no_limit: false,
-        remaining_fraction: null,
+        stale_after_ms: 900_000,
+        errors_429_tracked: false,
+        constraints: JSON.stringify([
+          {
+            kind: 'shared_pool_guardrail',
+            id: 'guardrail',
+            pool_id: `shared-slot-${idx}`,
+            window_ms: 300_000,
+            require_overload: true,
+            endpoint_overloaded: overloaded,
+            volume_floor_met: true,
+            would_trigger: false,
+            sample_ts_ms: now - 30_000,
+            axes: [
+              { axis: 'qps', limit_share: 0.25, ...(floor ? { min_floor: qps[1] } : {}), account_mine: { origin: 'reported', as_of_ms: now - 30_000, value: qps[0] }, pool_total: { origin: 'reported', as_of_ms: now - 30_000, value: qps[2] }, share: qps[2] > 0 ? { origin: 'reported', as_of_ms: now - 30_000, value: qps[0] / qps[2] } : { origin: 'unavailable', reason: 'no_samples_in_epoch' } },
+              { axis: 'input_tps', limit_share: 0.25, ...(floor ? { min_floor: inp[1] } : {}), account_mine: { origin: 'reported', as_of_ms: now - 30_000, value: inp[0] }, pool_total: { origin: 'reported', as_of_ms: now - 30_000, value: inp[2] }, share: inp[2] > 0 ? { origin: 'reported', as_of_ms: now - 30_000, value: inp[0] / inp[2] } : { origin: 'unavailable', reason: 'no_samples_in_epoch' } },
+              { axis: 'output_tps', limit_share: 0.25, ...(floor ? { min_floor: out[1] } : {}), account_mine: { origin: 'reported', as_of_ms: now - 30_000, value: out[0] }, pool_total: { origin: 'reported', as_of_ms: now - 30_000, value: out[2] }, share: out[2] > 0 ? { origin: 'reported', as_of_ms: now - 30_000, value: out[0] / out[2] } : { origin: 'unavailable', reason: 'no_samples_in_epoch' } },
+            ],
+          },
+        ]),
         meta: JSON.stringify({
           poolKind: 'slot',
-          regime: 'shared_guardrail',
           metrics5m: [
             { id: 'qps', label: 'QPS', usage: qps[0], level: qps[1], pool: qps[2], unit: 'req/s', shareLimit: 0.25, ...(floor ? { minFloor: qps[1] } : {}), tsMs: now - 30_000 },
             { id: 'input_tps', label: 'Input tok/s', usage: inp[0], level: inp[1], pool: inp[2], unit: 'tok/s', shareLimit: 0.25, ...(floor ? { minFloor: inp[1] } : {}), tsMs: now - 30_000 },
             { id: 'output_tps', label: 'Output tok/s', usage: out[0], level: out[1], pool: out[2], unit: 'tok/s', shareLimit: 0.25, ...(floor ? { minFloor: out[1] } : {}), tsMs: now - 30_000 },
           ],
-          guardrail: { slotId: `shared-slot-${idx}`, endpointOverloaded: overloaded, updatedMs: now - 20_000, dims: {} },
           dial: {
             source: 'shared-slots',
             value: inp[0],
@@ -5511,15 +5596,23 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
             surface: 'api',
             bucket_id: 'std',
             display_name: 'Alpha Standard Pool',
-            sharing_scope: 'dedicated',
-            capacity: 1000,
-            capacity_unit: 'requests',
-            window: '5h',
-            no_limit: false,
-            remaining_fraction: alphaRem,
-            remaining_units_est: Math.round(alphaRem * 1000),
-            reset_time_ms: stamp + 3 * 3_600_000,
-            meta: JSON.stringify({ poolKind: 'model', regime: 'windowed_pool', member_models: ['alpha-pro'] }),
+            pool_kind: 'model',
+            sharing_scope: 'isolated',
+            stale_after_ms: 900_000,
+            errors_429_tracked: false,
+            constraints: JSON.stringify([
+              {
+                kind: 'rolling_budget',
+                id: 'primary',
+                window_ms: 5 * 3_600_000,
+                unit: 'requests',
+                limit_units: 1000,
+                remaining_units: Math.round(alphaRem * 1000),
+                remaining_fraction: alphaRem,
+                reset_at_ms: stamp + 3 * 3_600_000,
+              },
+            ]),
+            meta: JSON.stringify({ poolKind: 'model', member_models: ['alpha-pro'] }),
             updated_ms: stamp,
           },
           mkSlot(1, [0.02, 7.4, 29.6], [5_900, 1_800_000, 7_000_000], [21.6, 18_500, 73_900]),
@@ -5538,7 +5631,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
               if (typeof v === 'boolean') return v ? 1 : 0;
               return v as string | number | null;
             });
-            telDb.prepare(`INSERT OR REPLACE INTO quota_buckets (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...vals);
+            telDb.prepare(`INSERT OR REPLACE INTO quota_profiles (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...vals);
           }
         } finally {
           telDb.close();

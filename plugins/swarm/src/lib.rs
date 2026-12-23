@@ -404,7 +404,7 @@ pub use spare_quota::{
     quota_scale_state_from_nodes, read_quota_scale_state, BucketScaleEntry, BucketScaleInput,
     BucketScaleTransition, DreamWatermarkState, EffectiveQuotaCap, QuotaAdmissionClass,
     QuotaHeadroomSignal, QuotaScaleConfig, QuotaScalePhase, QuotaScaleQuery, QuotaScaleState,
-    ScaleHold, SpareDispatchRecord, SpareQuota, SpareQuotaBucketRow, SpareQuotaModelRow,
+    ScaleHold, SpareDispatchRecord, SpareQuota, SpareQuotaModelRow, SpareQuotaProfileRow,
     SpareQuotaState, DEFAULT_DREAM_COOLDOWN_MS, DEFAULT_DREAM_MAX_INDEX_BYTES,
     DEFAULT_DREAM_MAX_OBSERVATIONS, DEFAULT_DREAM_MIN_EVIDENCE_SESSIONS,
     DEFAULT_QUOTA_BUCKET_STALE_AFTER_MS, DEFAULT_QUOTA_SCALE_COOLDOWN_MS,

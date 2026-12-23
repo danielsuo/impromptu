@@ -24,7 +24,7 @@ pub(crate) const MAX_QUOTA_HISTORY_CACHE_ENTRIES: usize = 64;
 pub(crate) const MAX_STATE_CACHE_ENTRIES: usize = 16;
 
 pub(crate) const OBSERVATORY_TABLES: &[&str] =
-    &["models", "quota_buckets", "quota_samples", "usage", "usage_events", "agents"];
+    &["models", "quota_profiles", "quota_snapshots", "usage_events", "agents"];
 pub(crate) const OBSERVATORY_EVENTS: &[&str] = &[
     "quota.updated",
     "usage.synced",
@@ -250,9 +250,45 @@ struct CatalogCacheSlot {
     prewarmed: bool,
 }
 
-use impromptu_models::{BucketBurnState, QuotaBucket};
 use impromptu_services::plugin_bridge::PluginRecord;
 use impromptu_store::VersionedRow;
+use impromptu_telemetry::{
+    apply_reset_epoch_burn, QuotaConstraint, QuotaProfile, QuotaProfileRecord, QuotaSnapshot,
+    QuotaSnapshotRecord, MAX_QUOTA_SNAPSHOTS_PER_CONSTRAINT, QUOTA_BURN_WINDOW_MS,
+};
+
+/// Bounded rolling 1h snapshot window per `(bucket_key, constraint_id)` backing reset-epoch burn
+/// and ETA hydration across `/api/quota/summary`, `/api/usage/series`, and `/api/state`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConstraintSnapshotWindow {
+    pub last_ts_ms: i64,
+    snapshots: Vec<QuotaSnapshot>,
+}
+
+impl ConstraintSnapshotWindow {
+    pub(crate) fn ingest(&mut self, snap: QuotaSnapshot, now_ms: i64) {
+        let floor = now_ms.saturating_sub(QUOTA_BURN_WINDOW_MS).max(0);
+        if snap.ts_ms < floor {
+            return;
+        }
+        self.last_ts_ms = self.last_ts_ms.max(snap.ts_ms);
+        if let Some(existing) = self.snapshots.iter_mut().find(|s| s.id == snap.id) {
+            *existing = snap;
+        } else {
+            self.snapshots.push(snap);
+        }
+        self.snapshots.retain(|s| s.ts_ms >= floor);
+        self.snapshots.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.id.cmp(&b.id)));
+        if self.snapshots.len() > MAX_QUOTA_SNAPSHOTS_PER_CONSTRAINT {
+            let excess = self.snapshots.len() - MAX_QUOTA_SNAPSHOTS_PER_CONSTRAINT;
+            self.snapshots.drain(0..excess);
+        }
+    }
+
+    pub(crate) fn apply_to(&self, constraint: &mut QuotaConstraint, now_ms: i64) {
+        let _ = apply_reset_epoch_burn(constraint, &self.snapshots, now_ms);
+    }
+}
 
 pub(crate) const PLUGIN_REGISTRY_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -292,9 +328,9 @@ pub(crate) struct ObservatoryCacheEntry {
     pub models: Vec<Value>,
     pub slim_models: Vec<Value>,
     pub default_model: Option<String>,
-    pub quota_buckets: Vec<Value>,
-    pub slim_quota_buckets: Vec<Value>,
-    pub bucket_rows: Vec<VersionedRow<QuotaBucket>>,
+    pub quota_profiles: Vec<Value>,
+    pub slim_quota_profiles: Vec<Value>,
+    pub profile_rows: Vec<VersionedRow<QuotaProfile>>,
     pub switch_plan: Vec<Value>,
     pub usage_summary: Value,
     pub usage_stale: bool,
@@ -309,15 +345,15 @@ impl ObservatoryCacheEntry {
         self.default_model == other.default_model
             && self.usage_summary == other.usage_summary
             && self.mine_usage_summary == other.mine_usage_summary
-            && self.slim_quota_buckets == other.slim_quota_buckets
-            && self.quota_buckets == other.quota_buckets
+            && self.slim_quota_profiles == other.slim_quota_profiles
+            && self.quota_profiles == other.quota_profiles
             && self.switch_plan == other.switch_plan
             && self.slim_slot_rollups == other.slim_slot_rollups
             && self.endpoint_rollups == other.endpoint_rollups
             && self.slim_models == other.slim_models
             && self.models == other.models
-            && self.bucket_rows.len() == other.bucket_rows.len()
-            && self.bucket_rows.iter().zip(other.bucket_rows.iter()).all(|(a, b)| {
+            && self.profile_rows.len() == other.profile_rows.len()
+            && self.profile_rows.iter().zip(other.profile_rows.iter()).all(|(a, b)| {
                 a.record.bucket_key == b.record.bucket_key
                     && a.version == b.version
                     && a.updated_at == b.updated_at
@@ -340,7 +376,7 @@ struct ObservatorySlot {
     head_seq: u64,
     db_stamp: DbFileStamp,
     telemetry_stamp: DbFileStamp,
-    quota_buckets_marker: u64,
+    quota_profiles_marker: u64,
     prewarmed: bool,
 }
 
@@ -370,7 +406,7 @@ pub(crate) struct ObservatoryStoreCache {
     usage_summary: Option<UsageSummarySlot>,
     models_projection: Option<ModelsSummaryProjection>,
     agents_projection: Option<AgentsSummaryProjection>,
-    pub burn_by_bucket: HashMap<String, BucketBurnState>,
+    pub burn_by_constraint: HashMap<(String, String), ConstraintSnapshotWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -391,7 +427,7 @@ struct QuotaSummarySlot {
     head_seq: u64,
     db_stamp: DbFileStamp,
     telemetry_stamp: DbFileStamp,
-    quota_buckets_marker: u64,
+    quota_profiles_marker: u64,
     silent_marker: SilentTableMarker,
 }
 
@@ -451,7 +487,7 @@ fn try_query_versioned_pk_markers<R: impromptu_store::StoreRecord>(
         ColSpec, ColType, SqlVal, StoreRead, StoreReadResult, TableQuery, TableSpec,
     };
     // Project only `(pk, version, updated_at)` on file-backed stores so large columns such as
-    // `skills.content` or `quota_buckets.meta` are never serialized over the store RPC pipe just
+    // `skills.content` or `quota_profiles.meta` are never serialized over the store RPC pipe just
     // to fingerprint rows. Non-file/remote backends may cache the supplied `TableSpec`, so keep
     // the full schema there.
     let mut rows: Vec<(String, u64, i64)> = if store.path().is_some_and(Path::is_file) {
@@ -502,16 +538,17 @@ fn hash_pk_markers(rows: &[(String, u64, i64)]) -> u64 {
     h.finish()
 }
 
-pub(crate) fn quota_buckets_marker_from_rows(rows: &[VersionedRow<QuotaBucket>]) -> u64 {
+pub(crate) fn quota_profiles_marker_from_rows(rows: &[VersionedRow<QuotaProfile>]) -> u64 {
     let mut markers: Vec<(String, u64, i64)> =
         rows.iter().map(|r| (r.record.bucket_key.clone(), r.version, r.updated_at)).collect();
     markers.sort();
     hash_pk_markers(&markers)
 }
 
-fn try_query_quota_buckets_marker(store: &Store) -> Option<u64> {
+fn try_query_quota_profiles_marker(store: &Store) -> Option<u64> {
     let target = impromptu_telemetry::telemetry_store(store).ok()?;
-    let rows = try_query_versioned_pk_markers::<QuotaBucket>(&target, |r| &r.bucket_key).ok()?;
+    let rows =
+        try_query_versioned_pk_markers::<QuotaProfileRecord>(&target, |r| &r.bucket_key).ok()?;
     Some(hash_pk_markers(&rows))
 }
 
@@ -579,7 +616,11 @@ fn is_quota_summary_invalidating_event(ev: &impromptu_store::StoreEvent) -> bool
     if ev.kind.starts_with("table.") {
         return matches!(
             ev.payload.get("table").and_then(Value::as_str),
-            None | Some("models") | Some("quota_buckets") | Some("quota_samples") | Some("agents")
+            None
+            | Some("models")
+            | Some("quota_profiles")
+            | Some("quota_snapshots")
+            | Some("agents")
         );
     }
     false
@@ -606,33 +647,36 @@ pub(crate) fn query_silent_catalog_marker(store: &Store) -> SilentCatalogMarker 
     ]))
 }
 
-pub(crate) fn quota_sample_marker_from_row(r: &impromptu_models::QuotaSample) -> (i64, String, u64) {
+pub(crate) fn quota_snapshot_marker_from_row(r: &QuotaSnapshotRecord) -> (i64, String, u64) {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (
+        r.constraint_id.as_str(),
         r.remaining_fraction.map(f64::to_bits),
-        r.requests,
-        r.tokens_in,
-        r.tokens_cached,
-        r.tokens_out,
-        r.tokens_thought,
+        r.remaining_units.map(f64::to_bits),
+        r.limit_units.map(f64::to_bits),
+        r.local_mine.map(f64::to_bits),
+        r.account_mine.map(f64::to_bits),
+        r.pool_total.map(f64::to_bits),
+        r.reset_at_ms,
         r.errors_429,
-        r.latency_p50_ms.map(f64::to_bits),
     )
         .hash(&mut h);
     (r.ts_ms, r.id.clone(), h.finish())
 }
 
-pub(crate) fn query_quota_samples_marker(store: &Store) -> Option<(i64, String, u64)> {
-    use impromptu_models::QuotaSample;
+pub(crate) fn query_quota_snapshots_marker(store: &Store) -> Option<(i64, String, u64)> {
     use impromptu_store::{OrderBy, TableQuery};
 
-    let sample_target = impromptu_models::telemetry_store(store).unwrap_or_else(|_| store.clone());
+    let sample_target =
+        impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
     sample_target
-        .try_table_query::<QuotaSample>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .try_table_query::<QuotaSnapshotRecord>(
+            TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1),
+        )
         .ok()
-        .and_then(|rows| rows.first().map(quota_sample_marker_from_row))
+        .and_then(|rows| rows.first().map(quota_snapshot_marker_from_row))
 }
 
 pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
@@ -640,7 +684,7 @@ pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
     use impromptu_telemetry::UsageEventRecord;
     use std::hash::{Hash, Hasher};
 
-    // Both `usage_events` and `quota_samples` set `versioned: false` and live in sibling
+    // Both `usage_events` and `quota_snapshots` set `versioned: false` and live in sibling
     // `telemetry.db` (when file-backed), so fingerprint their mutable counters to catch silent
     // in-place upserts sharing the same `(ts_ms, event_id)`.
     let usage_target = impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
@@ -674,7 +718,7 @@ pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
                 (r.ts_ms, r.event_id, h.finish())
             })
         });
-    let latest_sample = query_quota_samples_marker(store);
+    let latest_sample = query_quota_snapshots_marker(store);
     (latest_usage, latest_sample)
 }
 
@@ -866,7 +910,7 @@ pub(crate) struct QuotaSummaryPut {
     pub head_seq: u64,
     pub db_stamp: DbFileStamp,
     pub silent_marker: SilentTableMarker,
-    pub quota_buckets_marker: Option<u64>,
+    pub quota_profiles_marker: Option<u64>,
     pub body: axum::body::Bytes,
     pub gzip_body: Option<axum::body::Bytes>,
 }
@@ -1323,7 +1367,7 @@ impl UiReadCache {
             return None;
         }
         // When sibling `telemetry.db` exists and its file stamp matches, `usage` and
-        // `quota_samples` cannot have changed, so skip the `telemetry.db` marker RPC.
+        // `quota_snapshots` cannot have changed, so skip the `telemetry.db` marker RPC.
         let silent_changed = || {
             (cur_tel_stamp.is_none() && query_silent_usage_marker(store) != slot.silent_marker)
                 || query_silent_catalog_marker(store) != slot.silent_skills
@@ -1507,7 +1551,7 @@ impl UiReadCache {
                 return (None, false);
             }
             // Remote / non-file Stores have `db_file_stamp == None`, so WAL mtime/size cannot
-            // detect silent `usage` / `quota_samples` writes; check the O(1) marker.
+            // detect silent `usage` / `quota_snapshots` writes; check the O(1) marker.
             if (cur_stamp.is_none() || cur_tel_stamp.is_none())
                 && query_silent_usage_marker(store) != slot.silent_marker
             {
@@ -1543,8 +1587,6 @@ impl UiReadCache {
                 match ev.payload.get("table").and_then(Value::as_str) {
                     None
                     | Some("models")
-                    | Some("quota_buckets")
-                    | Some("quota_samples")
                     | Some("usage")
                     | Some("usage_events")
                     | Some("quota_profiles")
@@ -1561,7 +1603,7 @@ impl UiReadCache {
         if events.len() >= 512 || events.last().is_none_or(|e| e.seq < cur_seq) {
             return (None, false);
         }
-        // `usage` and `quota_samples` write with `silent = true` (no Store event).
+        // `usage` and `quota_snapshots` write with `silent = true` (no Store event).
         // When any unrelated event advanced `head_seq`, verify the latest silent row markers
         // via two O(1) indexed LIMIT-1 queries so a piggybacked silent append never serves stale.
         if query_silent_usage_marker(store) != slot.silent_marker {
@@ -1810,7 +1852,7 @@ impl UiReadCache {
             return QuotaSummarySwrProbe::TelemetryOnlyChanged {
                 head_seq: slot.head_seq,
                 db_stamp: cur_stamp,
-                prev_qb_marker: slot.quota_buckets_marker,
+                prev_qb_marker: slot.quota_profiles_marker,
                 prev_samples_marker: slot.silent_marker.1,
                 pair: (slot.body, slot.gzip_body),
                 ttl_expired,
@@ -1824,8 +1866,8 @@ impl UiReadCache {
         }
         if tel_changed
             && ((cur_tel_stamp.is_none() && slot.telemetry_stamp.is_some())
-                || try_query_quota_buckets_marker(store) != Some(slot.quota_buckets_marker)
-                || query_quota_samples_marker(store) != slot.silent_marker.1)
+                || try_query_quota_profiles_marker(store) != Some(slot.quota_profiles_marker)
+                || query_quota_snapshots_marker(store) != slot.silent_marker.1)
         {
             return QuotaSummarySwrProbe::Miss;
         }
@@ -1845,7 +1887,7 @@ impl UiReadCache {
         } else if cur_stamp != slot.db_stamp {
             return QuotaSummarySwrProbe::Miss;
         }
-        if !tel_changed && query_quota_samples_marker(store) != slot.silent_marker.1 {
+        if !tel_changed && query_quota_snapshots_marker(store) != slot.silent_marker.1 {
             return QuotaSummarySwrProbe::Miss;
         }
         if let Some(st) = rw_write(&self.quota_summary).get_mut(key) {
@@ -1870,9 +1912,9 @@ impl UiReadCache {
 
     pub(crate) fn put_quota_summary(&self, store: &Store, put: QuotaSummaryPut) {
         let telemetry_stamp = telemetry_db_stamp(&put.key.store_path);
-        let quota_buckets_marker = put
-            .quota_buckets_marker
-            .or_else(|| try_query_quota_buckets_marker(store))
+        let quota_profiles_marker = put
+            .quota_profiles_marker
+            .or_else(|| try_query_quota_profiles_marker(store))
             .unwrap_or(0);
         let mut g = rw_write(&self.quota_summary);
         put_bounded_slot(
@@ -1886,7 +1928,7 @@ impl UiReadCache {
                 head_seq: put.head_seq,
                 db_stamp: put.db_stamp,
                 telemetry_stamp,
-                quota_buckets_marker,
+                quota_profiles_marker,
                 silent_marker: put.silent_marker,
             },
             |s| s.cached_at,
@@ -1989,7 +2031,7 @@ impl UiReadCache {
     }
 
     /// Returns the most recently cached non-zero `usage_summary` regardless of `telemetry.db`
-    /// stamp or `meta_digest` drift so foreground SWR hard-misses on `models` / `quota_buckets`
+    /// stamp or `meta_digest` drift so foreground SWR hard-misses on `models` / `quota_profiles`
     /// can rebuild immediately without blocking on a multi-second 24h usage scan.
     pub(crate) fn try_get_stale_usage_summary(&self, store_path: &Path) -> Option<Value> {
         let g = rw_read(&self.observatory);
@@ -2048,13 +2090,13 @@ impl UiReadCache {
         telemetry_stamp: DbFileStamp,
         snap: Arc<ObservatoryCacheEntry>,
     ) {
-        let quota_buckets_marker = quota_buckets_marker_from_rows(&snap.bucket_rows);
+        let quota_profiles_marker = quota_profiles_marker_from_rows(&snap.profile_rows);
         let slot = ObservatorySlot {
             snap,
             head_seq,
             db_stamp,
             telemetry_stamp,
-            quota_buckets_marker,
+            quota_profiles_marker,
             prewarmed: false,
         };
         let changed = {
@@ -2063,12 +2105,12 @@ impl UiReadCache {
             if let Some(prev) = entry.snapshot.as_ref() {
                 // Never let a slower background refresh regress `head_seq`, nor let a racing
                 // stale-usage fast rebuild overwrite a fresh snapshot at the same `head_seq` and
-                // `quota_buckets` marker.
+                // `quota_profiles` marker.
                 if slot.head_seq < prev.head_seq
                     || (slot.snap.usage_stale
                         && !prev.snap.usage_stale
                         && slot.head_seq == prev.head_seq
-                        && slot.quota_buckets_marker == prev.quota_buckets_marker
+                        && slot.quota_profiles_marker == prev.quota_profiles_marker
                         && slot.db_stamp == prev.db_stamp)
                 {
                     return;
@@ -2135,15 +2177,23 @@ impl UiReadCache {
         }
     }
 
-    pub(crate) fn snapshot_burn_map(&self, store_path: &Path) -> HashMap<String, BucketBurnState> {
+    pub(crate) fn snapshot_burn_map(
+        &self,
+        store_path: &Path,
+    ) -> HashMap<(String, String), ConstraintSnapshotWindow> {
         rw_read(&self.observatory)
             .get(store_path)
-            .map(|s| s.burn_by_bucket.clone())
+            .map(|s| s.burn_by_constraint.clone())
             .unwrap_or_default()
     }
 
-    pub(crate) fn store_burn_map(&self, store_path: &Path, map: HashMap<String, BucketBurnState>) {
-        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().burn_by_bucket = map;
+    pub(crate) fn store_burn_map(
+        &self,
+        store_path: &Path,
+        map: HashMap<(String, String), ConstraintSnapshotWindow>,
+    ) {
+        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().burn_by_constraint =
+            map;
     }
 
     pub(crate) fn try_get_observatory_swr_at(
@@ -2174,16 +2224,16 @@ impl UiReadCache {
             == 0;
         let tel_changed = cur_tel_stamp != slot.telemetry_stamp;
         // Once non-zero usage is cached, serve stale-while-revalidate for `telemetry.db`
-        // `usage`/`quota_samples` ticks (matching the `table.usage` / `table.quota_samples` rule
+        // `usage`/`quota_snapshots` ticks (matching the `table.usage` / `table.quota_snapshots` rule
         // below) so a single live usage write never stalls `/api/state` on a multi-second 24h
-        // scan. Because `quota_buckets` also lives in sibling `telemetry.db` (and may be written
+        // scan. Because `quota_profiles` also lives in sibling `telemetry.db` (and may be written
         // with `silent = true`), fingerprint its projected `(bucket_key, version, updated_at)`
-        // rows on `tel_changed` so any `quota_buckets` write or delete still hard-invalidates
+        // rows on `tel_changed` so any `quota_profiles` write or delete still hard-invalidates
         // synchronously (failing closed on read errors or a removed `telemetry.db`).
         if tel_changed
             && (has_zero_usage
                 || (cur_tel_stamp.is_none() && slot.telemetry_stamp.is_some())
-                || try_query_quota_buckets_marker(store) != Some(slot.quota_buckets_marker))
+                || try_query_quota_profiles_marker(store) != Some(slot.quota_profiles_marker))
         {
             return (None, false);
         }
@@ -2221,13 +2271,13 @@ impl UiReadCache {
             }
             if ev.kind.starts_with("table.") {
                 match ev.payload.get("table").and_then(Value::as_str) {
-                    None | Some("models") | Some("quota_buckets") => return (None, false),
-                    Some("usage") | Some("usage_events") | Some("quota_samples")
+                    None | Some("models") | Some("quota_profiles") => return (None, false),
+                    Some("usage") | Some("usage_events") | Some("quota_snapshots")
                         if has_zero_usage =>
                     {
                         return (None, false);
                     }
-                    Some("quota_samples") | Some("usage") | Some("usage_events") | Some("agents") => {
+                    Some("quota_snapshots") | Some("usage") | Some("usage_events") | Some("agents") => {
                         soft_changed = true;
                     }
                     _ => {}
@@ -2313,7 +2363,7 @@ impl UiReadCache {
             store,
             cur_seq,
             prev_seq,
-            &["models", "quota_buckets"],
+            &["models", "quota_profiles"],
             &["usage.synced", "quota.updated", "models.refresh"],
         )
         .unwrap_or(false)
@@ -3032,9 +3082,9 @@ mod read_cache_tests {
             models: vec![],
             slim_models: vec![],
             default_model: None,
-            quota_buckets: vec![],
-            slim_quota_buckets: vec![],
-            bucket_rows: vec![],
+            quota_profiles: vec![],
+            slim_quota_profiles: vec![],
+            profile_rows: vec![],
             usage_summary: serde_json::json!({}),
             usage_stale: false,
             slot_rollups: vec![],
@@ -3247,14 +3297,13 @@ mod read_cache_tests {
 
     #[test]
     fn file_backed_silent_telemetry_db_write_invalidates_state_and_quota_caches() {
-        use impromptu_models::{append_quota_sample, ensure_quota_tables, QuotaSample};
+        use impromptu_telemetry::ingest_quota;
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("store.db");
         let store = impromptu_store::open_store_path(&db).unwrap();
         ensure_model_tables(&store).unwrap();
         ensure_usage_events_tables(&store).unwrap();
-        ensure_quota_tables(&store).unwrap();
         let caller = human_caller();
         let now = epoch_now_ms();
         ingest_usage(&store, &caller, &[test_usage_event("u-init", now - 1000, 100, 50, 1)]).unwrap();
@@ -3309,9 +3358,9 @@ mod read_cache_tests {
             models: vec![],
             slim_models: vec![],
             default_model: None,
-            quota_buckets: vec![],
-            slim_quota_buckets: vec![],
-            bucket_rows: vec![],
+            quota_profiles: vec![],
+            slim_quota_profiles: vec![],
+            profile_rows: vec![],
             usage_summary: serde_json::json!({}),
             usage_stale: false,
             slot_rollups: vec![],
@@ -3345,17 +3394,18 @@ mod read_cache_tests {
 
         // Silent write to sibling `telemetry.db` must NOT touch `store.db` seq, yet must
         // immediately invalidate `quota_history`, `observatory`, and `state_snapshot` caches.
-        append_quota_sample(
+        ingest_quota(
             &store,
             &caller,
-            QuotaSample {
-                id: format!("primary:b0:{now}"),
+            &[],
+            &[QuotaSnapshot {
+                id: format!("primary:b0:rolling_default:{now}"),
                 bucket_key: "primary:b0".into(),
+                constraint_id: "rolling_default".into(),
                 ts_ms: now,
                 remaining_fraction: Some(0.5),
                 ..Default::default()
-            },
-            now,
+            }],
         )
         .unwrap();
         assert_eq!(store.head_seq().unwrap(), seq0);
@@ -3375,9 +3425,9 @@ mod read_cache_tests {
 
     #[test]
     fn state_fast_path_ttl_swr_and_no_redundant_catalog_or_usage_scans() {
-        use impromptu_models::{ensure_quota_tables, upsert_quota_bucket, QuotaBucket};
         use impromptu_skills::store::{ensure_skill_tables, Skill};
         use impromptu_store::CommitOp;
+        use impromptu_telemetry::{ingest_quota, SharingScope};
         use std::sync::atomic::Ordering;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3385,7 +3435,6 @@ mod read_cache_tests {
         let store = impromptu_store::open_store_path(&db).unwrap();
         ensure_model_tables(&store).unwrap();
         ensure_usage_events_tables(&store).unwrap();
-        ensure_quota_tables(&store).unwrap();
         ensure_skill_tables(&store).unwrap();
         let caller = human_caller();
         let now = epoch_now_ms();
@@ -3523,31 +3572,42 @@ mod read_cache_tests {
         ));
 
         // 4. Silent `telemetry.db` tick with non-zero cached usage returns SWR `(Some, true)`
-        //    from `try_get_observatory_swr_at`, while `quota_buckets` upsert still hard-misses.
+        //    from `try_get_observatory_swr_at`, while `quota_profiles` upsert still hard-misses.
         ingest_usage(&store, &caller, &[test_usage_event("u-2", now, 50, 10, 2)]).unwrap();
         let (swr_snap, needs_bg) = cache.try_get_observatory_swr_at(&store, &db, seq1);
         assert!(swr_snap.is_some() && needs_bg, "telemetry tick should trigger SWR");
-        upsert_quota_bucket(
+        ingest_quota(
             &store,
             &caller,
-            QuotaBucket {
+            &[QuotaProfile {
                 bucket_key: "primary:b0".into(),
                 provider: "provider-a".into(),
                 surface: "api-v1".into(),
                 bucket_id: "b0".into(),
                 display_name: "B0".into(),
-                sharing_scope: "shared".into(),
-                remaining_fraction: Some(0.75),
-                meta: serde_json::json!({}),
+                sharing_scope: SharingScope::SharedPool,
+                constraints: vec![QuotaConstraint::RollingBudget {
+                    id: "rolling_default".into(),
+                    window_ms: 18_000_000,
+                    unit: "percent".into(),
+                    remaining_fraction: Some(0.75),
+                    remaining_units: None,
+                    limit_units: None,
+                    reset_at_ms: None,
+                    burn_pct_per_hr: None,
+                    eta_to_exhaust_ms: None,
+                    scopes_sharing_cap: vec![],
+                }],
                 updated_ms: now,
                 ..Default::default()
-            },
+            }],
+            &[],
         )
         .unwrap();
         let seq2 = store.head_seq().unwrap();
         assert!(
             cache.try_get_observatory_swr_at(&store, &db, seq2).0.is_none(),
-            "quota_buckets write must hard-invalidate observatory SWR"
+            "quota_profiles write must hard-invalidate observatory SWR"
         );
         let obs2 = crate::api_observatory::get_or_refresh_observatory_snapshot(
             &cfg, &store, &db, None, now,
@@ -3593,31 +3653,36 @@ mod read_cache_tests {
             StateFastLookup::Fresh(_)
         ));
 
-        // 6. Silent (`silent = true`) `quota_buckets` write in sibling `telemetry.db` also
+        // 6. Silent (`silent = true`) `quota_profiles` write in sibling `telemetry.db` also
         //    hard-invalidates observatory SWR.
         let tel_store = impromptu_telemetry::telemetry_store(&store).unwrap();
-        tel_store
-            .table_put(
-                &caller,
-                &QuotaBucket {
-                    bucket_key: "primary:b-silent".into(),
-                    provider: "provider-a".into(),
-                    surface: "api-v1".into(),
-                    bucket_id: "b-silent".into(),
-                    display_name: "Silent".into(),
-                    sharing_scope: "shared".into(),
-                    remaining_fraction: Some(0.5),
-                    meta: serde_json::json!({}),
-                    updated_ms: now,
-                    ..Default::default()
-                },
-                None,
-                true,
-            )
-            .unwrap();
+        let silent_rec = QuotaProfileRecord::from_profile(&QuotaProfile {
+            bucket_key: "primary:b-silent".into(),
+            provider: "provider-a".into(),
+            surface: "api-v1".into(),
+            bucket_id: "b-silent".into(),
+            display_name: "Silent".into(),
+            sharing_scope: SharingScope::SharedPool,
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "rolling_default".into(),
+                window_ms: 18_000_000,
+                unit: "percent".into(),
+                remaining_fraction: Some(0.5),
+                remaining_units: None,
+                limit_units: None,
+                reset_at_ms: None,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            updated_ms: now,
+            ..Default::default()
+        })
+        .unwrap();
+        tel_store.table_put(&caller, &silent_rec, None, true).unwrap();
         assert!(
             cache.try_get_observatory_swr_at(&store, &db, seq2).0.is_none(),
-            "silent quota_buckets write in telemetry.db must hard-invalidate observatory SWR"
+            "silent quota_profiles write in telemetry.db must hard-invalidate observatory SWR"
         );
     }
 }

@@ -1377,3 +1377,163 @@ async fn oop_telemetry_ingest_usage_and_quota_via_store_bridge_rpc() {
     assert_eq!(reply_usage(&rep), other_u);
     assert_eq!(rep.meta["tokens_cache_write_other"], json!(50));
 }
+
+#[test]
+fn anthropic_unified_overage_clamps_to_zero_and_local_mine_overlay_preserves_meta() {
+    use impromptu_store::{open_store_path, Caller};
+    use impromptu_telemetry::quota_burn::overlay_local_mine_from_rollups;
+    use impromptu_telemetry::usage_events_store::ingest_usage;
+    use impromptu_telemetry::{
+        live_turn_event_id, CallOutcome, ContextTier, ModelTargetRef, ObservationProvenance,
+        SourceKind, TokenUsage, UsageEvent,
+    };
+    use impromptu_turn::quota_contract::{
+        CapabilityValue, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, QuotaConstraint,
+        QuotaPoolKind, QuotaProfile, SharingScope, UnavailableReason,
+    };
+
+    let ts: i64 = 1_776_000_000_000;
+
+    // 1. Anthropic unified rolling headers: utilization is always a 0..=1 ratio that exceeds 1.0
+    //    during extra-usage overage (even with `allowed` / `allowed_warning`) and clamps to 0.0
+    //    remaining — never mis-divided by 100 into ~98.95% free.
+    for (util, status, expected) in [
+        ("0.42", "allowed", 0.58),
+        ("1.0", "allowed", 0.0),
+        ("1.02", "allowed", 0.0),
+        ("1.05", "allowed_warning", 0.0),
+        ("1.2", "allowed", 0.0),
+        ("2.5", "allowed", 0.0),
+        ("0.3", "rejected", 0.0),
+    ] {
+        let reset_sec = ((ts + 3_600_000) / 1000).to_string();
+        let hdrs = [
+            ("anthropic-ratelimit-unified-5h-utilization", util),
+            ("anthropic-ratelimit-unified-5h-status", status),
+            ("anthropic-ratelimit-unified-5h-reset", reset_sec.as_str()),
+        ];
+        let prof = impromptu_telemetry::parse_anthropic_ratelimit_headers(
+            &hdrs,
+            "anthropic:api.anthropic.com:claude",
+            "Anthropic",
+            Some(200),
+            ts,
+        )
+        .expect("anthropic profile parsed");
+        let rem = prof
+            .constraints
+            .iter()
+            .find_map(|c| match c {
+                QuotaConstraint::RollingBudget { id, remaining_fraction, .. }
+                    if id == "rolling_5h" =>
+                {
+                    *remaining_fraction
+                }
+                _ => None,
+            })
+            .expect("rolling_5h remaining_fraction");
+        assert!(
+            (rem - expected).abs() < 1e-9,
+            "util={util} status={status}: expected {expected}, got {rem}"
+        );
+    }
+
+    // 2. `overlay_local_mine_from_rollups` updates `meta["metrics5m"]` in place without stripping
+    //    sibling `meta` keys (`slot_id`, `endpoint`, `context_slice`, `hidden`, `models`, etc.).
+    let tmp = tempfile::tempdir().unwrap();
+    let burn_store = open_store_path(tmp.path().join("telemetry.db")).unwrap();
+    let caller = Caller::human("tester").unwrap();
+    let guard_ev = UsageEvent {
+        event_id: live_turn_event_id("ws-a", "sess-gm", 1, 0),
+        dedup_key: Some("dk-guard-meta".into()),
+        ts_ms: ts,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LiveTurn,
+            source_id: "live".into(),
+            precedence: 3,
+            host: "ws-a".into(),
+            agent_id: "w-gm".into(),
+            session_id: Some("sess-gm".into()),
+            turn_seq: Some(1),
+            attempt_seq: 0,
+            ..Default::default()
+        },
+        target: ModelTargetRef {
+            provider: "router".into(),
+            endpoint: "shared-pool-alpha".into(),
+            bucket_key: "slot:alpha".into(),
+            model: "slot-alpha".into(),
+            context_tier: ContextTier::Unknown,
+            ..Default::default()
+        },
+        tokens: Some(TokenUsage::from_anthropic(Some(3_000), Some(0), None, None, None, Some(600))),
+        cost: None,
+        outcome: CallOutcome {
+            http_attempts: 3,
+            completed_turns: 3,
+            requests_429_tracked: 3,
+            ..Default::default()
+        },
+    };
+    ingest_usage(&burn_store, &caller, &[guard_ev]).unwrap();
+
+    let mut profiles = vec![QuotaProfile {
+        bucket_key: "slot:alpha".into(),
+        provider: "router".into(),
+        surface: "slot".into(),
+        rollup_group: None,
+        bucket_id: "alpha".into(),
+        display_name: "Slot Alpha".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        stale_after_ms: 900_000,
+        updated_ms: ts + 10_000,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "guard".into(),
+            window_ms: 300_000,
+            require_overload: true,
+            endpoint_overloaded: Some(false),
+            overload_error_rate: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(false),
+            clamp_hours: Some(4.0),
+            completeness: GuardrailCompleteness::LocalOnly,
+            upstream_lag_ms: None,
+            sample_ts_ms: Some(ts),
+            axes: vec![GuardrailAxis {
+                axis: GuardrailAxisKind::InputTps,
+                unit: Some("tps".into()),
+                local_mine: CapabilityValue::unavailable(UnavailableReason::ProviderDoesNotReport),
+                account_mine: CapabilityValue::unavailable(UnavailableReason::CollectorOnly),
+                pool_total: CapabilityValue::reported(500.0, ts),
+                share: CapabilityValue::unavailable(UnavailableReason::CollectorOnly),
+                limit_share: Some(0.25),
+                min_floor: None,
+            }],
+        }],
+        health_signals: None,
+        meta: Some(json!({
+            "slotId": "slot-alpha",
+            "slot_id": "slot-alpha",
+            "endpoint": "shared-pool-alpha",
+            "context_slice": "sc",
+            "hidden": true,
+            "models": ["slot-alpha"],
+            "metrics5m": [
+                { "id": "input_tps", "label": "Input tok/s", "unit": "tps", "pool": 500.0, "shareLimit": 0.25 }
+            ]
+        })),
+    }];
+    overlay_local_mine_from_rollups(&burn_store, &mut profiles, ts + 10_000).unwrap();
+    let meta_after = profiles[0].meta.as_ref().expect("meta preserved");
+    assert_eq!(meta_after["slotId"], json!("slot-alpha"));
+    assert_eq!(meta_after["slot_id"], json!("slot-alpha"));
+    assert_eq!(meta_after["endpoint"], json!("shared-pool-alpha"));
+    assert_eq!(meta_after["context_slice"], json!("sc"));
+    assert_eq!(meta_after["hidden"], json!(true));
+    assert_eq!(meta_after["models"], json!(["slot-alpha"]));
+    assert_eq!(meta_after["metrics5m"][0]["localMine"], json!(10.0));
+    assert_eq!(meta_after["metrics5m"][0]["shareFromLocalFallback"], json!(true));
+}

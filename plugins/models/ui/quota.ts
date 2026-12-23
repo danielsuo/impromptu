@@ -1513,7 +1513,7 @@ export class ImpModelsQuotaView extends ImpElement {
       this.#inlineErrorEl!.hidden = true;
     }
 
-    const allUnmetered = snap.visibleBuckets.length > 0 && snap.visibleBuckets.every((b) => b.regime === 'unmetered');
+    const allUnmetered = snap.visibleBuckets.length > 0 && snap.visibleBuckets.every((b) => b.isUnmetered);
     this.dataset['state'] = allUnmetered ? 'unmetered' : snap.kpi.stalePools > 0 ? 'stale' : 'ready';
 
     if (activeScope === 'models') {

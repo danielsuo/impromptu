@@ -601,6 +601,17 @@ pub(crate) fn extract_quota_hint(
     }
     let bid = bucket_id.unwrap_or_else(|| tier.to_string());
     let reset_time_ms = reset_after_ms.map(|ms| now_ms.saturating_add(ms as i64));
+    let ratelimit_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.as_str();
+            if !(name.starts_with("x-ratelimit") || name.starts_with("retry-after")) {
+                return None;
+            }
+            let val = v.to_str().ok()?.trim();
+            (!val.is_empty()).then(|| (name.to_string(), val.to_string()))
+        })
+        .collect();
     Some(GeminiQuotaHint {
         bucket_key: format!("gemini:{surface}:{bid}"),
         bucket_id: bid,
@@ -611,6 +622,7 @@ pub(crate) fn extract_quota_hint(
         remaining_units_est: rem_units,
         reset_time_ms,
         reset_after_ms,
+        ratelimit_headers,
     })
 }
 

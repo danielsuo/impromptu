@@ -1,5 +1,5 @@
-//! Unified canonical `QuotaWindow`, `LatencyStats`, `QuotaLedger` / `RollingBudget`,
-//! and `QuotaCardView` types shared across `impromptu_telemetry`, `impromptu_models`, and `ui/`.
+//! Unified canonical `QuotaWindow`, `LatencyStats`, and `QuotaLedger` / `RollingBudget` types
+//! shared across `impromptu_telemetry`, `impromptu_models`, and `ui/`.
 
 use crate::events::{CapabilityValue, UnavailableReason};
 use impromptu_turn::JsonSchema;
@@ -141,55 +141,6 @@ pub struct QuotaLedger {
     pub snapshot_remaining_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_reset_time_ms: Option<i64>,
-}
-
-/// Normalized health state rendered on a quota card (`GET /api/quota/summary` + UI).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaCardState {
-    Healthy,
-    SoftWarning,
-    HardExhausted,
-    Stale,
-    CollectorUnavailable,
-}
-
-/// Provenance of the active quota reading powering a [`QuotaCardView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaSourceKind {
-    LiveHeader,
-    ProviderQuotaApi,
-    SharedPoolGuardrail,
-    LocalLedger,
-    SyntheticEstimate,
-}
-
-/// Unified typed card projection surfaced in `/api/quota/summary` and `plugins/models/ui/`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct QuotaCardView {
-    pub bucket_key: String,
-    pub provider: String,
-    pub surface: String,
-    pub display_name: String,
-    pub state: QuotaCardState,
-    pub source_kind: QuotaSourceKind,
-    pub regime: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_fraction: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_time_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_after_ms: Option<i64>,
-    pub is_stale: bool,
-    pub window_expired: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<QuotaLedger>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_stats: Option<LatencyStats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttft_stats: Option<LatencyStats>,
 }
 
 /// Parses a duration string like `"5h"`, `"20h"`, `"4h"`, `"7d"`, `"30m"` into milliseconds.

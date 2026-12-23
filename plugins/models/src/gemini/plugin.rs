@@ -15,8 +15,11 @@ use crate::catalog::{
     apply_catalog_delta, emit_quota_updated, QUOTA_EVENT_TARGET, QUOTA_REFRESH_FAILED_EVENT,
     QUOTA_REFRESH_STARTED_EVENT,
 };
-use crate::catalog_rpc::{CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
-use crate::quota::{QuotaBucketMeta, QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS};
+use crate::catalog_rpc::{CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
+use crate::quota_io::parse_gemini_headers_profile;
+use impromptu_turn::{
+    QuotaConstraint, QuotaPoolKind, QuotaProfile, SharingScope, DEFAULT_QUOTA_STALE_AFTER_MS,
+};
 use impromptu_core::config::{opt_trimmed, resolve_config_path};
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{ModelDecl, PluginPeerSlot, ToolDecl};
@@ -164,9 +167,9 @@ pub fn resolve_gemini_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     resolve_config_path(None)
 }
 
-/// Converts a single [`GeminiUsageEvent`] into a normalized [`CatalogDelta`] stamped with
-/// [`QuotaBucketMeta`] (`poolKind`, `staleAfterMs`, `regime`, `errors429Tracked`, and
-/// `circuitOpenUntilMs` on 429).
+/// Converts a single [`GeminiUsageEvent`] into a normalized [`CatalogDelta`] stamped with a
+/// compositional [`QuotaProfile`] (`RateLimit` for RPM/TPM headers, `RollingBudget` for fractional
+/// quota headers, and `circuit_open_until_ms` on HTTP 429).
 pub fn usage_to_catalog_delta(ev: &GeminiUsageEvent) -> CatalogDelta {
     let cooldown_until = ev.is_429.then(|| {
         ev.quota
@@ -174,46 +177,63 @@ pub fn usage_to_catalog_delta(ev: &GeminiUsageEvent) -> CatalogDelta {
             .and_then(|q| q.reset_time_ms)
             .unwrap_or_else(|| ev.ts_ms.saturating_add(60_000))
     });
-    let quota_entry = ev.quota.as_ref().map(|q| {
-        let unit_upper = q.capacity_unit.as_deref().unwrap_or("").trim().to_ascii_uppercase();
-        let valid_cap = q.capacity.filter(|c| c.is_finite() && *c >= 0.0);
-        let rpm_limit = (unit_upper == "RPM").then_some(valid_cap).flatten();
-        let tpm_limit = (unit_upper == "TPM").then_some(valid_cap).flatten();
-        let regime = if rpm_limit.is_some() || tpm_limit.is_some() {
-            QuotaRegime::RateCeiling
-        } else if q.remaining_fraction.is_some() || q.reset_time_ms.is_some() {
-            QuotaRegime::WindowedPool
-        } else {
-            QuotaRegime::Unknown
-        };
-        let meta = QuotaBucketMeta {
-            regime: Some(regime),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
-            circuit_open_until_ms: cooldown_until,
-            rpm_limit,
-            tpm_limit,
-            errors_429_tracked: Some(true),
-            ..Default::default()
+    let quota_profile = ev.quota.as_ref().map(|q| {
+        let display_name = format!("{MODEL_NAME_GEMINI} ({})", q.bucket_id);
+        let parsed = parse_gemini_headers_profile(
+            &q.ratelimit_headers,
+            &q.bucket_key,
+            &display_name,
+            ev.is_429,
+            ev.ts_ms,
+        );
+        if let Some(mut profile) = parsed {
+            profile.provider = MODEL_NAME_GEMINI.into();
+            profile.surface = q.surface.clone();
+            profile.bucket_id = q.bucket_id.clone();
+            profile.errors_429_tracked = true;
+            profile.circuit_open_until_ms = profile.circuit_open_until_ms.or(cooldown_until);
+            return profile;
         }
-        .to_value()
-        .unwrap_or(Value::Null);
-        CatalogBucketEntry {
+        let valid_cap = q.capacity.filter(|c| c.is_finite() && *c > 0.0);
+        let valid_rem = q.remaining_units_est.filter(|r| r.is_finite() && *r >= 0.0).or_else(|| {
+            valid_cap
+                .zip(q.remaining_fraction.filter(|f| f.is_finite()))
+                .map(|(c, f)| (c * f.clamp(0.0, 1.0)).max(0.0))
+        });
+        let rem_frac =
+            q.remaining_fraction.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
+        let constraints = if rem_frac.is_some() || q.reset_time_ms.is_some() {
+            vec![QuotaConstraint::RollingBudget {
+                id: "window_1m".into(),
+                window_ms: 60_000,
+                unit: q.capacity_unit.clone().unwrap_or_else(|| "requests".into()),
+                remaining_fraction: rem_frac,
+                remaining_units: valid_rem,
+                limit_units: valid_cap,
+                reset_at_ms: q.reset_time_ms,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        QuotaProfile {
             bucket_key: q.bucket_key.clone(),
             provider: MODEL_NAME_GEMINI.into(),
             surface: q.surface.clone(),
-            rollup_group: None,
             bucket_id: q.bucket_id.clone(),
-            display_name: format!("{MODEL_NAME_GEMINI} ({})", q.bucket_id),
-            sharing_scope: Some("isolated".into()),
-            capacity: q.capacity,
-            capacity_unit: q.capacity_unit.clone(),
-            window: "1m".into(),
-            no_limit: false,
-            remaining_fraction: q.remaining_fraction,
-            remaining_units_est: q.remaining_units_est,
-            reset_time_ms: q.reset_time_ms,
-            meta,
+            display_name,
+            sharing_scope: SharingScope::Isolated,
+            constraints,
+            stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+            updated_ms: ev.ts_ms,
+            rollup_group: None,
+            pool_kind: QuotaPoolKind::Model,
+            errors_429_tracked: true,
+            circuit_open_until_ms: cooldown_until,
+            health_signals: None,
+            meta: None,
         }
     });
     CatalogDelta {
@@ -230,7 +250,7 @@ pub fn usage_to_catalog_delta(ev: &GeminiUsageEvent) -> CatalogDelta {
             is_429: ev.is_429,
             error: ev.error.clone(),
             cooldown_until,
-            quota: quota_entry,
+            quota_profile,
             ..Default::default()
         }],
         ..Default::default()

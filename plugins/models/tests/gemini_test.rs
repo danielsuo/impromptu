@@ -752,7 +752,7 @@ async fn gemini_plugin_toml_exec_plugins_e2e_and_cancel() {
     std::fs::write(
         &cfg,
         format!(
-            "[plugins]\npaths = [{:?}]\n\n[plugins.models]\nallow = [\"models\", \"tools\", \"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"catalog.delta\", \"gemini.discovered\", \"gemini.usage\", \"trace.quota_cooldown\", \"trace.quota_warning\", \"quota.cleared\", \"model.swap\", \"model.fork\"]\nread_tables = [\"models\", \"quota_buckets\", \"quota_samples\"]\nwrite_tables = [\"models\", \"quota_buckets\", \"quota_samples\"]\n\n[gemini]\nbase_url = {:?}\nallow_unauthenticated = true\nstream = true\n",
+            "[plugins]\npaths = [{:?}]\n\n[plugins.models]\nallow = [\"models\", \"tools\", \"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"catalog.delta\", \"gemini.discovered\", \"gemini.usage\", \"trace.quota_cooldown\", \"trace.quota_warning\", \"quota.cleared\", \"model.swap\", \"model.fork\"]\nread_tables = [\"models\", \"quota_profiles\", \"quota_snapshots\"]\nwrite_tables = [\"models\", \"quota_profiles\", \"quota_snapshots\"]\n\n[gemini]\nbase_url = {:?}\nallow_unauthenticated = true\nstream = true\n",
             pdir.display().to_string(),
             srv.base_url
         ),

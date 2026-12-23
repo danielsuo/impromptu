@@ -13,15 +13,14 @@ independently toggleable `[[groups]]` (`models`, `gemini`, and decoupled
     `has_active_models_for_provider`, `pick_default_model`,
     `upsert_models_for_provider`, `record_model_status`,
     `active_models_snapshot`, `model_from_json`, and `model_to_ui_json`.
--   **Quota Buckets, Samples & `QuotaBucketMeta` (`src/quota.rs`)**: Typed
-    `QuotaBucket` / `QuotaSample` tables, capability-driven `QuotaBucketMeta`
-    (`regime`, `poolKind`, `staleAfterMs`, `hidden`, `circuitOpenUntilMs`,
-    `rpmLimit`, `tpmLimit`, `utilizationPct15m`, `userQuota429Count1h`,
-    `userQuota429Pct1h`, `capacity429Pct1h`, `errors429Tracked`, `guardrail`),
-    `resolve_quota_regime`, `ModelEndpoint` / `ModelMeta` / `ModelProbe`,
-    `ensure_quota_tables`, `upsert_quota_bucket`, `list_quota_buckets`,
-    `append_quota_sample`, `query_quota_history`, `prune_quota_samples`, and
-    `compute_burn_pct_per_hr_1h`.
+-   **Compositional Quota Profiles, Snapshots & Adapters (`src/quota_io.rs`,
+    `src/provider_quota.rs`)**: Store I/O for `QuotaProfile`
+    (`Vec<QuotaConstraint>`) and `QuotaSnapshot`
+    (`(bucket_key, constraint_id, ts_ms)` PK) with reset-epoch burn rate and
+    `local_mine` / `account_mine` / `pool_total` guardrail separation, plus
+    `ModelEndpoint` / `ModelMeta` / `ModelProbe` and provider adapters (OpenAI
+    `x-ratelimit-*`, Anthropic `anthropic-ratelimit-*` + `5m`/`1h` cache +
+    `>200k`, Gemini API, OpenRouter, vLLM/Ollama/SGLang `/metrics` & `/api/ps`).
 -   **Unified `CatalogDelta` Applier (`src/catalog.rs`)**:
     `apply_catalog_delta`, `apply_catalog_delta_value`, `CatalogApplyStats`,
     `CATALOG_DELTA_EVENT`, and `MODELS_REFRESH_EVENT`.

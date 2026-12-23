@@ -1,76 +1,169 @@
 use crate::common::*;
 use impromptu_models::{
-    append_quota_sample, ensure_model_tables, model_from_json, upsert_models_for_provider,
-    upsert_quota_bucket, ModelMeta, QuotaBucket, QuotaSample,
+    ensure_model_tables, model_from_json, upsert_models_for_provider, ModelMeta,
 };
 use impromptu_telemetry::{
-    ensure_usage_events_tables, ingest_usage, query_usage_events_filtered, CallOutcome,
-    ModelTargetRef, ObservationProvenance, SourceKind, TokenUsage, UsageEvent, UsageEventQuery,
+    ensure_usage_events_tables, ingest_quota, ingest_usage, query_usage_events_filtered,
+    telemetry_store, CallOutcome, CapabilityValue, GuardrailAxis, GuardrailAxisKind,
+    GuardrailCompleteness, ModelTargetRef, ObservationProvenance,
+    QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaProfileRecord, QuotaSnapshot,
+    QuotaSnapshotRecord, SharingScope, SourceKind, TokenUsage, UnavailableReason, UnmeteredReason,
+    UsageEvent, UsageEventQuery,
 };
-use impromptu_store::{epoch_now_ms, human_caller, Store};
+use impromptu_store::{epoch_now_ms, human_caller, Caller, Store};
 use impromptu_tape::{traces_db_path_for_store, TraceDb};
 use impromptu_ui::{start_server, ServerConfig};
-use serde_json::json;
+use serde_json::{json, Value};
+
+#[derive(Default)]
+struct TestRollingProfile {
+    bucket_key: String,
+    provider: String,
+    surface: String,
+    bucket_id: String,
+    display_name: String,
+    pool_kind: QuotaPoolKind,
+    sharing_scope: SharingScope,
+    window_ms: i64,
+    unit: String,
+    limit_units: Option<f64>,
+    remaining_units: Option<f64>,
+    remaining_fraction: Option<f64>,
+    reset_at_ms: Option<i64>,
+    burn_pct_per_hr: Option<f64>,
+    unmetered: bool,
+    extra_constraints: Vec<QuotaConstraint>,
+    meta: Option<Value>,
+    updated_ms: i64,
+}
+
+impl TestRollingProfile {
+    fn into_profile(self) -> QuotaProfile {
+        let mut constraints = Vec::new();
+        if self.unmetered {
+            constraints.push(QuotaConstraint::Unmetered {
+                id: "unmetered".into(),
+                reason: UnmeteredReason::default(),
+            });
+        } else if self.remaining_fraction.is_some()
+            || self.remaining_units.is_some()
+            || self.limit_units.is_some()
+            || self.reset_at_ms.is_some()
+            || self.burn_pct_per_hr.is_some()
+        {
+            let unit = if self.unit.is_empty() { "percent".into() } else { self.unit };
+            let win = if self.window_ms > 0 { self.window_ms } else { 72_000_000 };
+            constraints.push(QuotaConstraint::RollingBudget {
+                id: "default".into(),
+                window_ms: win,
+                unit,
+                remaining_fraction: self.remaining_fraction,
+                remaining_units: self.remaining_units,
+                limit_units: self.limit_units,
+                reset_at_ms: self.reset_at_ms,
+                burn_pct_per_hr: self.burn_pct_per_hr,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            });
+        }
+        constraints.extend(self.extra_constraints);
+        QuotaProfile {
+            bucket_key: self.bucket_key,
+            provider: self.provider,
+            surface: self.surface,
+            bucket_id: self.bucket_id,
+            display_name: self.display_name,
+            pool_kind: self.pool_kind,
+            sharing_scope: self.sharing_scope,
+            constraints,
+            meta: self.meta,
+            updated_ms: self.updated_ms,
+            ..Default::default()
+        }
+    }
+}
+
+fn put_profile(store: &Store, caller: &Caller, spec: TestRollingProfile) {
+    ingest_quota(store, caller, &[spec.into_profile()], &[]).unwrap();
+}
+
+fn put_snapshot(
+    store: &Store,
+    caller: &Caller,
+    bucket_key: &str,
+    ts_ms: i64,
+    remaining_fraction: Option<f64>,
+    errors_429: u64,
+) {
+    ingest_quota(
+        store,
+        caller,
+        &[],
+        &[QuotaSnapshot {
+            bucket_key: bucket_key.into(),
+            constraint_id: "default".into(),
+            ts_ms,
+            remaining_fraction,
+            errors_429,
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+}
 
 fn seed_model_and_bucket(store: &Store, now_ms: i64) {
     ensure_model_tables(store).unwrap();
     let caller = human_caller();
-    upsert_quota_bucket(
+    put_profile(
         store,
         &caller,
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:bucket-low".into(),
             provider: "provider-a".into(),
             surface: "api-v1".into(),
-            rollup_group: None,
             bucket_id: "bucket-low".into(),
             display_name: "Low Bucket".into(),
-            sharing_scope: "shared".into(),
-            capacity: Some(1_000_000.0),
-            capacity_unit: Some("units".into()),
-            window: Some("20h".into()),
-            no_limit: false,
+            sharing_scope: SharingScope::SharedPool,
+            window_ms: 72_000_000,
+            unit: "units".into(),
+            limit_units: Some(1_000_000.0),
+            remaining_units: Some(40_000.0),
             remaining_fraction: Some(0.04),
-            remaining_units_est: Some(40_000.0),
-            reset_time_ms: Some(now_ms + 3_600_000),
+            reset_at_ms: Some(now_ms + 3_600_000),
             burn_pct_per_hr: Some(18.5),
-            delta_pct: Some(-4.2),
-            meta: json!({
+            meta: Some(json!({
                 "tier": "pro",
                 "source_links": [
                     { "label": "Bucket Monitor", "kind": "monitoring", "url": "https://example.invalid/mon/bucket", "surface": "api-v1" }
                 ]
-            }),
+            })),
             updated_ms: now_ms,
+            ..Default::default()
         },
-    )
-    .unwrap();
+    );
 
-    upsert_quota_bucket(
+    put_profile(
         store,
         &caller,
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:bucket-healthy".into(),
             provider: "provider-a".into(),
             surface: "api-v1".into(),
-            rollup_group: None,
             bucket_id: "bucket-healthy".into(),
             display_name: "Healthy Bucket".into(),
-            sharing_scope: "isolated".into(),
-            capacity: Some(5_000.0),
-            capacity_unit: Some("requests".into()),
-            window: Some("20h".into()),
-            no_limit: false,
+            sharing_scope: SharingScope::Isolated,
+            window_ms: 72_000_000,
+            unit: "requests".into(),
+            limit_units: Some(5_000.0),
+            remaining_units: Some(4_600.0),
             remaining_fraction: Some(0.92),
-            remaining_units_est: Some(4_600.0),
-            reset_time_ms: Some(now_ms + 7_200_000),
+            reset_at_ms: Some(now_ms + 7_200_000),
             burn_pct_per_hr: Some(1.2),
-            delta_pct: Some(-0.5),
-            meta: json!({"tier": "flash"}),
+            meta: Some(json!({"tier": "flash"})),
             updated_ms: now_ms,
+            ..Default::default()
         },
-    )
-    .unwrap();
+    );
 
     let mut meta_low = json!({
         "source_links": [
@@ -113,44 +206,8 @@ fn seed_model_and_bucket(store: &Store, now_ms: i64) {
     .unwrap();
     upsert_models_for_provider(store, &caller, "provider-a", &[m_low, m_healthy], now_ms).unwrap();
 
-    append_quota_sample(
-        store,
-        &caller,
-        QuotaSample {
-            id: format!("primary:bucket-low:{}", now_ms - 600_000),
-            bucket_key: "primary:bucket-low".into(),
-            ts_ms: now_ms - 600_000,
-            remaining_fraction: Some(0.10),
-            tokens_in: 1200,
-            tokens_cached: 800,
-            tokens_out: 300,
-            tokens_thought: 150,
-            requests: 1,
-            errors_429: 0,
-            latency_p50_ms: Some(420.0),
-        },
-        now_ms,
-    )
-    .unwrap();
-    append_quota_sample(
-        store,
-        &caller,
-        QuotaSample {
-            id: format!("primary:bucket-low:{now_ms}"),
-            bucket_key: "primary:bucket-low".into(),
-            ts_ms: now_ms,
-            remaining_fraction: Some(0.04),
-            tokens_in: 1700,
-            tokens_cached: 900,
-            tokens_out: 500,
-            tokens_thought: 200,
-            requests: 2,
-            errors_429: 1,
-            latency_p50_ms: Some(650.0),
-        },
-        now_ms,
-    )
-    .unwrap();
+    put_snapshot(store, &caller, "primary:bucket-low", now_ms - 600_000, Some(0.10), 0);
+    put_snapshot(store, &caller, "primary:bucket-low", now_ms, Some(0.04), 1);
 }
 
 fn seed_usage(store: &Store, now_ms: i64) {
@@ -285,7 +342,7 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
 
     // Empty observatory fields degrade gracefully before seeding.
     let empty_state = u.req("GET", "/api/state", None, 200).await;
-    assert!(empty_state["quota_buckets"].is_array());
+    assert!(empty_state["quota_profiles"].is_array());
     assert!(empty_state["switch_plan"].is_array());
     assert_eq!(empty_state["usage_summary"]["requests"], 0);
 
@@ -322,15 +379,16 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
         Some(json!({"runtime_model": "alpha-flash"})),
     );
 
-    // 1. /api/state, /api/quota/summary, /api/usage/series, and /api/models/catalog include quota_buckets, switch_plan, usage_summary.
+    // 1. /api/state, /api/quota/summary, /api/usage/series, and /api/models/catalog include quota_profiles, switch_plan, usage_summary.
     let state = u.req("GET", "/api/state", None, 200).await;
-    let buckets = state["quota_buckets"].as_array().unwrap();
+    let buckets = state["quota_profiles"].as_array().unwrap();
     assert_eq!(buckets.len(), 2);
     let low_b = buckets.iter().find(|b| b["bucket_key"] == "primary:bucket-low").unwrap();
-    assert_eq!(low_b["active_agents_count"], 1);
-    assert_eq!(low_b["remaining_pct"], 4.0);
-    assert_eq!(low_b["used_pct"], 96.0);
-    assert_eq!(low_b["used_units_est"], 960_000.0);
+    assert_eq!(low_b["active_agents"], 1);
+    assert_eq!(low_b["constraints"][0]["kind"], "rolling_budget");
+    assert_eq!(low_b["constraints"][0]["remaining_fraction"], 0.04);
+    assert_eq!(low_b["constraints"][0]["remaining_units"], 40_000.0);
+    assert_eq!(low_b["constraints"][0]["limit_units"], 1_000_000.0);
 
     let plan = state["switch_plan"].as_array().unwrap();
     assert_eq!(plan.len(), 1);
@@ -364,10 +422,14 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
     assert_eq!(state["usage_summary"]["per_agent"]["worker1"]["last_model"], "alpha-pro");
     assert_eq!(state["usage_summary"]["per_model"]["alpha-flash"]["requests"], 1);
     assert_eq!(state["usage_summary"]["per_model"]["alpha-flash"]["non_cached_tokens"], 650);
-    assert!(low_b["eta_exhaust_ms"].as_i64().is_some_and(|v| v > 700_000 && v < 850_000));
+    assert!(
+        low_b["constraints"][0]["eta_to_exhaust_ms"]
+            .as_i64()
+            .is_some_and(|v| v > 700_000 && v < 850_000)
+    );
 
     let qsum_res = u.req("GET", "/api/quota/summary", None, 200).await;
-    assert_eq!(qsum_res["quota_buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(qsum_res["quota_profiles"].as_array().unwrap().len(), 2);
     assert_eq!(qsum_res["switch_plan"].as_array().unwrap().len(), 1);
     let useries_res = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
     assert_eq!(useries_res["usage_summary"]["requests"], 3);
@@ -401,7 +463,7 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
 
     // Federated state also includes observatory fields.
     let fed = u.req("GET", "/api/state?stores=all", None, 200).await;
-    assert_eq!(fed["quota_buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(fed["quota_profiles"].as_array().unwrap().len(), 2);
     assert!(fed["usage_summary"]["requests"].as_u64().unwrap() >= 3);
 
     // 2. POST /api/models/probe is removed (404); /api/models/refresh emits models.refresh.
@@ -416,15 +478,15 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
         u.req("GET", "/api/usage/series?window=1h&bucket=primary:bucket-low", None, 200).await;
     assert_eq!(hist_bucket["ok"], true);
     assert_eq!(hist_bucket["window"], "1h");
-    assert_eq!(hist_bucket["quota_buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(hist_bucket["quota_profiles"].as_array().unwrap().len(), 1);
     assert!(
-        hist_bucket["quota_buckets"][0]["meta"]["source_links"]
+        hist_bucket["quota_profiles"][0]["meta"]["source_links"]
             .as_array()
             .is_some_and(|a| a.len() == 1),
-        "expected bucket meta.source_links in /api/usage/series: {}",
-        hist_bucket["quota_buckets"][0]
+        "expected profile meta.source_links in /api/usage/series: {}",
+        hist_bucket["quota_profiles"][0]
     );
-    assert_eq!(hist_bucket["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(hist_bucket["quota_snapshots"].as_array().unwrap().len(), 2);
     assert_eq!(hist_bucket["usage_summary"]["requests"], 2);
     assert_eq!(hist_bucket["usage_summary"]["errors_429"], 1);
 
@@ -448,103 +510,70 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
     assert_eq!(tb0, (3, 800, 700, 1500, 2400));
     assert!(tb_arr.iter().any(|b| b["requests_per_hr"].as_f64().unwrap_or(0.0) > 0.0));
 
-    // Fallback burn_pct_per_hr + eta_exhaust_ms computed from quota_samples when omitted on QuotaBucket.
-    upsert_quota_bucket(
+    // Reset-epoch burn_pct_per_hr + eta_to_exhaust_ms hydrated from quota_snapshots when omitted on QuotaProfile.
+    put_profile(
         &u.store,
         &human_caller(),
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:bucket-derived".into(),
             provider: "provider-a".into(),
             surface: "api-v1".into(),
-            rollup_group: None,
             bucket_id: "bucket-derived".into(),
             display_name: "Derived Burn Bucket".into(),
-            sharing_scope: "shared".into(),
-            capacity: Some(10_000.0),
-            capacity_unit: Some("requests".into()),
-            window: Some("20h".into()),
-            no_limit: false,
+            sharing_scope: SharingScope::SharedPool,
+            window_ms: 72_000_000,
+            unit: "requests".into(),
+            limit_units: Some(10_000.0),
+            remaining_units: Some(6_000.0),
             remaining_fraction: Some(0.60),
-            remaining_units_est: Some(6_000.0),
-            reset_time_ms: Some(now_ms + 7_200_000),
-            burn_pct_per_hr: None,
-            delta_pct: None,
-            meta: json!({}),
+            reset_at_ms: Some(now_ms + 7_200_000),
             updated_ms: now_ms,
-        },
-    )
-    .unwrap();
-    append_quota_sample(
-        &u.store,
-        &human_caller(),
-        QuotaSample {
-            id: format!("primary:bucket-derived:{}", now_ms - 1_800_000),
-            bucket_key: "primary:bucket-derived".into(),
-            ts_ms: now_ms - 1_800_000,
-            remaining_fraction: Some(0.80),
             ..Default::default()
         },
-        now_ms,
-    )
-    .unwrap();
-    append_quota_sample(
-        &u.store,
-        &human_caller(),
-        QuotaSample {
-            id: format!("primary:bucket-derived:{now_ms}"),
-            bucket_key: "primary:bucket-derived".into(),
-            ts_ms: now_ms,
-            remaining_fraction: Some(0.60),
-            ..Default::default()
-        },
-        now_ms,
-    )
-    .unwrap();
+    );
+    put_snapshot(&u.store, &human_caller(), "primary:bucket-derived", now_ms - 1_800_000, Some(0.80), 0);
+    put_snapshot(&u.store, &human_caller(), "primary:bucket-derived", now_ms, Some(0.60), 0);
     let derived_state = u.req("GET", "/api/state", None, 200).await;
-    let derived_b = derived_state["quota_buckets"]
+    let derived_b = derived_state["quota_profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|b| b["bucket_key"] == "primary:bucket-derived")
         .unwrap();
-    assert_eq!(derived_b["burn_pct_per_hr"], 40.0);
-    assert_eq!(derived_b["eta_exhaust_ms"], 5_400_000);
+    assert_eq!(derived_b["constraints"][0]["burn_pct_per_hr"], 40.0);
+    assert_eq!(derived_b["constraints"][0]["eta_to_exhaust_ms"], 5_400_000);
 
-    // Negative stored burn_pct_per_hr normalizes to positive consumption + populates eta_exhaust_ms.
-    upsert_quota_bucket(
+    // Explicit positive stored burn_pct_per_hr populates eta_to_exhaust_ms on the RollingBudget constraint.
+    put_profile(
         &u.store,
         &human_caller(),
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:bucket-neg".into(),
             provider: "provider-a".into(),
             surface: "api-v1".into(),
-            rollup_group: None,
             bucket_id: "bucket-neg".into(),
             display_name: "Neg Burn Bucket".into(),
-            sharing_scope: "shared".into(),
-            capacity: Some(10_000.0),
-            capacity_unit: Some("requests".into()),
-            window: Some("20h".into()),
-            no_limit: false,
+            sharing_scope: SharingScope::SharedPool,
+            window_ms: 72_000_000,
+            unit: "requests".into(),
+            limit_units: Some(10_000.0),
+            remaining_units: Some(5_000.0),
             remaining_fraction: Some(0.50),
-            remaining_units_est: Some(5_000.0),
-            reset_time_ms: Some(now_ms + 36_000_000),
-            burn_pct_per_hr: Some(-10.0),
-            delta_pct: None,
-            meta: json!({}),
+            reset_at_ms: Some(now_ms + 36_000_000),
+            burn_pct_per_hr: Some(10.0),
             updated_ms: now_ms,
+            ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let neg_state = u.req("GET", "/api/state", None, 200).await;
-    let neg_b = neg_state["quota_buckets"]
+    let neg_b = neg_state["quota_profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|b| b["bucket_key"] == "primary:bucket-neg")
         .unwrap();
-    assert_eq!(neg_b["burn_pct_per_hr"], 10.0);
-    assert_eq!(neg_b["eta_exhaust_ms"], 18_000_000);
+    assert_eq!(neg_b["constraints"][0]["burn_pct_per_hr"], 10.0);
+    assert_eq!(neg_b["constraints"][0]["eta_to_exhaust_ms"], 18_000_000);
 
     // Seed 10 more agents (>10 total) to test by_agent_series Top-10 + "Others", window=all, 20h, endpoint, and agent filter.
     {
@@ -914,35 +943,31 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
 async fn quota_history_all_downsamples_and_bounds_payload() {
     fn seed_dense_history(store: &Store, now_ms: i64) {
         let caller = human_caller();
-        impromptu_models::ensure_quota_tables(store).unwrap();
         ensure_usage_events_tables(store).unwrap();
+        let mut dense_profiles = Vec::with_capacity(15);
+        let mut dense_ops = Vec::with_capacity(6_000);
         for b in 0..15 {
             let bkey = format!("cloud_a:prod:pool-{b:02}");
-            upsert_quota_bucket(
-                store,
-                &caller,
-                QuotaBucket {
+            dense_profiles.push(
+                TestRollingProfile {
                     bucket_key: bkey.clone(),
                     provider: "cloud_a".into(),
                     surface: "cloud_a:prod".into(),
-                    rollup_group: None,
                     bucket_id: format!("pool-{b:02}"),
                     display_name: format!("Pool {b:02}"),
-                    sharing_scope: "shared".into(),
-                    capacity: Some(100_000.0),
-                    capacity_unit: Some("reqs".into()),
-                    window: Some("20h".into()),
-                    no_limit: false,
+                    sharing_scope: SharingScope::SharedPool,
+                    window_ms: 72_000_000,
+                    unit: "reqs".into(),
+                    limit_units: Some(100_000.0),
+                    remaining_units: Some(62_000.0),
                     remaining_fraction: Some(0.62),
-                    remaining_units_est: Some(62_000.0),
-                    reset_time_ms: Some(now_ms + 3_600_000),
+                    reset_at_ms: Some(now_ms + 3_600_000),
                     burn_pct_per_hr: Some(2.5),
-                    delta_pct: Some(-1.0),
-                    meta: json!({}),
                     updated_ms: now_ms,
-                },
-            )
-            .unwrap();
+                    ..Default::default()
+                }
+                .into_profile(),
+            );
             // 400 samples over ~6 days per bucket (6,000 samples total), with sharp trough & reset peak.
             for i in 0..400_i64 {
                 let ts = now_ms - (400 - i) * 1_250_000;
@@ -955,27 +980,21 @@ async fn quota_history_all_downsamples_and_bounds_payload() {
                 } else {
                     0.85 - ((i % 50) as f64) * 0.01
                 };
-                let s = QuotaSample {
-                    id: format!("{bkey}:{ts}"),
+                let rec = QuotaSnapshotRecord::from_snapshot(&QuotaSnapshot {
                     bucket_key: bkey.clone(),
+                    constraint_id: "default".into(),
                     ts_ms: ts,
                     remaining_fraction: Some(frac),
-                    tokens_in: 0,
-                    tokens_cached: 0,
-                    tokens_out: 0,
-                    tokens_thought: 0,
-                    requests: 0,
-                    errors_429: 0,
-                    latency_p50_ms: None,
-                }
-                .normalized()
+                    ..Default::default()
+                })
                 .unwrap();
-                impromptu_models::telemetry_store(store)
-                    .unwrap()
-                    .table_put(&caller, &s, None, true)
-                    .unwrap();
+                dense_ops.push(
+                    impromptu_store::CommitOp::table_put(&caller.principal, &rec, true).unwrap(),
+                );
             }
         }
+        ingest_quota(store, &caller, &dense_profiles, &[]).unwrap();
+        telemetry_store(store).unwrap().commit(&[], &dense_ops).unwrap();
         // Seed 12 agents across 6 days so trace_buckets + by_agent_series span full window=all.
         let mut usage = Vec::new();
         for a in 0..12 {
@@ -1046,7 +1065,7 @@ async fn quota_history_all_downsamples_and_bounds_payload() {
     let tb_len = parsed["trace_buckets"].as_array().unwrap().len();
     assert!((100..=140).contains(&tb_len), "expected ~121 trace buckets for window=all, got {tb_len}");
 
-    let samples = parsed["samples"].as_array().unwrap();
+    let samples = parsed["quota_snapshots"].as_array().unwrap();
     let pool0: Vec<&serde_json::Value> = samples
         .iter()
         .filter(|s| s["bucket_key"] == "cloud_a:prod:pool-00")
@@ -1077,7 +1096,7 @@ async fn quota_history_all_downsamples_and_bounds_payload() {
     let single = u
         .req("GET", "/api/usage/series?window=all&bucket=cloud_a:prod:pool-00", None, 200)
         .await;
-    let single_len = single["samples"].as_array().unwrap().len();
+    let single_len = single["quota_snapshots"].as_array().unwrap().len();
     assert!((120..=180).contains(&single_len), "expected 120..=180 pts for single bucket, got {single_len}");
 
     // 24h & 6h payloads also stay well under 300 KB.
@@ -1092,10 +1111,7 @@ async fn quota_history_all_downsamples_and_bounds_payload() {
 
 #[tokio::test] // allow_core_test
 async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
-    use impromptu_models::{
-        append_quota_sample, record_model_status, upsert_models_for_provider, upsert_quota_bucket,
-        Model, QuotaBucket, QuotaSample,
-    };
+    use impromptu_models::{record_model_status, upsert_models_for_provider, Model};
     use impromptu_store::Caller;
 
     let now_ms = epoch_now_ms();
@@ -1118,90 +1134,60 @@ async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
                 now_ms,
             )
             .unwrap();
-            // 27 buckets with 24h-old samples only (>1h ago) and null burn_pct_per_hr.
+            // 27 profiles with 12h-old snapshots only (>1h ago) and null burn_pct_per_hr.
             let mut sample_ops = Vec::new();
             for i in 0..27usize {
                 let bkey = format!("primary:old-{i:02}");
+                let prec = QuotaProfileRecord::from_profile(
+                    &TestRollingProfile {
+                        bucket_key: bkey.clone(),
+                        provider: "primary".into(),
+                        surface: "prod".into(),
+                        bucket_id: format!("old-{i:02}"),
+                        remaining_fraction: Some(0.90),
+                        updated_ms: now_ms,
+                        ..Default::default()
+                    }
+                    .into_profile(),
+                )
+                .unwrap();
                 sample_ops.push(
-                    impromptu_store::CommitOp::table_put(
-                        &caller.principal,
-                        &QuotaBucket {
-                            bucket_key: bkey.clone(),
-                            provider: "primary".into(),
-                            surface: "prod".into(),
-                            bucket_id: format!("old-{i:02}"),
-                            remaining_fraction: Some(0.90),
-                            no_limit: false,
-                            updated_ms: now_ms,
-                            ..Default::default()
-                        },
-                        false,
-                    )
-                    .unwrap(),
+                    impromptu_store::CommitOp::table_put(&caller.principal, &prec, false).unwrap(),
                 );
                 for step in 0..40i64 {
                     let ts_ms = now_ms - (12 * 3_600_000) + step * 60_000;
+                    let srec = QuotaSnapshotRecord::from_snapshot(&QuotaSnapshot {
+                        bucket_key: bkey.clone(),
+                        constraint_id: "default".into(),
+                        ts_ms,
+                        remaining_fraction: Some(1.0 - (step as f64) * 0.002),
+                        ..Default::default()
+                    })
+                    .unwrap();
                     sample_ops.push(
-                        impromptu_store::CommitOp::table_put(
-                            &caller.principal,
-                            &QuotaSample {
-                                id: format!("{bkey}:{ts_ms}:{step}"),
-                                bucket_key: bkey.clone(),
-                                ts_ms,
-                                remaining_fraction: Some(1.0 - (step as f64) * 0.002),
-                                ..Default::default()
-                            },
-                            true,
-                        )
-                        .unwrap(),
+                        impromptu_store::CommitOp::table_put(&caller.principal, &srec, true)
+                            .unwrap(),
                     );
                 }
             }
-            impromptu_models::ensure_quota_tables(store).unwrap();
-            impromptu_models::telemetry_store(store)
-                .unwrap()
-                .commit(&[], &sample_ops)
-                .unwrap();
-            // 1 bucket with recent 30m samples inside the bounded 1h burn window.
-            upsert_quota_bucket(
+            ensure_usage_events_tables(store).unwrap();
+            telemetry_store(store).unwrap().commit(&[], &sample_ops).unwrap();
+            // 1 profile with recent 30m snapshots inside the bounded 1h reset-epoch burn window.
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "primary:recent-burn".into(),
                     provider: "primary".into(),
                     surface: "prod".into(),
                     bucket_id: "recent-burn".into(),
                     remaining_fraction: Some(0.60),
-                    no_limit: false,
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
-            append_quota_sample(
-                store,
-                &caller,
-                QuotaSample {
-                    bucket_key: "primary:recent-burn".into(),
-                    ts_ms: now_ms - 1_800_000,
-                    remaining_fraction: Some(0.80),
-                    ..Default::default()
-                },
-                now_ms,
-            )
-            .unwrap();
-            append_quota_sample(
-                store,
-                &caller,
-                QuotaSample {
-                    bucket_key: "primary:recent-burn".into(),
-                    ts_ms: now_ms,
-                    remaining_fraction: Some(0.60),
-                    ..Default::default()
-                },
-                now_ms,
-            )
-            .unwrap();
+            );
+            put_snapshot(store, &caller, "primary:recent-burn", now_ms - 1_800_000, Some(0.80), 0);
+            put_snapshot(store, &caller, "primary:recent-burn", now_ms, Some(0.60), 0);
         },
         with_tape_plugin,
     )
@@ -1209,11 +1195,14 @@ async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
 
     // 1. Cold/first read computes bounded 1h burn (40.0) without scanning >1h history.
     let st1 = u.req("GET", "/api/state", None, 200).await;
-    let buckets = st1["quota_buckets"].as_array().unwrap();
+    let buckets = st1["quota_profiles"].as_array().unwrap();
     let recent = buckets.iter().find(|b| b["bucket_key"] == "primary:recent-burn").unwrap();
-    assert!((recent["burn_pct_per_hr"].as_f64().unwrap() - 40.0).abs() < 0.1);
+    assert!((recent["constraints"][0]["burn_pct_per_hr"].as_f64().unwrap() - 40.0).abs() < 0.1);
     let old0 = buckets.iter().find(|b| b["bucket_key"] == "primary:old-00").unwrap();
-    assert!(old0["burn_pct_per_hr"].is_null(), "expected bounded 1h lookback to skip 12h-old samples: {old0}");
+    assert!(
+        old0["constraints"][0]["burn_pct_per_hr"].is_null(),
+        "expected bounded 1h lookback to skip 12h-old snapshots: {old0}"
+    );
 
     // 2. Warm RAM cache serves /api/state and /api/quota/summary rapidly (< 40ms median even in debug builds).
     let mut state_times = Vec::new();
@@ -1227,7 +1216,7 @@ async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
         let t1 = std::time::Instant::now();
         let m_warm = u.req("GET", "/api/quota/summary?window=24h", None, 200).await;
         model_times.push(t1.elapsed().as_millis());
-        assert_eq!(m_warm["quota_buckets"].as_array().unwrap().len(), 28);
+        assert_eq!(m_warm["quota_profiles"].as_array().unwrap().len(), 28);
     }
     state_times.sort();
     model_times.sort();
@@ -1258,27 +1247,28 @@ async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
     let qh = u
         .req("GET", "/api/usage/series?window=24h&bucket=primary:old-00", None, 200)
         .await;
-    assert_eq!(qh["quota_buckets"].as_array().unwrap().len(), 1);
-    assert_eq!(qh["quota_buckets"][0]["bucket_key"], "primary:old-00");
-    assert_eq!(qh["samples"].as_array().unwrap().len(), 40);
+    assert_eq!(qh["quota_profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(qh["quota_profiles"][0]["bucket_key"], "primary:old-00");
+    assert_eq!(qh["quota_snapshots"].as_array().unwrap().len(), 40);
     assert!(
-        qh["quota_buckets"][0]["burn_pct_per_hr"].is_null(),
-        "expected /api/usage/series?window=24h to match 1h burn helper and return null for 12h-old samples: {}",
-        qh["quota_buckets"][0]
+        qh["quota_profiles"][0]["constraints"][0]["burn_pct_per_hr"].is_null(),
+        "expected /api/usage/series?window=24h to match 1h burn helper and return null for 12h-old snapshots: {}",
+        qh["quota_profiles"][0]
     );
 
     let qh_recent = u
         .req("GET", "/api/usage/series?window=24h&bucket=primary:recent-burn", None, 200)
         .await;
-    let qh_recent_burn = qh_recent["quota_buckets"][0]["burn_pct_per_hr"].as_f64().unwrap();
+    let qh_recent_burn =
+        qh_recent["quota_profiles"][0]["constraints"][0]["burn_pct_per_hr"].as_f64().unwrap();
     assert!((qh_recent_burn - 40.0).abs() < 0.01, "expected 40.0, got {qh_recent_burn}");
 
-    // Stale persisted burn_pct_per_hr (>1h old updated_ms with no recent 1h samples) decays to null
-    // identically on /api/models and /api/usage/series?window=24h.
-    upsert_quota_bucket(
+    // Stale persisted burn_pct_per_hr (>1h old updated_ms with no recent 1h snapshots) decays to null
+    // identically on /api/quota/summary and /api/usage/series?window=24h.
+    put_profile(
         &u.store,
         &human_caller(),
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:stale-burn".into(),
             provider: "primary".into(),
             surface: "prod".into(),
@@ -1289,27 +1279,26 @@ async fn wave0a_ram_cache_eliminates_24h_scan_and_invalidates_cleanly() {
             updated_ms: now_ms - 2 * 3_600_000,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let _ = u.req("POST", "/api/models/refresh", Some("{}"), 202).await;
     let m_stale = u.req("GET", "/api/quota/summary?window=24h", None, 200).await;
-    let stale_in_models = m_stale["quota_buckets"]
+    let stale_in_models = m_stale["quota_profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|b| b["bucket_key"] == "primary:stale-burn")
         .unwrap();
     assert!(
-        stale_in_models["burn_pct_per_hr"].is_null(),
+        stale_in_models["constraints"][0]["burn_pct_per_hr"].is_null(),
         "expected stale burn_pct_per_hr to decay on /api/quota/summary: {stale_in_models}"
     );
     let qh_stale = u
         .req("GET", "/api/usage/series?window=24h&bucket=primary:stale-burn", None, 200)
         .await;
     assert!(
-        qh_stale["quota_buckets"][0]["burn_pct_per_hr"].is_null(),
+        qh_stale["quota_profiles"][0]["constraints"][0]["burn_pct_per_hr"].is_null(),
         "expected stale burn_pct_per_hr to decay on /api/usage/series: {}",
-        qh_stale["quota_buckets"][0]
+        qh_stale["quota_profiles"][0]
     );
 
     // 4. Direct Store mutations invalidate ObservatorySnapshot immediately.
@@ -1937,13 +1926,13 @@ async fn quota_history_collector_1m_dedup_group_by_and_multi_filter_q() {
         .await;
     assert_eq!(r_deep["usage_summary"]["requests"], 45);
 
-    // 5b. `q=regime:...` filters using ModelMetaLookup regime classification (all seeded models here are unmetered).
+    // 5b. `q=constraint:...` filters using ModelMetaLookup constraint kinds (all seeded models here are unmetered).
     let r_reg_inc = u
-        .req("GET", "/api/usage/series?window=24h&q=regime:unmetered", None, 200)
+        .req("GET", "/api/usage/series?window=24h&q=constraint:unmetered", None, 200)
         .await;
     assert_eq!(r_reg_inc["usage_summary"]["requests"], 45);
     let r_reg_exc = u
-        .req("GET", "/api/usage/series?window=24h&q=-regime:unmetered", None, 200)
+        .req("GET", "/api/usage/series?window=24h&q=-constraint:unmetered", None, 200)
         .await;
     assert_eq!(r_reg_exc["usage_summary"]["requests"], 0);
 
@@ -2098,9 +2087,9 @@ async fn grouped_series_rank_by_focus_and_slot_regime_parity() {
     )
     .await;
 
-    // 1. Slot-level regime propagation: `shared-b` inherits `shared_guardrail` from `slot-shared`.
+    // 1. Slot-level constraint propagation: `shared-b` inherits `shared_pool_guardrail` from `slot-shared`.
     let r_sg = u
-        .req("GET", "/api/usage/series?window=24h&q=regime:shared_guardrail", None, 200)
+        .req("GET", "/api/usage/series?window=24h&q=constraint:shared_pool_guardrail", None, 200)
         .await;
     assert_eq!(r_sg["usage_summary"]["requests"], 34 * 2 + 500 + 1);
 
@@ -2343,40 +2332,37 @@ async fn per_store_agent_excludes_external_collector_and_tracks_recent_window() 
 
 #[tokio::test]
 async fn switch_plan_prefers_exact_model_id_over_display_name_and_recovers_expired_429() {
-    use impromptu_models::{ensure_quota_tables, Model};
-    use impromptu_store::{Caller};
-    use impromptu_swarm::{ActorUpsertReq};
+    use impromptu_models::Model;
+    use impromptu_store::Caller;
+    use impromptu_swarm::ActorUpsertReq;
 
     let u = Ui::start_cfg("switch_plan_exact_id_and_expired_429.db", |c| c).await;
     ensure_model_tables(&u.store).unwrap();
-    ensure_quota_tables(&u.store).unwrap();
+    ensure_usage_events_tables(&u.store).unwrap();
     let caller = Caller::new("test");
     let now_ms = u.store.now_ms();
 
-    upsert_quota_bucket(
+    put_profile(
         &u.store,
         &caller,
-        QuotaBucket {
+        TestRollingProfile {
             bucket_key: "primary:prod:flash-pool".into(),
             provider: "primary".into(),
             surface: "primary:prod".into(),
             bucket_id: "flash-pool".into(),
             display_name: "Flash Pool".into(),
-            sharing_scope: "shared".into(),
-            capacity: Some(20_000.0),
-            capacity_unit: Some("req".into()),
-            window: Some("20h".into()),
-            no_limit: false,
+            sharing_scope: SharingScope::SharedPool,
+            window_ms: 72_000_000,
+            unit: "req".into(),
+            limit_units: Some(20_000.0),
+            remaining_units: Some(10_400.0),
             remaining_fraction: Some(0.52),
-            remaining_units_est: Some(10_400.0),
-            reset_time_ms: Some(now_ms + 3_600_000),
+            reset_at_ms: Some(now_ms + 3_600_000),
             burn_pct_per_hr: Some(1.0),
-            delta_pct: Some(0.0),
             updated_ms: now_ms,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
 
     // `canary/primary-high` sorts alphabetically BEFORE canonical `primary-high` and shares
     // `display_name = "primary-high"` with an ACTIVE 429 cooldown. Canonical `primary-high`
@@ -2578,7 +2564,7 @@ fn readyz_and_models_swr_stay_fast_on_current_thread_runtime() {
 
         let t_models = std::time::Instant::now();
         let m2 = u.req("GET", "/api/quota/summary", None, 200).await;
-        assert!(m2["quota_buckets"].is_array());
+        assert!(m2["quota_profiles"].is_array());
         assert!(
             t_models.elapsed() < std::time::Duration::from_millis(1000),
             "warm/SWR /api/quota/summary took {:?}",
@@ -2876,77 +2862,102 @@ async fn slot_bucket_agent_counts_and_slim_api_models_payload() {
                 {"label": "Dashboard B", "url": "https://telemetry.example.org/dash/b?pad=0123456789abcdef0123456789abcdef"},
             ]);
 
-            upsert_quota_bucket(
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "prov:prod:shared".into(),
                     provider: "prov".into(),
                     surface: "prod".into(),
                     bucket_id: "shared".into(),
                     display_name: "Shared Pool".into(),
-                    no_limit: true,
+                    unmetered: true,
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
-            upsert_quota_bucket(
+            );
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "alt:cli:alt-cli".into(),
                     provider: "alt".into(),
                     surface: "cli".into(),
                     bucket_id: "alt-cli".into(),
                     display_name: "Alt CLI".into(),
-                    no_limit: true,
+                    unmetered: true,
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
+            );
             for sid in ["pool-a", "pool-b"] {
-                upsert_quota_bucket(
+                let g_axes = vec![
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::Qps,
+                        Some("req/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(0.123456, now_ms),
+                        CapabilityValue::reported(12.5, now_ms),
+                        Some(0.05),
+                        Some(0.5),
+                    ),
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::InputTps,
+                        Some("tok/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(4200.0, now_ms),
+                        CapabilityValue::reported(250_000.0, now_ms),
+                        Some(0.05),
+                        Some(10_000.0),
+                    ),
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::OutputTps,
+                        Some("tok/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(310.0, now_ms),
+                        CapabilityValue::reported(18_000.0, now_ms),
+                        Some(0.05),
+                        Some(2_000.0),
+                    ),
+                ];
+                put_profile(
                     store,
                     &caller,
-                    QuotaBucket {
+                    TestRollingProfile {
                         bucket_key: format!("slot:{sid}"),
                         provider: "prov".into(),
                         surface: "prod".into(),
                         bucket_id: sid.into(),
                         display_name: format!("Slot {sid}"),
-                        no_limit: true,
+                        pool_kind: QuotaPoolKind::Slot,
+                        sharing_scope: SharingScope::SharedPool,
+                        extra_constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                            id: sid.into(),
+                            window_ms: 300_000,
+                            sample_ts_ms: Some(now_ms),
+                            require_overload: true,
+                            endpoint_overloaded: Some(false),
+                            overload_error_rate: None,
+                            clamp_hours: Some(2.0),
+                            upstream_lag_ms: None,
+                            volume_floor_met: Some(true),
+                            would_trigger: Some(false),
+                            completeness: GuardrailCompleteness::Complete,
+                            axes: g_axes,
+                        }],
                         updated_ms: now_ms,
-                        meta: json!({
-                            "poolKind": "slot",
-                            "regime": "shared_guardrail",
-                            "guardrail": {
-                                "slotId": sid,
-                                "updatedMs": now_ms,
-                                "sampleTsMs": now_ms,
-                                "requireOverload": true,
-                                "endpointOverloaded": false,
-                                "volumeFloorMet": true,
-                                "wouldTrigger": false,
-                                "clampHours": 2.0,
-                                "dims": {
-                                    "qps": {"mine": 0.123456, "pool": 12.5, "minFloor": 0.5, "shareFraction": 0.05, "effectiveCeiling": 0.625, "proximity": 0.1975296},
-                                    "input_tps": {"mine": 2_000.0, "pool": 100_000.0, "minFloor": 1_000.0, "shareFraction": 0.05, "effectiveCeiling": 5_000.0, "proximity": 0.4},
-                                    "output_tps": {"mine": 100.0, "pool": 5_000.0, "minFloor": 50.0, "shareFraction": 0.05, "effectiveCeiling": 250.0, "proximity": 0.4}
-                                },
-                                "windows": {
-                                    "w1h": {"mineRequests": 42.0, "poolRequests": 1000.0, "mineTokensIn": 987654.0, "poolTokensIn": 50_000_000.0, "mineTokensOut": 12_000.0, "poolTokensOut": 600_000.0},
-                                    "w24h": {"mineRequests": 500.0, "poolRequests": 20000.0, "mineTokensIn": 9_000_000.0, "poolTokensIn": 500_000_000.0, "mineTokensOut": 100_000.0, "poolTokensOut": 5_000_000.0}
-                                },
-                                "series24h": bucket_series24h,
-                                "sourceLinks": links,
+                        meta: Some(json!({
+                            "slotId": sid,
+                            "series24h": bucket_series24h,
+                            "sourceLinks": links,
+                            "windows": {
+                                "w1h": {"mineRequests": 42.0, "poolRequests": 1000.0, "mineTokensIn": 987654.0, "poolTokensIn": 50_000_000.0, "mineTokensOut": 12_000.0, "poolTokensOut": 600_000.0},
+                                "w24h": {"mineRequests": 500.0, "poolRequests": 20000.0, "mineTokensIn": 9_000_000.0, "poolTokensIn": 500_000_000.0, "mineTokensOut": 100_000.0, "poolTokensOut": 5_000_000.0}
                             }
-                        }),
+                        })),
                         ..Default::default()
                     },
-                )
-                .unwrap();
+                );
             }
 
             let make_prov_model = |id: &str, sid: &str, aliases: Value| {
@@ -3173,38 +3184,45 @@ async fn slot_bucket_agent_counts_and_slim_api_models_payload() {
     let full: Value = serde_json::from_slice(&full_raw.bytes).unwrap();
 
     let bucket = |payload: &Value, key: &str| -> Value {
-        payload["quota_buckets"]
+        payload["quota_profiles"]
             .as_array()
             .unwrap()
             .iter()
             .find(|b| b["bucket_key"] == key)
-            .unwrap_or_else(|| panic!("missing bucket {key}"))
+            .unwrap_or_else(|| panic!("missing profile {key}"))
             .clone()
     };
     let slot_a = bucket(&slim, "slot:pool-a");
-    assert_eq!(slot_a["assigned_agents_count"], 5, "slot:pool-a: {slot_a}");
-    assert_eq!(slot_a["active_agents_count"], 3, "slot:pool-a: {slot_a}");
-    // Full precision preserved on guardrail dims & windows while series24h is stripped from slim.
-    assert_eq!(slot_a["meta"]["guardrail"]["dims"]["qps"]["mine"].as_f64(), Some(0.123456));
-    assert_eq!(slot_a["meta"]["guardrail"]["windows"]["w24h"]["mineRequests"].as_f64(), Some(500.0));
-    assert!(slot_a["meta"]["guardrail"].get("series24h").is_none());
+    assert_eq!(slot_a["assigned_agents"], 5, "slot:pool-a: {slot_a}");
+    assert_eq!(slot_a["active_agents"], 4, "slot:pool-a: {slot_a}");
+    assert_eq!(slot_a["working_agents"], 3, "slot:pool-a: {slot_a}");
+    // Full precision preserved on guardrail axes & windows while series24h is stripped from slim.
     assert_eq!(
-        bucket(&full, "slot:pool-a")["meta"]["guardrail"]["series24h"].as_array().map(Vec::len),
+        slot_a["constraints"][0]["axes"][0]["account_mine"]["value"].as_f64(),
+        Some(0.123456)
+    );
+    assert_eq!(slot_a["meta"]["windows"]["w24h"]["mineRequests"].as_f64(), Some(500.0));
+    assert!(slot_a["meta"].get("series24h").is_none());
+    assert_eq!(
+        bucket(&full, "slot:pool-a")["meta"]["series24h"].as_array().map(Vec::len),
         Some(288)
     );
 
     let slot_b = bucket(&slim, "slot:pool-b");
-    assert_eq!(slot_b["assigned_agents_count"], 4, "slot:pool-b: {slot_b}");
-    assert_eq!(slot_b["active_agents_count"], 3, "slot:pool-b: {slot_b}");
+    assert_eq!(slot_b["assigned_agents"], 4, "slot:pool-b: {slot_b}");
+    assert_eq!(slot_b["active_agents"], 4, "slot:pool-b: {slot_b}");
+    assert_eq!(slot_b["working_agents"], 3, "slot:pool-b: {slot_b}");
 
-    // Shared pool counts prov-backed agents (5 on pool-a + worker-task-1 + worker-task-2 = 7 assigned, 5 active).
+    // Shared pool counts prov-backed agents (5 on pool-a + worker-task-1 + worker-task-2 = 7 assigned, 6 active, 5 working).
     let shared = bucket(&slim, "prov:prod:shared");
-    assert_eq!(shared["assigned_agents_count"], 7, "shared: {shared}");
-    assert_eq!(shared["active_agents_count"], 5, "shared: {shared}");
+    assert_eq!(shared["assigned_agents"], 7, "shared: {shared}");
+    assert_eq!(shared["active_agents"], 6, "shared: {shared}");
+    assert_eq!(shared["working_agents"], 5, "shared: {shared}");
     // Alt CLI bucket counts worker-task-3 only.
     let alt = bucket(&slim, "alt:cli:alt-cli");
-    assert_eq!(alt["assigned_agents_count"], 1, "alt: {alt}");
-    assert_eq!(alt["active_agents_count"], 1, "alt: {alt}");
+    assert_eq!(alt["assigned_agents"], 1, "alt: {alt}");
+    assert_eq!(alt["active_agents"], 1, "alt: {alt}");
+    assert_eq!(alt["working_agents"], 1, "alt: {alt}");
 
     // Slim /api/quota/summary omits usage_summary/per_agent entirely while /api/state preserves totals & precision.
     let qsum_val: Value = serde_json::from_slice(&qsum_raw.bytes).unwrap();
@@ -3293,106 +3311,135 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
             .unwrap();
             upsert_models_for_provider(store, &caller, "prov", &[m_shared], now_ms).unwrap();
 
-            // Primary model bucket + `slot:pool-a` bucket with GuardrailAxis/uncached_input_tps.
-            upsert_quota_bucket(
+            // Primary model profile + `slot:pool-a` profile with typed SharedPoolGuardrail axes.
+            let mk_axes = |qps_mine: f64, in_mine: f64, uncached_mine: f64, out_mine: f64| {
+                vec![
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::Qps,
+                        Some("req/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(qps_mine, now_ms),
+                        CapabilityValue::reported(10.0, now_ms),
+                        Some(0.25),
+                        Some(0.5),
+                    ),
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::InputTps,
+                        Some("tok/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(in_mine, now_ms),
+                        CapabilityValue::reported(200_000.0, now_ms),
+                        Some(0.25),
+                        Some(25_000.0),
+                    ),
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::UncachedInputTps,
+                        Some("tok/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(uncached_mine, now_ms),
+                        CapabilityValue::reported(100_000.0, now_ms),
+                        Some(0.25),
+                        Some(25_000.0),
+                    ),
+                    GuardrailAxis::from_series(
+                        GuardrailAxisKind::OutputTps,
+                        Some("tok/s".into()),
+                        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                        CapabilityValue::reported(out_mine, now_ms),
+                        CapabilityValue::reported(40_000.0, now_ms),
+                        Some(0.25),
+                        Some(2_000.0),
+                    ),
+                ]
+            };
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "prov:prod:shared".into(),
                     provider: "prov".into(),
                     surface: "prod".into(),
                     bucket_id: "shared".into(),
                     display_name: "Shared Pool".into(),
-                    sharing_scope: "shared".into(),
+                    sharing_scope: SharingScope::SharedPool,
                     remaining_fraction: Some(0.82),
-                    meta: json!({
-                        "guardrail": {
-                            "slotId": "shared",
-                            "updatedMs": now_ms,
-                            "sampleTsMs": now_ms,
-                            "requireOverload": true,
-                            "endpointOverloaded": false,
-                            "volumeFloorMet": true,
-                            "wouldTrigger": false,
-                            "clampHours": 2.0,
-                            "dims": {
-                                "qps": { "mine": 1.2, "pool": 10.0, "minFloor": 0.5, "shareFraction": 0.25, "effectiveCeiling": 2.5, "proximity": 0.48 },
-                                "input_tps": { "mine": 60_000.0, "pool": 300_000.0, "minFloor": 25_000.0, "shareFraction": 0.25, "effectiveCeiling": 75_000.0, "proximity": 0.80 },
-                                "output_tps": { "mine": 5_000.0, "pool": 50_000.0, "minFloor": 2_000.0, "shareFraction": 0.25, "effectiveCeiling": 12_500.0, "proximity": 0.40 }
-                            },
-                            "series24h": series_24h,
-                        }
-                    }),
+                    extra_constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                        id: "shared".into(),
+                        window_ms: 300_000,
+                        sample_ts_ms: Some(now_ms),
+                        require_overload: true,
+                        endpoint_overloaded: Some(false),
+                        overload_error_rate: None,
+                        clamp_hours: Some(2.0),
+                        upstream_lag_ms: None,
+                        volume_floor_met: Some(true),
+                        would_trigger: Some(false),
+                        completeness: GuardrailCompleteness::Complete,
+                        axes: mk_axes(1.2, 60_000.0, 42_000.0, 5_000.0),
+                    }],
+                    meta: Some(json!({ "series24h": series_24h })),
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
-            upsert_quota_bucket(
+            );
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "slot:pool-a".into(),
                     provider: "prov".into(),
                     surface: "slot".into(),
                     bucket_id: "pool-a".into(),
                     display_name: "Pool A".into(),
-                    sharing_scope: "slot".into(),
+                    pool_kind: QuotaPoolKind::Slot,
+                    sharing_scope: SharingScope::SharedPool,
                     remaining_fraction: Some(0.65),
-                    meta: json!({
-                        "poolKind": "slot",
-                        "regime": "shared_guardrail",
+                    extra_constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                        id: "pool-a".into(),
+                        window_ms: 300_000,
+                        sample_ts_ms: Some(now_ms),
+                        require_overload: true,
+                        endpoint_overloaded: Some(false),
+                        overload_error_rate: None,
+                        clamp_hours: Some(2.0),
+                        upstream_lag_ms: None,
+                        volume_floor_met: Some(true),
+                        would_trigger: Some(false),
+                        completeness: GuardrailCompleteness::Complete,
+                        axes: mk_axes(1.0, 40_000.0, 30_000.0, 4_000.0),
+                    }],
+                    meta: Some(json!({
+                        "slotId": "pool-a",
                         "source_links": [{ "label": "Spec", "url": "https://docs.example.com/pool-a" }],
                         "surface_aggregate_totals": { "requests_24h": 500 },
                         "how_usage_affects_quota": "Shared slot throttle explanation.",
-                        "metrics5m": [
-                            { "id": "uncached_input_tps", "label": "Uncached input tok/s", "unit": "tok/s", "usage": 30_000.0, "pool": 100_000.0, "minFloor": 25_000.0, "shareLimit": 0.25, "level": 25_000.0 }
-                        ],
-                        "guardrail": {
-                            "slotId": "pool-a",
-                            "updatedMs": now_ms,
-                            "sampleTsMs": now_ms,
-                            "requireOverload": true,
-                            "endpointOverloaded": false,
-                            "volumeFloorMet": true,
-                            "wouldTrigger": false,
-                            "clampHours": 2.0,
-                            "dims": {
-                                "qps": { "mine": 1.0, "pool": 10.0, "minFloor": 0.5, "shareFraction": 0.25, "effectiveCeiling": 2.5, "proximity": 0.40 },
-                                "input_tps": { "mine": 40_000.0, "pool": 200_000.0, "minFloor": 25_000.0, "shareFraction": 0.25, "effectiveCeiling": 50_000.0, "proximity": 0.80 },
-                                "output_tps": { "mine": 4_000.0, "pool": 40_000.0, "minFloor": 2_000.0, "shareFraction": 0.25, "effectiveCeiling": 10_000.0, "proximity": 0.40 }
-                            },
-                            "windows": {
-                                "w5m": { "mineRequests": 10 },
-                                "w1h": { "mineRequests": 20 },
-                                "w24h": { "mineRequests": 30 },
-                                "w7d": { "mineRequests": 40 }
-                            },
-                            "series24h": series_24h,
-                        }
-                    }),
+                        "windows": {
+                            "w5m": { "mineRequests": 10 },
+                            "w1h": { "mineRequests": 20 },
+                            "w24h": { "mineRequests": 30 },
+                            "w7d": { "mineRequests": 40 }
+                        },
+                        "series24h": series_24h,
+                    })),
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
-            upsert_quota_bucket(
+            );
+            put_profile(
                 store,
                 &caller,
-                QuotaBucket {
+                TestRollingProfile {
                     bucket_key: "other:api:idle".into(),
                     provider: "other".into(),
                     surface: "api".into(),
                     bucket_id: "idle".into(),
                     display_name: "Other Idle".into(),
-                    sharing_scope: "dedicated".into(),
+                    sharing_scope: SharingScope::Isolated,
                     remaining_fraction: Some(0.95),
-                    meta: json!({}),
                     updated_ms: now_ms,
                     ..Default::default()
                 },
-            )
-            .unwrap();
+            );
 
             // Agents exercising [P2-3]:
             // - w-run: online + active_turn => assigned=1, active=1, working=1
@@ -3507,13 +3554,24 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
     assert!(v1.get("series").is_none(), "summary must omit history series");
     assert!(v1["switch_plan"].is_array());
 
-    let buckets = v1["quota_buckets"].as_array().unwrap();
+    let buckets = v1["quota_profiles"].as_array().unwrap();
     assert_eq!(buckets.len(), 3);
     let by_key = |key: &str| -> &Value {
         buckets
             .iter()
             .find(|b| b["bucket_key"] == key)
             .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let guardrail_axis = |b: &Value, axis: &str| -> Value {
+        b["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "shared_pool_guardrail")
+            .and_then(|c| c["axes"].as_array())
+            .and_then(|axes| axes.iter().find(|a| a["axis"] == axis))
+            .unwrap_or_else(|| panic!("missing guardrail axis {axis} on {b}"))
+            .clone()
     };
 
     // Uniform [P2-3] agent counts across BOTH model bucket AND slot:* bucket via effective_bucket_keys:
@@ -3526,21 +3584,25 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
         assert_eq!((assigned, active, working), (4, 3, 1), "{key}: {b}");
         assert!(working <= active && active <= assigned);
         assert!(b.get("reset_in_ms").is_none(), "{key} must omit now_ms-relative reset_in_ms");
-        assert!(b.get("metrics5m").is_none(), "{key} must not duplicate meta.metrics5m at top level");
-        assert!(b["meta"]["metrics5m"].is_array());
-        assert!(b["meta"]["guardrail"].get("series24h").is_none(), "slim summary strips series24h");
+        assert!(b.get("metrics5m").is_none(), "{key} must not carry legacy metrics5m");
+        assert!(b["meta"].get("series24h").is_none(), "slim summary strips series24h");
         assert!(b["meta"].get("source_links").is_none(), "slim summary strips source_links");
         assert!(b["meta"].get("surface_aggregate_totals").is_none(), "slim summary strips surface_aggregate_totals");
         assert!(b["meta"].get("how_usage_affects_quota").is_none(), "slim summary strips how_usage_affects_quota");
-        assert!(b["uncached_input_tps"].is_object(), "{key} missing uncached_input_tps: {b}");
-        assert_eq!(b["uncached_input_tps"]["axis"], "uncached_input_tps");
-        assert!(b["guardrail_axes"].as_array().is_some_and(|a| !a.is_empty()));
+        let unc = guardrail_axis(b, "uncached_input_tps");
+        assert_eq!(unc["axis"], "uncached_input_tps");
     }
-    let pool_a_wins = by_key("slot:pool-a")["meta"]["guardrail"]["windows"].as_object().unwrap();
+    let pool_a_wins = by_key("slot:pool-a")["meta"]["windows"].as_object().unwrap();
     assert!(pool_a_wins.contains_key("w5m"));
     assert!(!pool_a_wins.contains_key("w1h") && !pool_a_wins.contains_key("w7d"), "unselected windows must be pruned: {pool_a_wins:?}");
-    assert_eq!(by_key("prov:prod:shared")["uncached_input_tps"]["account_mine"], 42_000.0);
-    assert_eq!(by_key("slot:pool-a")["uncached_input_tps"]["account_mine"], 30_000.0);
+    assert_eq!(
+        guardrail_axis(by_key("prov:prod:shared"), "uncached_input_tps")["account_mine"]["value"],
+        42_000.0
+    );
+    assert_eq!(
+        guardrail_axis(by_key("slot:pool-a"), "uncached_input_tps")["account_mine"]["value"],
+        30_000.0
+    );
     assert_eq!(by_key("other:api:idle")["assigned_agents"], 0);
     assert_eq!(by_key("other:api:idle")["active_agents"], 0);
     assert_eq!(by_key("other:api:idle")["working_agents"], 0);
@@ -3576,30 +3638,32 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
 
     // Query filters & validation.
     let prov_filtered = u.req("GET", "/api/quota/summary?provider=prov&surface=slot", None, 200).await;
-    assert_eq!(prov_filtered["quota_buckets"].as_array().map(Vec::len), Some(1));
-    assert_eq!(prov_filtered["quota_buckets"][0]["bucket_key"], "slot:pool-a");
+    assert_eq!(prov_filtered["quota_profiles"].as_array().map(Vec::len), Some(1));
+    assert_eq!(prov_filtered["quota_profiles"][0]["bucket_key"], "slot:pool-a");
 
     let bad_win = raw_http(u.addr, "GET", "/api/quota/summary?window=bad", &[], None).await;
     assert_eq!(bad_win.status, 400);
 
-    // Silent `quota_buckets` write in telemetry.db invalidates QuotaSummarySlot + rotates ETag.
-    upsert_quota_bucket(
-        &u.store,
-        &Caller::new("silent-bucket-update"),
-        QuotaBucket {
+    // Silent `quota_profiles` write in telemetry.db invalidates QuotaSummarySlot + rotates ETag.
+    let silent_rec = QuotaProfileRecord::from_profile(
+        &TestRollingProfile {
             bucket_key: "other:api:idle".into(),
             provider: "other".into(),
             surface: "api".into(),
             bucket_id: "idle".into(),
             display_name: "Other Idle".into(),
-            sharing_scope: "dedicated".into(),
+            sharing_scope: SharingScope::Isolated,
             remaining_fraction: Some(0.41),
-            meta: json!({}),
             updated_ms: now_ms + 1_000,
             ..Default::default()
-        },
+        }
+        .into_profile(),
     )
     .unwrap();
+    telemetry_store(&u.store)
+        .unwrap()
+        .table_put(&Caller::new("silent-profile-update"), &silent_rec, None, true)
+        .unwrap();
     let r2 = raw_http(
         u.addr,
         "GET",
@@ -3612,13 +3676,13 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
     let etag2 = extract_etag(&r2.headers);
     assert_ne!(etag2, etag1);
     let v2: Value = serde_json::from_slice(&r2.bytes).unwrap();
-    let updated_idle = v2["quota_buckets"]
+    let updated_idle = v2["quota_profiles"]
         .as_array()
         .unwrap()
         .iter()
         .find(|b| b["bucket_key"] == "other:api:idle")
         .unwrap();
-    assert_eq!(updated_idle["remaining_fraction"], 0.41);
+    assert_eq!(updated_idle["constraints"][0]["remaining_fraction"], 0.41);
 
     // `node.put` updating w-idle active_turn=true immediately invalidates QuotaSummarySlot -> working_agents=2.
     let admin = human_caller();
@@ -3652,7 +3716,7 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
     let etag3 = extract_etag(&r3.headers);
     assert_ne!(etag3, etag2);
     let v3: Value = serde_json::from_slice(&r3.bytes).unwrap();
-    let b3 = v3["quota_buckets"].as_array().unwrap().iter().find(|b| b["bucket_key"] == "slot:pool-a").unwrap();
+    let b3 = v3["quota_profiles"].as_array().unwrap().iter().find(|b| b["bucket_key"] == "slot:pool-a").unwrap();
     assert_eq!((b3["assigned_agents"].as_u64(), b3["active_agents"].as_u64(), b3["working_agents"].as_u64()), (Some(4), Some(3), Some(2)));
 
     // `node.deleted` on an actor node immediately invalidates QuotaSummarySlot -> assigned=3, active=2, working=2.
@@ -3670,309 +3734,352 @@ async fn quota_summary_endpoint_uniform_counts_uncached_tps_etag_and_isolation()
     .await;
     assert_eq!(r4.status, 200);
     let v4: Value = serde_json::from_slice(&r4.bytes).unwrap();
-    let b4 = v4["quota_buckets"].as_array().unwrap().iter().find(|b| b["bucket_key"] == "slot:pool-a").unwrap();
+    let b4 = v4["quota_profiles"].as_array().unwrap().iter().find(|b| b["bucket_key"] == "slot:pool-a").unwrap();
     assert_eq!((b4["assigned_agents"].as_u64(), b4["active_agents"].as_u64(), b4["working_agents"].as_u64()), (Some(3), Some(2), Some(2)));
 
     u.end().await;
 }
 
 #[test]
-fn quota_bucket_meta_round_trips_through_store_and_telemetry_rollups() {
-    use impromptu_models::{
-        ensure_quota_tables, list_quota_buckets, upsert_quota_bucket, GuardrailDim,
-        GuardrailHealth, GuardrailSeriesPoint, QuotaBucket, QuotaBucketMeta, QuotaGuardrail,
-        QuotaGuardrailDims, QuotaPoolKind, QuotaRegime, QuotaSourceLink, QuotaWindow,
-        SlotWindowSummary, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
-    };
-    use impromptu_store::open_store_path;
+fn quota_profile_round_trips_through_store_and_telemetry_rollups() {
+    use impromptu_store::{open_store_path, TableQuery};
     use impromptu_telemetry::{
-        build_slot_and_endpoint_rollups_with_buckets, project_quota_bucket_rollups, Telemetry,
+        build_slot_and_endpoint_rollups_with_profiles, project_quota_profile_rollups,
+        GuardrailSeriesPoint, PoolHealthSignals, QuotaProfileMeta, QuotaSourceLink, QuotaWindow,
+        SlotWindowSummary, Telemetry, UnmeteredReason, COARSE_QUOTA_STALE_AFTER_MS,
+        DEFAULT_QUOTA_STALE_AFTER_MS,
     };
     use std::collections::BTreeMap;
 
     let tmp = tempfile::tempdir().unwrap();
     let store = open_store_path(tmp.path().join("store.db")).unwrap();
     let caller = store.default_caller().clone();
-    ensure_quota_tables(&store).unwrap();
+    ensure_usage_events_tables(&store).unwrap();
     let now_ms: i64 = 1_800_000_000_000;
 
-    // 1. Metered windowed pool with verified 0 429s (`errors429Tracked: true`).
-    let mut metered = QuotaBucket {
+    // 1. Metered rolling-budget pool with verified 0 429s (`errors_429_tracked: true`).
+    let metered = QuotaProfile {
         bucket_key: "alpha:user:pro".into(),
         provider: "alpha".into(),
         surface: "alpha:prod".into(),
         bucket_id: "pro".into(),
+        rollup_group: None,
         display_name: "Alpha Pro".into(),
-        sharing_scope: "shared_user".into(),
-        capacity: Some(1_000.0),
-        capacity_unit: Some("units".into()),
-        window: Some("20h".into()),
-        remaining_fraction: Some(0.62),
-        remaining_units_est: Some(620.0),
-        reset_time_ms: Some(now_ms + 3_600_000),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::SharedUser,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
         updated_ms: now_ms - 60_000,
-        ..Default::default()
-    };
-    metered
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::WindowedPool),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::RollingBudget {
+            id: "default".into(),
+            window_ms: 72_000_000,
+            unit: "units".into(),
+            limit_units: Some(1_000.0),
+            remaining_units: Some(620.0),
+            remaining_fraction: Some(0.62),
+            reset_at_ms: Some(now_ms + 3_600_000),
+            burn_pct_per_hr: None,
+            eta_to_exhaust_ms: None,
+            scopes_sharing_cap: vec![],
+        }],
+        health_signals: Some(PoolHealthSignals {
+            errors_429: CapabilityValue::reported(0, now_ms - 60_000),
+            errors_429_tracked: true,
             user_quota_429_count_1h: Some(0),
             user_quota_429_pct_1h: Some(0.0),
-            errors_429_tracked: Some(true),
             ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&store, &caller, metered).unwrap();
+        }),
+        meta: None,
+    };
 
-    // 2. Shared-slot guardrail pool (`poolKind: "slot"`, active `guardrail`, `errors429Tracked: true`).
+    // 2. Shared-slot guardrail pool (`QuotaPoolKind::Slot`, active `SharedPoolGuardrail`, `errors_429_tracked: true`).
     let mut windows = BTreeMap::new();
     windows.insert(
         QuotaWindow::W1h,
         SlotWindowSummary {
-            mine_requests: 120.0,
+            account_mine_requests: Some(120.0),
             pool_requests: 600.0,
-            mine_errors_429: Some(6.0),
+            account_mine_errors_429: Some(6.0),
             pool_errors_429: Some(12.0),
-            mine_tokens_in: 480_000.0,
+            account_mine_tokens_in: Some(480_000.0),
             pool_tokens_in: 2_000_000.0,
-            mine_tokens_out: 48_000.0,
+            account_mine_tokens_out: Some(48_000.0),
             pool_tokens_out: 240_000.0,
             cache_hit_pct: Some(82.5),
             ..Default::default()
         },
     );
-    let mut slot_bucket = QuotaBucket {
+    let slot_meta = QuotaProfileMeta {
+        series_24h: vec![GuardrailSeriesPoint {
+            ts_ms: now_ms - 300_000,
+            account_mine_qps: Some(3.0),
+            pool_qps: 10.0,
+            ..Default::default()
+        }],
+        windows,
+        source_links: vec![QuotaSourceLink {
+            label: "Pool Metrics".into(),
+            url: "https://metrics.example.invalid/shared-1".into(),
+        }],
+        ..Default::default()
+    };
+    let sample_ts = now_ms - 120_000;
+    let slot_profile = QuotaProfile {
         bucket_key: "slot:shared-1".into(),
         provider: "alpha".into(),
         surface: "alpha:prod".into(),
         bucket_id: "shared-1".into(),
+        rollup_group: None,
         display_name: "Shared Slot 1".into(),
-        sharing_scope: "shared_pool".into(),
-        updated_ms: now_ms - 120_000,
-        ..Default::default()
-    };
-    slot_bucket
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::SharedGuardrail),
-            pool_kind: Some(QuotaPoolKind::Slot),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+        updated_ms: sample_ts,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "shared-1".into(),
+            window_ms: 300_000,
+            sample_ts_ms: Some(sample_ts),
+            require_overload: true,
+            endpoint_overloaded: Some(true),
+            overload_error_rate: None,
+            clamp_hours: Some(2.0),
+            upstream_lag_ms: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(true),
+            completeness: GuardrailCompleteness::UpstreamOnly,
+            axes: vec![
+                GuardrailAxis::from_series(
+                    GuardrailAxisKind::Qps,
+                    Some("req/s".into()),
+                    CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                    CapabilityValue::reported(3.0, sample_ts),
+                    CapabilityValue::reported(10.0, sample_ts),
+                    Some(0.25),
+                    Some(1.0),
+                ),
+                GuardrailAxis::from_series(
+                    GuardrailAxisKind::InputTps,
+                    Some("tok/s".into()),
+                    CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                    CapabilityValue::reported(20_000.0, sample_ts),
+                    CapabilityValue::reported(100_000.0, sample_ts),
+                    Some(0.25),
+                    Some(5_000.0),
+                ),
+                GuardrailAxis::from_series(
+                    GuardrailAxisKind::UncachedInputTps,
+                    Some("tok/s".into()),
+                    CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                    CapabilityValue::unavailable(UnavailableReason::ProviderDoesNotReport),
+                    CapabilityValue::reported(80_000.0, sample_ts),
+                    Some(0.25),
+                    Some(5_000.0),
+                ),
+            ],
+        }],
+        health_signals: Some(PoolHealthSignals {
+            errors_429: CapabilityValue::reported(6, sample_ts),
+            latency_p50_ms: CapabilityValue::reported(410, sample_ts),
+            errors_429_tracked: true,
             user_quota_429_count_1h: Some(6),
             user_quota_429_pct_1h: Some(5.0),
             capacity_429_pct_1h: Some(2.0),
-            errors_429_tracked: Some(true),
-            guardrail: Some(QuotaGuardrail {
-                slot_id: "shared-1".into(),
-                updated_ms: now_ms - 120_000,
-                require_overload: true,
-                endpoint_overloaded: true,
-                volume_floor_met: true,
-                would_trigger: true,
-                clamp_hours: Some(2.0),
-                dims: QuotaGuardrailDims {
-                    qps: GuardrailDim::compute(3.0, 10.0, 1.0, 0.25).unwrap(),
-                    input_tps: GuardrailDim::compute(20_000.0, 100_000.0, 5_000.0, 0.25).unwrap(),
-                    output_tps: GuardrailDim::compute(2_000.0, 12_000.0, 1_000.0, 0.25).unwrap(),
-                    ..Default::default()
-                },
-                series_24h: vec![GuardrailSeriesPoint {
-                    ts_ms: now_ms - 300_000,
-                    mine_qps: 3.0,
-                    pool_qps: 10.0,
-                    ..Default::default()
-                }],
-                windows,
-                health: Some(GuardrailHealth {
-                    cache_hit_pct: Some(82.5),
-                    ttft_p50_ms: Some(410.0),
-                    decode_util_pct: Some(71.0),
-                }),
-                source_links: vec![QuotaSourceLink {
-                    label: "Pool Metrics".into(),
-                    url: "https://metrics.example.invalid/shared-1".into(),
-                }],
-                sample_ts_ms: Some(now_ms - 120_000),
-            }),
-            metrics_5m: vec![
-                impromptu_models::QuotaMetric5m {
-                    id: "input_tps".into(),
-                    label: "Input tok/s".into(),
-                    usage: Some(20_000.0),
-                    level: Some(25_000.0),
-                    unit: Some("tok/s".into()),
-                    share_limit: Some(0.25),
-                    share_usage: Some(0.20),
-                    pool: Some(100_000.0),
-                    min_floor: Some(5_000.0),
-                    ts_ms: Some(now_ms - 120_000),
-                },
-                impromptu_models::QuotaMetric5m {
-                    id: "uncached_input_tps".into(),
-                    label: "Uncached input tok/s".into(),
-                    usage: None,
-                    level: Some(20_000.0),
-                    unit: Some("tok/s".into()),
-                    share_limit: Some(0.25),
-                    share_usage: None,
-                    pool: Some(80_000.0),
-                    min_floor: Some(5_000.0),
-                    ts_ms: Some(now_ms - 120_000),
-                },
-            ],
+            cache_hit_pct: Some(82.5),
+            decode_util_pct: Some(71.0),
             ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&store, &caller, slot_bucket).unwrap();
+        }),
+        meta: Some(serde_json::to_value(slot_meta).unwrap()),
+    };
 
-    // 3. Unmetered (`no_limit = true`) and 4. Unknown-limit with `errors429Tracked: false` + 45m coarse SLA (stale).
-    let mut unmetered = QuotaBucket {
+    // 3. Unmetered constraint and 4. Unknown-limit profile with `errors_429_tracked: false` + 45m coarse SLA (stale).
+    let unmetered = QuotaProfile {
         bucket_key: "alpha:user:free-tier".into(),
         provider: "alpha".into(),
+        surface: String::new(),
         bucket_id: "free-tier".into(),
-        no_limit: true,
-        window: Some("NO_LIMIT".into()),
-        remaining_fraction: Some(0.0),
+        rollup_group: None,
+        display_name: "Free Tier".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
         updated_ms: now_ms - 30_000,
-        ..Default::default()
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::Unmetered {
+            id: "default".into(),
+            reason: UnmeteredReason::InternalUnlimited,
+        }],
+        health_signals: None,
+        meta: None,
     };
-    unmetered
-        .set_typed_meta(&QuotaBucketMeta {
-            pool_kind: Some(QuotaPoolKind::Model),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&store, &caller, unmetered).unwrap();
 
-    let mut unknown_untracked = QuotaBucket {
+    let unknown_untracked = QuotaProfile {
         bucket_key: "cli:opaque".into(),
         provider: "cli".into(),
+        surface: String::new(),
         bucket_id: "opaque".into(),
+        rollup_group: None,
+        display_name: "Opaque CLI".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: COARSE_QUOTA_STALE_AFTER_MS,
         updated_ms: now_ms - (COARSE_QUOTA_STALE_AFTER_MS + 60_000),
-        ..Default::default()
-    };
-    unknown_untracked
-        .set_typed_meta(&QuotaBucketMeta {
-            stale_after_ms: Some(COARSE_QUOTA_STALE_AFTER_MS),
+        errors_429_tracked: false,
+        circuit_open_until_ms: None,
+        constraints: vec![],
+        health_signals: Some(PoolHealthSignals {
             user_quota_429_count_1h: Some(0),
             user_quota_429_pct_1h: Some(0.0),
-            errors_429_tracked: Some(false),
             ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&store, &caller, unknown_untracked).unwrap();
+        }),
+        meta: None,
+    };
 
-    // 5. Post-reset expired `0%` bucket does not report active `0.0` effective remaining.
-    let mut expired = QuotaBucket {
+    // 5. Post-reset expired `0%` budget + active circuit breaker does not report active `0.0` remaining.
+    let expired = QuotaProfile {
         bucket_key: "beta:daily".into(),
         provider: "beta".into(),
+        surface: String::new(),
         bucket_id: "daily".into(),
-        window: Some("24h".into()),
-        remaining_fraction: Some(0.0),
-        reset_time_ms: Some(now_ms - 5_000),
+        rollup_group: None,
+        display_name: "Beta Daily".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
         updated_ms: now_ms - 1_200_000,
-        ..Default::default()
+        errors_429_tracked: true,
+        circuit_open_until_ms: Some(now_ms + 30_000),
+        constraints: vec![QuotaConstraint::RollingBudget {
+            id: "daily".into(),
+            window_ms: 86_400_000,
+            unit: "requests".into(),
+            limit_units: None,
+            remaining_units: None,
+            remaining_fraction: Some(0.0),
+            reset_at_ms: Some(now_ms - 5_000),
+            burn_pct_per_hr: None,
+            eta_to_exhaust_ms: None,
+            scopes_sharing_cap: vec![],
+        }],
+        health_signals: None,
+        meta: None,
     };
-    expired
-        .set_typed_meta(&QuotaBucketMeta {
-            circuit_open_until_ms: Some(now_ms + 30_000),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&store, &caller, expired).unwrap();
 
-    let stored_json: Vec<serde_json::Value> = list_quota_buckets(&store)
+    ingest_quota(
+        &store,
+        &caller,
+        &[metered, slot_profile, unmetered, unknown_untracked, expired],
+        &[],
+    )
+    .unwrap();
+
+    let stored: Vec<QuotaProfile> = telemetry_store(&store)
+        .unwrap()
+        .table_query::<QuotaProfileRecord>(TableQuery::new().limit(100))
         .unwrap()
         .into_iter()
-        .map(|b| serde_json::to_value(b).unwrap())
+        .map(|r| r.into_profile().unwrap())
         .collect();
     let store_summary = json!({ "now_ms": now_ms });
-    let bundle = build_slot_and_endpoint_rollups_with_buckets(&[], &store_summary, &stored_json, None);
+    let bundle = build_slot_and_endpoint_rollups_with_profiles(&[], &store_summary, &stored, None);
     let by_key: BTreeMap<&str, &serde_json::Value> = bundle
-        .quota_bucket_rollups
+        .quota_profile_rollups
         .iter()
         .map(|b| (b["bucket_key"].as_str().unwrap(), b))
         .collect();
 
-    assert_eq!(by_key["alpha:user:pro"]["regime"], "windowed_pool");
-    assert_eq!(by_key["alpha:user:pro"]["poolKind"], "model");
-    assert_eq!(by_key["alpha:user:pro"]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
-    assert_eq!(by_key["alpha:user:pro"]["isStale"], false);
-    assert_eq!(by_key["alpha:user:pro"]["remaining_fraction"], 0.62);
-    assert_eq!(by_key["alpha:user:pro"]["errors429Tracked"], true);
-    assert_eq!(by_key["alpha:user:pro"]["userQuota429Count1h"], 0);
-    assert_eq!(by_key["alpha:user:pro"]["userQuota429Pct1h"], 0.0);
+    assert_eq!(by_key["alpha:user:pro"]["constraints"][0]["kind"], "rolling_budget");
+    assert_eq!(by_key["alpha:user:pro"]["pool_kind"], "model");
+    assert_eq!(by_key["alpha:user:pro"]["stale_after_ms"], DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert_eq!(by_key["alpha:user:pro"]["is_stale"], false);
+    assert_eq!(by_key["alpha:user:pro"]["effective_remaining_fraction"], 0.62);
+    assert_eq!(by_key["alpha:user:pro"]["errors_429_tracked"], true);
+    assert_eq!(by_key["alpha:user:pro"]["user_quota_429_count_1h"], 0);
+    assert_eq!(by_key["alpha:user:pro"]["user_quota_429_pct_1h"], 0.0);
 
-    assert_eq!(by_key["slot:shared-1"]["regime"], "shared_guardrail");
-    assert_eq!(by_key["slot:shared-1"]["poolKind"], "slot");
-    assert_eq!(by_key["slot:shared-1"]["guardrail"]["wouldTrigger"], true);
-    assert_eq!(by_key["slot:shared-1"]["guardrail"]["dims"]["qps"]["proximity"], 1.2);
-    assert_eq!(by_key["slot:shared-1"]["userQuota429Count1h"], 6);
+    assert_eq!(by_key["slot:shared-1"]["constraints"][0]["kind"], "shared_pool_guardrail");
+    assert_eq!(by_key["slot:shared-1"]["pool_kind"], "slot");
+    assert_eq!(by_key["slot:shared-1"]["constraints"][0]["would_trigger"], true);
+    assert_eq!(by_key["slot:shared-1"]["constraints"][0]["axes"][0]["proximity"], 1.2);
+    assert_eq!(by_key["slot:shared-1"]["user_quota_429_count_1h"], 6);
     assert_eq!(bundle.slot_rollups.len(), 1);
     assert_eq!(bundle.slot_rollups[0]["slot_id"], "shared-1");
     assert_eq!(bundle.slot_rollups[0]["poolKind"], "slot");
     assert_eq!(bundle.slot_rollups[0]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
     assert_eq!(bundle.slot_rollups[0]["errors429Tracked"], true);
-    assert_eq!(bundle.slot_rollups[0]["guardrail"]["wouldTrigger"], true);
     assert_eq!(bundle.slot_rollups[0]["source_links"].as_array().unwrap().len(), 1);
 
-    assert_eq!(by_key["alpha:user:free-tier"]["regime"], "unmetered");
-    assert_eq!(by_key["alpha:user:free-tier"]["no_limit"], true);
-    assert!(by_key["alpha:user:free-tier"]["remaining_fraction"].is_null());
+    assert_eq!(by_key["alpha:user:free-tier"]["is_unmetered"], true);
+    assert_eq!(by_key["alpha:user:free-tier"]["constraints"][0]["kind"], "unmetered");
     assert!(by_key["alpha:user:free-tier"]["effective_remaining_fraction"].is_null());
 
-    assert_eq!(by_key["cli:opaque"]["regime"], "unknown");
-    assert_eq!(by_key["cli:opaque"]["staleAfterMs"], COARSE_QUOTA_STALE_AFTER_MS);
-    assert_eq!(by_key["cli:opaque"]["isStale"], true);
-    assert!(by_key["cli:opaque"]["remaining_fraction"].is_null());
-    assert_eq!(by_key["cli:opaque"]["errors429Tracked"], false);
-    assert!(by_key["cli:opaque"]["userQuota429Count1h"].is_null());
-    assert!(by_key["cli:opaque"]["userQuota429Pct1h"].is_null());
+    assert_eq!(by_key["cli:opaque"]["constraints"].as_array().map(Vec::len), Some(0));
+    assert_eq!(by_key["cli:opaque"]["stale_after_ms"], COARSE_QUOTA_STALE_AFTER_MS);
+    assert_eq!(by_key["cli:opaque"]["is_stale"], true);
+    assert!(by_key["cli:opaque"]["effective_remaining_fraction"].is_null());
+    assert_eq!(by_key["cli:opaque"]["errors_429_tracked"], false);
+    assert!(by_key["cli:opaque"]["user_quota_429_count_1h"].is_null());
+    assert!(by_key["cli:opaque"]["user_quota_429_pct_1h"].is_null());
 
-    assert_eq!(by_key["beta:daily"]["windowExpired"], true);
-    assert_eq!(by_key["beta:daily"]["isStale"], true);
+    assert_eq!(by_key["beta:daily"]["window_expired"], true);
+    assert_eq!(by_key["beta:daily"]["is_stale"], true);
     assert!(by_key["beta:daily"]["effective_remaining_fraction"].is_null());
-    assert_eq!(by_key["beta:daily"]["meta"]["circuitOpenUntilMs"], now_ms + 30_000);
+    assert_eq!(by_key["beta:daily"]["circuit_open_until_ms"], now_ms + 30_000);
 
-    let m5_top = by_key["slot:shared-1"]["metrics5m"].as_array().expect("top-level metrics5m");
-    let m5_meta = by_key["slot:shared-1"]["meta"]["metrics5m"].as_array().expect("meta.metrics5m");
-    assert_eq!(m5_top, m5_meta);
-    assert_eq!(m5_top.len(), 2);
-    assert_eq!(m5_top[0]["id"], "input_tps");
-    assert_eq!(m5_top[0]["usage"], 20_000.0);
-    assert_eq!(m5_top[0]["level"], 25_000.0);
-    assert_eq!(m5_top[1]["id"], "uncached_input_tps");
-    assert!(m5_top[1]["usage"].is_null());
-    assert!(m5_top[1]["shareUsage"].is_null());
-    assert!(by_key["cli:opaque"]["metrics5m"].is_null());
-    assert!(by_key["cli:opaque"]["meta"].get("metrics5m").is_none());
+    let m5 = by_key["slot:shared-1"]["metrics_5m"].as_array().expect("metrics_5m");
+    assert_eq!(m5.len(), 3);
+    assert_eq!(m5[1]["id"], "input_tps");
+    assert_eq!(m5[1]["accountMine"], 20_000.0);
+    assert_eq!(m5[1]["level"], 25_000.0);
+    assert_eq!(m5[2]["id"], "uncached_input_tps");
+    assert!(m5[2]["accountMine"].is_null());
+    assert!(m5[2]["localMine"].is_null());
+    assert!(m5[2]["shareUsage"].is_null());
+    assert_eq!(by_key["cli:opaque"]["metrics_5m"].as_array().map(Vec::len), Some(0));
 
-    let sanitized = project_quota_bucket_rollups(
-        &[
-            json!({
-                "bucket_key": "raw:neg",
-                "remaining_fraction": -0.25,
-                "updated_ms": now_ms - 100,
-                "meta": { "staleAfterMs": -5, "userQuota429Pct1h": 145.0, "errors429Tracked": true }
+    // Normalization clamps out-of-range fraction/pct values cleanly (zero null-to-0 coercion).
+    let clamped = project_quota_profile_rollups(
+        &[QuotaProfile {
+            bucket_key: "raw:over".into(),
+            provider: "raw".into(),
+            surface: String::new(),
+            bucket_id: "over".into(),
+            rollup_group: None,
+            display_name: "Raw Over".into(),
+            pool_kind: QuotaPoolKind::Model,
+            sharing_scope: SharingScope::Isolated,
+            stale_after_ms: 0,
+            updated_ms: now_ms - 100,
+            errors_429_tracked: true,
+            circuit_open_until_ms: None,
+            constraints: vec![QuotaConstraint::RollingBudget {
+                id: "default".into(),
+                window_ms: 3_600_000,
+                unit: "req".into(),
+                limit_units: None,
+                remaining_units: None,
+                remaining_fraction: Some(1.35),
+                reset_at_ms: None,
+                burn_pct_per_hr: None,
+                eta_to_exhaust_ms: None,
+                scopes_sharing_cap: vec![],
+            }],
+            health_signals: Some(PoolHealthSignals {
+                user_quota_429_count_1h: Some(2),
+                user_quota_429_pct_1h: Some(145.0),
+                ..Default::default()
             }),
-            json!({
-                "bucket_key": "raw:over",
-                "remaining_fraction": 1.35,
-                "updated_ms": now_ms - 100,
-                "meta": { "rpmLimit": 60.0, "utilizationPct15m": 120.0 }
-            }),
-        ],
+            meta: None,
+        }],
         &json!({}),
         now_ms,
     );
-    assert!(sanitized[0]["remaining_fraction"].is_null());
-    assert_eq!(sanitized[0]["regime"], "unknown");
-    assert_eq!(sanitized[0]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
-    assert_eq!(sanitized[0]["userQuota429Pct1h"], 100.0);
-    assert_eq!(sanitized[1]["remaining_fraction"], 1.0);
-    assert_eq!(sanitized[1]["meta"]["utilizationPct15m"], 100.0);
+    assert_eq!(clamped[0]["stale_after_ms"], DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert_eq!(clamped[0]["effective_remaining_fraction"], 1.0);
+    assert_eq!(clamped[0]["user_quota_429_pct_1h"], 100.0);
 
     let log_path = tmp.path().join("telemetry.jsonl");
     let mut tel = Telemetry::open(&log_path).unwrap();
@@ -3983,7 +4090,7 @@ fn quota_bucket_meta_round_trips_through_store_and_telemetry_rollups() {
             "model": "alpha/shared-1",
             "provider": "alpha",
             "bucket_key": "slot:shared-1",
-            "regime": "shared_guardrail",
+            "constraint_kind": "shared_pool_guardrail",
             "pool_kind": "slot",
             "status": 429,
             "error_kind": "shared_guardrail",
@@ -4000,6 +4107,7 @@ fn quota_bucket_meta_round_trips_through_store_and_telemetry_rollups() {
         serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().trim()).unwrap();
     assert_eq!(logged["kind"], "trace.quota_cooldown");
     assert_eq!(logged["bucket_key"], "slot:shared-1");
+    assert_eq!(logged["constraint_kind"], "shared_pool_guardrail");
     assert_eq!(logged["pool_kind"], "slot");
     assert_eq!(logged["errors_429_tracked"], true);
     assert_eq!(logged["errors_429"], 1);

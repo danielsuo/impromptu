@@ -1133,7 +1133,7 @@ async fn table_state_query_does_not_create_missing_sibling_file_and_sibling_cach
 
     // Read-only state_fn query against missing sibling MUST NOT create a file on disk.
     let state_fn = store.scoped_state_fn("agent:worker1");
-    let res = state_fn("table:quota_buckets?file=missing_sib.db".to_string()).await.unwrap();
+    let res = state_fn("table:quota_profiles?file=missing_sib.db".to_string()).await.unwrap();
     assert_eq!(res, Some(json!([])));
     assert!(
         !dir.path().join("missing_sib.db").exists(),

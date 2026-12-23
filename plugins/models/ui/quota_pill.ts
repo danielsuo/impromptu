@@ -154,7 +154,7 @@ function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
     if (d.window) parts.push(d.window);
     return parts.join(' · ') || d.summaryText;
   }
-  if (b.regime === 'windowed_pool' && b.capProximityPct !== null) {
+  if (b.constraints.some((c) => c.kind === 'rolling_budget') && b.capProximityPct !== null) {
     const parts: string[] = [];
     if (b.capUsagePairText) parts.push(b.capUsagePairText);
     if (b.resetInMs !== null) parts.push(`resets ${formatShortDuration(b.resetInMs)}`);
@@ -629,7 +629,7 @@ export class ImpModelsQuotaPill extends ImpElement {
         : bucket.capProximityPct !== null ? bucket.capProximityPct
         : bucket.remainingPct !== null && !bucket.windowExpired ? Math.max(0, 100 - bucket.remainingPct)
         : null;
-      if (meterPct !== null && bucket.regime !== 'unmetered') {
+      if (meterPct !== null && !bucket.isUnmetered) {
         const meter = doc.createElement('imp-meter') as ImpMeter;
         meter.min = 0;
         meter.max = 100;
@@ -874,11 +874,11 @@ export class ImpModelsQuotaPill extends ImpElement {
           : b.remainingPct !== null && !b.windowExpired ? Math.max(0, 100 - b.remainingPct)
           : null;
         return [
-          b.bucketKey, b.displayName, b.health, b.regime, b.poolKind,
+          b.bucketKey, b.displayName, b.health, b.constraints.map((c) => c.kind).join('+'), b.poolKind,
           popoverRowSubtitle(b, pill),
           statusBadgeTone(b, pill),
           statusBadgeLabel(b, pill),
-          b.regime !== 'unmetered' ? meterPct : null,
+          !b.isUnmetered ? meterPct : null,
           pd ? [pd.source, pd.warnPct, pd.dangerPct, pd.targetUrl, pd.targetParams, pd.targetPool] : null,
         ];
       }),

@@ -783,6 +783,21 @@ name = "bucket_key"
 type = "text"
 
 [[tables.columns]]
+name = "provider"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "surface"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "bucket_id"
+type = "text"
+nullable = true
+
+[[tables.columns]]
 name = "rollup_group"
 type = "text"
 nullable = true
@@ -812,6 +827,11 @@ name = "errors_429_tracked"
 type = "bool"
 
 [[tables.columns]]
+name = "circuit_open_until_ms"
+type = "int"
+nullable = true
+
+[[tables.columns]]
 name = "constraints"
 type = "json"
 
@@ -820,9 +840,18 @@ name = "health_signals"
 type = "json"
 nullable = true
 
+[[tables.columns]]
+name = "meta"
+type = "json"
+nullable = true
+
 [[tables.indexes]]
 name = "idx_quota_profiles_pool"
 columns = ["pool_kind", "bucket_key"]
+
+[[tables.indexes]]
+name = "idx_quota_profiles_provider"
+columns = ["provider", "surface", "bucket_key"]
 
 [[tables]]
 name = "quota_snapshots"
@@ -897,6 +926,10 @@ type = "json"
 [[tables.indexes]]
 name = "idx_quota_snapshots_bucket_ts"
 columns = ["bucket_key", "ts_ms", "id"]
+
+[[tables.indexes]]
+name = "idx_quota_snapshots_bucket_constraint_ts"
+columns = ["bucket_key", "constraint_id", "ts_ms", "id"]
 
 [[tables.indexes]]
 name = "idx_quota_snapshots_ts"

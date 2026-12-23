@@ -268,9 +268,23 @@ final class ImpromptuIOSCoreTests: XCTestCase {
 
     func testCanonicalIdentifierDefaults() {
         XCTAssertEqual(ImpromptuConstants.defaultBundleIdentifier, "is.suo.impromptu")
-        XCTAssertEqual(ImpromptuConstants.defaultAppGroupIdentifier, "group.is.suo.impromptu")
         XCTAssertEqual(ImpromptuConstants.keychainService, "is.suo.impromptu.pairing.v1")
         XCTAssertEqual(ImpromptuConstants.urlScheme, "impromptu")
+        XCTAssertEqual(ImpromptuConstants.registryStorageKey, "imp.instances.v1")
+    }
+
+    func testUserDefaultsRegistryStoreUsesStandardContainer() throws {
+        let key = "imp.instances.test.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+
+        let store = UserDefaultsRegistryStore(key: key)
+        XCTAssertEqual(try store.load(), .empty)
+
+        let inst = try makeSavedInstance(pairingId: pairingA, baseURL: "https://a.example.com", warmedVersion: "v1", queued: 2)
+        let saved = InstanceRegistry(activePairingId: pairingA, instances: [inst])
+        try store.save(saved)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: key))
+        XCTAssertEqual(try UserDefaultsRegistryStore(key: key).load(), saved)
     }
 
     // MARK: - URL Normalization & impromptu:// URI Parsing

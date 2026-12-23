@@ -6,8 +6,9 @@
 
 use crate::advisor::{Advisor, AdvisorConfig};
 use crate::catalog::apply_catalog_delta_value;
-use crate::models::{list_active_models, Model as StoreModel};
-use crate::quota::{telemetry_store, QuotaBucket};
+use crate::models::{extract_effective_bucket_keys, list_active_models, Model as StoreModel};
+use crate::quota_io::get_quota_profile;
+use impromptu_turn::{QuotaConstraint, QuotaProfile};
 use crate::router::{ActiveModelMeta, ModelRouter};
 use crate::virtual_model::{
     fork_branch_virtual_state, load_branch_virtual_state, resolve_branch_lineage_from_state,
@@ -228,19 +229,18 @@ fn apply_cleared_watermarks(
     });
 }
 
-/// Resolves requested `models` against normalized `models` + `quota_buckets` Store tables
-/// (including mapped `slot:<slot_id>` shared-slot guardrail pools) with zero provider hardcoding.
-pub fn read_normalized_store_buckets(
+/// Resolves requested `models` against normalized `models` + `quota_profiles` Store tables
+/// (including multi-bucket `effective_bucket_keys` and mapped `slot:<slot_id>` shared-slot
+/// guardrail pools) with zero provider hardcoding, selecting any actively blocking profile (latest
+/// block expiry) or otherwise the tightest-headroom bound profile.
+pub fn read_normalized_store_profiles(
     store: Option<&Store>,
     models: &[String],
     now_ms: u64,
     default_cooldown_ms: u64,
-) -> BTreeMap<String, QuotaBucket> {
+) -> BTreeMap<String, QuotaProfile> {
     let mut out = BTreeMap::new();
     let Some(st) = store else {
-        return out;
-    };
-    let Ok(ts) = telemetry_store(st) else {
         return out;
     };
     let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
@@ -259,11 +259,13 @@ pub fn read_normalized_store_buckets(
         let Some(row) = lookup_model else {
             continue;
         };
-        let typed = row.typed_meta();
-        let mut candidate_keys = Vec::new();
-        if let Some(bk) = typed.bucket_key.filter(|s| !s.trim().is_empty()) {
-            candidate_keys.push(bk);
-        }
+        let mut candidate_keys = extract_effective_bucket_keys(
+            None,
+            row.meta.as_object(),
+            Some(row.provider.as_str()),
+            row.surface.as_deref(),
+            row.bucket_id.as_deref(),
+        );
         if let Some(bid) = row.bucket_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !row.provider.trim().is_empty() {
                 let derived = format!("{}:{bid}", row.provider.trim());
@@ -275,77 +277,74 @@ pub fn read_normalized_store_buckets(
                 candidate_keys.push(bid.to_string());
             }
         }
-        if let Some(slot_id) = typed.slot_id.filter(|s| !s.trim().is_empty()) {
-            let slot_key =
-                if slot_id.starts_with("slot:") { slot_id } else { format!("slot:{slot_id}") };
-            if !candidate_keys.contains(&slot_key) {
-                candidate_keys.push(slot_key);
-            }
-        }
-        let mut primary: Option<QuotaBucket> = None;
-        let mut tightest: Option<(f64, QuotaBucket)> = None;
-        let mut blocking: Option<QuotaBucket> = None;
+        let mut primary: Option<QuotaProfile> = None;
+        let mut tightest: Option<(f64, QuotaProfile)> = None;
+        let mut blocking: Option<(i64, QuotaProfile)> = None;
         for key in candidate_keys {
-            let Some(bucket) = ts.table_get::<QuotaBucket>(key.as_str()).ok().flatten() else {
+            let Some(profile) = get_quota_profile(st, key.as_str()).ok().flatten() else {
                 continue;
             };
             if primary.is_none() {
-                primary = Some(bucket.clone());
+                primary = Some(profile.clone());
             }
-            if let Some(headroom) = bucket.effective_headroom_fraction(now_i64) {
+            if let Some(headroom) = profile.min_remaining_fraction_at(now_i64) {
                 if tightest.as_ref().is_none_or(|(prev, _)| headroom < *prev) {
-                    tightest = Some((headroom, bucket.clone()));
+                    tightest = Some((headroom, profile.clone()));
                 }
             }
-            if let Some(until) = bucket.active_block_until_ms(now_i64, def_cd_i64) {
-                let replace = blocking
-                    .as_ref()
-                    .and_then(|b| b.active_block_until_ms(now_i64, def_cd_i64))
-                    .is_none_or(|prev| until > prev);
-                if replace {
-                    blocking = Some(bucket);
+            if let Some(until) = profile.routing_block_until_ms(now_i64, def_cd_i64) {
+                if blocking.as_ref().is_none_or(|(prev, _)| until > *prev) {
+                    blocking = Some((until, profile));
                 }
             }
         }
-        if let Some(chosen) = blocking.or_else(|| tightest.map(|(_, b)| b)).or(primary) {
+        if let Some(chosen) =
+            blocking.map(|(_, p)| p).or_else(|| tightest.map(|(_, p)| p)).or(primary)
+        {
             out.insert(m.to_string(), chosen);
         }
     }
     out
 }
 
-fn enrich_cooldown_payload_from_bucket(
+fn enrich_cooldown_payload_from_profile(
     payload: &mut Value,
-    bucket: &QuotaBucket,
+    profile: &QuotaProfile,
     is_rate_limit: bool,
     now_ms: u64,
 ) {
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
-    let meta = bucket.typed_meta();
-    obj.insert("bucket_key".into(), json!(bucket.bucket_key));
-    if !bucket.provider.is_empty() {
-        obj.insert("provider".into(), json!(bucket.provider));
+    obj.insert("bucket_key".into(), json!(profile.bucket_key));
+    if !profile.provider.is_empty() {
+        obj.insert("provider".into(), json!(profile.provider));
     }
-    obj.insert("regime".into(), json!(bucket.effective_regime()));
-    obj.insert("pool_kind".into(), json!(bucket.effective_pool_kind()));
+    obj.insert("pool_kind".into(), json!(profile.pool_kind));
     let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-    if let Some(headroom) = bucket.effective_headroom_fraction(now_i64) {
-        obj.insert("headroom_fraction".into(), json!(headroom));
-    }
-    if let Some(rt) = bucket.reset_time_ms {
-        obj.insert("reset_time_ms".into(), json!(rt));
-    }
-    if let Some(tracked) = meta.errors_429_tracked {
-        obj.insert("errors_429_tracked".into(), json!(tracked));
-        if tracked && is_rate_limit {
-            obj.insert("errors_429".into(), json!(1_u64));
+    if let Some(pressure) = profile.headline_pressure_at(now_i64) {
+        obj.insert("constraint_id".into(), json!(pressure.constraint_id));
+        obj.insert("headroom_fraction".into(), json!(pressure.remaining_fraction));
+        if let Some(rt) = pressure.reset_at_ms {
+            obj.insert("reset_at_ms".into(), json!(rt));
         }
     }
-    if let Some(ref g) = meta.guardrail {
-        obj.insert("slot_id".into(), json!(g.slot_id));
-        obj.insert("guardrail_triggered".into(), json!(g.would_trigger));
+    obj.insert("errors_429_tracked".into(), json!(profile.errors_429_tracked));
+    if profile.errors_429_tracked && is_rate_limit {
+        obj.insert("errors_429".into(), json!(1_u64));
+    }
+    for c in &profile.constraints {
+        if let QuotaConstraint::SharedPoolGuardrail { would_trigger, .. } = c {
+            let slot_id =
+                profile.bucket_key.strip_prefix("slot:").unwrap_or(profile.bucket_id.as_str());
+            if !slot_id.is_empty() {
+                obj.insert("slot_id".into(), json!(slot_id));
+            }
+            if let Some(wt) = would_trigger {
+                obj.insert("guardrail_triggered".into(), json!(wt));
+            }
+            break;
+        }
     }
 }
 
@@ -362,7 +361,7 @@ pub async fn read_shared_quota_marks(
 }
 
 /// Reads both active shared [`QuotaMark`]s and per-model `quota.cleared.*` high-water marks across
-/// `state` and sibling/swarm `Store` nodes in a single pass so pre-clear `QuotaBucket` blocks are
+/// `state` and sibling/swarm `Store` nodes in a single pass so pre-clear `QuotaProfile` blocks are
 /// suppressed identically in-process and in OOP `impromptu-models`.
 pub async fn read_shared_quota_marks_and_cleared(
     state: &Option<StateFn>,
@@ -1244,8 +1243,8 @@ impl Models {
                         Ok(Output {
                             value: json!({
                                 "models_upserted": stats.models_upserted,
-                                "buckets_upserted": stats.buckets_upserted,
-                                "samples_appended": stats.samples_appended,
+                                "profiles_upserted": stats.profiles_upserted,
+                                "snapshots_upserted": stats.snapshots_upserted,
                             }),
                             ..Default::default()
                         })
@@ -1371,11 +1370,11 @@ impl QuotaDecision {
     }
 }
 
-/// Shared mark, Store [`QuotaBucket`], and `quota.cleared.*` inputs for [`QuotaGuard`] evaluation.
+/// Shared mark, Store [`QuotaProfile`], and `quota.cleared.*` inputs for [`QuotaGuard`] evaluation.
 #[derive(Clone, Copy)]
 pub struct QuotaEvalCtx<'a> {
     pub marks: &'a BTreeMap<String, QuotaMark>,
-    pub buckets: &'a BTreeMap<String, QuotaBucket>,
+    pub profiles: &'a BTreeMap<String, QuotaProfile>,
     pub cleared: &'a BTreeMap<String, u64>,
     pub now_ms: u64,
 }
@@ -1586,21 +1585,21 @@ impl QuotaGuard {
         Ok(StepDecision::Park(park))
     }
 
-    fn bucket_block_until_ms(
+    fn profile_block_until_ms(
         &self,
-        bucket: &QuotaBucket,
+        profile: &QuotaProfile,
         prev_cleared_ms: u64,
         now_ms: u64,
     ) -> Option<u64> {
         let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
         if prev_cleared_ms > 0
-            && bucket.updated_ms > 0
-            && u64::try_from(bucket.updated_ms).ok().is_some_and(|upd| upd <= prev_cleared_ms)
+            && profile.updated_ms > 0
+            && u64::try_from(profile.updated_ms).ok().is_some_and(|upd| upd <= prev_cleared_ms)
         {
             return None;
         }
         let def_cd = i64::try_from(self.default_cooldown_ms).unwrap_or(i64::MAX);
-        let raw_until = bucket.active_block_until_ms(now_i64, def_cd)?;
+        let raw_until = profile.routing_block_until_ms(now_i64, def_cd)?;
         let until_u64 = u64::try_from(raw_until).ok().filter(|&u| u > now_ms)?;
         let raw_rem = until_u64.saturating_sub(now_ms);
         let rem = if self.max_cooldown_ms == 0 {
@@ -1623,9 +1622,9 @@ impl QuotaGuard {
                 let clr = eval.cleared.get(c.as_str()).copied().unwrap_or(0);
                 eval.marks.get(c.as_str()).is_none_or(|m| !m.is_active(eval.now_ms))
                     && eval
-                        .buckets
+                        .profiles
                         .get(c.as_str())
-                        .and_then(|b| self.bucket_block_until_ms(b, clr, eval.now_ms))
+                        .and_then(|p| self.profile_block_until_ms(p, clr, eval.now_ms))
                         .is_none()
             })
             .cloned()
@@ -1645,13 +1644,13 @@ impl QuotaGuard {
             kind,
             payload,
             budget,
-            QuotaEvalCtx { marks, buckets: &empty, cleared: &empty_cleared, now_ms },
+            QuotaEvalCtx { marks, profiles: &empty, cleared: &empty_cleared, now_ms },
         )
     }
 
-    /// Evaluates `kind` against shared `quota.mark.*` marks, normalized Store [`QuotaBucket`] rows
-    /// (`QuotaBucketMeta`), and per-model `quota.cleared.*` high-water marks.
-    pub fn evaluate_with_buckets(
+    /// Evaluates `kind` against shared `quota.mark.*` marks, normalized Store [`QuotaProfile`] rows,
+    /// and per-model `quota.cleared.*` high-water marks.
+    pub fn evaluate_with_profiles(
         &self,
         kind: &str,
         payload: &Value,
@@ -1668,7 +1667,7 @@ impl QuotaGuard {
         mut budget: QuotaBudget,
         eval: QuotaEvalCtx<'_>,
     ) -> Result<QuotaDecision, String> {
-        let QuotaEvalCtx { marks, buckets, cleared, now_ms } = eval;
+        let QuotaEvalCtx { marks, profiles, cleared, now_ms } = eval;
         let mut dec = QuotaDecision::default();
         match kind {
             "model.call" => {
@@ -1714,8 +1713,8 @@ impl QuotaGuard {
                 }
                 if has_explicit_model {
                     let prev_cleared_ms = cleared.get(&model).copied().unwrap_or(0);
-                    if let Some((bucket, until_ms)) = buckets.get(&model).and_then(|b| {
-                        self.bucket_block_until_ms(b, prev_cleared_ms, now_ms).map(|u| (b, u))
+                    if let Some((profile, until_ms)) = profiles.get(&model).and_then(|p| {
+                        self.profile_block_until_ms(p, prev_cleared_ms, now_ms).map(|u| (p, u))
                     }) {
                         let rem = until_ms.saturating_sub(now_ms);
                         let next_model = self.pick_healthy_candidate(&model, &eval);
@@ -1727,10 +1726,16 @@ impl QuotaGuard {
                             dec.decision =
                                 Some(self.build_quota_decision(payload, &model, rem, until_ms)?);
                         }
-                        let meta = bucket.typed_meta();
-                        if meta.errors_429_tracked == Some(true) {
-                            let guardrail_hit =
-                                meta.guardrail.as_ref().is_some_and(|g| g.would_trigger);
+                        if profile.errors_429_tracked {
+                            let guardrail_hit = profile.constraints.iter().any(|c| {
+                                matches!(
+                                    c,
+                                    QuotaConstraint::SharedPoolGuardrail {
+                                        would_trigger: Some(true),
+                                        ..
+                                    }
+                                )
+                            });
                             let error_kind = if guardrail_hit {
                                 "shared_guardrail"
                             } else {
@@ -1745,9 +1750,9 @@ impl QuotaGuard {
                                 "parked": dec.is_park(),
                                 "pre_dispatch": true,
                             });
-                            enrich_cooldown_payload_from_bucket(
+                            enrich_cooldown_payload_from_profile(
                                 &mut ev_payload,
-                                bucket,
+                                profile,
                                 false,
                                 now_ms,
                             );
@@ -1827,7 +1832,7 @@ impl QuotaGuard {
                 let mut updated_marks = marks.clone();
                 updated_marks.insert(model.clone(), mark);
                 let next_eval =
-                    QuotaEvalCtx { marks: &updated_marks, buckets, cleared, now_ms };
+                    QuotaEvalCtx { marks: &updated_marks, profiles, cleared, now_ms };
                 let next_model = self.pick_healthy_candidate(&model, &next_eval);
                 if let Some(ref next) = next_model {
                     budget.active_model = Some(next.clone());
@@ -1852,10 +1857,10 @@ impl QuotaGuard {
                     "next_model": next_model,
                     "parked": dec.is_park(),
                 });
-                if let Some(bucket) = buckets.get(&model) {
-                    enrich_cooldown_payload_from_bucket(
+                if let Some(profile) = profiles.get(&model) {
+                    enrich_cooldown_payload_from_profile(
                         &mut cooldown_payload,
-                        bucket,
+                        profile,
                         is_rate_limit,
                         now_ms,
                     );
@@ -1930,7 +1935,7 @@ impl QuotaGuard {
                     EVENT_QUOTA_CLEARED,
                     &payload["payload"],
                     budget,
-                    QuotaEvalCtx { marks, buckets, cleared, now_ms },
+                    QuotaEvalCtx { marks, profiles, cleared, now_ms },
                 ),
             _ => Ok(dec),
         }
@@ -1963,7 +1968,7 @@ impl QuotaGuard {
                 }
             }
         }
-        let buckets = read_normalized_store_buckets(
+        let profiles = read_normalized_store_profiles(
             self.store.as_ref(),
             &to_check,
             now_ms,
@@ -1973,7 +1978,7 @@ impl QuotaGuard {
             kind,
             payload,
             budget,
-            QuotaEvalCtx { marks: &marks, buckets: &buckets, cleared: &cleared, now_ms },
+            QuotaEvalCtx { marks: &marks, profiles: &profiles, cleared: &cleared, now_ms },
         )
     }
 
@@ -2243,384 +2248,5 @@ fn extract_token_usage(payload: &Value) -> (u64, u64, u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use impromptu_core::{Event, Input, StateFn};
-    use impromptu_core::plugin::{
-        ConfigReloadParams,
-        ConfigReloadResult,
-        EventParams,
-        GroupConfigEntry,
-        HelloParams,
-        METHOD_CONFIG_RELOAD,
-        METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO,
-    };
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn quota_guard_inproc_and_oop_multi_group_matrix() {
-        // 1. In-proc default-on `QuotaGuard`: records 429 cooldown in `state["quota.mark.<m>"]`,
-        //    emits `trace.quota_cooldown`, vetoes cooled model on `model.call` (or fails over to
-        //    healthy candidate), and tracks token budget in `state["quota.budget"]` emitting
-        //    `trace.quota_warning`.
-        let mem: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let mem_r = Arc::clone(&mem);
-        let sf: StateFn = Arc::new(move |k: String| {
-            let v = mem_r.lock().unwrap().get(&k).cloned();
-            Box::pin(async move { Ok(v) })
-        });
-        let apply = |out: &Output| {
-            let mut g = mem.lock().unwrap();
-            for (k, v) in &out.state_patch {
-                match v {
-                    Some(val) => {
-                        g.insert(k.clone(), val.clone());
-                    }
-                    None => {
-                        g.remove(k);
-                    }
-                }
-            }
-        };
-
-        let mut ctx = Context::new();
-        let guard =
-            QuotaGuard::default().with_max_total_tokens(100).with_cooldown_ms(30_000, 120_000);
-        ctx.install(&guard).unwrap();
-        let func = ctx
-            .funcs
-            .iter()
-            .find(|f| f.name == "quota_guard.policy")
-            .expect("quota_guard registered");
-
-        let err_out = func
-            .invoke(
-                Input::new(
-                    QUOTA_GUARD_NAME,
-                    Event::new(
-                        "model.error",
-                        json!({
-                            "model": "gemini-test",
-                            "status": 429,
-                            "retry_after_ms": 15_000,
-                            "error_kind": "rate_limit",
-                            "error": "HTTP 429 quota exhausted",
-                        }),
-                    ),
-                    1,
-                ),
-                Some(sf.clone()),
-            )
-            .await
-            .expect("model.error handled");
-        assert!(err_out.emit.iter().any(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN));
-        assert!(err_out.state_patch.contains_key(&quota_mark_key("gemini-test")));
-        apply(&err_out);
-
-        // Next `model.call` for cooled `gemini-test` (single candidate) proactively returns
-        // `StepDecision::Park` (non-fatal park awaiting `quota.cleared` / `model.swap`).
-        let park_out = func
-            .invoke(
-                Input::new(
-                    QUOTA_GUARD_NAME,
-                    Event::new("model.call", json!({"model": "gemini-test"})),
-                    2,
-                ),
-                Some(sf.clone()),
-            )
-            .await
-            .expect("proactive cooldown parks instead of fatal error");
-        match park_out.decision() {
-            Some(StepDecision::Park(p)) => {
-                assert!(p.reason.contains("gemini-test"), "unexpected reason: {}", p.reason);
-                assert!(p.wake_on.iter().any(|w| w == EVENT_QUOTA_CLEARED));
-                assert!(p.wake_on.iter().any(|w| w == EVENT_MODEL_SWAP));
-            }
-            other => panic!("expected StepDecision::Park, got {other:?}"),
-        }
-
-        // Healthy model records usage in `quota.budget` and emits `trace.quota_warning` past threshold,
-        // then vetoes once `max_total_tokens` is exhausted.
-        let done_out = func
-            .invoke(
-                Input::new(
-                    QUOTA_GUARD_NAME,
-                    Event::new(
-                        "model.done",
-                        json!({"model": "gemini-alt", "usage": {"input_tokens": 80, "output_tokens": 30}}),
-                    ),
-                    3,
-                ),
-                Some(sf.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(done_out.emit.iter().any(|e| e.kind == EVENT_TRACE_QUOTA_WARNING));
-        assert!(done_out.state_patch.contains_key(STATE_QUOTA_BUDGET));
-        apply(&done_out);
-        assert!(
-            func.invoke(
-                Input::new(
-                    QUOTA_GUARD_NAME,
-                    Event::new("model.call", json!({"model": "gemini-alt"})),
-                    4,
-                ),
-                Some(sf.clone()),
-            )
-            .await
-            .is_err(),
-            "exhausted quota.budget must veto model.call"
-        );
-
-        // 2. Operator `[plugins.quota_guard] enabled = false` yields `Ok(None)` and leaves
-        //    `Models` capability 100% functional without cooldown/budget enforcement.
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg_off = tmp.path().join("off.toml");
-        std::fs::write(&cfg_off, "[plugins.quota_guard]\nenabled = false\n").unwrap();
-        assert!(QuotaGuard::from_config_path(Some(&cfg_off)).unwrap().is_none());
-
-        // 3. OOP `impromptu-models` builder (`oop_bin::build_plugin`): default-on activates
-        //    `quota_guard`; live `config/reload` with `quota_guard.enabled = false` turns off
-        //    policy enforcement while keeping `models` alive in the same process.
-        let (host_io, plugin_io) = tokio::io::duplex(64 * 1024);
-        let (pr, pw) = tokio::io::split(plugin_io);
-        let srv = tokio::spawn(async move {
-            let _ = crate::oop_bin::build_models_plugin().serve_io(pr, pw).await;
-        });
-        let (hr, hw) = tokio::io::split(host_io);
-        let peer = impromptu_core::rpc::RpcPeer::spawn(
-            tokio::io::BufReader::new(hr),
-            hw,
-            impromptu_core::rpc::RpcRegistry::new(),
-        );
-        let to = Some(std::time::Duration::from_secs(5));
-        peer.call(
-            METHOD_PLUGIN_HELLO,
-            serde_json::to_value(HelloParams {
-                rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
-                granted: vec![
-                    "models".into(),
-                    "events.blocking".into(),
-                    "events.observe".into(),
-                    "events.emit".into(),
-                ],
-                ..Default::default()
-            })
-            .unwrap(),
-            to,
-            None,
-        )
-        .await
-        .expect("hello default-on");
-
-        // Trigger 429 on `model.error` -> returns `trace.quota_cooldown` + `quota.mark.*` patch.
-        let oop_err: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
-            peer.call(
-                METHOD_EVENT_HANDLE,
-                serde_json::to_value(EventParams {
-                    kind: "model.error".into(),
-                    payload: json!({"model": "m1", "status": 429, "retry_after_ms": 20_000}),
-                    turn: 1,
-                    ..Default::default()
-                })
-                .unwrap(),
-                to,
-                None,
-            )
-            .await
-            .expect("oop model.error"),
-        )
-        .unwrap();
-        assert!(oop_err.emit.iter().any(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN));
-
-        // Live `config/reload` disabling `quota_guard` keeps `models` active and stops emitting
-        // cooldown marks or vetoing `model.call`.
-        let mut off_groups = BTreeMap::new();
-        off_groups.insert(QUOTA_GUARD_NAME.into(), GroupConfigEntry::disabled());
-        let reloaded: ConfigReloadResult = serde_json::from_value(
-            peer.call(
-                METHOD_CONFIG_RELOAD,
-                serde_json::to_value(ConfigReloadParams {
-                    config: Value::Null,
-                    group_configs: off_groups,
-                })
-                .unwrap(),
-                to,
-                None,
-            )
-            .await
-            .expect("live config/reload"),
-        )
-        .unwrap();
-        assert!(reloaded.ok);
-        assert_eq!(reloaded.active_groups, vec!["models".to_string(), "gemini".to_string()]);
-
-        let oop_off: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
-            peer.call(
-                METHOD_EVENT_HANDLE,
-                serde_json::to_value(EventParams {
-                    kind: "model.error".into(),
-                    payload: json!({"model": "m1", "status": 429, "retry_after_ms": 20_000}),
-                    turn: 2,
-                    ..Default::default()
-                })
-                .unwrap(),
-                to,
-                None,
-            )
-            .await
-            .expect("oop model.error with quota_guard disabled"),
-        )
-        .unwrap();
-        assert!(oop_off.emit.is_empty());
-        assert!(oop_off.state_patch.is_empty());
-
-        drop(peer);
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn r1_p1_quota_guard_turn_retry_cooperation_zero_retry_cap_and_cancel() {
-        let guard = QuotaGuard::default();
-
-        // 1. Single-model transient 503 without `Retry-After`: records mark for `gemini/pro`
-        //    (NOT `"default"`), allows bounded in-step `TurnRetry` attempt (`attempt = 1`),
-        //    allows switching to an unrelated model `gemini/flash` even at `attempt = 0`,
-        //    and clears the mark on `model.done` once retry succeeds.
-        let mut marks = BTreeMap::new();
-        let d_err = guard
-            .evaluate(
-                "model.error",
-                &json!({"model": "gemini/pro", "status": 503, "attempt": 0}),
-                QuotaBudget::default(),
-                &marks,
-                10_000,
-            )
-            .unwrap();
-        let mk: QuotaMark = serde_json::from_value(
-            d_err.state_patch[&quota_mark_key("gemini/pro")].clone().unwrap(),
-        )
-        .unwrap();
-        marks.insert("gemini/pro".into(), mk);
-
-        // In-step `TurnRetry` attempt (`attempt = 1`) proceeds without park/veto!
-        let d_retry = guard
-            .evaluate(
-                "model.call",
-                &json!({"model": "gemini/pro", "attempt": 1}),
-                QuotaBudget::default(),
-                &marks,
-                10_100,
-            )
-            .expect("bounded in-step TurnRetry attempt 1 must not be vetoed by 60s default mark");
-        assert!(d_retry.decision.is_none());
-
-        // Different model `gemini/flash` at `attempt = 0` is never blocked by `gemini/pro`'s mark.
-        let d_other = guard
-            .evaluate(
-                "model.call",
-                &json!({"model": "gemini/flash", "attempt": 0}),
-                QuotaBudget::default(),
-                &marks,
-                10_100,
-            )
-            .expect("switching models must not collide with gemini/pro cooldown mark");
-        assert!(d_other.decision.is_none());
-
-        // Next turn (`attempt = 0`) on still-cooled `gemini/pro` proactively parks until cooldown
-        // expires or `quota.cleared` / `model.done` clears the mark.
-        let d_park = guard
-            .evaluate(
-                "model.call",
-                &json!({"model": "gemini/pro", "attempt": 0}),
-                QuotaBudget::default(),
-                &marks,
-                10_200,
-            )
-            .unwrap();
-        assert!(d_park.is_park());
-
-        // Successful `attempt = 1` emits `model.done` with `"model": "gemini/pro"` and clears mark.
-        let d_done = guard
-            .evaluate(
-                "model.done",
-                &json!({"model": "gemini/pro", "attempt": 1}),
-                QuotaBudget::default(),
-                &marks,
-                10_150,
-            )
-            .unwrap();
-        assert_eq!(d_done.state_patch.get(&quota_mark_key("gemini/pro")), Some(&None));
-        assert!(d_done.emit.iter().any(|e| e.kind == EVENT_QUOTA_CLEARED));
-
-        // 2. Unattributed transient error (no `model`, no `candidates`, no `retry_after_ms`) does
-        //    NOT synthesize a global 60s `"default"` lockout.
-        let unattrib = guard
-            .evaluate(
-                "model.error",
-                &json!({"status": 503, "attempt": 0}),
-                QuotaBudget::default(),
-                &BTreeMap::new(),
-                20_000,
-            )
-            .unwrap();
-        assert!(unattrib.state_patch.is_empty());
-
-        // 3. `retry_after_ms == 0` is capped after a single retry (strike 1 -> Park instead of spin).
-        let r0_first = guard
-            .evaluate(
-                "model.error",
-                &json!({"model": "gemini/pro", "status": 429, "retry_after_ms": 0, "attempt": 0}),
-                QuotaBudget::default(),
-                &BTreeMap::new(),
-                30_000,
-            )
-            .unwrap();
-        assert_eq!(r0_first.decision, Some(StepDecision::Retry { after_ms: Some(0) }));
-        let mut r0_marks = BTreeMap::new();
-        r0_marks.insert(
-            "gemini/pro".into(),
-            serde_json::from_value(
-                r0_first.state_patch[&quota_mark_key("gemini/pro")].clone().unwrap(),
-            )
-            .unwrap(),
-        );
-        let r0_second = guard
-            .evaluate(
-                "model.error",
-                &json!({"model": "gemini/pro", "status": 429, "retry_after_ms": 0, "attempt": 1}),
-                QuotaBudget::default(),
-                &r0_marks,
-                30_001,
-            )
-            .unwrap();
-        assert!(
-            r0_second.is_park(),
-            "retry_after_ms == 0 must transition to StepDecision::Park past cap, got {:?}",
-            r0_second.decision
-        );
-
-        // 4. Short `retry_after_ms` returns declarative `StepDecision::Retry { after_ms }` without
-        //    blocking inside the handler (so Turn owns interruptible wake/cancel timing).
-        let mut ctx = Context::new();
-        ctx.install(&QuotaGuard::default()).unwrap();
-        let func = ctx.funcs.iter().find(|f| f.name == "quota_guard.policy").unwrap().clone();
-        let inp = Input::new(
-            QUOTA_GUARD_NAME,
-            Event::new(
-                "model.error",
-                json!({"model": "gemini/pro", "status": 429, "retry_after_ms": 4_000, "attempt": 0}),
-            ),
-            1,
-        );
-        let t0 = std::time::Instant::now();
-        let out = func.invoke(inp, None).await.unwrap();
-        assert_eq!(out.decision(), Some(StepDecision::Retry { after_ms: Some(4_000) }));
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(250),
-            "handler must never block sleeping in-place"
-        );
-    }
-}
+#[path = "policy_tests.rs"]
+mod tests;

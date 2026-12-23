@@ -15,13 +15,10 @@ set +x
 
 readonly DEFAULT_REPO="danielsuo/impromptu"
 readonly DEFAULT_BUNDLE_ID="is.suo.impromptu"
-readonly DEFAULT_APP_GROUP="group.is.suo.impromptu"
 readonly DEFAULT_VERSION="0.0.1"
 readonly DEFAULT_APP_NAME="Impromptu"
 readonly DEFAULT_APP_SKU="impromptu-ios"
 readonly ASC_API_BASE="https://api.appstoreconnect.apple.com/v1"
-readonly APPLE_PORTAL_APP_GROUPS_URL="https://developer.apple.com/account/resources/identifiers/list/applicationGroup"
-readonly APPLE_PORTAL_BUNDLE_IDS_URL="https://developer.apple.com/account/resources/identifiers/list/bundleId"
 readonly ASC_APPS_URL="https://appstoreconnect.apple.com/apps"
 readonly ASC_API_KEYS_URL="https://appstoreconnect.apple.com/access/integrations/api"
 
@@ -31,7 +28,6 @@ ISSUER_ID="${ASC_API_ISSUER_ID:-}"
 KEY_PATH="${ASC_API_KEY_PATH:-}"
 REPO="${DEFAULT_REPO}"
 BUNDLE_ID="${DEFAULT_BUNDLE_ID}"
-APP_GROUP="${DEFAULT_APP_GROUP}"
 VERSION="${DEFAULT_VERSION}"
 DRY_RUN=0
 SKIP_TRIGGER=0
@@ -48,13 +44,10 @@ Usage: mobile/ios/scripts/bootstrap_testflight.sh \\
 
 Idempotently bootstrap Impromptu iOS TestFlight delivery:
   1. Sign a short-lived ES256 App Store Connect JWT locally (zero pip deps).
-  2. Verify or register the iOS Bundle ID and enable APP_GROUPS via the
-     App Store Connect REST API (with direct Apple Developer Portal links if
-     manual App Group container registration is needed).
+  2. Verify or register the iOS Bundle ID via the App Store Connect REST API.
   3. Upload APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, and
      ASC_API_KEY_P8_BASE64 to GitHub Actions secrets via stdin (plus
-     IMP_IOS_BUNDLE_IDENTIFIER / IMP_IOS_APP_GROUP_IDENTIFIER repo variables
-     when non-default identifiers are used).
+     IMP_IOS_BUNDLE_IDENTIFIER repo variable when a non-default bundle ID is used).
   4. Verify the App Store Connect app record (pausing with exact New App steps
      if not yet created, unless --no-wait is passed).
   5. Trigger \`.github/workflows/ios.yml\` with upload_testflight=true.
@@ -69,7 +62,6 @@ ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_PATH):
 Options:
   --repo <OWNER/REPO>  GitHub repository (default: ${DEFAULT_REPO})
   --bundle-id <ID>     iOS Bundle ID (default: ${DEFAULT_BUNDLE_ID})
-  --app-group <ID>     iOS App Group ID (default: ${DEFAULT_APP_GROUP})
   --version <X.Y[.Z]>  Marketing version for TestFlight upload (default: ${DEFAULT_VERSION})
   --dry-run            Validate inputs, key, and local ES256 JWT signing; print planned steps without network calls
   --skip-trigger       Complete Apple + GitHub setup without triggering ios.yml
@@ -155,16 +147,6 @@ while [[ $# -gt 0 ]]; do
       [[ -n "${BUNDLE_ID}" ]] || die "--bundle-id requires a non-empty value"
       shift
       ;;
-    --app-group)
-      require_value "$1" "$#" "${2:-}"
-      APP_GROUP="$2"
-      shift 2
-      ;;
-    --app-group=*)
-      APP_GROUP="${1#*=}"
-      [[ -n "${APP_GROUP}" ]] || die "--app-group requires a non-empty value"
-      shift
-      ;;
     --version)
       require_value "$1" "$#" "${2:-}"
       VERSION="$2"
@@ -234,9 +216,6 @@ if [[ ! "${REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
 fi
 if [[ ! "${BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
   die "--bundle-id must be a valid reverse-DNS bundle identifier (got: ${BUNDLE_ID})."
-fi
-if [[ ! "${APP_GROUP}" =~ ^group\.[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
-  die "--app-group must start with 'group.' followed by a reverse-DNS identifier (got: ${APP_GROUP})."
 fi
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   die "--version must match X.Y or X.Y.Z (got: ${VERSION})."
@@ -463,24 +442,12 @@ asc_fail_with_hint() {
   exit 1
 }
 
-print_app_group_portal_note() {
-  cat <<EOF
-  note: Ensure App Group container '${APP_GROUP}' is registered and attached to '${BUNDLE_ID}'
-        (Apple's REST API does not expose direct App Group container creation):
-          1. ${APPLE_PORTAL_APP_GROUPS_URL} -> '+' -> App Groups -> Identifier: ${APP_GROUP}
-          2. ${APPLE_PORTAL_BUNDLE_IDS_URL} -> ${BUNDLE_ID} -> App Groups -> Configure -> check ${APP_GROUP}
-EOF
-}
-
 print_new_app_instructions() {
   cat <<EOF
 
 [action required] No App Store Connect app record found for '${BUNDLE_ID}'.
   (Apple's REST API does not expose POST /v1/apps; create the shell record once in your browser.)
-  1. Confirm App Group '${APP_GROUP}' is created and checked on '${BUNDLE_ID}':
-       - ${APPLE_PORTAL_APP_GROUPS_URL}
-       - ${APPLE_PORTAL_BUNDLE_IDS_URL}
-  2. Open ${ASC_APPS_URL} -> '+' -> New App:
+  1. Open ${ASC_APPS_URL} -> '+' -> New App:
        - Platforms: iOS
        - Name:      ${DEFAULT_APP_NAME}
        - Bundle ID: ${BUNDLE_ID}
@@ -502,27 +469,21 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   team:        ${TEAM_ID}
   key-id:      ${KEY_ID}
   bundle-id:   ${BUNDLE_ID}
-  app-group:   ${APP_GROUP}
   version:     ${VERSION}
   asc-jwt:     ES256 P-256 signature generated & staged in 0600 temp config
 
 Planned steps:
   1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID}, platform=IOS)
-  2. GET ${ASC_API_BASE}/bundleIds/<id>/bundleIdCapabilities + POST ${ASC_API_BASE}/bundleIdCapabilities (APP_GROUPS)
-     + verify/guide App Group '${APP_GROUP}' (${APPLE_PORTAL_APP_GROUPS_URL})
-  3. gh secret set --repo ${REPO} (via stdin): APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64
+  2. gh secret set --repo ${REPO} (via stdin): APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64
 EOF
   if [[ "${BUNDLE_ID}" != "${DEFAULT_BUNDLE_ID}" ]]; then
     printf '     + gh variable set IMP_IOS_BUNDLE_IDENTIFIER --repo %s --body %s\n' "${REPO}" "${BUNDLE_ID}"
   fi
-  if [[ "${APP_GROUP}" != "${DEFAULT_APP_GROUP}" ]]; then
-    printf '     + gh variable set IMP_IOS_APP_GROUP_IDENTIFIER --repo %s --body %s\n' "${REPO}" "${APP_GROUP}"
-  fi
-  printf '  4. GET %s/apps?filter[bundleId]=%s (wait=%s)\n' "${ASC_API_BASE}" "${BUNDLE_ID}" "$([[ "${NO_WAIT}" == "1" ]] && echo no || echo interactive)"
+  printf '  3. GET %s/apps?filter[bundleId]=%s (wait=%s)\n' "${ASC_API_BASE}" "${BUNDLE_ID}" "$([[ "${NO_WAIT}" == "1" ]] && echo no || echo interactive)"
   if [[ "${SKIP_TRIGGER}" == "1" ]]; then
-    printf '  5. [skip] --skip-trigger set (would skip gh workflow run ios.yml)\n'
+    printf '  4. [skip] --skip-trigger set (would skip gh workflow run ios.yml)\n'
   else
-    printf '  5. gh workflow run ios.yml --repo %s -f upload_testflight=true -f marketing_version=%s\n' "${REPO}" "${VERSION}"
+    printf '  4. gh workflow run ios.yml --repo %s -f upload_testflight=true -f marketing_version=%s\n' "${REPO}" "${VERSION}"
   fi
   exit 0
 fi
@@ -549,7 +510,7 @@ for item in doc.get("data") or []:
 PY
 }
 
-printf '[1/5] Checking Bundle ID %s in App Store Connect...\n' "${BUNDLE_ID}"
+printf '[1/4] Checking Bundle ID %s in App Store Connect...\n' "${BUNDLE_ID}"
 BUNDLE_RESOURCE_ID="$(find_exact_bundle_id)"
 if [[ -n "${BUNDLE_RESOURCE_ID}" ]]; then
   printf '  [ok] Bundle ID already registered: %s (id=%s)\n' "${BUNDLE_ID}" "${BUNDLE_RESOURCE_ID}"
@@ -592,62 +553,7 @@ PY
   fi
 fi
 
-printf '[2/5] Ensuring APP_GROUPS capability on %s (App Group: %s)...\n' "${BUNDLE_ID}" "${APP_GROUP}"
-if [[ ! "${BUNDLE_RESOURCE_ID}" =~ ^[A-Za-z0-9_-]+$ ]]; then
-  die "unexpected Bundle ID resource identifier from App Store Connect: ${BUNDLE_RESOURCE_ID}"
-fi
-asc_request GET "/bundleIds/${BUNDLE_RESOURCE_ID}/bundleIdCapabilities"
-EXISTING_CAP_ID=""
-if [[ "${ASC_HTTP_STATUS}" == "200" ]]; then
-  EXISTING_CAP_ID="$(python3 - "${RESP_BODY}" <<'PY'
-import json, pathlib, sys
-doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-for item in doc.get("data") or []:
-    attrs = item.get("attributes") or {}
-    if attrs.get("capabilityType") == "APP_GROUPS":
-        print(item.get("id") or "enabled")
-        break
-PY
-)"
-fi
-
-if [[ -n "${EXISTING_CAP_ID}" ]]; then
-  printf '  [ok] APP_GROUPS capability already enabled on %s (id=%s)\n' "${BUNDLE_ID}" "${EXISTING_CAP_ID}"
-else
-  python3 - "${REQ_BODY}" "${BUNDLE_RESOURCE_ID}" <<'PY'
-import json, pathlib, sys
-out, bundle_res_id = sys.argv[1:3]
-payload = {
-    "data": {
-        "type": "bundleIdCapabilities",
-        "attributes": {
-            "capabilityType": "APP_GROUPS",
-        },
-        "relationships": {
-            "bundleId": {
-                "data": {
-                    "type": "bundleIds",
-                    "id": bundle_res_id,
-                }
-            }
-        },
-    }
-}
-pathlib.Path(out).write_text(json.dumps(payload), encoding="utf-8")
-PY
-  asc_request POST "/bundleIdCapabilities" "${REQ_BODY}"
-  if [[ "${ASC_HTTP_STATUS}" == "200" || "${ASC_HTTP_STATUS}" == "201" ]]; then
-    printf '  [ok] Enabled APP_GROUPS capability on %s\n' "${BUNDLE_ID}"
-  elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then
-    printf '  [ok] APP_GROUPS capability already enabled on %s\n' "${BUNDLE_ID}"
-  else
-    printf '  [warn] Could not enable APP_GROUPS via API (HTTP %s: %s); complete in Apple Developer Portal below.\n' \
-      "${ASC_HTTP_STATUS}" "$(asc_error_summary)" >&2
-  fi
-fi
-print_app_group_portal_note
-
-printf '[3/5] Uploading 4 GitHub Actions signing secrets to %s (via stdin)...\n' "${REPO}"
+printf '[2/4] Uploading 4 GitHub Actions signing secrets to %s (via stdin)...\n' "${REPO}"
 printf '%s' "${TEAM_ID}" | gh secret set APPLE_DEVELOPMENT_TEAM --repo "${REPO}"
 printf '%s' "${KEY_ID}" | gh secret set ASC_API_KEY_ID --repo "${REPO}"
 printf '%s' "${ISSUER_ID}" | gh secret set ASC_API_ISSUER_ID --repo "${REPO}"
@@ -661,10 +567,6 @@ printf '  [ok] Uploaded APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_I
 if [[ "${BUNDLE_ID}" != "${DEFAULT_BUNDLE_ID}" ]]; then
   gh variable set IMP_IOS_BUNDLE_IDENTIFIER --repo "${REPO}" --body "${BUNDLE_ID}"
   printf '  [ok] Set repo variable IMP_IOS_BUNDLE_IDENTIFIER=%s\n' "${BUNDLE_ID}"
-fi
-if [[ "${APP_GROUP}" != "${DEFAULT_APP_GROUP}" ]]; then
-  gh variable set IMP_IOS_APP_GROUP_IDENTIFIER --repo "${REPO}" --body "${APP_GROUP}"
-  printf '  [ok] Set repo variable IMP_IOS_APP_GROUP_IDENTIFIER=%s\n' "${APP_GROUP}"
 fi
 
 find_asc_app() {
@@ -686,7 +588,7 @@ for item in doc.get("data") or []:
 PY
 }
 
-printf '[4/5] Checking App Store Connect app record for %s...\n' "${BUNDLE_ID}"
+printf '[3/4] Checking App Store Connect app record for %s...\n' "${BUNDLE_ID}"
 APP_INFO="$(find_asc_app)"
 if [[ -z "${APP_INFO}" ]]; then
   print_new_app_instructions
@@ -722,12 +624,12 @@ APP_NAME="${APP_INFO#*"${TAB_CHAR}"}"
 printf '  [ok] App Store Connect app ready: %s (id=%s, bundleId=%s)\n' "${APP_NAME}" "${APP_ID}" "${BUNDLE_ID}"
 
 if [[ "${SKIP_TRIGGER}" == "1" ]]; then
-  printf '[5/5] Skipping workflow trigger (--skip-trigger). Run manually when ready:\n'
+  printf '[4/4] Skipping workflow trigger (--skip-trigger). Run manually when ready:\n'
   print_manual_trigger_cmd
   exit 0
 fi
 
-printf '[5/5] Triggering TestFlight build & upload on %s (ios.yml, version=%s)...\n' "${REPO}" "${VERSION}"
+printf '[4/4] Triggering TestFlight build & upload on %s (ios.yml, version=%s)...\n' "${REPO}" "${VERSION}"
 gh workflow run ios.yml \
   --repo "${REPO}" \
   -f upload_testflight=true \

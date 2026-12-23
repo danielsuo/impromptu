@@ -337,7 +337,7 @@ const nodeTier = (viewId, n) => {
 };
 const rowTier = (viewId, r) => {
     const tb = r.table;
-    const isQuota = tb === 'models' || tb === 'quota_buckets' || tb === 'quota_samples' || tb === 'usage';
+    const isQuota = tb === 'models' || tb === 'quota_profiles' || tb === 'quota_snapshots' || tb === 'usage_events';
     const isRx = tb === 'message_reactions';
     if (viewId === 'quota')
         return isQuota ? 0 : 2;

@@ -1,5 +1,6 @@
 //! Typed `CatalogDelta` schema emitted by `[[models]]` plugins and applied by `impromptu_models`.
 
+use impromptu_turn::{QuotaProfile, QuotaSnapshot};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,11 @@ pub struct CatalogModelEntry {
     pub surface: String,
     pub bucket_id: String,
     pub bucket_key: String,
+    /// Multi-bucket bindings (`QuotaProfile::bucket_key` list, ordered primary-first) when a model
+    /// draws simultaneously from multiple quota pools (e.g. a shared slot guardrail + endpoint
+    /// window, or `-sc` + `-lc` context-tier slices).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_bucket_keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sharing_scope: Option<String>,
     pub available: bool,
@@ -54,40 +60,11 @@ pub struct CatalogModelEntry {
     pub meta: Value,
 }
 
-/// Quota bucket row inside a typed [`CatalogDelta`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct CatalogBucketEntry {
-    pub bucket_key: String,
-    pub provider: String,
-    pub surface: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rollup_group: Option<String>,
-    pub bucket_id: String,
-    pub display_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sharing_scope: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capacity: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capacity_unit: Option<String>,
-    pub window: String,
-    pub no_limit: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_fraction: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remaining_units_est: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reset_time_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Value::is_null")]
-    pub meta: Value,
-}
-
-/// Turn-level model health / cooldown / quota-header update inside a typed [`CatalogDelta`].
+/// Turn-level model health / cooldown / quota-profile observation inside a typed [`CatalogDelta`].
 ///
 /// Token accounting lives exclusively in `impromptu_telemetry::UsageEvent` (`telemetry.ingest_usage`);
-/// `CatalogHealthEvent` carries only availability, HTTP status, cooldown, and bucket-level quota
-/// fractions.
+/// `CatalogHealthEvent` carries availability, HTTP status, cooldown, and an optional compositional
+/// [`QuotaProfile`] produced from provider response headers or live quota probes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CatalogHealthEvent {
@@ -106,7 +83,7 @@ pub struct CatalogHealthEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub quota: Option<CatalogBucketEntry>,
+    pub quota_profile: Option<QuotaProfile>,
 }
 
 /// Unified typed discovery & turn-health delta emitted by model plugins and consumed by
@@ -118,6 +95,8 @@ pub struct CatalogDelta {
     pub discovered_at_ms: i64,
     pub replace_provider_models: bool,
     pub models: Vec<CatalogModelEntry>,
-    pub buckets: Vec<CatalogBucketEntry>,
+    pub quota_profiles: Vec<QuotaProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_snapshots: Vec<QuotaSnapshot>,
     pub health_events: Vec<CatalogHealthEvent>,
 }

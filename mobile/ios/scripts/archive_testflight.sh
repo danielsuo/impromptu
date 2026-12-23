@@ -9,7 +9,6 @@
 #   ASC_API_KEY_P8            Raw PEM contents of the .p8 key (written to 0600 temp file), OR
 #   ASC_API_KEY_P8_BASE64     Base64-encoded .p8 key (decoded to 0600 temp file)
 #   IMP_BUNDLE_IDENTIFIER     Optional bundle ID override (default: is.suo.impromptu)
-#   IMP_APP_GROUP_IDENTIFIER  Optional App Group override (default: group.is.suo.impromptu)
 #   MARKETING_VERSION         Optional CFBundleShortVersionString override (e.g. 0.1.0)
 #   CURRENT_PROJECT_VERSION   Optional CFBundleVersion override (e.g. 42)
 #   OUTPUT_DIR                Optional output directory (default: mobile/ios/build)
@@ -45,7 +44,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       echo
       echo "Usage: mobile/ios/scripts/archive_testflight.sh [--export-only] [--skip-web-sync] [--output-dir <DIR>] [--dry-run]"
       exit 0
@@ -151,9 +150,6 @@ PY
 BUILD_SETTINGS=("DEVELOPMENT_TEAM=${TEAM_ID}")
 if [[ -n "${IMP_BUNDLE_IDENTIFIER:-}" ]]; then
   BUILD_SETTINGS+=("IMP_BUNDLE_IDENTIFIER=${IMP_BUNDLE_IDENTIFIER}")
-fi
-if [[ -n "${IMP_APP_GROUP_IDENTIFIER:-}" ]]; then
-  BUILD_SETTINGS+=("IMP_APP_GROUP_IDENTIFIER=${IMP_APP_GROUP_IDENTIFIER}")
 fi
 if [[ -n "${MARKETING_VERSION:-}" ]]; then
   if [[ ! "${MARKETING_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then

@@ -8,13 +8,14 @@ mod match_usage;
 mod types;
 
 pub use buckets::{
-    project_quota_bucket_rollups, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
+    project_quota_profile_rollups, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
 };
 pub use types::RollupBundle;
 
+use crate::events::QuotaProfile;
 use crate::views::ACTIVE_AGENT_WINDOW_MS;
-use accumulate::{accumulate_model_rollups, attach_bucket_surface_totals, ModelRollupCtx};
-use buckets::attach_slot_bucket_meta;
+use accumulate::{accumulate_model_rollups, attach_profile_surface_totals, ModelRollupCtx};
+use buckets::attach_slot_profile_meta;
 use finalize::{finalize_endpoint_rollups, finalize_slot_rollups};
 use match_usage::{deduplicated_primary_models, model_bare_candidates};
 use serde_json::{json, Value};
@@ -29,17 +30,17 @@ pub fn build_slot_and_endpoint_rollups(
     store_usage_summary: &Value,
     endpoint_filter: Option<&str>,
 ) -> RollupBundle {
-    build_slot_and_endpoint_rollups_with_buckets(models, store_usage_summary, &[], endpoint_filter)
+    build_slot_and_endpoint_rollups_with_profiles(models, store_usage_summary, &[], endpoint_filter)
 }
 
-pub fn build_slot_and_endpoint_rollups_with_buckets(
+pub fn build_slot_and_endpoint_rollups_with_profiles(
     models: &[Value],
     store_usage_summary: &Value,
-    quota_buckets: &[Value],
+    quota_profiles: &[QuotaProfile],
     endpoint_filter: Option<&str>,
 ) -> RollupBundle {
     let primary = deduplicated_primary_models(models);
-    let rollup_groups = build_rollup_group_index(quota_buckets);
+    let rollup_groups = build_rollup_group_index(quota_profiles);
     let store_per_model = store_usage_summary.get("per_model").and_then(Value::as_object);
     let store_per_bucket = store_usage_summary.get("per_bucket").and_then(Value::as_object);
     let mut collector_claimed_models: BTreeSet<String> = BTreeSet::new();
@@ -87,8 +88,8 @@ pub fn build_slot_and_endpoint_rollups_with_buckets(
         accumulate_model_rollups(m, &mut rollup_ctx);
     }
 
-    attach_bucket_surface_totals(&mut eps, quota_buckets, endpoint_filter);
-    attach_slot_bucket_meta(&mut slots, quota_buckets);
+    attach_profile_surface_totals(&mut eps, quota_profiles, endpoint_filter);
+    attach_slot_profile_meta(&mut slots, quota_profiles);
 
     let active_covered = store_usage_summary
         .get("active_window_covered")
@@ -145,13 +146,13 @@ pub fn build_slot_and_endpoint_rollups_with_buckets(
     };
 
     let rollup_now_ms = store_now_ms.unwrap_or(0);
-    let quota_bucket_rollups =
-        project_quota_bucket_rollups(quota_buckets, store_usage_summary, rollup_now_ms);
+    let quota_profile_rollups =
+        project_quota_profile_rollups(quota_profiles, store_usage_summary, rollup_now_ms);
 
     RollupBundle {
         slot_rollups: finalize_slot_rollups(slots, store_usage_summary),
         endpoint_rollups: finalize_endpoint_rollups(eps),
-        quota_bucket_rollups,
+        quota_profile_rollups,
         mine_usage_summary: json!({
             "source": if tot.has_collector { "collector" } else { "store" },
             "w1h": tot.m1.to_json_win(Some(60.0)),

@@ -101,6 +101,9 @@ store_table! {
         versioned: true,
         columns: {
             bucket_key: Text,
+            provider: Option<Text>,
+            surface: Option<Text>,
+            bucket_id: Option<Text>,
             rollup_group: Option<Text>,
             display_name: Text,
             pool_kind: Text,
@@ -108,11 +111,14 @@ store_table! {
             stale_after_ms: Int,
             updated_ms: Int,
             errors_429_tracked: Bool,
+            circuit_open_until_ms: Option<Int>,
             constraints: Json,
             health_signals: Option<Json>,
+            meta: Option<Json>,
         },
         indexes: [
-            idx_quota_profiles_pool(pool_kind, bucket_key)
+            idx_quota_profiles_pool(pool_kind, bucket_key),
+            idx_quota_profiles_provider(provider, surface, bucket_key)
         ],
     }
 }
@@ -142,6 +148,7 @@ store_table! {
         },
         indexes: [
             idx_quota_snapshots_bucket_ts(bucket_key, ts_ms, id),
+            idx_quota_snapshots_bucket_constraint_ts(bucket_key, constraint_id, ts_ms, id),
             idx_quota_snapshots_ts(ts_ms, id)
         ],
     }
@@ -210,6 +217,9 @@ impl QuotaProfileRecord {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             bucket_key: clean.bucket_key,
+            provider: (!clean.provider.is_empty()).then_some(clean.provider),
+            surface: (!clean.surface.is_empty()).then_some(clean.surface),
+            bucket_id: (!clean.bucket_id.is_empty()).then_some(clean.bucket_id),
             rollup_group: clean.rollup_group,
             display_name: clean.display_name,
             pool_kind: clean.pool_kind.as_str().into(),
@@ -217,8 +227,10 @@ impl QuotaProfileRecord {
             stale_after_ms: clean.stale_after_ms,
             updated_ms: clean.updated_ms,
             errors_429_tracked: clean.errors_429_tracked,
+            circuit_open_until_ms: clean.circuit_open_until_ms,
             constraints,
             health_signals,
+            meta: clean.meta,
         })
     }
 
@@ -230,11 +242,15 @@ impl QuotaProfileRecord {
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let pool_kind = serde_json::from_value(Value::String(self.pool_kind)).unwrap_or_default();
-        let sharing_scope =
-            serde_json::from_value(Value::String(self.sharing_scope)).unwrap_or_default();
-        Ok(QuotaProfile {
+        let pool_kind = serde_json::from_value(Value::String(self.pool_kind))
+            .map_err(|e| format!("decode quota_profile pool_kind: {e}"))?;
+        let sharing_scope = serde_json::from_value(Value::String(self.sharing_scope))
+            .map_err(|e| format!("decode quota_profile sharing_scope: {e}"))?;
+        QuotaProfile {
             bucket_key: self.bucket_key,
+            provider: self.provider.unwrap_or_default(),
+            surface: self.surface.unwrap_or_default(),
+            bucket_id: self.bucket_id.unwrap_or_default(),
             rollup_group: self.rollup_group,
             display_name: self.display_name,
             pool_kind,
@@ -242,9 +258,12 @@ impl QuotaProfileRecord {
             stale_after_ms: self.stale_after_ms,
             updated_ms: self.updated_ms,
             errors_429_tracked: self.errors_429_tracked,
+            circuit_open_until_ms: self.circuit_open_until_ms,
             constraints,
             health_signals,
-        })
+            meta: self.meta,
+        }
+        .normalized()
     }
 }
 
@@ -289,8 +308,32 @@ pub struct IngestQuotaStats {
     pub snapshots_upserted: usize,
 }
 
+/// Drops orphaned pre-M4 quota tables (`quota_buckets`, `quota_samples`, plus any primary-`store.db`
+/// copy of `quota_snapshots`) without reading or migrating legacy rows, leaving sibling
+/// `telemetry.db`'s `quota_profiles` and `quota_snapshots` intact.
+pub fn drop_legacy_quota_tables(store: &Store) -> Result<(), String> {
+    let _ = store.drop_table("quota_buckets")?;
+    let _ = store.drop_table("quota_samples")?;
+    if let Some(p) = store.path() {
+        let tpath = crate::telemetry_db_path_for_store(p);
+        if tpath != p {
+            let _ = store.drop_table("quota_profiles")?;
+            let _ = store.drop_table("quota_snapshots")?;
+            if tpath.exists() {
+                let target = telemetry_store(store)?;
+                let _ = target.drop_table("quota_buckets")?;
+                let _ = target.drop_table("quota_samples")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_usage_events_tables(store: &Store) -> Result<(), String> {
+    drop_legacy_quota_tables(store)?;
     let target = telemetry_store(store)?;
+    let _ = target.drop_table("quota_buckets")?;
+    let _ = target.drop_table("quota_samples")?;
     target.ensure_record_table::<UsageEventRecord>()?;
     target.ensure_record_table::<QuotaProfileRecord>()?;
     target.ensure_record_table::<QuotaSnapshotRecord>()?;
@@ -753,8 +796,13 @@ pub fn ingest_quota(
     }
 
     let mut dedup_snaps: HashMap<String, QuotaSnapshotRecord> = HashMap::new();
+    let mut touched_constraints: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut max_snap_ts: Option<i64> = None;
     for s in snapshots {
         let rec = QuotaSnapshotRecord::from_snapshot(s)?;
+        touched_constraints.insert((rec.bucket_key.clone(), rec.constraint_id.clone()));
+        max_snap_ts = Some(max_snap_ts.map_or(rec.ts_ms, |prev| prev.max(rec.ts_ms)));
         dedup_snaps.insert(rec.id.clone(), rec);
     }
     for (_, rec) in dedup_snaps {
@@ -764,6 +812,16 @@ pub fn ingest_quota(
 
     for chunk in ops.chunks(BATCH_COMMIT_CHUNK) {
         target.commit_as(caller, &[], chunk).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(latest_ts) = max_snap_ts {
+        crate::quota_burn::enforce_quota_snapshot_retention(
+            &target,
+            caller,
+            actor,
+            &touched_constraints,
+            latest_ts,
+        )?;
     }
 
     Ok(stats)
@@ -934,6 +992,44 @@ pub fn query_usage_events(
     )
 }
 
+/// Deletes `quota_snapshots` rows strictly older than `before_ms`, returning deleted row count.
+pub fn prune_quota_snapshots(
+    store: &Store,
+    caller: &Caller,
+    before_ms: i64,
+) -> Result<usize, String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaSnapshotRecord>()?;
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    let mut deleted = 0usize;
+    loop {
+        let expired = target.table_query::<QuotaSnapshotRecord>(
+            TableQuery::new()
+                .filter(Filter::lt("ts_ms", before_ms))
+                .order_by(OrderBy::asc("ts_ms"))
+                .order_by(OrderBy::asc("id"))
+                .limit(STORE_QUERY_PAGE_LIMIT),
+        )?;
+        if expired.is_empty() {
+            break;
+        }
+        let batch_len = expired.len();
+        let ops: Vec<CommitOp> = expired
+            .into_iter()
+            .map(|r| CommitOp::table_delete::<QuotaSnapshotRecord>(actor, r.id, true))
+            .collect();
+        target.commit_as(caller, &[], &ops).map_err(|e| e.to_string())?;
+        deleted = deleted.saturating_add(batch_len);
+        if batch_len < STORE_QUERY_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(deleted)
+}
+
 /// Prunes [`UsageEventRecord`] rows older than `before_ms` from sibling `telemetry.db` in bounded
 /// keyset pages.
 pub fn prune_usage_events(store: &Store, caller: &Caller, before_ms: i64) -> Result<usize, String> {
@@ -977,14 +1073,68 @@ pub(crate) fn prune_usage_events_on_target(
     Ok(deleted)
 }
 
+/// Fetches a single [`QuotaProfile`] row by `bucket_key` from sibling `telemetry.db`.
+pub fn get_quota_profile(store: &Store, bucket_key: &str) -> Result<Option<QuotaProfile>, String> {
+    let bk = bucket_key.trim();
+    if bk.is_empty() {
+        return Ok(None);
+    }
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaProfileRecord>()?;
+    target.try_table_get::<QuotaProfileRecord>(bk)?.map(QuotaProfileRecord::into_profile).transpose()
+}
+
+/// Deletes a [`QuotaProfile`] row (if present) from sibling `telemetry.db`.
+pub fn delete_quota_profile(
+    store: &Store,
+    caller: &Caller,
+    bucket_key: &str,
+) -> Result<bool, String> {
+    let actor = caller.principal.trim();
+    if actor.is_empty() {
+        return Err("caller principal must not be empty".into());
+    }
+    let bk = bucket_key.trim();
+    if bk.is_empty() {
+        return Ok(false);
+    }
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<QuotaProfileRecord>()?;
+    if target.try_table_get::<QuotaProfileRecord>(bk)?.is_none() {
+        return Ok(false);
+    }
+    let op = CommitOp::table_delete::<QuotaProfileRecord>(actor, bk.to_string(), true);
+    target.commit_as(caller, &[], &[op]).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Queries all [`QuotaProfile`] rows from sibling `telemetry.db`.
 pub fn query_quota_profiles(store: &Store) -> Result<Vec<QuotaProfile>, String> {
     let target = telemetry_store(store)?;
-    target.ensure_record_table::<QuotaProfileRecord>()?;
-    let rows = target.table_query::<QuotaProfileRecord>(
+    let rows = target.try_table_query::<QuotaProfileRecord>(
         TableQuery::new().order_by(OrderBy::asc("bucket_key")).limit(5000),
     )?;
     rows.into_iter().map(QuotaProfileRecord::into_profile).collect()
+}
+
+/// Queries all [`QuotaProfile`] rows and hydrates reset-epoch burn rate and `eta_to_exhaust_ms`
+/// on every `RollingBudget` constraint from recent `quota_snapshots`.
+pub fn query_quota_profiles_with_burn(
+    store: &Store,
+    now_ms: i64,
+) -> Result<Vec<QuotaProfile>, String> {
+    let target = telemetry_store(store)?;
+    let rows = target.try_table_query::<QuotaProfileRecord>(
+        TableQuery::new().order_by(OrderBy::asc("bucket_key")).limit(5000),
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut profile = row.into_profile()?;
+        crate::quota_burn::hydrate_profile_burn_from_store(&target, &mut profile, now_ms)?;
+        out.push(profile);
+    }
+    crate::quota_burn::overlay_local_mine_from_rollups(&target, &mut out, now_ms)?;
+    Ok(out)
 }
 
 /// Queries [`QuotaSnapshot`] rows for `bucket_key` (or all buckets if `None`) ordered by `ts_ms`.
@@ -994,17 +1144,48 @@ pub fn query_quota_snapshots(
     since_ms: i64,
     limit: usize,
 ) -> Result<Vec<QuotaSnapshot>, String> {
+    query_quota_snapshots_filtered(store, bucket_key, None, since_ms, None, limit)
+}
+
+/// Queries [`QuotaSnapshot`] rows with optional `bucket_key`, `constraint_id`, and `until_ms`
+/// filters, returning the most-recent `limit` samples in ascending `(ts_ms, id)` order.
+pub fn query_quota_snapshots_filtered(
+    store: &Store,
+    bucket_key: Option<&str>,
+    constraint_id: Option<&str>,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    limit: usize,
+) -> Result<Vec<QuotaSnapshot>, String> {
     let target = telemetry_store(store)?;
-    target.ensure_record_table::<QuotaSnapshotRecord>()?;
+    query_quota_snapshots_on_target(&target, bucket_key, constraint_id, since_ms, until_ms, limit)
+}
+
+pub(crate) fn query_quota_snapshots_on_target(
+    target: &Store,
+    bucket_key: Option<&str>,
+    constraint_id: Option<&str>,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    limit: usize,
+) -> Result<Vec<QuotaSnapshot>, String> {
+    let cap = limit.clamp(1, 5000);
     let mut q = TableQuery::new()
         .filter(Filter::gte("ts_ms", since_ms))
-        .order_by(OrderBy::asc("ts_ms"))
-        .order_by(OrderBy::asc("id"))
-        .limit(limit.clamp(1, 5000));
+        .order_by(OrderBy::desc("ts_ms"))
+        .order_by(OrderBy::desc("id"))
+        .limit(cap);
+    if let Some(until) = until_ms {
+        q = q.filter(Filter::lte("ts_ms", until));
+    }
     if let Some(bk) = bucket_key.map(str::trim).filter(|s| !s.is_empty()) {
         q = q.filter(Filter::eq("bucket_key", bk));
     }
-    let rows = target.table_query::<QuotaSnapshotRecord>(q)?;
+    if let Some(cid) = constraint_id.map(str::trim).filter(|s| !s.is_empty()) {
+        q = q.filter(Filter::eq("constraint_id", cid));
+    }
+    let mut rows = target.try_table_query::<QuotaSnapshotRecord>(q)?;
+    rows.reverse();
     rows.into_iter().map(QuotaSnapshotRecord::into_snapshot).collect()
 }
 
@@ -1199,24 +1380,50 @@ pub struct LiveEventContext<'a> {
 
 fn live_tokens_from_payload(payload: &Value) -> Option<TokenUsage> {
     let raw_in = read_opt_u64_step(payload, &["tokens_in", "input_tokens", "in_tok"]);
-    let cache_read = read_opt_u64_step(payload, &["tokens_cached", "cached_tokens", "cached_tok"]);
-    let cw_5m = read_opt_u64_step(payload, &["tokens_cache_write_5m"]);
-    let cw_1h = read_opt_u64_step(payload, &["tokens_cache_write_1h"]);
+    let anthropic_uncached = payload.get("tokens_in").is_none()
+        && payload.get("in_tok").is_none()
+        && payload.get("input_tokens").is_some()
+        && (payload.get("cache_creation").is_some()
+            || payload.get("cache_creation_input_tokens").is_some()
+            || payload.get("cache_read_input_tokens").is_some()
+            || payload.get("ephemeral_5m_input_tokens").is_some()
+            || payload.get("ephemeral_1h_input_tokens").is_some());
+    let cache_creation = payload.get("cache_creation").filter(|v| v.is_object());
+    let cache_read = read_opt_u64_step(
+        payload,
+        &["tokens_cached", "cached_tokens", "cached_tok", "cache_read_input_tokens"],
+    );
+    let cw_5m =
+        read_opt_u64_step(payload, &["tokens_cache_write_5m", "ephemeral_5m_input_tokens"])
+            .or_else(|| {
+                cache_creation.and_then(|c| c.get("ephemeral_5m_input_tokens")).and_then(Value::as_u64)
+            });
+    let cw_1h =
+        read_opt_u64_step(payload, &["tokens_cache_write_1h", "ephemeral_1h_input_tokens"])
+            .or_else(|| {
+                cache_creation.and_then(|c| c.get("ephemeral_1h_input_tokens")).and_then(Value::as_u64)
+            });
     let cw_other = read_opt_u64_step(payload, &["tokens_cache_write_other"]).or_else(|| {
-        read_opt_u64_step(payload, &["tokens_cache_write"])
+        read_opt_u64_step(payload, &["tokens_cache_write", "cache_creation_input_tokens"])
             .map(|t| t.saturating_sub(cw_5m.unwrap_or(0).saturating_add(cw_1h.unwrap_or(0))))
     });
     let tool_use = read_opt_u64_step(payload, &["tokens_tool_use", "tool_use_prompt_token_count"]);
-    let input_uncached = raw_in
-        .map(|tin| {
+    let input_uncached = if anthropic_uncached {
+        raw_in
+    } else {
+        raw_in.map(|tin| {
             tin.saturating_sub(cache_read.unwrap_or(0))
                 .saturating_sub(cw_5m.unwrap_or(0))
                 .saturating_sub(cw_1h.unwrap_or(0))
                 .saturating_sub(cw_other.unwrap_or(0))
                 .saturating_sub(tool_use.unwrap_or(0))
         })
-        .or_else(|| read_opt_u64_step(payload, &["tokens_uncached_input", "input_uncached"]));
-    let output_visible = read_opt_u64_step(payload, &["tokens_out", "output_tokens", "out_tok"]);
+    }
+    .or_else(|| {
+        read_opt_u64_step(payload, &["tokens_uncached_input", "input_uncached", "prompt_eval_count"])
+    });
+    let output_visible =
+        read_opt_u64_step(payload, &["tokens_out", "output_tokens", "out_tok", "eval_count"]);
     let output_thought =
         read_opt_u64_step(payload, &["tokens_thought", "thought_tokens", "think_tok"]);
     let tu = TokenUsage {

@@ -311,8 +311,8 @@ impl MediaPipeline {
             }
         }
 
-        let quota_buckets: Option<Vec<Value>> = if let Some(ref peer) = self.peer {
-            peer.state_get("table:quota_buckets?file=telemetry.db")
+        let quota_profiles: Option<Vec<Value>> = if let Some(ref peer) = self.peer {
+            peer.state_get("table:quota_profiles?file=telemetry.db")
                 .await
                 .ok()
                 .flatten()
@@ -320,9 +320,9 @@ impl MediaPipeline {
         } else {
             None
         };
-        if let Some(reason) = self.store.check_quota_headroom_with_buckets(
+        if let Some(reason) = self.store.check_quota_headroom_with_profiles(
             self.cfg.budget.min_quota_remaining_pct,
-            quota_buckets.as_deref(),
+            quota_profiles.as_deref(),
             now_ms,
         )? {
             report.skipped_reason = Some(reason);

@@ -618,22 +618,30 @@ export function parseSlotTelemetryDetail(opts: {
   const fairShare =
     cleanShare(st ? pick(st, 'fairShareFraction', 'fair_share_fraction') : undefined) ??
     cleanShare(sd ? pick(sd, 'fairShareFraction', 'fair_share_fraction') : undefined) ??
-    (gr ? cleanShare(gr.dims.input_tps.shareFraction) : null);
+    (gr && gr.dims.input_tps.shareFraction > 0 ? cleanShare(gr.dims.input_tps.shareFraction) : null);
 
+  const grHasBounds =
+    gr !== null &&
+    (gr.dims.qps.shareFraction > 0 ||
+      gr.dims.input_tps.shareFraction > 0 ||
+      gr.dims.output_tps.shareFraction > 0 ||
+      gr.dims.qps.minFloor > 0 ||
+      gr.dims.input_tps.minFloor > 0 ||
+      gr.dims.output_tps.minFloor > 0);
   const boundsRaw =
     (gb ? gb['bounds'] : undefined) ??
     (sd ? sd['bounds'] : undefined) ??
-    (gr
+    (gr && grHasBounds
       ? {
           windowSeconds: 300,
           requireEndpointOverload: gr.requireOverload,
           clampHours: gr.clampHours,
-          maxQps: gr.dims.qps.minFloor,
-          maxQpsShare: gr.dims.qps.shareFraction,
-          maxInputTps: gr.dims.input_tps.minFloor,
-          maxInputTpsShare: gr.dims.input_tps.shareFraction,
-          maxOutputTps: gr.dims.output_tps.minFloor,
-          maxOutputTpsShare: gr.dims.output_tps.shareFraction,
+          ...(gr.dims.qps.minFloor > 0 ? { maxQps: gr.dims.qps.minFloor } : {}),
+          ...(gr.dims.qps.shareFraction > 0 ? { maxQpsShare: gr.dims.qps.shareFraction } : {}),
+          ...(gr.dims.input_tps.minFloor > 0 ? { maxInputTps: gr.dims.input_tps.minFloor } : {}),
+          ...(gr.dims.input_tps.shareFraction > 0 ? { maxInputTpsShare: gr.dims.input_tps.shareFraction } : {}),
+          ...(gr.dims.output_tps.minFloor > 0 ? { maxOutputTps: gr.dims.output_tps.minFloor } : {}),
+          ...(gr.dims.output_tps.shareFraction > 0 ? { maxOutputTpsShare: gr.dims.output_tps.shareFraction } : {}),
         }
       : undefined);
   const bounds = parsePolicyBounds(boundsRaw, fairShare);
@@ -901,7 +909,7 @@ export function pointMaxRatio(pt: SlotSeries5mPoint, bounds: GuardrailPolicyBoun
   return best;
 }
 
-/** Collects per-slot metadata from `models` rows and synthesizes canonical `slot:<id>` buckets when absent from `quota_buckets`. */
+/** Collects per-slot metadata from `models` rows and synthesizes canonical `slot:<id>` profiles when absent from `quota_profiles`. */
 export function collectModelSlotsAndSynthesizeBuckets(
   rawBuckets: readonly Readonly<Record<string, unknown>>[],
   rawModels: readonly Readonly<Record<string, unknown>>[],
@@ -993,11 +1001,21 @@ export function collectModelSlotsAndSynthesizeBuckets(
   const existingSlotIds = new Set<string>();
   const existingKeys = new Set<string>();
   for (const raw of rawBuckets) {
-    const r = unwrap(raw);
-    const key = strOf(r['bucket_key']);
+    const outer = unwrap(raw);
+    const payload = outer['payload'] !== undefined ? parseJsonRecord(outer['payload']) : null;
+    const r = payload && Object.keys(payload).length > 0 ? payload : outer;
+    const key = strOf(r['bucket_key']) || strOf(outer['bucket_key']);
     if (!key) continue;
     existingKeys.add(key);
     if (key.startsWith('slot:')) existingSlotIds.add(key.slice(5));
+    if (Array.isArray(r['constraints'])) {
+      for (const c of r['constraints']) {
+        if (isRecord(c) && c['kind'] === 'shared_pool_guardrail') {
+          const pid = strOf(pick(c, 'pool_id', 'poolId'));
+          if (pid) existingSlotIds.add(pid);
+        }
+      }
+    }
     const m = parseJsonRecord(r['meta']);
     const gr = isRecord(m['guardrail']) ? m['guardrail'] : isRecord(r['guardrail']) ? r['guardrail'] : null;
     const sid = gr ? strOf(pick(gr, 'slotId', 'slot_id')) : '';
@@ -1186,6 +1204,26 @@ export function collectModelSlotsAndSynthesizeBuckets(
         ? round2(active.overloadErrorRate * 100)
         : detail.windowsRich.w1h?.poolDeniedPct ?? null;
 
+    const asOf = agg.updatedMs;
+    const unavail = { origin: 'unavailable', reason: 'provider_does_not_report' } as const;
+    const rep = (v: number) => ({ origin: 'reported', value: v, as_of_ms: asOf });
+    const gAxes = guardrail
+      ? (['qps', 'input_tps', 'output_tps'] as const).map((axis) => {
+          const d = guardrail.dims[axis];
+          const shareVal = userKnown && d.pool > 0 ? rep(d.mine / d.pool) : unavail;
+          return {
+            axis,
+            local_mine: unavail,
+            account_mine: userKnown ? rep(d.mine) : unavail,
+            pool_total: rep(d.pool),
+            share: shareVal,
+            limit_share: d.shareFraction > 0 ? d.shareFraction : null,
+            min_floor: d.minFloor > 0 ? d.minFloor : null,
+          };
+        })
+      : [];
+    const winMs = winLabel === '5m' ? 300_000 : winLabel === '1h' ? 3_600_000 : 86_400_000;
+
     synthesized.push({
       bucket_key: bucketKey,
       bucket_id: agg.slotId,
@@ -1193,10 +1231,27 @@ export function collectModelSlotsAndSynthesizeBuckets(
       provider: agg.provider,
       surface: agg.surface,
       sharing_scope: 'shared_pool',
-      window: winLabel,
+      pool_kind: 'slot',
+      stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+      errors_429_tracked: userKnown,
       updated_ms: agg.updatedMs,
+      constraints: [
+        {
+          kind: 'shared_pool_guardrail',
+          id: 'guardrail',
+          label: `${agg.slotId} fair-share guardrail`,
+          pool_id: agg.slotId,
+          window_ms: winMs,
+          require_overload: guardrail?.requireOverload ?? true,
+          endpoint_overloaded: guardrail?.endpointOverloaded ?? false,
+          volume_floor_met: guardrail?.volumeFloorMet ?? false,
+          would_trigger: guardrail?.wouldTrigger ?? false,
+          clamp_hours: guardrail?.clampHours ?? null,
+          axes: gAxes,
+          source_links: agg.sourceLinks,
+        },
+      ],
       meta: {
-        regime: 'shared_guardrail',
         poolKind: 'slot',
         staleAfterMs: DEFAULT_QUOTA_STALE_AFTER_MS,
         errors429Tracked: userKnown,
@@ -1416,8 +1471,12 @@ export function evaluateSlotMetrics(bucket: ProjectedBucket, windowId: QuotaWind
   const detail = bucket.slotDetail;
   const gr = bucket.guardrail;
   const bounds = detail?.bounds ?? null;
+  const grShare = (v: number | undefined): number | null => (v != null && v > 0 ? v : null);
   const fallbackShare =
-    bounds?.defaultShareFraction ?? detail?.fairShareFraction ?? gr?.dims.input_tps.shareFraction ?? null;
+    bounds?.defaultShareFraction ??
+    detail?.fairShareFraction ??
+    grShare(gr?.dims.input_tps.shareFraction) ??
+    null;
 
   const ruleFor = (key: SlotMetricKey): MetricBoundRule | undefined => {
     const direct = bounds?.perMetric[key];
@@ -1428,14 +1487,23 @@ export function evaluateSlotMetrics(bucket: ProjectedBucket, windowId: QuotaWind
     }
     if (gr && (key === 'qps' || key === 'input_tps' || key === 'output_tps')) {
       const d = gr.dims[key];
-      return { minFloor: d.minFloor, shareFraction: d.shareFraction };
+      if (d.shareFraction > 0 || d.minFloor > 0) {
+        return { minFloor: d.minFloor, shareFraction: d.shareFraction };
+      }
     }
     if (gr && key === 'uncached_input_tps') {
-      return { minFloor: gr.dims.input_tps.minFloor, shareFraction: gr.dims.input_tps.shareFraction };
+      const d = gr.dims.input_tps;
+      if (d.shareFraction > 0 || d.minFloor > 0) {
+        return { minFloor: d.minFloor, shareFraction: d.shareFraction };
+      }
     }
     if (key === 'total_tps') {
-      const inR = bounds?.perMetric.input_tps ?? (gr ? { minFloor: gr.dims.input_tps.minFloor, shareFraction: gr.dims.input_tps.shareFraction } : undefined);
-      const outR = bounds?.perMetric.output_tps ?? (gr ? { minFloor: gr.dims.output_tps.minFloor, shareFraction: gr.dims.output_tps.shareFraction } : undefined);
+      const grRule = (d: { readonly minFloor: number; readonly shareFraction: number } | undefined) =>
+        d && (d.shareFraction > 0 || d.minFloor > 0)
+          ? { minFloor: d.minFloor, shareFraction: d.shareFraction }
+          : undefined;
+      const inR = bounds?.perMetric.input_tps ?? grRule(gr?.dims.input_tps);
+      const outR = bounds?.perMetric.output_tps ?? grRule(gr?.dims.output_tps);
       if (inR && outR) {
         return Math.abs(inR.shareFraction - outR.shareFraction) < 1e-9
           ? { minFloor: inR.minFloor + outR.minFloor, shareFraction: inR.shareFraction }

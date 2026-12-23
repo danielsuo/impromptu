@@ -1,5 +1,5 @@
-//! Consolidated OSS model providers (`models` + `gemini`), normalized Store catalog/quota ORM
-//! (`models`, `quota`, `catalog`), branch-local cache-sticky virtual-model router (`router`,
+//! Consolidated OSS model providers (`models` + `gemini`), normalized Store catalog ORM
+//! (`models`, `catalog`), branch-local cache-sticky virtual-model router (`router`,
 //! `virtual_model`), in-turn tool-less `advisor` consultation tool (`advisor`), decoupled
 //! `QuotaGuard` policy (`policy`), and OOP `impromptu-models` server (`oop_bin`).
 
@@ -12,13 +12,11 @@ pub mod models;
 pub mod oop_bin;
 pub mod plugin_model;
 pub mod policy;
-pub mod quota;
+mod quota_io;
 pub mod router;
 pub mod virtual_model;
 
-pub use catalog_rpc::{
-    CatalogBucketEntry, CatalogDelta, CatalogHealthEvent, CatalogModelEntry,
-};
+pub use catalog_rpc::{CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
 pub use plugin_model::{
     exec_model_for, exec_models, reload_model_for, OopModelRouter, PluginModel,
 };
@@ -45,9 +43,9 @@ pub use policy::{
     clear_shared_quota_mark, deterministic_quota_jitter_ms, is_content_safety_block_str,
     is_safety_finish_reason, model_swap_event, parse_model_slash_command,
     parse_store_state_node_key, persist_active_model_meta, quota_cleared_event,
-    quota_cleared_key, quota_mark_key, read_normalized_store_buckets, read_shared_quota_marks,
-    write_shared_quota_mark, ModelCandidates, Models, QuotaBudget, QuotaDecision, QuotaGuard,
-    QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_MAX_RETRY_AFTER_MS,
+    quota_cleared_key, quota_mark_key, read_normalized_store_profiles, read_shared_quota_marks,
+    write_shared_quota_mark, ModelCandidates, Models, QuotaBudget, QuotaDecision, QuotaEvalCtx,
+    QuotaGuard, QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_MAX_RETRY_AFTER_MS,
     DEFAULT_QUOTA_COOLDOWN_MS, DEFAULT_QUOTA_WAKE_EVENTS, DEFAULT_QUOTA_WAKE_JITTER_MS,
     DEFAULT_WARN_AT_RATIO, EVENT_MODEL_SWAP, EVENT_QUOTA_CLEARED, EVENT_TRACE_QUOTA_COOLDOWN,
     EVENT_TRACE_QUOTA_WARNING, MODELS_NAME, QUOTA_GUARD_NAME, STATE_MODELS_ACTIVE,
@@ -83,28 +81,23 @@ pub use models::{
     model_from_json, model_option_from_json, model_row_matches_target,
     model_row_to_registered_option, model_to_ui_json, pick_default_model, record_model_status,
     status_means_unavailable, upsert_models_for_provider, validate_model_id_syntax,
-    CatalogSourceLink, EffectiveModelHealth, Model, ModelContextTier, RegisteredModelOption,
-    MODEL_OBJECT_KIND,
+    CatalogSourceLink, EffectiveModelHealth, Model, ModelContextTier, ModelEndpoint, ModelMeta,
+    ModelProbe, RegisteredModelOption, MODEL_OBJECT_KIND,
 };
 pub use oop_bin::{
     build_models_plugin, build_models_plugin_with_gemini, run_models_plugin_io,
     run_models_plugin_io_with_gemini, run_models_plugin_stdio,
 };
-pub use quota::{
-    append_quota_sample, compute_burn_pct_per_hr_1h, ensure_quota_tables, list_quota_buckets,
-    migrate_legacy_quota_from_primary, prune_quota_samples, query_quota_history, telemetry_store,
-    upsert_quota_bucket, BucketBurnState, GuardrailDim, GuardrailHealth, GuardrailSeriesPoint,
-    ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket, QuotaBucketMeta, QuotaDialSignal,
-    QuotaGuardrail, QuotaGuardrailDims, QuotaMetric5m, QuotaPoolKind, QuotaRegime, QuotaSample,
-    QuotaSharingScope, QuotaSourceLink, QuotaWindow, SlotWindowSummary,
-    COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS, MAX_QUOTA_QUERY_LIMIT,
-    MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_BUCKET_META_KEYS, QUOTA_BURN_WINDOW_LABEL,
-    QUOTA_BURN_WINDOW_MS, QUOTA_DIAL_DEFAULT_MODE, QUOTA_SAMPLE_RETENTION_MS,
-    TRAILING_5M_WINDOW_MS,
+pub use quota_io::telemetry_store;
+pub use impromptu_turn::{
+    canonical_quota_bucket_key, snapshots_from_profile, CapabilityValue, DerivationKind,
+    GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, OverflowPolicy, PoolHealthSignals,
+    QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot, QuotaWindow, RateAxisLimit,
+    RateLimitSource, SharingScope, UnavailableReason, UnmeteredReason,
+    COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS, QUOTA_SNAPSHOT_RETENTION_MS,
 };
 pub mod store {
     pub use crate::models::*;
-    pub use crate::quota::*;
     pub use impromptu_store::*;
 }
 
@@ -118,6 +111,10 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/dist/quota.js", include_bytes!("../ui/dist/quota.js")),
+    (
+        "ui/dist/quota_constraints.js",
+        include_bytes!("../ui/dist/quota_constraints.js"),
+    ),
     ("ui/dist/quota_drawer.js", include_bytes!("../ui/dist/quota_drawer.js")),
     ("ui/dist/quota_endpoints.js", include_bytes!("../ui/dist/quota_endpoints.js")),
     ("ui/dist/quota_guardrails.js", include_bytes!("../ui/dist/quota_guardrails.js")),

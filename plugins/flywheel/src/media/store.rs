@@ -1641,30 +1641,71 @@ impl MediaStore {
         Ok(queued)
     }
 
-    pub fn check_quota_headroom_with_buckets(
+    pub fn check_quota_headroom_with_profiles(
         &self,
         min_quota_remaining_pct: u8,
-        quota_buckets: Option<&[Value]>,
+        quota_profiles: Option<&[Value]>,
         now_ms: i64,
     ) -> Result<Option<String>, String> {
         if min_quota_remaining_pct == 0 {
             return Ok(None);
         }
         let min_frac = f64::from(min_quota_remaining_pct) / 100.0;
-        if let Some(buckets) = quota_buckets {
-            for b in buckets {
-                let no_limit = b.get("no_limit").and_then(Value::as_bool).unwrap_or(false);
-                if no_limit {
+        if let Some(profiles) = quota_profiles {
+            for p in profiles {
+                let key = p.get("bucket_key").and_then(Value::as_str).unwrap_or("unknown");
+                if p.get("circuit_open_until_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|until| until > now_ms)
+                {
+                    return Ok(Some(format!(
+                        "quota profile '{key}' remaining 0.0% < {min_quota_remaining_pct}%"
+                    )));
+                }
+                let constraints: Vec<Value> = match p.get("constraints") {
+                    Some(Value::Array(arr)) => arr.clone(),
+                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if !constraints.is_empty()
+                    && constraints
+                        .iter()
+                        .all(|c| c.get("kind").and_then(Value::as_str) == Some("unmetered"))
+                {
                     continue;
                 }
-                if let Some(rem) = b.get("remaining_fraction").and_then(Value::as_f64) {
-                    if rem.is_finite() && rem < min_frac {
-                        let key = b
-                            .get("bucket_key")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
+                for c in &constraints {
+                    let rem_opt = match c.get("kind").and_then(Value::as_str) {
+                        Some("rolling_budget") => {
+                            if c.get("reset_at_ms")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|rt| rt > 0 && rt <= now_ms)
+                            {
+                                None
+                            } else {
+                                c.get("remaining_fraction").and_then(Value::as_f64).or_else(|| {
+                                    let r = c.get("remaining_units").and_then(Value::as_f64)?;
+                                    let l = c.get("limit_units").and_then(Value::as_f64)?;
+                                    (l > 0.0).then(|| (r / l).clamp(0.0, 1.0))
+                                })
+                            }
+                        }
+                        Some("credit_balance") => {
+                            let r = c.get("remaining").and_then(Value::as_f64);
+                            let l = c.get("limit").and_then(Value::as_f64);
+                            match (r, l) {
+                                (Some(rem), _) if rem <= 0.0 => Some(0.0),
+                                (Some(rem), Some(lim)) if lim > 0.0 => {
+                                    Some((rem / lim).clamp(0.0, 1.0))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(rem) = rem_opt.filter(|f| f.is_finite() && *f < min_frac) {
                         return Ok(Some(format!(
-                            "quota bucket '{key}' remaining {:.1}% < {min_quota_remaining_pct}%",
+                            "quota profile '{key}' remaining {:.1}% < {min_quota_remaining_pct}%",
                             rem * 100.0
                         )));
                     }
@@ -1699,7 +1740,7 @@ impl MediaStore {
         min_quota_remaining_pct: u8,
         now_ms: i64,
     ) -> Result<Option<String>, String> {
-        self.check_quota_headroom_with_buckets(min_quota_remaining_pct, None, now_ms)
+        self.check_quota_headroom_with_profiles(min_quota_remaining_pct, None, now_ms)
     }
 
     pub fn recent_triage_context(&self) -> Result<RecentTriageContext, String> {

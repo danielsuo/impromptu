@@ -1,16 +1,69 @@
-//! Behavioral tests for [`ModelMeta`], [`ModelProbe`], [`QuotaBucket`], and [`QuotaSample`].
+//! Behavioral tests for [`ModelMeta`], [`ModelProbe`], [`QuotaProfile`], [`QuotaSnapshot`], and [`QuotaGuard`].
 
 use impromptu_models::{
-    append_quota_sample, list_quota_buckets, migrate_legacy_quota_from_primary, model_to_ui_json,
-    prune_quota_samples, query_quota_history, telemetry_store, upsert_models_for_provider,
-    upsert_quota_bucket, Model, ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket, QuotaSample,
-    MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_SAMPLE_RETENTION_MS,
+    model_to_ui_json, telemetry_store, upsert_models_for_provider, Model, ModelEndpoint, ModelMeta,
+    ModelProbe,
 };
 use impromptu_store::Caller;
+use impromptu_telemetry::{
+    compute_reset_epoch_burn, drop_legacy_quota_tables, ensure_usage_events_tables, ingest_quota,
+    prune_quota_snapshots, query_quota_profiles, query_quota_snapshots, CapabilityValue,
+    GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, PoolHealthSignals, QuotaConstraint,
+    QuotaPoolKind, QuotaProfile, QuotaProfileRecord, QuotaSnapshot, QuotaSourceLink, SharingScope,
+    UnavailableReason, UnmeteredReason, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
+};
 use serde_json::json;
 
+fn rolling_profile(
+    bucket_key: &str,
+    provider: &str,
+    surface: &str,
+    remaining_fraction: Option<f64>,
+    limit_units: Option<f64>,
+    reset_at_ms: Option<i64>,
+    updated_ms: i64,
+) -> QuotaProfile {
+    let constraints = match (remaining_fraction, limit_units, reset_at_ms) {
+        (None, None, None) => vec![],
+        _ => vec![QuotaConstraint::RollingBudget {
+            id: "default".into(),
+            window_ms: 3_600_000,
+            unit: "req".into(),
+            remaining_fraction,
+            remaining_units: match (remaining_fraction, limit_units) {
+                (Some(rf), Some(lim)) if rf.is_finite() && lim.is_finite() && lim >= 0.0 => {
+                    Some(rf.clamp(0.0, 1.0) * lim)
+                }
+                _ => None,
+            },
+            limit_units,
+            reset_at_ms,
+            burn_pct_per_hr: None,
+            eta_to_exhaust_ms: None,
+            scopes_sharing_cap: vec![],
+        }],
+    };
+    QuotaProfile {
+        bucket_key: bucket_key.into(),
+        provider: provider.into(),
+        surface: surface.into(),
+        bucket_id: bucket_key.rsplit_once(':').map_or(bucket_key, |(_, r)| r).into(),
+        rollup_group: None,
+        display_name: bucket_key.into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+        updated_ms,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints,
+        health_signals: None,
+        meta: None,
+    }
+}
+
 #[test]
-fn model_meta_quota_buckets_and_bounded_sample_history() {
+fn model_meta_quota_profiles_and_bounded_snapshot_history() {
     let store = impromptu_store::in_memory_store();
     let caller = impromptu_store::Caller::new("test");
     let now_ms = 1_796_200_000_000i64;
@@ -60,8 +113,8 @@ fn model_meta_quota_buckets_and_bounded_sample_history() {
     assert_eq!(decoded.probes[0].http_status, Some(429));
     assert!(!format!("{:?}", decoded).contains(&secret));
 
-    let mut updated_meta = ModelMeta { in_config: false, ..Default::default() };
-    updated_meta.surface = Some("daily".into());
+    let updated_meta =
+        ModelMeta { in_config: false, surface: Some("daily".into()), ..Default::default() };
     let mut updated_model = saved;
     updated_model.set_typed_meta(&updated_meta);
     assert_eq!(updated_model.meta["custom_note"], json!("keep-me"));
@@ -70,240 +123,148 @@ fn model_meta_quota_buckets_and_bounded_sample_history() {
     assert!(redecoded.aliases.is_empty());
     assert_eq!(redecoded.surface.as_deref(), Some("daily"));
 
-    // 2. QuotaBucket CRUD, normalization, clamping, sorting, and secret redaction.
-    assert!(upsert_quota_bucket(&store, &caller, QuotaBucket::default()).is_err());
-    assert!(upsert_quota_bucket(
+    // 2. QuotaProfile CRUD, strict boundary validation, clamping, and secret redaction.
+    assert!(ingest_quota(
         &store,
         &caller,
-        QuotaBucket {
-            bucket_key: "bad".into(),
-            remaining_fraction: Some(f64::NAN),
-            ..Default::default()
-        },
+        &[rolling_profile("", "openai", "prod", Some(0.5), None, None, now_ms)],
+        &[],
     )
     .is_err());
-    assert!(upsert_quota_bucket(
+    assert!(ingest_quota(
         &store,
         &caller,
-        QuotaBucket { bucket_key: "neg-cap".into(), capacity: Some(-10.0), ..Default::default() },
+        &[rolling_profile("bad", "openai", "prod", Some(f64::NAN), None, None, now_ms)],
+        &[],
+    )
+    .is_err());
+    assert!(ingest_quota(
+        &store,
+        &caller,
+        &[rolling_profile("neg-cap", "openai", "prod", Some(0.5), Some(-10.0), None, now_ms)],
+        &[],
     )
     .is_err());
 
-    upsert_quota_bucket(
-        &store,
-        &caller,
-        QuotaBucket {
-            bucket_key: "openai:shared".into(),
-            provider: "openai".into(),
-            surface: "prod".into(),
-            rollup_group: Some(" openai ".into()),
-            bucket_id: "shared-pool".into(),
-            display_name: "OpenAI Shared Pool".into(),
-            sharing_scope: "shared".into(),
-            capacity: Some(1000.0),
-            capacity_unit: Some("req".into()),
-            window: Some("1h".into()),
-            no_limit: false,
-            remaining_fraction: Some(1.4),
-            remaining_units_est: None,
-            reset_time_ms: Some(now_ms + 1_800_000),
-            burn_pct_per_hr: Some(12.5),
-            delta_pct: Some(-5.0),
-            meta: json!({
-                "how_usage_affects_quota": ["1x per call"],
-                "auth_hint": format!("Authorization: Bearer {secret}")
-            }),
-            updated_ms: now_ms,
-        },
-    )
-    .unwrap();
-    upsert_quota_bucket(
-        &store,
-        &caller,
-        QuotaBucket {
-            bucket_key: "anthropic:unthrottled".into(),
-            provider: "anthropic".into(),
-            surface: "direct".into(),
-            no_limit: true,
-            updated_ms: now_ms,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut openai_shared = rolling_profile(
+        "openai:shared",
+        "openai",
+        "prod",
+        Some(1.4),
+        Some(1000.0),
+        Some(now_ms + 1_800_000),
+        now_ms,
+    );
+    openai_shared.rollup_group = Some(" openai ".into());
+    openai_shared.sharing_scope = SharingScope::SharedPool;
+    openai_shared.meta = Some(json!({
+        "how_usage_affects_quota": ["1x per call"],
+        "auth_hint": format!("Authorization: Bearer {secret}")
+    }));
+    let anthropic_unmetered = QuotaProfile {
+        bucket_key: "anthropic:unthrottled".into(),
+        provider: "anthropic".into(),
+        surface: "direct".into(),
+        bucket_id: "unthrottled".into(),
+        rollup_group: None,
+        display_name: "Anthropic Direct".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+        updated_ms: now_ms,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::Unmetered {
+            id: "default".into(),
+            reason: UnmeteredReason::InternalUnlimited,
+        }],
+        health_signals: None,
+        meta: None,
+    };
+    ingest_quota(&store, &caller, &[openai_shared, anthropic_unmetered], &[]).unwrap();
 
-    let buckets = list_quota_buckets(&store).unwrap();
-    assert_eq!(buckets.len(), 2);
-    assert_eq!(buckets[0].record.bucket_key, "anthropic:unthrottled");
-    assert_eq!(buckets[0].record.sharing_scope, "unthrottled");
-    assert_eq!(buckets[1].record.bucket_key, "openai:shared");
-    assert_eq!(buckets[1].record.rollup_group.as_deref(), Some("openai"));
-    assert_eq!(buckets[1].record.remaining_fraction, Some(1.0));
-    assert_eq!(buckets[1].record.remaining_units_est, Some(1000.0));
-    assert!(!buckets[1].record.meta.to_string().contains(&secret));
+    let profiles = query_quota_profiles(&store).unwrap();
+    assert_eq!(profiles.len(), 2);
+    let p_un = profiles.iter().find(|p| p.bucket_key == "anthropic:unthrottled").unwrap();
+    assert!(p_un.is_purely_unmetered());
+    let p_oa = profiles.iter().find(|p| p.bucket_key == "openai:shared").unwrap();
+    assert_eq!(p_oa.rollup_group.as_deref(), Some("openai"));
+    assert_eq!(p_oa.min_remaining_fraction_at(now_ms), Some(1.0));
+    assert!(!p_oa.meta.as_ref().unwrap().to_string().contains(&secret));
 
-    upsert_quota_bucket(
+    ingest_quota(
         &store,
         &caller,
-        QuotaBucket {
-            bucket_key: "openai:shared".into(),
-            provider: "openai".into(),
-            surface: "prod".into(),
-            capacity: Some(1000.0),
-            remaining_fraction: Some(0.42),
-            updated_ms: now_ms + 60_000,
-            ..Default::default()
-        },
+        &[rolling_profile(
+            "openai:shared",
+            "openai",
+            "prod",
+            Some(0.42),
+            Some(1000.0),
+            Some(now_ms + 1_800_000),
+            now_ms + 60_000,
+        )],
+        &[],
     )
     .unwrap();
     let ts = telemetry_store(&store).unwrap();
-    let refreshed = ts.table_get_versioned::<QuotaBucket>("openai:shared").unwrap().unwrap();
+    let refreshed = ts.table_get_versioned::<QuotaProfileRecord>("openai:shared").unwrap().unwrap();
     assert_eq!(refreshed.version, 2);
-    assert_eq!(refreshed.record.remaining_units_est, Some(420.0));
+    assert_eq!(
+        refreshed.record.into_profile().unwrap().min_remaining_fraction_at(now_ms + 60_000),
+        Some(0.42)
+    );
 
-    // 3. QuotaSample append, window/bucket queries, 7-day retention prune, and per-bucket cap.
-    assert_eq!(QUOTA_SAMPLE_RETENTION_MS, 7 * 24 * 60 * 60 * 1000);
-    assert_eq!(MAX_QUOTA_SAMPLES_PER_BUCKET, 1500);
-    assert!(append_quota_sample(&store, &caller, QuotaSample::default(), now_ms).is_err());
-    assert!(append_quota_sample(
+    // 3. QuotaSnapshot append, bucket/time-window filtering, and retention prune.
+    let retention_ms: i64 = 7 * 24 * 60 * 60 * 1000;
+    let expired_ts = now_ms - retention_ms - 1;
+    let boundary_ts = now_ms - retention_ms;
+    assert!(ingest_quota(
         &store,
         &caller,
-        QuotaSample {
-            bucket_key: "openai:shared".into(),
-            latency_p50_ms: Some(-1.0),
-            ..Default::default()
-        },
-        now_ms,
+        &[],
+        &[QuotaSnapshot { bucket_key: String::new(), ..Default::default() }],
     )
     .is_err());
-
-    let expired_ts = now_ms - QUOTA_SAMPLE_RETENTION_MS - 1;
-    let boundary_ts = now_ms - QUOTA_SAMPLE_RETENTION_MS;
-    append_quota_sample(
+    ingest_quota(
         &store,
         &caller,
-        QuotaSample {
-            bucket_key: "openai:shared".into(),
-            ts_ms: expired_ts,
-            remaining_fraction: Some(0.9),
-            tokens_in: -5,
-            requests: 2,
-            ..Default::default()
-        },
-        now_ms,
-    )
-    .unwrap();
-    append_quota_sample(
-        &store,
-        &caller,
-        QuotaSample {
-            bucket_key: "openai:shared".into(),
-            ts_ms: boundary_ts,
-            remaining_fraction: Some(0.8),
-            tokens_in: 120,
-            tokens_cached: 40,
-            tokens_out: 30,
-            tokens_thought: 10,
-            requests: 4,
-            errors_429: 1,
-            latency_p50_ms: Some(145.5),
-            ..Default::default()
-        },
-        now_ms,
-    )
-    .unwrap();
-    append_quota_sample(
-        &store,
-        &caller,
-        QuotaSample {
-            bucket_key: "anthropic:unthrottled".into(),
-            ts_ms: now_ms - 60_000,
-            requests: 3,
-            ..Default::default()
-        },
-        now_ms,
-    )
-    .unwrap();
-
-    let all_hist = query_quota_history(&store, None, 0, None).unwrap();
-    assert_eq!(all_hist.len(), 2);
-    assert_eq!(all_hist[0].id, format!("openai:shared:{boundary_ts}"));
-    assert_eq!(all_hist[1].bucket_key, "anthropic:unthrottled");
-
-    let filtered = query_quota_history(&store, Some("openai:shared"), boundary_ts, None).unwrap();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].errors_429, 1);
-
-    // Multi-bucket retention regression test: 26 buckets x 500 samples (13,000 samples)
-    // must ALL be retained without global cross-bucket truncation.
-    let mut multi_ops = Vec::with_capacity(26 * 500);
-    for b in 0..26usize {
-        let bk = format!("cloud_a:prod:bucket-{b:02}");
-        for i in 0..500i64 {
-            let s = QuotaSample {
-                bucket_key: bk.clone(),
-                ts_ms: now_ms + i,
-                remaining_fraction: Some(1.0 - (i as f64) * 0.0005),
+        &[],
+        &[
+            QuotaSnapshot {
+                bucket_key: "openai:shared".into(),
+                constraint_id: "default".into(),
+                ts_ms: expired_ts,
+                remaining_fraction: Some(0.9),
                 ..Default::default()
-            }
-            .normalized()
-            .unwrap();
-            multi_ops
-                .push(impromptu_store::CommitOp::table_put(&caller.principal, &s, true).unwrap());
-        }
-    }
-    ts.commit(&[], &multi_ops).unwrap();
-    let pruned_multi = prune_quota_samples(&store, &caller, now_ms).unwrap();
-    assert_eq!(pruned_multi, 0);
-    let all_multi = query_quota_history(&store, None, 0, None).unwrap();
-    assert_eq!(all_multi.len(), 26 * 500 + 2);
-    for b in 0..26usize {
-        let bk = format!("cloud_a:prod:bucket-{b:02}");
-        let per_bk = query_quota_history(&store, Some(&bk), 0, None).unwrap();
-        assert_eq!(per_bk.len(), 500, "bucket {bk} must retain all 500 samples");
-    }
-
-    // Per-bucket cap test: exceeding MAX_QUOTA_SAMPLES_PER_BUCKET (1,500) in one bucket
-    // prunes only that bucket down to its newest 1,500 samples without touching other buckets.
-    let extra_for_openai = MAX_QUOTA_SAMPLES_PER_BUCKET + 19; // +1 boundary_ts + 1 append = 1,521
-    let mut ops = Vec::with_capacity(extra_for_openai);
-    for i in 1..=(extra_for_openai as i64) {
-        let s = QuotaSample {
-            bucket_key: "openai:shared".into(),
-            ts_ms: now_ms + i,
-            tokens_in: i,
-            ..Default::default()
-        }
-        .normalized()
-        .unwrap();
-        ops.push(impromptu_store::CommitOp::table_put(&caller.principal, &s, true).unwrap());
-    }
-    ts.commit(&[], &ops).unwrap();
-    let final_ts = now_ms + (extra_for_openai as i64) + 1;
-    let pruned = append_quota_sample(
-        &store,
-        &caller,
-        QuotaSample {
-            bucket_key: "openai:shared".into(),
-            ts_ms: final_ts,
-            tokens_in: 9999,
-            ..Default::default()
-        },
-        final_ts,
+            },
+            QuotaSnapshot {
+                bucket_key: "openai:shared".into(),
+                constraint_id: "default".into(),
+                ts_ms: boundary_ts,
+                remaining_fraction: Some(0.8),
+                errors_429: 1,
+                latency_p50_ms: Some(145),
+                ..Default::default()
+            },
+            QuotaSnapshot {
+                bucket_key: "anthropic:unthrottled".into(),
+                constraint_id: "default".into(),
+                ts_ms: now_ms - 60_000,
+                ..Default::default()
+            },
+        ],
     )
     .unwrap();
-    assert_eq!(pruned, 21);
-    let openai_hist = query_quota_history(&store, Some("openai:shared"), 0, None).unwrap();
-    assert_eq!(openai_hist.len(), MAX_QUOTA_SAMPLES_PER_BUCKET);
-    assert_eq!(openai_hist.first().unwrap().ts_ms, now_ms + 21);
-    assert_eq!(openai_hist.last().unwrap().ts_ms, final_ts);
-    // Verify other buckets remained intact.
+    let deleted = prune_quota_snapshots(&store, &caller, boundary_ts).unwrap();
+    assert_eq!(deleted, 1);
+    let oa_snaps = query_quota_snapshots(&store, Some("openai:shared"), 0, 100).unwrap();
+    assert_eq!(oa_snaps.len(), 1);
+    assert_eq!(oa_snaps[0].ts_ms, boundary_ts);
+    assert_eq!(oa_snaps[0].remaining_fraction, Some(0.8));
     assert_eq!(
-        query_quota_history(&store, Some("anthropic:unthrottled"), 0, None).unwrap().len(),
+        query_quota_snapshots(&store, Some("anthropic:unthrottled"), 0, 100).unwrap().len(),
         1
-    );
-    assert_eq!(
-        query_quota_history(&store, Some("cloud_a:prod:bucket-00"), 0, None).unwrap().len(),
-        500
     );
 }
 
@@ -358,71 +319,38 @@ fn model_endpoint_provenance_redacts_and_promotes_to_ui_json() {
 
 #[test]
 fn burn_pct_per_hr_1h_handles_resets_trailing_window_and_short_spans() {
-    use impromptu_models::{compute_burn_pct_per_hr_1h, BucketBurnState};
-
     let now_ms = 1_796_500_000_000i64;
+    let snap = |ts_ms: i64, rf: f64| QuotaSnapshot {
+        bucket_key: "cloud_a:prod:b1".into(),
+        constraint_id: "default".into(),
+        ts_ms,
+        remaining_fraction: Some(rf),
+        ..Default::default()
+    };
     // 1. Mid-window quota reset inside last 1h: 0.40 -> 0.95 (reset) -> 0.75 over 30m = 40.0%/hr.
     let samples_reset = vec![
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms - 3_000_000,
-            remaining_fraction: Some(0.40),
-            ..Default::default()
-        },
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms - 1_800_000,
-            remaining_fraction: Some(0.95),
-            ..Default::default()
-        },
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms,
-            remaining_fraction: Some(0.75),
-            ..Default::default()
-        },
+        snap(now_ms - 3_000_000, 0.40),
+        snap(now_ms - 1_800_000, 0.95),
+        snap(now_ms, 0.75),
     ];
-    assert_eq!(compute_burn_pct_per_hr_1h(&samples_reset, now_ms), Some(40.0));
+    let est = compute_reset_epoch_burn(&samples_reset, None, None, now_ms);
+    let rate = *est.burn_rate_per_hour.value().expect("burn rate derived");
+    assert!((rate * 100.0 - 40.0).abs() < 1e-6, "expected 40%/hr, got {rate}");
 
-    // 2. Old 12h samples must be ignored relative to now_ms -> None.
-    let samples_old = vec![
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms - 12 * 3_600_000,
-            remaining_fraction: Some(0.90),
-            ..Default::default()
-        },
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms - 11 * 3_600_000,
-            remaining_fraction: Some(0.50),
-            ..Default::default()
-        },
-    ];
-    assert_eq!(compute_burn_pct_per_hr_1h(&samples_old, now_ms), None);
+    // 2. Old 12h samples must be ignored relative to now_ms -> Unavailable.
+    let samples_old =
+        vec![snap(now_ms - 12 * 3_600_000, 0.90), snap(now_ms - 11 * 3_600_000, 0.50)];
+    assert!(compute_reset_epoch_burn(&samples_old, None, None, now_ms)
+        .burn_rate_per_hour
+        .value()
+        .is_none());
 
-    // 3. Span < 60s returns None; BucketBurnState matches compute_burn_pct_per_hr_1h.
-    let samples_short = vec![
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms - 30_000,
-            remaining_fraction: Some(0.90),
-            ..Default::default()
-        },
-        QuotaSample {
-            bucket_key: "cloud_a:prod:b1".into(),
-            ts_ms: now_ms,
-            remaining_fraction: Some(0.80),
-            ..Default::default()
-        },
-    ];
-    assert_eq!(compute_burn_pct_per_hr_1h(&samples_short, now_ms), None);
-
-    let mut st = BucketBurnState::default();
-    for s in &samples_reset {
-        st.push_sample(s.ts_ms, s.remaining_fraction.unwrap());
-    }
-    assert_eq!(st.burn_pct_per_hr_at(now_ms), Some(40.0));
+    // 3. Span < 60s returns Unavailable.
+    let samples_short = vec![snap(now_ms - 30_000, 0.90), snap(now_ms, 0.80)];
+    assert!(compute_reset_epoch_burn(&samples_short, None, None, now_ms)
+        .burn_rate_per_hour
+        .value()
+        .is_none());
 }
 
 #[test]
@@ -477,617 +405,6 @@ fn upsert_models_for_provider_preserves_enrichment_meta_when_omitted() {
     assert_eq!(m.meta["source_links"][0]["label"], "Config");
 }
 
-#[test]
-fn migrate_legacy_quota_from_primary_moves_rows_preserves_newer_and_drops_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("store.db");
-    let store = impromptu_store::open_store_path(&db).unwrap();
-    let caller = Caller::new("migrate-test");
-
-    // 1. No-op with zero DDL when legacy tables do not exist on primary store.db.
-    assert_eq!(migrate_legacy_quota_from_primary(&store, &caller).unwrap(), (0, 0));
-    assert!(!dir.path().join("telemetry.db").exists());
-
-    // 2. Seed legacy quota_buckets + >500 tied-ts_ms quota_samples on primary store.db, plus a newer
-    //    bucket already in telemetry.db that must NOT be clobbered by older primary data.
-    store.ensure_record_table::<QuotaBucket>().unwrap();
-    store.ensure_record_table::<QuotaSample>().unwrap();
-    upsert_quota_bucket(
-        &store,
-        &caller,
-        QuotaBucket {
-            bucket_key: "gemini:keep-newer".into(),
-            provider: "gemini".into(),
-            remaining_fraction: Some(0.95),
-            updated_ms: 2_000,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let stale_bucket = QuotaBucket {
-        bucket_key: "gemini:keep-newer".into(),
-        provider: "gemini".into(),
-        remaining_fraction: Some(0.10),
-        updated_ms: 1_000,
-        ..Default::default()
-    }
-    .normalized()
-    .unwrap();
-    let fresh_bucket = QuotaBucket {
-        bucket_key: "gemini:legacy-only".into(),
-        provider: "gemini".into(),
-        remaining_fraction: Some(0.55),
-        updated_ms: 1_500,
-        ..Default::default()
-    }
-    .normalized()
-    .unwrap();
-    store.table_put(&caller, &stale_bucket, None, true).unwrap();
-    store.table_put(&caller, &fresh_bucket, None, true).unwrap();
-
-    // 550 samples sharing the exact same ts_ms to exercise tie-breaking batch pagination.
-    let mut legacy_ops = Vec::with_capacity(550);
-    for i in 0..550usize {
-        let s = QuotaSample {
-            id: format!("gemini:legacy-only:5000:{i:04}"),
-            bucket_key: "gemini:legacy-only".into(),
-            ts_ms: 5_000,
-            remaining_fraction: Some(0.55),
-            ..Default::default()
-        }
-        .normalized()
-        .unwrap();
-        legacy_ops.push(impromptu_store::CommitOp::table_put(&caller.principal, &s, true).unwrap());
-    }
-    for chunk in legacy_ops.chunks(500) {
-        store.commit_as(&caller, &[], chunk).unwrap();
-    }
-
-    let (bm, sm) = migrate_legacy_quota_from_primary(&store, &caller).unwrap();
-    assert_eq!(bm, 1);
-    assert_eq!(sm, 550);
-
-    // Legacy tables dropped from primary store.db; rows live in telemetry.db.
-    assert!(store
-        .try_table_query::<QuotaBucket>(impromptu_store::TableQuery::new())
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .try_table_query::<QuotaSample>(impromptu_store::TableQuery::new())
-        .unwrap()
-        .is_empty());
-    let buckets = list_quota_buckets(&store).unwrap();
-    assert_eq!(buckets.len(), 2);
-    let kept = buckets.iter().find(|b| b.record.bucket_key == "gemini:keep-newer").unwrap();
-    assert_eq!(kept.record.remaining_fraction, Some(0.95));
-    assert_eq!(kept.record.updated_ms, 2_000);
-    assert_eq!(
-        query_quota_history(&store, Some("gemini:legacy-only"), 0, None).unwrap().len(),
-        550
-    );
-
-    // Idempotent second run.
-    assert_eq!(migrate_legacy_quota_from_primary(&store, &caller).unwrap(), (0, 0));
-}
-
-#[test]
-fn migrate_legacy_quota_works_on_reopened_store_without_ensure_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("store.db");
-    let caller = Caller::new("quota-reopen-mig");
-    {
-        let s1 = impromptu_store::open_store_path(&db).unwrap();
-        s1.ensure_record_table::<QuotaBucket>().unwrap();
-        s1.ensure_record_table::<QuotaSample>().unwrap();
-        s1.table_put(
-            &caller,
-            &QuotaBucket {
-                bucket_key: "gemini:reopen".into(),
-                provider: "gemini".into(),
-                remaining_fraction: Some(0.8),
-                updated_ms: 1_000,
-                ..Default::default()
-            },
-            None,
-            true,
-        )
-        .unwrap();
-        s1.table_put(
-            &caller,
-            &QuotaSample {
-                id: "gemini:reopen:1000".into(),
-                bucket_key: "gemini:reopen".into(),
-                ts_ms: 1_000,
-                remaining_fraction: Some(0.8),
-                ..Default::default()
-            }
-            .normalized()
-            .unwrap(),
-            None,
-            true,
-        )
-        .unwrap();
-    }
-
-    let s2 = impromptu_store::open_store_path(&db).unwrap();
-    assert_eq!(migrate_legacy_quota_from_primary(&s2, &caller).unwrap(), (1, 1));
-    assert!(s2
-        .try_table_query::<QuotaBucket>(impromptu_store::TableQuery::new())
-        .unwrap()
-        .is_empty());
-    assert!(s2
-        .try_table_query::<QuotaSample>(impromptu_store::TableQuery::new())
-        .unwrap()
-        .is_empty());
-    assert_eq!(list_quota_buckets(&s2).unwrap().len(), 1);
-    assert_eq!(query_quota_history(&s2, Some("gemini:reopen"), 0, None).unwrap().len(), 1);
-    assert_eq!(migrate_legacy_quota_from_primary(&s2, &caller).unwrap(), (0, 0));
-}
-
-#[test]
-fn quota_bucket_meta_round_trip_and_strict_validation() {
-    use impromptu_models::{
-        apply_catalog_delta, ensure_quota_tables, GuardrailDim, QuotaBucketMeta, QuotaGuardrail,
-        QuotaGuardrailDims, QuotaPoolKind, QuotaRegime, QuotaSharingScope,
-        COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
-    };
-    use impromptu_models::{CatalogBucketEntry, CatalogDelta, CatalogHealthEvent};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
-    let caller = s.default_caller().clone();
-    ensure_quota_tables(&s).unwrap();
-    let now_ms: i64 = 1_800_000_000_000;
-
-    // 1. Metered per-user pool with `errors429Tracked: true` and verified 0 429s.
-    let mut metered = QuotaBucket {
-        bucket_key: "acme:pro".into(),
-        provider: "acme".into(),
-        surface: "api".into(),
-        display_name: "Acme Pro".into(),
-        sharing_scope: "isolated".into(),
-        capacity: Some(1_000.0),
-        capacity_unit: Some("requests".into()),
-        window: Some("daily".into()),
-        remaining_fraction: Some(0.42),
-        remaining_units_est: Some(420.0),
-        reset_time_ms: Some(now_ms + 3_600_000),
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    metered
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::WindowedPool),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
-            user_quota_429_count_1h: Some(0),
-            user_quota_429_pct_1h: Some(0.0),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&s, &caller, metered.normalized().unwrap()).unwrap();
-
-    // 2. Shared-slot pool (`poolKind: "slot"`) with active typed `QuotaGuardrail`.
-    let mut slot = QuotaBucket {
-        bucket_key: "slot:shared-alpha".into(),
-        provider: "foundry".into(),
-        surface: "shared_slot".into(),
-        display_name: "Shared Alpha Slot".into(),
-        sharing_scope: "shared_pool".into(),
-        capacity: Some(80_000.0),
-        capacity_unit: Some("tokens_per_min".into()),
-        window: Some("rolling_1m".into()),
-        remaining_fraction: Some(0.12),
-        updated_ms: now_ms - 1_000,
-        ..Default::default()
-    };
-    let sample_guardrail = QuotaGuardrail {
-        slot_id: "shared-alpha".into(),
-        updated_ms: now_ms - 1_000,
-        require_overload: true,
-        endpoint_overloaded: true,
-        volume_floor_met: true,
-        would_trigger: true,
-        clamp_hours: Some(2.0),
-        dims: QuotaGuardrailDims {
-            qps: GuardrailDim::compute(290.0, 1_000.0, 10.0, 0.25).unwrap(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    slot.set_typed_meta(&QuotaBucketMeta {
-        regime: Some(QuotaRegime::SharedGuardrail),
-        pool_kind: Some(QuotaPoolKind::Slot),
-        stale_after_ms: Some(300_000),
-        errors_429_tracked: Some(true),
-        user_quota_429_count_1h: Some(3),
-        user_quota_429_pct_1h: Some(1.5),
-        capacity_429_pct_1h: Some(0.25),
-        guardrail: Some(sample_guardrail),
-        ..Default::default()
-    })
-    .unwrap();
-    upsert_quota_bucket(&s, &caller, slot.normalized().unwrap()).unwrap();
-
-    // 3. Unmetered (`no_limit: true`) & unknown-limit pools (`errors429Tracked: false`):
-    //    `remaining_fraction` stays `None` (never coerced to fake `0%`) and verified 429s stay `None`.
-    let mut unmetered = QuotaBucket {
-        bucket_key: "acme:internal".into(),
-        provider: "acme".into(),
-        no_limit: true,
-        remaining_fraction: None,
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    unmetered
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::Unmetered),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&s, &caller, unmetered.normalized().unwrap()).unwrap();
-
-    let mut unknown = QuotaBucket {
-        bucket_key: "cli:harness".into(),
-        provider: "cli".into(),
-        remaining_fraction: None,
-        updated_ms: now_ms - (DEFAULT_QUOTA_STALE_AFTER_MS + 60_000),
-        ..Default::default()
-    };
-    unknown
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::Unknown),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(COARSE_QUOTA_STALE_AFTER_MS),
-            errors_429_tracked: Some(false),
-            ..Default::default()
-        })
-        .unwrap();
-    upsert_quota_bucket(&s, &caller, unknown.normalized().unwrap()).unwrap();
-
-    // Round-trip verification across all 4 regimes.
-    let by_key: std::collections::BTreeMap<String, QuotaBucket> = list_quota_buckets(&s)
-        .unwrap()
-        .into_iter()
-        .map(|r| (r.record.bucket_key.clone(), r.record))
-        .collect();
-    let m = &by_key["acme:pro"];
-    let mm = m.typed_meta();
-    assert_eq!(m.effective_pool_kind(), QuotaPoolKind::Model);
-    assert_eq!(m.effective_sharing_scope(), QuotaSharingScope::Isolated);
-    assert_eq!(mm.verified_user_quota_429_count_1h(), Some(0));
-    assert_eq!(mm.verified_user_quota_429_pct_1h(), Some(0.0));
-    assert!(!m.is_stale(now_ms + DEFAULT_QUOTA_STALE_AFTER_MS));
-    assert!(m.is_stale(now_ms + DEFAULT_QUOTA_STALE_AFTER_MS + 1));
-
-    let sl = &by_key["slot:shared-alpha"];
-    let slm = sl.typed_meta();
-    assert_eq!(sl.effective_pool_kind(), QuotaPoolKind::Slot);
-    assert_eq!(sl.effective_sharing_scope(), QuotaSharingScope::SharedPool);
-    assert_eq!(sl.effective_regime(), QuotaRegime::SharedGuardrail);
-    assert_eq!(slm.verified_user_quota_429_count_1h(), Some(3));
-    let gr = slm.guardrail.as_ref().expect("guardrail preserved");
-    assert!(gr.would_trigger && gr.slot_id == "shared-alpha" && gr.dims.qps.proximity > 1.0);
-    assert!(sl.is_stale(now_ms + 300_000));
-
-    let un = &by_key["acme:internal"];
-    assert!(un.no_limit && un.remaining_fraction.is_none());
-    assert_eq!(un.effective_regime(), QuotaRegime::Unmetered);
-
-    let uk = &by_key["cli:harness"];
-    assert!(uk.remaining_fraction.is_none());
-    assert_eq!(uk.effective_regime(), QuotaRegime::Unknown);
-    assert_eq!(uk.typed_meta().errors_429_tracked, Some(false));
-    assert_eq!(uk.typed_meta().verified_user_quota_429_count_1h(), None);
-    assert_eq!(uk.typed_meta().verified_user_quota_429_pct_1h(), None);
-    // Custom 1h `staleAfterMs` honored: 16m old is fresh, 61m old is stale.
-    assert!(!uk.is_stale(now_ms));
-    assert!(uk.is_stale(now_ms + COARSE_QUOTA_STALE_AFTER_MS));
-
-    // Lightweight per-turn bucket + 429 usage delta preserves existing `QuotaBucketMeta` keys.
-    apply_catalog_delta(
-        &s,
-        &caller,
-        &CatalogDelta {
-            provider: "foundry".into(),
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "slot:shared-alpha".into(),
-                provider: "foundry".into(),
-                remaining_fraction: Some(0.10),
-                ..Default::default()
-            }],
-            health_events: vec![CatalogHealthEvent {
-                provider: "foundry".into(),
-                model_id: "foundry/alpha".into(),
-                ts_ms: now_ms + 600,
-                is_429: true,
-                quota: Some(CatalogBucketEntry {
-                    bucket_key: "slot:shared-alpha".into(),
-                    provider: "foundry".into(),
-                    remaining_fraction: Some(0.08),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let sl_after = list_quota_buckets(&s)
-        .unwrap()
-        .into_iter()
-        .map(|r| r.record)
-        .find(|b| b.bucket_key == "slot:shared-alpha")
-        .unwrap();
-    assert_eq!(sl_after.typed_meta().pool_kind, Some(QuotaPoolKind::Slot));
-    assert_eq!(sl_after.typed_meta().stale_after_ms, Some(300_000));
-    assert!(sl_after.typed_meta().guardrail.is_some());
-    assert_eq!(sl_after.typed_meta().errors_429_tracked, Some(true));
-    assert!(sl_after.typed_meta().circuit_open_until_ms.is_some());
-
-    // Strict rejection of invalid/negative/NaN/out-of-range ratios and invalid meta fields.
-    for bad_meta in [
-        json!({"poolKind": "cluster"}),
-        json!({"staleAfterMs": 0}),
-        json!({"staleAfterMs": -5}),
-        json!({"userQuota429Pct1h": -0.1}),
-        json!({"capacity429Pct1h": -2.0}),
-        json!({"errors429Tracked": "yes"}),
-        json!({"guardrail": {"slotId": "", "updatedMs": 1, "requireOverload": false, "endpointOverloaded": false, "volumeFloorMet": false, "wouldTrigger": false, "dims": {"qps": {}, "inputTps": {}, "outputTps": {}}}}),
-        json!({"guardrail": {"slotId": "s", "updatedMs": 1, "requireOverload": false, "endpointOverloaded": false, "volumeFloorMet": false, "wouldTrigger": false, "clampHours": -1.0, "dims": {"qps": {}, "inputTps": {}, "outputTps": {}}}}),
-        json!({"guardrail": {"slotId": "s", "updatedMs": 1, "requireOverload": false, "endpointOverloaded": false, "volumeFloorMet": false, "wouldTrigger": false, "dims": {"qps": {"shareFraction": 1.5}, "inputTps": {}, "outputTps": {}}}}),
-        json!({"guardrail": {"slotId": "s", "updatedMs": 1, "requireOverload": false, "endpointOverloaded": false, "volumeFloorMet": false, "wouldTrigger": false, "dims": {"qps": {"mine": -1.0}, "inputTps": {}, "outputTps": {}}}}),
-    ] {
-        assert!(
-            QuotaBucketMeta::try_from_value(&bad_meta).is_err(),
-            "expected strict rejection for {bad_meta}"
-        );
-    }
-    // Over-100% 429/utilization percentages clamp cleanly to `100.0`; `NaN`/`Infinity` reject.
-    let clamped = QuotaBucketMeta::try_from_value(&json!({
-        "userQuota429Pct1h": 100.5,
-        "capacity429Pct1h": 150.0,
-        "utilizationPct15m": 120.0,
-    }))
-    .unwrap();
-    assert_eq!(clamped.user_quota_429_pct_1h, Some(100.0));
-    assert_eq!(clamped.capacity_429_pct_1h, Some(100.0));
-    assert_eq!(clamped.utilization_pct_15m, Some(100.0));
-    assert!(QuotaBucketMeta { user_quota_429_pct_1h: Some(f64::NAN), ..Default::default() }
-        .normalized()
-        .is_err());
-    assert!(QuotaBucketMeta { capacity_429_pct_1h: Some(f64::INFINITY), ..Default::default() }
-        .normalized()
-        .is_err());
-    // `errors429Tracked: false` scrubs any stale/spurious 429 count/rate fields rather than
-    // claiming verified 429 counts.
-    let scrubbed = QuotaBucketMeta::try_from_value(&json!({
-        "errors429Tracked": false,
-        "userQuota429Count1h": 5,
-        "userQuota429Pct1h": 2.0,
-    }))
-    .unwrap();
-    assert_eq!(scrubbed.user_quota_429_count_1h, None);
-    assert_eq!(scrubbed.user_quota_429_pct_1h, None);
-    assert_eq!(scrubbed.verified_user_quota_429_count_1h(), None);
-
-    // `NaN` / `Infinity` / negative / `> 1.0` fractions strictly rejected on `QuotaGuardrail` and
-    // sanitized/clamped cleanly on `QuotaBucket::normalized()` (never persisting `NaN` or `< 0`).
-    assert!(QuotaGuardrail {
-        slot_id: "s".into(),
-        updated_ms: 1,
-        clamp_hours: Some(f64::NAN),
-        ..Default::default()
-    }
-    .normalized()
-    .is_err());
-    for bad_frac in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.25, 1.5] {
-        let res = QuotaBucket {
-            bucket_key: "bad:frac".into(),
-            remaining_fraction: Some(bad_frac),
-            ..Default::default()
-        }
-        .normalized();
-        if let Ok(nb) = res {
-            if let Some(rf) = nb.remaining_fraction {
-                assert!(
-                    rf.is_finite() && (0.0..=1.0).contains(&rf),
-                    "leaked bad {bad_frac} -> {rf}"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracking() {
-    use impromptu_core::{Context, Event, Input, Output};
-    use impromptu_models::Model as StoreModel;
-    use impromptu_models::{
-        ensure_quota_tables, ModelMeta, QuotaBucketMeta, QuotaGuard, QuotaGuardrail, QuotaPoolKind,
-        QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS, EVENT_TRACE_QUOTA_COOLDOWN, QUOTA_GUARD_NAME,
-    };
-    use impromptu_turn::{OutputTurnExt, StepDecision};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
-    let caller = s.default_caller().clone();
-    ensure_quota_tables(&s).unwrap();
-    let now_ms = i64::try_from(
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
-    )
-    .unwrap();
-
-    let register_pair = |model: &str, provider: &str, bucket: QuotaBucket| {
-        let bkey = bucket.bucket_key.clone();
-        upsert_quota_bucket(&s, &caller, bucket.normalized().unwrap()).unwrap();
-        let meta_val =
-            serde_json::to_value(ModelMeta { bucket_key: Some(bkey), ..Default::default() })
-                .unwrap();
-        let sm = StoreModel {
-            id: model.into(),
-            provider: provider.into(),
-            meta: meta_val,
-            ..Default::default()
-        };
-        s.table_put(&caller, &sm, None, false).unwrap();
-    };
-
-    // (a) Exhausted non-Gemini bucket with future `reset_time_ms` & `errors429Tracked: true`
-    //     blocks pre-dispatch and emits normalized `trace.quota_cooldown` without fake `errors_429`.
-    let mut exhausted = QuotaBucket {
-        bucket_key: "acme:daily".into(),
-        provider: "acme".into(),
-        remaining_fraction: Some(0.0),
-        reset_time_ms: Some(now_ms + 45_000),
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    exhausted
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::WindowedPool),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    register_pair("acme/alpha", "acme", exhausted);
-
-    // (b) Post-reset stale `0%` sample (`reset_time_ms <= now_ms`) does NOT block dispatch.
-    let mut expired_zero = QuotaBucket {
-        bucket_key: "acme:reset-passed".into(),
-        provider: "acme".into(),
-        remaining_fraction: Some(0.0),
-        reset_time_ms: Some(now_ms - 1_000),
-        updated_ms: now_ms - 2_000,
-        ..Default::default()
-    };
-    expired_zero
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::WindowedPool),
-            pool_kind: Some(QuotaPoolKind::Model),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-    register_pair("acme/recovered", "acme", expired_zero);
-
-    // (c) Shared-slot guardrail (`would_trigger: true`) blocks pre-dispatch even with remaining > 0.
-    let mut guarded_slot = QuotaBucket {
-        bucket_key: "slot:foundry-1".into(),
-        provider: "foundry".into(),
-        sharing_scope: "shared_pool".into(),
-        remaining_fraction: Some(0.40),
-        reset_time_ms: Some(now_ms + 20_000),
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    guarded_slot
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::SharedGuardrail),
-            pool_kind: Some(QuotaPoolKind::Slot),
-            errors_429_tracked: Some(true),
-            guardrail: Some(QuotaGuardrail {
-                slot_id: "foundry-1".into(),
-                updated_ms: now_ms,
-                require_overload: true,
-                endpoint_overloaded: true,
-                volume_floor_met: true,
-                would_trigger: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .unwrap();
-    register_pair("foundry/slot-1", "foundry", guarded_slot);
-
-    // (d) Exhausted bucket with `errors429Tracked: false` still parks pre-dispatch but omits
-    //     untracked pre-dispatch 429 telemetry events.
-    let mut untracked = QuotaBucket {
-        bucket_key: "cli:pool".into(),
-        provider: "cli".into(),
-        remaining_fraction: Some(0.0),
-        reset_time_ms: Some(now_ms + 30_000),
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    untracked
-        .set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::RateCeiling),
-            pool_kind: Some(QuotaPoolKind::Model),
-            errors_429_tracked: Some(false),
-            ..Default::default()
-        })
-        .unwrap();
-    register_pair("cli/beta", "cli", untracked);
-
-    let guard = QuotaGuard::default().with_store(s.clone()).with_cooldown_ms(15_000, 120_000);
-    let mut ctx = Context::new();
-    guard.register(&mut ctx).unwrap();
-    let func = ctx
-        .funcs
-        .iter()
-        .find(|f| f.name == "quota_guard.policy")
-        .expect("quota_guard.policy")
-        .clone();
-    let call_guard = |ev: Event| {
-        let f = func.clone();
-        async move { f.invoke(Input::new(QUOTA_GUARD_NAME, ev, 1), None).await.unwrap() }
-    };
-
-    // (a) Exhausted tracked non-Gemini model -> Park + `trace.quota_cooldown` (no fake `errors_429`).
-    let out_a: Output = call_guard(Event::new("model.call", json!({"model": "acme/alpha"}))).await;
-    assert!(matches!(out_a.decision(), Some(StepDecision::Park(_))));
-    let ev_a = out_a.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("trace");
-    assert_eq!(ev_a.payload["bucket_key"], "acme:daily");
-    assert_eq!(ev_a.payload["error_kind"], "bucket_exhausted");
-    assert_eq!(ev_a.payload["errors_429_tracked"], true);
-    assert_eq!(ev_a.payload["pre_dispatch"], true);
-    assert!(ev_a.payload.get("status").is_none());
-    assert!(ev_a.payload.get("errors_429").is_none());
-
-    // Actual HTTP 429 on `model.error` for tracked bucket emits `status: 429` + `errors_429: 1`.
-    let out_429: Output =
-        call_guard(Event::new("model.error", json!({"model": "acme/alpha", "status": 429}))).await;
-    let ev_429 =
-        out_429.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("429 trace");
-    assert_eq!(ev_429.payload["status"], 429);
-    assert_eq!(ev_429.payload["errors_429_tracked"], true);
-    assert_eq!(ev_429.payload["errors_429"], 1);
-
-    // (b) Expired reset window -> NOT blocked!
-    let out_b: Output =
-        call_guard(Event::new("model.call", json!({"model": "acme/recovered"}))).await;
-    assert!(out_b.decision().is_none(), "post-reset stale 0% sample must not block");
-    assert!(out_b.emit.is_empty());
-
-    // (c) Triggered shared-slot guardrail -> Park + `error_kind == "shared_guardrail"`.
-    let out_c: Output =
-        call_guard(Event::new("model.call", json!({"model": "foundry/slot-1"}))).await;
-    assert!(matches!(out_c.decision(), Some(StepDecision::Park(_))));
-    let ev_c = out_c.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("trace");
-    assert_eq!(ev_c.payload["error_kind"], "shared_guardrail");
-    assert_eq!(ev_c.payload["pool_kind"], "slot");
-    assert_eq!(ev_c.payload["slot_id"], "foundry-1");
-    assert_eq!(ev_c.payload["guardrail_triggered"], true);
-    assert!(ev_c.payload.get("errors_429").is_none());
-
-    // (d) Untracked (`errors429Tracked: false`) -> Park without pre-dispatch 429 telemetry, and
-    //     on `model.error` 429 carries `errors_429_tracked: false` without `errors_429`.
-    let out_d: Output = call_guard(Event::new("model.call", json!({"model": "cli/beta"}))).await;
-    assert!(matches!(out_d.decision(), Some(StepDecision::Park(_))));
-    assert!(out_d.emit.is_empty());
-    let out_d_err: Output =
-        call_guard(Event::new("model.error", json!({"model": "cli/beta", "status": 429}))).await;
-    let ev_d = out_d_err.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).unwrap();
-    assert_eq!(ev_d.payload["errors_429_tracked"], false);
-    assert!(ev_d.payload.get("errors_429").is_none());
-}
 
 #[tokio::test]
 async fn consolidated_models_groups_independent_disable_and_strict_config() {
@@ -1237,10 +554,7 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
     };
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_models::oop_bin::build_models_plugin;
-    use impromptu_models::{
-        upsert_models_for_provider, upsert_quota_bucket, Model, QuotaBucket, QuotaBucketMeta,
-        QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS,
-    };
+    use impromptu_models::{upsert_models_for_provider, Model};
     use impromptu_store::{epoch_now_ms, open_store_path};
     use impromptu_turn::plugin::EventHandleResult;
     use impromptu_turn::StepDecision;
@@ -1255,29 +569,11 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
     let t0 = epoch_now_ms() - 2_000;
     let t0_u64 = u64::try_from(t0).unwrap();
 
-    // Persist two exhausted pre-clear `QuotaBucket` rows (`updated_ms = t0`, future reset).
+    // Persist two exhausted pre-clear `QuotaProfile` rows (`updated_ms = t0`, future reset).
     for key in ["acme:primary", "acme:secondary"] {
-        let mut qb = QuotaBucket {
-            bucket_key: key.into(),
-            provider: "acme".into(),
-            surface: "api".into(),
-            bucket_id: key.into(),
-            display_name: key.into(),
-            window: Some("5h".into()),
-            remaining_fraction: Some(0.0),
-            reset_time_ms: Some(t0 + 300_000),
-            updated_ms: t0,
-            ..Default::default()
-        };
-        qb.set_typed_meta(&QuotaBucketMeta {
-            regime: Some(QuotaRegime::WindowedPool),
-            pool_kind: Some(QuotaPoolKind::Model),
-            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
-            errors_429_tracked: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-        upsert_quota_bucket(&store, &caller, qb).unwrap();
+        let mut qp = rolling_profile(key, "acme", "api", Some(0.0), None, Some(t0 + 300_000), t0);
+        qp.bucket_id = key.into();
+        ingest_quota(&store, &caller, &[qp], &[]).unwrap();
     }
     upsert_models_for_provider(
         &store,
@@ -1653,27 +949,331 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
 }
 
 #[test]
-fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
+fn drop_legacy_quota_tables_cleans_primary_and_sibling_telemetry_db_idempotently() {
+    use impromptu_store::{ColDef, ColType, StoreRead, StoreRecord, TableQuery, TableSchema, TableSpec};
+
+    let has = |db: &impromptu_store::Store, spec: &TableSpec| {
+        db.try_read_table_spec(
+            spec,
+            StoreRead::TableQuery {
+                table: spec.name.clone(),
+                query: TableQuery::new().limit(1),
+            },
+        )
+        .unwrap()
+        .is_some()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = impromptu_store::open_store_path(dir.path().join("store.db")).unwrap();
+
+    // Idempotent no-op when neither legacy table exists and no telemetry.db exists yet.
+    drop_legacy_quota_tables(&store).unwrap();
+    assert!(!dir.path().join("telemetry.db").exists());
+
+    // Create legacy physical tables on both primary store.db and sibling telemetry.db; verify
+    // `ensure_usage_events_tables` drops both cleanly while preserving `quota_profiles`/`quota_snapshots`.
+    const LEGACY_BUCKETS: TableSchema = TableSchema {
+        name: "quota_buckets",
+        columns: &[ColDef::new("bucket_key", ColType::Text)],
+        primary_key: "bucket_key",
+        indexes: &[],
+        versioned: true,
+    };
+    const LEGACY_SAMPLES: TableSchema = TableSchema {
+        name: "quota_samples",
+        columns: &[ColDef::new("id", ColType::Text)],
+        primary_key: "id",
+        indexes: &[],
+        versioned: false,
+    };
+    let legacy_buckets_spec = TableSpec::from(&LEGACY_BUCKETS);
+    let legacy_samples_spec = TableSpec::from(&LEGACY_SAMPLES);
+    store.ensure_table(&LEGACY_BUCKETS).unwrap();
+    store.ensure_table(&LEGACY_SAMPLES).unwrap();
+    let tel = telemetry_store(&store).unwrap();
+    tel.ensure_table(&LEGACY_BUCKETS).unwrap();
+    tel.ensure_table(&LEGACY_SAMPLES).unwrap();
+    assert!(has(&store, &legacy_buckets_spec));
+    assert!(has(&tel, &legacy_samples_spec));
+
+    ensure_usage_events_tables(&store).unwrap();
+    for db in [&store, &tel] {
+        assert!(!has(db, &legacy_buckets_spec));
+        assert!(!has(db, &legacy_samples_spec));
+    }
+    assert!(has(&tel, &TableSpec::from(&QuotaProfileRecord::SCHEMA)));
+    assert!(has(&tel, &TableSpec::from(&impromptu_telemetry::QuotaSnapshotRecord::SCHEMA)));
+
+    drop_legacy_quota_tables(&store).unwrap();
+}
+
+#[test]
+fn quota_profile_round_trip_catalog_delta_and_strict_validation() {
+    use impromptu_models::{apply_catalog_delta, CatalogDelta, CatalogHealthEvent};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
+    let caller = s.default_caller().clone();
+    ensure_usage_events_tables(&s).unwrap();
+    let now_ms: i64 = 1_800_000_000_000;
+
+    let mut metered = rolling_profile(
+        "acme:pro",
+        "acme",
+        "api",
+        Some(0.75),
+        Some(1000.0),
+        Some(now_ms + 3_600_000),
+        now_ms,
+    );
+    metered.health_signals = Some(PoolHealthSignals {
+        errors_429: CapabilityValue::reported(0, now_ms),
+        errors_429_tracked: true,
+        user_quota_429_count_1h: Some(0),
+        user_quota_429_pct_1h: Some(0.0),
+        ..Default::default()
+    });
+
+    let slot = QuotaProfile {
+        bucket_key: "slot:shared-alpha".into(),
+        provider: "foundry".into(),
+        surface: "prod".into(),
+        bucket_id: "shared-alpha".into(),
+        rollup_group: None,
+        display_name: "Shared Alpha".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        stale_after_ms: 300_000,
+        updated_ms: now_ms - 1_000,
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "shared-alpha".into(),
+            window_ms: 300_000,
+            sample_ts_ms: Some(now_ms - 1_000),
+            require_overload: true,
+            endpoint_overloaded: Some(true),
+            overload_error_rate: None,
+            clamp_hours: Some(1.0),
+            upstream_lag_ms: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(true),
+            completeness: GuardrailCompleteness::UpstreamOnly,
+            axes: vec![GuardrailAxis::from_series(
+                GuardrailAxisKind::Qps,
+                Some("req/s".into()),
+                CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                CapabilityValue::reported(3.0, now_ms - 1_000),
+                CapabilityValue::reported(10.0, now_ms - 1_000),
+                Some(0.25),
+                Some(0.5),
+            )],
+        }],
+        health_signals: Some(PoolHealthSignals {
+            errors_429: CapabilityValue::reported(3, now_ms - 1_000),
+            errors_429_tracked: true,
+            user_quota_429_count_1h: Some(3),
+            ..Default::default()
+        }),
+        meta: None,
+    };
+
+    let mut untracked =
+        rolling_profile("cli:harness", "cli", "cli", None, None, None, now_ms - 960_000);
+    untracked.errors_429_tracked = false;
+    untracked.stale_after_ms = 3_600_000;
+
+    apply_catalog_delta(
+        &s,
+        &caller,
+        &CatalogDelta {
+            provider: "foundry".into(),
+            discovered_at_ms: now_ms,
+            quota_profiles: vec![metered, slot, untracked],
+            health_events: vec![CatalogHealthEvent {
+                provider: "foundry".into(),
+                model_id: "foundry/alpha".into(),
+                ts_ms: now_ms + 600,
+                is_429: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let by_key: std::collections::BTreeMap<String, QuotaProfile> = query_quota_profiles(&s)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.bucket_key.clone(), p))
+        .collect();
+    assert!(!by_key["acme:pro"].is_stale_at(now_ms + DEFAULT_QUOTA_STALE_AFTER_MS));
+    assert!(by_key["acme:pro"].is_stale_at(now_ms + DEFAULT_QUOTA_STALE_AFTER_MS + 1));
+    assert_eq!(by_key["slot:shared-alpha"].pool_kind, QuotaPoolKind::Slot);
+    assert_eq!(by_key["slot:shared-alpha"].sharing_scope, SharingScope::SharedPool);
+    assert!(by_key["slot:shared-alpha"].is_stale_at(now_ms + 300_000));
+    assert!(!by_key["cli:harness"].errors_429_tracked);
+    assert!(!by_key["cli:harness"].is_stale_at(now_ms));
+    assert!(by_key["cli:harness"].is_stale_at(now_ms + COARSE_QUOTA_STALE_AFTER_MS));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            rolling_profile("bad:frac", "p", "s", Some(bad), None, None, now_ms)
+                .normalized()
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+    let clamped =
+        rolling_profile("ok:clamp", "p", "s", Some(1.5), None, None, now_ms).normalized().unwrap();
+    assert_eq!(clamped.min_remaining_fraction_at(now_ms), Some(1.0));
+}
+
+#[tokio::test]
+async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracking() {
+    use impromptu_core::{Context, Event, Input, Output};
+    use impromptu_models::Model as StoreModel;
+    use impromptu_models::{QuotaGuard, EVENT_TRACE_QUOTA_COOLDOWN, QUOTA_GUARD_NAME};
+    use impromptu_turn::{OutputTurnExt, StepDecision};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = impromptu_store::open_store_path(tmp.path().join("store.db")).unwrap();
+    let caller = s.default_caller().clone();
+    ensure_usage_events_tables(&s).unwrap();
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+    )
+    .unwrap();
+
+    let register_pair = |model: &str, provider: &str, profile: QuotaProfile| {
+        let bkey = profile.bucket_key.clone();
+        ingest_quota(&s, &caller, &[profile], &[]).unwrap();
+        let meta_val =
+            serde_json::to_value(ModelMeta { bucket_key: Some(bkey), ..Default::default() })
+                .unwrap();
+        let sm = StoreModel {
+            id: model.into(),
+            provider: provider.into(),
+            meta: meta_val,
+            ..Default::default()
+        };
+        s.table_put(&caller, &sm, None, false).unwrap();
+    };
+
+    register_pair(
+        "acme/alpha",
+        "acme",
+        rolling_profile("acme:daily", "acme", "api", Some(0.0), None, Some(now_ms + 45_000), now_ms),
+    );
+    register_pair(
+        "acme/recovered",
+        "acme",
+        rolling_profile(
+            "acme:reset-passed",
+            "acme",
+            "api",
+            Some(0.0),
+            None,
+            Some(now_ms - 1_000),
+            now_ms - 2_000,
+        ),
+    );
+    let mut guarded_slot = rolling_profile(
+        "slot:foundry-1",
+        "foundry",
+        "prod",
+        Some(0.40),
+        None,
+        Some(now_ms + 20_000),
+        now_ms,
+    );
+    guarded_slot.pool_kind = QuotaPoolKind::Slot;
+    guarded_slot.sharing_scope = SharingScope::SharedPool;
+    guarded_slot.constraints.push(QuotaConstraint::SharedPoolGuardrail {
+        id: "foundry-1".into(),
+        window_ms: 300_000,
+        sample_ts_ms: Some(now_ms),
+        require_overload: true,
+        endpoint_overloaded: Some(true),
+        overload_error_rate: None,
+        clamp_hours: None,
+        upstream_lag_ms: None,
+        volume_floor_met: Some(true),
+        would_trigger: Some(true),
+        completeness: GuardrailCompleteness::UpstreamOnly,
+        axes: vec![],
+    });
+    register_pair("foundry/slot-1", "foundry", guarded_slot);
+
+    let mut untracked =
+        rolling_profile("cli:pool", "cli", "cli", Some(0.0), None, Some(now_ms + 30_000), now_ms);
+    untracked.errors_429_tracked = false;
+    register_pair("cli/beta", "cli", untracked);
+
+    let guard = QuotaGuard::default().with_store(s.clone()).with_cooldown_ms(15_000, 120_000);
+    let mut ctx = Context::new();
+    guard.register(&mut ctx).unwrap();
+    let func = ctx
+        .funcs
+        .iter()
+        .find(|f| f.name == "quota_guard.policy")
+        .expect("quota_guard.policy")
+        .clone();
+    let call_guard = |ev: Event| {
+        let f = func.clone();
+        async move { f.invoke(Input::new(QUOTA_GUARD_NAME, ev, 1), None).await.unwrap() }
+    };
+
+    let out_a: Output = call_guard(Event::new("model.call", json!({"model": "acme/alpha"}))).await;
+    assert!(matches!(out_a.decision(), Some(StepDecision::Park(_))));
+    let ev_a = out_a.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("trace");
+    assert_eq!(ev_a.payload["bucket_key"], "acme:daily");
+    assert_eq!(ev_a.payload["error_kind"], "bucket_exhausted");
+    assert_eq!(ev_a.payload["errors_429_tracked"], true);
+    assert_eq!(ev_a.payload["pre_dispatch"], true);
+    assert!(ev_a.payload.get("status").is_none());
+    assert!(ev_a.payload.get("errors_429").is_none());
+
+    let out_429: Output =
+        call_guard(Event::new("model.error", json!({"model": "acme/alpha", "status": 429}))).await;
+    let ev_429 =
+        out_429.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("429 trace");
+    assert_eq!(ev_429.payload["status"], 429);
+    assert_eq!(ev_429.payload["errors_429_tracked"], true);
+    assert_eq!(ev_429.payload["errors_429"], 1);
+
+    let out_b: Output =
+        call_guard(Event::new("model.call", json!({"model": "acme/recovered"}))).await;
+    assert!(out_b.decision().is_none(), "post-reset stale 0% sample must not block");
+    assert!(out_b.emit.is_empty());
+
+    let out_c: Output =
+        call_guard(Event::new("model.call", json!({"model": "foundry/slot-1"}))).await;
+    assert!(matches!(out_c.decision(), Some(StepDecision::Park(_))));
+    let ev_c = out_c.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).expect("trace");
+    assert_eq!(ev_c.payload["error_kind"], "shared_guardrail");
+    assert_eq!(ev_c.payload["pool_kind"], "slot");
+    assert_eq!(ev_c.payload["slot_id"], "foundry-1");
+    assert_eq!(ev_c.payload["guardrail_triggered"], true);
+    assert!(ev_c.payload.get("errors_429").is_none());
+
+    let out_d: Output = call_guard(Event::new("model.call", json!({"model": "cli/beta"}))).await;
+    assert!(matches!(out_d.decision(), Some(StepDecision::Park(_))));
+    assert!(out_d.emit.is_empty());
+    let out_d_err: Output =
+        call_guard(Event::new("model.error", json!({"model": "cli/beta", "status": 429}))).await;
+    let ev_d = out_d_err.emit.iter().find(|e| e.kind == EVENT_TRACE_QUOTA_COOLDOWN).unwrap();
+    assert_eq!(ev_d.payload["errors_429_tracked"], false);
+    assert!(ev_d.payload.get("errors_429").is_none());
+}
+
+#[test]
+fn profile_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
     use impromptu_models::gemini::plugin::{is_gemini_model_spec, usage_to_catalog_delta};
     use impromptu_models::gemini::{GeminiQuotaHint, GeminiUsage, GeminiUsageEvent};
-    use impromptu_models::{
-        apply_catalog_delta, list_quota_buckets, QuotaBucketMeta, QuotaGuardrail, QuotaPoolKind,
-        QuotaRegime, QuotaSourceLink, DEFAULT_QUOTA_STALE_AFTER_MS,
-    };
-    use impromptu_models::{CatalogBucketEntry, CatalogDelta};
+    use impromptu_models::{apply_catalog_delta, CatalogDelta};
     use impromptu_store::open_store_path;
 
-    // (a) `verified_user_quota_429_count_1h` never fabricates `Some(0)` when unset.
-    let unset_tracked = QuotaBucketMeta { errors_429_tracked: Some(true), ..Default::default() };
-    assert_eq!(unset_tracked.verified_user_quota_429_count_1h(), None);
-    let zero_tracked = QuotaBucketMeta {
-        errors_429_tracked: Some(true),
-        user_quota_429_count_1h: Some(0),
-        ..Default::default()
-    };
-    assert_eq!(zero_tracked.verified_user_quota_429_count_1h(), Some(0));
-
-    // (b) `QuotaSourceLink` enforces `http://` / `https://` at Store boundary.
     assert!(QuotaSourceLink { label: "Bad".into(), url: "javascript:alert(1)".into() }
         .normalized()
         .is_err());
@@ -1684,26 +1284,39 @@ fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capac
         .normalized()
         .is_ok());
 
-    // (c) Guardrail freshness + clamp anchor use `g.updated_ms` (not a fresher bucket touch), and
-    //     explicit JSON `null` clears `circuitOpenUntilMs` and `guardrail` while preserving omitted keys.
     let tmp = tempfile::tempdir().unwrap();
     let store = open_store_path(tmp.path().join("store.db")).unwrap();
     let caller = store.default_caller().clone();
     let t0: i64 = 1_800_000_000_000;
-    let init_meta = QuotaBucketMeta {
-        regime: Some(QuotaRegime::SharedGuardrail),
-        pool_kind: Some(QuotaPoolKind::Slot),
-        stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
+    let mut slot = QuotaProfile {
+        bucket_key: "slot:slot-a".into(),
+        provider: "acme".into(),
+        surface: "api".into(),
+        bucket_id: "slot-a".into(),
+        rollup_group: None,
+        display_name: "Slot A".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        sharing_scope: SharingScope::SharedPool,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+        updated_ms: t0,
+        errors_429_tracked: true,
         circuit_open_until_ms: Some(t0 + 120_000),
-        errors_429_tracked: Some(true),
-        guardrail: Some(QuotaGuardrail {
-            slot_id: "slot-a".into(),
-            updated_ms: t0,
-            would_trigger: true,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "slot-a".into(),
+            window_ms: 300_000,
+            sample_ts_ms: Some(t0),
+            require_overload: false,
+            endpoint_overloaded: None,
+            overload_error_rate: None,
             clamp_hours: Some(1.0),
-            ..Default::default()
-        }),
-        ..Default::default()
+            upstream_lag_ms: None,
+            volume_floor_met: Some(true),
+            would_trigger: Some(true),
+            completeness: GuardrailCompleteness::UpstreamOnly,
+            axes: vec![],
+        }],
+        health_signals: None,
+        meta: None,
     };
     apply_catalog_delta(
         &store,
@@ -1711,81 +1324,39 @@ fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capac
         &CatalogDelta {
             provider: "acme".into(),
             discovered_at_ms: t0,
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "slot:slot-a".into(),
-                provider: "acme".into(),
-                surface: "api".into(),
-                bucket_id: "slot-a".into(),
-                display_name: "Slot A".into(),
-                window: "5m".into(),
-                meta: init_meta.to_value().unwrap(),
-                ..Default::default()
-            }],
+            quota_profiles: vec![slot.clone()],
             ..Default::default()
         },
     )
     .unwrap();
 
-    // Clear `circuitOpenUntilMs` via explicit `null` while bumping `bucket.updated_ms` by 5m:
-    // `guardrail` is still fresh (5m <= 15m) and clamp anchors to `t0 + 1h` (NOT `t0 + 5m + 1h`).
+    // Clear `circuit_open_until_ms` while advancing `updated_ms` by 5m: guardrail clamp anchors
+    // to `sample_ts_ms + 1h` (`t0 + 1h`), NOT `t_touch + 1h`.
     let t_touch = t0 + 300_000;
+    slot.circuit_open_until_ms = None;
+    slot.updated_ms = t_touch;
     apply_catalog_delta(
         &store,
         &caller,
         &CatalogDelta {
             provider: "acme".into(),
             discovered_at_ms: t_touch,
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "slot:slot-a".into(),
-                provider: "acme".into(),
-                surface: "api".into(),
-                bucket_id: "slot-a".into(),
-                display_name: "Slot A".into(),
-                window: "5m".into(),
-                meta: json!({"circuitOpenUntilMs": null}),
-                ..Default::default()
-            }],
+            quota_profiles: vec![slot],
             ..Default::default()
         },
     )
     .unwrap();
-    let row = list_quota_buckets(&store).unwrap().pop().unwrap().record;
-    assert_eq!(row.typed_meta().circuit_open_until_ms, None);
-    assert_eq!(row.typed_meta().pool_kind, Some(QuotaPoolKind::Slot));
-    assert_eq!(row.active_block_until_ms(t_touch, 60_000), Some(t0 + 3_600_000));
+    let row = query_quota_profiles(&store).unwrap().pop().unwrap();
+    assert_eq!(row.circuit_open_until_ms, None);
+    assert_eq!(row.pool_kind, QuotaPoolKind::Slot);
+    assert_eq!(row.routing_block_until_ms(t_touch, 60_000), Some(t0 + 3_600_000));
 
-    // At `t0 + 20m` (> 15m `staleAfterMs`), even with a fresh bucket touch at `t0 + 19m`, the
-    // stale `g.updated_ms = t0` guardrail no longer blocks.
-    let mut touched_late = row.clone();
+    // At `t0 + 20m` (> 15m `stale_after_ms`), stale `sample_ts_ms = t0` guardrail no longer blocks.
+    let mut touched_late = row;
     touched_late.updated_ms = t0 + 19 * 60_000;
-    assert_eq!(touched_late.active_block_until_ms(t0 + 20 * 60_000, 60_000), None);
+    assert_eq!(touched_late.routing_block_until_ms(t0 + 20 * 60_000, 60_000), None);
 
-    // Explicit `"guardrail": null` clears the guardrail completely.
-    apply_catalog_delta(
-        &store,
-        &caller,
-        &CatalogDelta {
-            provider: "acme".into(),
-            discovered_at_ms: t_touch + 1_000,
-            buckets: vec![CatalogBucketEntry {
-                bucket_key: "slot:slot-a".into(),
-                provider: "acme".into(),
-                surface: "api".into(),
-                bucket_id: "slot-a".into(),
-                display_name: "Slot A".into(),
-                window: "5m".into(),
-                meta: json!({"guardrail": null}),
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let cleared_row = list_quota_buckets(&store).unwrap().pop().unwrap().record;
-    assert!(cleared_row.typed_meta().guardrail.is_none());
-    assert_eq!(cleared_row.typed_meta().errors_429_tracked, Some(true));
-
-    // (d) Case-insensitive `gemini:`/`gemini/` spec detection + non-finite header resilience.
+    // Case-insensitive `gemini:`/`gemini/` spec detection + non-finite header resilience.
     assert!(is_gemini_model_spec("GEMINI:gemini-2.5-flash"));
     assert!(is_gemini_model_spec("Gemini/gemini-2.5-flash"));
     assert!(!is_gemini_model_spec("gateway:gemini-2.5-flash"));
@@ -1810,27 +1381,27 @@ fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capac
             remaining_units_est: None,
             reset_time_ms: None,
             reset_after_ms: None,
+            ratelimit_headers: Vec::new(),
         }),
     });
-    let gem_meta =
-        QuotaBucketMeta::from_value(&delta.health_events[0].quota.as_ref().unwrap().meta);
-    assert_eq!(gem_meta.pool_kind, Some(QuotaPoolKind::Model));
-    assert_eq!(gem_meta.stale_after_ms, Some(DEFAULT_QUOTA_STALE_AFTER_MS));
-    assert_eq!(gem_meta.errors_429_tracked, Some(true));
-    assert_eq!(gem_meta.circuit_open_until_ms, Some(t0 + 60_000));
-    assert_eq!(gem_meta.rpm_limit, None);
+    let gem = delta
+        .health_events
+        .first()
+        .and_then(|ev| ev.quota_profile.as_ref())
+        .expect("gemini quota_profile emitted");
+    assert_eq!(gem.pool_kind, QuotaPoolKind::Model);
+    assert_eq!(gem.stale_after_ms, DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert!(gem.errors_429_tracked);
+    assert_eq!(gem.circuit_open_until_ms, Some(t0 + 60_000));
+    assert!(gem.clone().normalized().is_ok());
 }
 
 #[test]
-fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_guard() {
+fn effective_headroom_fraction_tightest_profile_selection_and_solo_preset_quota_guard() {
     use impromptu_core::config::parse_toml_str;
     use impromptu_models::policy::{
-        QuotaBudget, QuotaEvalCtx, QuotaGuard, EVENT_TRACE_QUOTA_COOLDOWN,
-    };
-    use impromptu_models::{
-        read_normalized_store_buckets, GuardrailDim, QuotaBucketMeta, QuotaDialSignal,
-        QuotaGuardrail, QuotaGuardrailDims, QuotaMetric5m, QuotaRegime,
-        DEFAULT_QUOTA_STALE_AFTER_MS,
+        read_normalized_store_profiles, QuotaBudget, QuotaEvalCtx, QuotaGuard,
+        EVENT_TRACE_QUOTA_COOLDOWN,
     };
     use std::collections::BTreeMap;
 
@@ -1839,107 +1410,106 @@ fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_g
         let v = got.unwrap_or_else(|| panic!("expected Some({want}), got None"));
         assert!((v - want).abs() < 1e-9, "expected {want}, got {v}");
     };
+    let fresh_headroom = |p: &QuotaProfile| -> Option<f64> {
+        (!p.is_stale_at(now_ms)).then(|| p.min_remaining_fraction_at(now_ms)).flatten()
+    };
 
-    // Unmetered, no_limit, empty, stale, and expired-reset buckets never fabricate 0% or 100%.
-    let mut b = QuotaBucket {
+    let unmetered = QuotaProfile {
         bucket_key: "prov:unmetered".into(),
         provider: "prov".into(),
-        no_limit: true,
-        remaining_fraction: Some(0.1),
-        reset_time_ms: Some(now_ms + 60_000),
+        surface: String::new(),
+        bucket_id: "unmetered".into(),
+        rollup_group: None,
+        display_name: "Unmetered".into(),
+        pool_kind: QuotaPoolKind::Model,
+        sharing_scope: SharingScope::Isolated,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
         updated_ms: now_ms,
-        ..Default::default()
-    };
-    assert_eq!(b.effective_headroom_fraction(now_ms), None);
-    b.no_limit = false;
-    b.set_typed_meta(&QuotaBucketMeta {
-        regime: Some(QuotaRegime::Unmetered),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(b.effective_headroom_fraction(now_ms), None);
-
-    let expired = QuotaBucket {
-        bucket_key: "prov:expired".into(),
-        provider: "prov".into(),
-        remaining_fraction: Some(0.0),
-        reset_time_ms: Some(now_ms - 1_000),
-        updated_ms: now_ms - 2_000,
-        ..Default::default()
-    };
-    assert_eq!(expired.effective_headroom_fraction(now_ms), None);
-
-    let stale = QuotaBucket {
-        bucket_key: "prov:stale".into(),
-        provider: "prov".into(),
-        remaining_fraction: Some(0.05),
-        updated_ms: now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1,
-        ..Default::default()
-    };
-    assert_eq!(stale.effective_headroom_fraction(now_ms), None);
-
-    // Multi-signal bucket picks the tightest fresh reading across remaining_fraction, guardrail,
-    // utilizationPct15m, dial, and metrics5m.
-    let mut multi = QuotaBucket {
-        bucket_key: "slot:shared-a".into(),
-        provider: "prov".into(),
-        surface: "prov:prod".into(),
-        bucket_id: "shared-a".into(),
-        remaining_fraction: Some(0.80),
-        reset_time_ms: Some(now_ms + 300_000),
-        updated_ms: now_ms,
-        ..Default::default()
-    };
-    let mut meta = QuotaBucketMeta {
-        regime: Some(QuotaRegime::SharedGuardrail),
-        errors_429_tracked: Some(true),
-        utilization_pct_15m: Some(40.0), // 0.60 headroom
-        guardrail: Some(QuotaGuardrail {
-            slot_id: "shared-a".into(),
-            updated_ms: now_ms,
-            dims: QuotaGuardrailDims {
-                qps: GuardrailDim::compute(3.0, 16.0, 1.0, 0.25).unwrap(), // 0.75 prox -> 0.25 headroom
-                input_tps: GuardrailDim::compute(10.0, 400.0, 10.0, 0.25).unwrap(),
-                uncached_input_tps: Some(
-                    GuardrailDim::compute(80.0, 400.0, 10.0, 0.25).unwrap(), // 0.80 prox -> 0.20 headroom
-                ),
-                output_tps: GuardrailDim::compute(1.0, 100.0, 10.0, 0.25).unwrap(),
-            },
-            ..Default::default()
-        }),
-        dial: Some(QuotaDialSignal {
-            source: "pool".into(),
-            ratio: Some(0.82), // 0.18 headroom
-            ts_ms: Some(now_ms),
-            ..Default::default()
-        }),
-        metrics_5m: vec![QuotaMetric5m {
-            id: "uncached_input_tps".into(),
-            usage: Some(88.0),
-            level: Some(100.0), // 0.12 headroom
-            ts_ms: Some(now_ms),
-            ..Default::default()
+        errors_429_tracked: true,
+        circuit_open_until_ms: None,
+        constraints: vec![QuotaConstraint::Unmetered {
+            id: "default".into(),
+            reason: UnmeteredReason::DynamicSharedQuota,
         }],
-        ..Default::default()
+        health_signals: None,
+        meta: None,
     };
-    multi.set_typed_meta(&meta).unwrap();
-    approx(multi.effective_headroom_fraction(now_ms), 0.12);
-    assert_eq!(multi.active_block_until_ms(now_ms, 30_000), None);
+    assert_eq!(fresh_headroom(&unmetered), None);
 
-    // Stale metric falls back to dial (0.18); stale dial falls back to guardrail
-    // uncached_input_tps (0.20), and clearing it falls back to guardrail QPS (0.25).
-    meta.metrics_5m[0].ts_ms = Some(now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1);
-    multi.set_typed_meta(&meta).unwrap();
-    approx(multi.effective_headroom_fraction(now_ms), 0.18);
-    meta.dial.as_mut().unwrap().ts_ms = Some(now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1);
-    multi.set_typed_meta(&meta).unwrap();
-    approx(multi.effective_headroom_fraction(now_ms), 0.20);
-    meta.guardrail.as_mut().unwrap().dims.uncached_input_tps = None;
-    multi.set_typed_meta(&meta).unwrap();
-    approx(multi.effective_headroom_fraction(now_ms), 0.25);
+    let expired = rolling_profile(
+        "prov:expired",
+        "prov",
+        "api",
+        Some(0.0),
+        None,
+        Some(now_ms - 1_000),
+        now_ms - 2_000,
+    );
+    assert_eq!(fresh_headroom(&expired), None);
 
-    // `read_normalized_store_buckets` prefers the tightest metered bucket (e.g. `slot:shared-a`)
-    // over an unmetered primary bucket when neither is blocking, and prefers blocking over both.
+    let stale = rolling_profile(
+        "prov:stale",
+        "prov",
+        "api",
+        Some(0.05),
+        None,
+        None,
+        now_ms - DEFAULT_QUOTA_STALE_AFTER_MS - 1,
+    );
+    assert_eq!(fresh_headroom(&stale), None);
+
+    // Multi-constraint profile selects the tightest fresh constraint across RollingBudget (0.80)
+    // and SharedPoolGuardrail axes (qps 0.25 headroom vs uncached_input_tps 0.20 headroom).
+    let mut multi = rolling_profile(
+        "slot:shared-a",
+        "prov",
+        "prov:prod",
+        Some(0.80),
+        None,
+        Some(now_ms + 300_000),
+        now_ms,
+    );
+    multi.pool_kind = QuotaPoolKind::Slot;
+    multi.sharing_scope = SharingScope::SharedPool;
+    multi.bucket_id = "shared-a".into();
+    multi.constraints.push(QuotaConstraint::SharedPoolGuardrail {
+        id: "shared-a".into(),
+        window_ms: 300_000,
+        sample_ts_ms: Some(now_ms),
+        require_overload: true,
+        endpoint_overloaded: Some(false),
+        overload_error_rate: None,
+        clamp_hours: None,
+        upstream_lag_ms: None,
+        volume_floor_met: Some(true),
+        would_trigger: Some(false),
+        completeness: GuardrailCompleteness::UpstreamOnly,
+        axes: vec![
+            GuardrailAxis::from_series(
+                GuardrailAxisKind::Qps,
+                Some("req/s".into()),
+                CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                CapabilityValue::reported(3.0, now_ms),
+                CapabilityValue::reported(16.0, now_ms),
+                Some(0.25),
+                Some(1.0),
+            ),
+            GuardrailAxis::from_series(
+                GuardrailAxisKind::UncachedInputTps,
+                Some("tok/s".into()),
+                CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+                CapabilityValue::reported(80.0, now_ms),
+                CapabilityValue::reported(400.0, now_ms),
+                Some(0.25),
+                Some(10.0),
+            ),
+        ],
+    });
+    approx(fresh_headroom(&multi), 0.20);
+    assert_eq!(multi.routing_block_until_ms(now_ms, 30_000), None);
+
+    // `read_normalized_store_profiles` prefers the tightest metered profile (`slot:shared-a`)
+    // over an unmetered primary profile when neither is blocking.
     let store = impromptu_store::in_memory_store();
     let caller = Caller::new("test");
     let model = Model {
@@ -1954,21 +1524,11 @@ fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_g
         ..Default::default()
     });
     upsert_models_for_provider(&store, &caller, "prov", &[model], now_ms).unwrap();
-    upsert_quota_bucket(
-        &store,
-        &caller,
-        QuotaBucket {
-            bucket_key: "prov:internal".into(),
-            provider: "prov".into(),
-            bucket_id: "internal".into(),
-            no_limit: true,
-            updated_ms: now_ms,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    upsert_quota_bucket(&store, &caller, multi.clone()).unwrap();
-    let resolved = read_normalized_store_buckets(
+    let mut prov_internal = unmetered;
+    prov_internal.bucket_key = "prov:internal".into();
+    prov_internal.bucket_id = "internal".into();
+    ingest_quota(&store, &caller, &[prov_internal, multi.clone()], &[]).unwrap();
+    let resolved = read_normalized_store_profiles(
         Some(&store),
         &["shared-a-high".to_string()],
         now_ms as u64,
@@ -1976,23 +1536,22 @@ fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_g
     );
     assert_eq!(resolved.get("shared-a-high").unwrap().bucket_key, "slot:shared-a");
 
-    // Blocking bucket reports 0.0 headroom and enriches `trace.quota_cooldown` with `headroom_fraction`.
-    meta.circuit_open_until_ms = Some(now_ms + 45_000);
-    multi.set_typed_meta(&meta).unwrap();
-    approx(multi.effective_headroom_fraction(now_ms), 0.0);
-    assert_eq!(multi.active_block_until_ms(now_ms, 30_000), Some(now_ms + 45_000));
-    let mut buckets = BTreeMap::new();
-    buckets.insert("shared-a-high".to_string(), multi);
+    // Blocking profile reports 0.0 headroom and enriches `trace.quota_cooldown` with `headroom_fraction`.
+    multi.circuit_open_until_ms = Some(now_ms + 45_000);
+    approx(fresh_headroom(&multi), 0.0);
+    assert_eq!(multi.routing_block_until_ms(now_ms, 30_000), Some(now_ms + 45_000));
+    let mut profiles = BTreeMap::new();
+    profiles.insert("shared-a-high".to_string(), multi);
     let empty_marks = BTreeMap::new();
     let empty_cleared = BTreeMap::new();
     let dec = QuotaGuard::default()
-        .evaluate_with_buckets(
+        .evaluate_with_profiles(
             "model.call",
             &json!({ "model": "shared-a-high" }),
             QuotaBudget::default(),
             QuotaEvalCtx {
                 marks: &empty_marks,
-                buckets: &buckets,
+                profiles: &profiles,
                 cleared: &empty_cleared,
                 now_ms: now_ms as u64,
             },
@@ -2020,3 +1579,4 @@ fn effective_headroom_fraction_tightest_bucket_selection_and_solo_preset_quota_g
     assert_eq!(qg.max_total_tokens, Some(2_000_000));
     assert!((qg.warn_at_ratio - 0.75).abs() < 1e-9);
 }
+
