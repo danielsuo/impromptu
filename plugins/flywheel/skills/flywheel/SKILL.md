@@ -99,16 +99,22 @@ change when contracts shift.
 Apply before coding and during R1 review whenever touching coordination across
 `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
 `agents/*/AGENT.md`, or skills (enforced statically by `verifiers/doctor.sh` +
-`imp inspect arch --check` and out-of-band by periodic `arch-semantic` sweeps):
+`imp inspect arch --check` and out-of-band by bounded
+`builtin:coordination_axioms` health sweeps and periodic `arch-semantic`
+sweeps):
 
 1.  **Axiom 1 — One Fact, One Owner, Typed Nodes & Edges**: Every coordination
-    fact has one canonical representation and one owning plugin. Every `Node`
-    and `Edge` uses a non-empty registered `NodeKind` / `EdgeKind`
-    (`replies_to`, `about`, `depends_on`, `subtask_of`, `assigned_to`,
-    `approves`, `requests_changes`, `derived_from` — never `""`, legacy
-    `reply_to`, or multi-field/opposite-polarity mirrors). `node.owner` is
-    immutable creator; `assigned_to` is sole current assignee; `status:<s>` is
-    sole lifecycle state; a goal is a parent task with subtasks.
+    fact has one canonical representation and one owning plugin (`plugins/tasks`
+    is sole owner of the task lifecycle, `task_*` tools, and `depends_on` DAG).
+    Every `Node` and `Edge` registers in `GraphSchemaRegistry` with a non-empty
+    `NodeKind` / `EdgeKind` (`replies_to`, `about`, `depends_on`, `subtask_of`,
+    `assigned_to`, `review_by`, `working_on`, `claims`, `approves`,
+    `requests_changes`, `derived_from` — never untyped `""` or retired
+    `reply_to`). Task-to-task prerequisites are always typed `depends_on` edges
+    (never prose-only `task-*` in `parked_reason`/`blocked_reason`, reserved for
+    human/external waits). `node.owner` is immutable creator; `assigned_to` is
+    sole current assignee; `status:<s>` is sole lifecycle state; a goal is a
+    parent task with `subtask_of` children.
 2.  **Axiom 2 — Pure `O(1)` Commit Gates, Out-of-Band Side Effects**:
     `store.commit.before` runs only fast, deterministic, in-Store safety and
     state-machine checks (`<= 4` gates: `ProtectedWrites`+`Rbac`, `TaskDag`,
@@ -133,9 +139,9 @@ Apply before coding and during R1 review whenever touching coordination across
     Carry Only Judgment**: State/trust invariants live in Rust gates and types;
     thresholds/caps/modes live in one canonical TOML table (never duplicated
     across `[plugins.x]` and `[x]`); role intent lives in versioned
-    `agents/<role>/AGENT.md` (`<= 40` lines / `<= 550` tokens each, zero dead
+    `agents/<role>/AGENT.md` (`<= 60` lines / `<= 800` tokens each, zero dead
     mode branches, zero tool-schema repetition), with detailed procedures loaded
-    progressively from skills.
+    progressively from `SKILL.md` (`<= 300` lines each).
 
 ## 3. Kernel, Architecture & Containment Invariants
 

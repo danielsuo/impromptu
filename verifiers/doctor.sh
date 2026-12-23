@@ -5048,7 +5048,12 @@ if not (_pg_dir / "_path_guards.py").is_file():
 else:
     if str(_pg_dir) not in sys.path:
         sys.path.insert(0, str(_pg_dir))
-    from _path_guards import scan_path_encoded_files  # noqa: E402
+    from _path_guards import (  # noqa: E402
+        scan_commit_before_hooks,
+        scan_path_encoded_files,
+        scan_role_prompt_budgets,
+        scan_typed_edge_writes,
+    )
 
     _pg_tops = (
         [ui_dir] + plugin_ui_dirs
@@ -5063,6 +5068,34 @@ else:
     ):
         add_finding(_pg_cat, _pg_loc, _pg_msg)
 
+    # 13: Coordination axiom regression gates (Axioms 1, 2 & 5):
+    #   - 13a `[commit-before-ratchet]`: subtraction-only `<=` cap + frozen
+    #     allowlist on `store.commit.before` hooks (zero new before-commit hooks
+    #     or in-gate subprocesses; removing hooks always passes).
+    #   - 13b `[typed-edge-writes]`: ban untyped (`kind: None`/`""`) and legacy
+    #     `"reply_to"` edge writes in `plugins/` & `ui/` production sources
+    #     (read-compat matchers, delete cleanups, and tests remain allowed).
+    #   - 13c `[role-prompt-budget]`: enforce `<= 60` lines / `<= 800` tokens on
+    #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
+    #     capped separately).
+    if not ui_only:
+        for _ax_cat, _ax_loc, _ax_msg in scan_commit_before_hooks(
+            root,
+            [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"],
+        ):
+            add_finding(_ax_cat, _ax_loc, _ax_msg)
+        _rp_findings, _, _ = scan_role_prompt_budgets(root)
+        for _ax_cat, _ax_loc, _ax_msg in _rp_findings:
+            add_finding(_ax_cat, _ax_loc, _ax_msg)
+    _edge_tops = [ui_dir] + plugin_ui_dirs if ui_only else [root / "plugins", ui_dir]
+    for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
+        root,
+        _edge_tops,
+        include_rust=not ui_only,
+        include_ts=True,
+    ):
+        add_finding(_ax_cat, _ax_loc, _ax_msg)
+
 if arch_warnings:
     by_warn: dict[str, list[tuple[str, str]]] = {}
     for cat, loc, detail in arch_warnings:
@@ -5072,7 +5105,12 @@ if arch_warnings:
         for loc, detail in items:
             print(f"      - {loc}: {detail}")
 
-_HARD_FAIL_CATEGORIES = frozenset({"probe-route-compat"})
+_HARD_FAIL_CATEGORIES = frozenset({
+    "probe-route-compat",
+    "commit-before-ratchet",
+    "typed-edge-writes",
+    "role-prompt-budget",
+})
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")
 if not arch_findings:

@@ -2214,3 +2214,20 @@ async fn probe(client: &Client, base: &str, base_url: &str, port: u16) {
     let (ok, out) = run_doctor(true, "", false);
     assert!(!ok && out.contains("GET /"), "missing fallback for GET / must fail:\n{out}");
 }
+
+#[test]
+fn classify_promote_failure_attributes_coordination_axiom_doctor_gates() {
+    for gate in [
+        "[commit-before-ratchet] plugins/x/src/lib.rs:1: unapproved hook",
+        "[typed-edge-writes] plugins/x/src/lib.rs:2: untyped PutEdge",
+        "[role-prompt-budget] agents/lead/AGENT.md: 61 lines exceeds budget",
+        "[stock-prompt-ban] adapter/swarm/src/start_swarm.rs:1: inline STOCK_PROMPT_MARKERS is banned",
+    ] {
+        let cls = classify_promote_failure(&format!("promotion verify failed:\n{gate}"));
+        assert_eq!(
+            cls.culprit_class.as_deref(),
+            Some("gate_doctor"),
+            "gate line: {gate}"
+        );
+    }
+}

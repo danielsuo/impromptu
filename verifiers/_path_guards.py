@@ -21,7 +21,8 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-from typing import Iterable
+import tomllib
+from typing import Iterable, Mapping
 
 SKIP_DIRS = frozenset({"target", ".git", ".jj", "__pycache__", "node_modules"})
 
@@ -260,8 +261,12 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
   return parts
 
 
-def mask_rust_comments_and_literals(text: str) -> str:
-  """Masks Rust comments, strings, and char literals, keeping offsets/lines."""
+def mask_rust_comments_and_literals(
+    text: str,
+    *,
+    keep_strings: bool = False,
+) -> str:
+  """Masks Rust comments (and string/char literals unless ``keep_strings``)."""
   out: list[str] = []
   n = len(text)
   i = 0
@@ -306,7 +311,11 @@ def mask_rust_comments_and_literals(text: str) -> str:
         end_seq = '"' + ("#" * hashes)
         idx = text.find(end_seq, j + 1)
         stop = n if idx == -1 else idx + len(end_seq)
-        out.append(_blank_preserving_newlines(text[i:stop]))
+        out.append(
+            text[i:stop]
+            if keep_strings
+            else _blank_preserving_newlines(text[i:stop])
+        )
         i = stop
         continue
     # Normal, byte, and C strings: "...", b"...", c"..."
@@ -323,7 +332,11 @@ def mask_rust_comments_and_literals(text: str) -> str:
           break
         else:
           i += 1
-      out.append(_blank_preserving_newlines(text[start:i]))
+      out.append(
+          text[start:i]
+          if keep_strings
+          else _blank_preserving_newlines(text[start:i])
+      )
       continue
     # Char literals (avoid matching lifetimes like `'a` or `'static`).
     if ch == "'" and i + 1 < n:
@@ -1166,3 +1179,1157 @@ def scan_path_encoded_files(
               )
           )
   return out
+
+
+# ---------------------------------------------------------------------------
+# Coordination axiom regression guards (Axioms 1, 2 & 5):
+#   - `[commit-before-ratchet]`: `<=` ceiling + frozen per-file/group allowlist
+#     on `store.commit.before` hook registrations (and zero new subprocesses in
+#     before-commit gate modules). Removing hooks is always rewarded.
+#   - `[typed-edge-writes]`: ban untyped (`kind: None` / `""`) and retired
+#     `"reply_to"` edge writes across production Rust and TypeScript/JS sources
+#     while allowing legacy read-compat matchers, delete cleanups, and tests.
+#   - `[role-prompt-budget]`: enforce `<= 60` lines and `<= 800` estimated
+#     tokens on versioned `agents/*/AGENT.md` role prompts.
+# ---------------------------------------------------------------------------
+
+COMMIT_BEFORE_TOPIC = "store.commit.before"
+RETIRED_EDGE_WRITE_KINDS = frozenset({"reply_to"})
+
+MAX_OSS_COMMIT_BEFORE_HOOKS = 10  # target: <= 4 pure O(1) commit gates
+TARGET_OSS_COMMIT_BEFORE_HOOKS = 4
+
+OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = {
+    "plugins/store/src/policy.rs": 1,
+    "plugins/services/src/rbac.rs": 1,
+    "plugins/tasks/src/dag.rs": 1,
+    "plugins/flywheel/src/landing_gate.rs": 1,
+    "plugins/swarm/src/lib.rs": 1,
+    "plugins/swarm/src/review_gate.rs": 1,
+    "plugins/swarm/src/path_locks.rs": 1,
+    "plugins/swarm/src/attention_cap.rs": 1,
+    "plugins/swarm/src/channel_policy.rs": 1,
+    "plugins/swarm/src/goal_sync.rs": 1,
+}
+
+OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS: Mapping[str, int] = {
+    "plugins/services/src/rbac.rs": 1,
+    "plugins/tasks/src/tools.rs": 1,
+    "plugins/flywheel/src/lib.rs": 1,
+}
+
+OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS: Mapping[str, int] = {
+    # Pre-existing optional `verify_submitted_cmd` hook in LandingGate.
+    "plugins/flywheel/src/landing_gate.rs": 1,
+}
+
+OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
+    ("plugins/store/plugin.toml", "protected_writes"),
+    ("plugins/services/plugin.toml", "rbac"),
+    ("plugins/tasks/plugin.toml", "task_dag"),
+    ("plugins/flywheel/plugin.toml", "landing_gate"),
+    ("plugins/swarm/plugin.toml", "review_gate"),
+    ("plugins/swarm/plugin.toml", "path_locks"),
+    ("plugins/swarm/plugin.toml", "attention_cap"),
+    ("plugins/swarm/plugin.toml", "channel_policy"),
+    ("plugins/swarm/plugin.toml", "goal_sync"),
+})
+
+OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS: Mapping[str, int] = {
+    "plugins/services/plugin.toml": 1,
+    "plugins/tasks/plugin.toml": 1,
+    "plugins/flywheel/plugin.toml": 1,
+    "plugins/swarm/plugin.toml": 1,
+}
+
+OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS: frozenset[str] = frozenset(
+    OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS.keys()
+)
+
+# Substrate-only untyped `Store::edge_put` definition and raw Store tool/CLI
+# pass-throughs (kept until strict `GraphSchemaRegistry` flips on); plus one
+# grandfathered non-coordination plugin write site (`<= 1`, subtraction-only).
+OSS_ALLOWED_UNTYPED_PUT_EDGE_RS: Mapping[str, int] = {
+    "plugins/store/src/store.rs": 1,
+}
+OSS_ALLOWED_UNTYPED_EDGE_PUT_RS: Mapping[str, int] = {
+    "plugins/store/src/tools.rs": 2,
+    "plugins/store/src/bin/store.rs": 1,
+}
+OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS: Mapping[str, int] = {
+    "plugins/github/src/store_sync.rs": 1,
+}
+OSS_ALLOWED_LEGACY_PUT_EDGE_TS: Mapping[str, int] = {
+    "plugins/swarm/ui/graph.ts": 1,
+}
+
+MAX_ROLE_PROMPT_LINES = 60
+MAX_ROLE_PROMPT_TOKENS = 800
+# Non-swarm general-purpose Chief-of-Staff persona overlay cap (`<=` ceiling).
+OSS_ROLE_PROMPT_OVERRIDES: Mapping[str, tuple[int, int]] = {
+    "cos": (120, 1500),
+}
+
+_EDGE_SKIP_DIRS = SKIP_DIRS | frozenset(
+    {"dist", "tests", "benches", "examples", "fixtures", "testdata"}
+)
+_RS_CONST_STR_RE = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
+    r'(?:r(#*)"(.*?)"\2|"((?:\\.|[^"\\])*)")\s*;',
+    re.S,
+)
+_RS_CONST_IDENT_RE = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
+    r"([A-Za-z_][A-Za-z0-9_:]*)\s*;"
+)
+_RS_CONST_SLICE_RE = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*(?:'static\s+)?\[\s*&\s*(?:'static\s+)?str\s*\]\s*=\s*"
+    r"&?\s*\[([^\]]*)\]\s*;",
+    re.S,
+)
+_RS_STR_LIT_RE = re.compile(r'r(#*)"(.*?)"\1|"((?:\\.|[^"\\])*)"', re.S)
+_COMMIT_BEFORE_FAST_RE = re.compile(
+    r"EVENT_STORE_COMMIT_BEFORE|store\.commit\.before"
+    r'|r?#*"(?:s(?:t(?:o(?:r(?:e(?:\.(?:c(?:o(?:m(?:m(?:i(?:t(?:\.(?:b(?:e(?:f(?:o(?:r(?:e)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?\*"'
+)
+_TS_STR_LIT_RE = re.compile(
+    r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`', re.S
+)
+_TS_CONST_STR_RE = re.compile(
+    r"\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*"
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`)'
+)
+
+
+def is_prod_rust_path(rel: str) -> bool:
+  """Returns True when ``rel`` is a production (non-test/bench) Rust source."""
+  parts = rel.split("/")
+  if any(seg in ("tests", "benches", "examples", "fixtures", "testdata") for seg in parts[:-1]):
+    return False
+  fn = parts[-1]
+  return fn.endswith(".rs") and not fn.endswith(("_test.rs", "_tests.rs"))
+
+
+def is_prod_ts_path(rel: str) -> bool:
+  """Returns True when ``rel`` is a production (non-test/dist) TS/JS source."""
+  parts = rel.split("/")
+  if any(
+      seg in ("dist", "tests", "__tests__", "node_modules", "fixtures", "testdata")
+      for seg in parts[:-1]
+  ):
+    return False
+  fn = parts[-1]
+  if fn.endswith((".d.ts", ".test.ts", ".spec.ts", ".test.js", ".spec.js", ".min.js")):
+    return False
+  return fn.endswith((".ts", ".js", ".mjs"))
+
+
+def mask_rust_prod_pair(text: str) -> tuple[str, str]:
+  """Returns ``(prod_clean, prod_with_strings)`` with test items masked."""
+  raw_clean = mask_rust_comments_and_literals(text, keep_strings=False)
+  prod_clean = mask_rust_cfg_test(raw_clean)
+  with_strings = list(mask_rust_comments_and_literals(text, keep_strings=True))
+  # Blank every index that ``mask_rust_cfg_test`` erased from ``raw_clean``,
+  # plus any string literals nested inside that erased ``#[cfg(test)]`` span.
+  n = len(raw_clean)
+  i = 0
+  while i < n:
+    if raw_clean[i] == "#":
+      j = i + 1
+      while j < n and raw_clean[j].isspace():
+        j += 1
+      if j < n and raw_clean[j] == "[":
+        close_b = _find_matching(raw_clean, j, "[", "]")
+        if close_b != -1:
+          attr = raw_clean[j + 1 : close_b].strip()
+          if re.match(r"^cfg\s*\(", attr):
+            op = attr.index("(")
+            cp = _find_matching(attr, op, "(", ")")
+            if cp == len(attr) - 1 and _is_test_only_cfg(attr[op + 1 : cp]):
+              end = _find_rust_item_end(raw_clean, close_b + 1)
+              for k in range(i, end):
+                if with_strings[k] != "\n":
+                  with_strings[k] = " "
+              i = end
+              continue
+    i += 1
+  return prod_clean, "".join(with_strings)
+
+
+def topic_matches_commit_before(pattern: str) -> bool:
+  """Returns True when event topic/wildcard ``pattern`` matches before-commit."""
+  p = pattern.strip()
+  if not p:
+    return False
+  if p in (COMMIT_BEFORE_TOPIC, "*", "store.*", "store.commit.*"):
+    return True
+  if p.endswith("*"):
+    prefix = p[:-1]
+    return COMMIT_BEFORE_TOPIC.startswith(prefix)
+  return False
+
+
+def _collect_commit_before_idents(prod_str: str) -> set[str]:
+  """Collects Rust identifiers referring to ``store.commit.before`` in file."""
+  idents: set[str] = {"EVENT_STORE_COMMIT_BEFORE"}
+  for m in _RS_CONST_STR_RE.finditer(prod_str):
+    val = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+    if topic_matches_commit_before(val):
+      idents.add(m.group(1))
+  # Propagate simple `const X: &str = EVENT_STORE_COMMIT_BEFORE;` and `use ... as Y;`.
+  for m in re.finditer(
+      r"\bEVENT_STORE_COMMIT_BEFORE\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b", prod_str
+  ):
+    idents.add(m.group(1))
+  changed = True
+  while changed:
+    changed = False
+    for m in _RS_CONST_IDENT_RE.finditer(prod_str):
+      name, rhs = m.group(1), m.group(2).split("::")[-1]
+      if rhs in idents and name not in idents:
+        idents.add(name)
+        changed = True
+  for m in _RS_CONST_SLICE_RE.finditer(prod_str):
+    if _expr_has_commit_before(m.group(2), idents):
+      idents.add(m.group(1))
+  return idents
+
+
+def _expr_has_commit_before(expr: str, idents: set[str]) -> bool:
+  """Returns True if Rust topic expression contains ``store.commit.before``."""
+  for sm in _RS_STR_LIT_RE.finditer(expr):
+    val = sm.group(2) if sm.group(2) is not None else (sm.group(3) or "")
+    if topic_matches_commit_before(val):
+      return True
+  stripped = _RS_STR_LIT_RE.sub(" ", expr)
+  for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_:]*", stripped):
+    tail = tok.split("::")[-1]
+    if tail in idents:
+      return True
+  return False
+
+
+def collect_commit_before_hooks(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+) -> tuple[
+    list[tuple[str, int]],
+    list[tuple[str, int]],
+    list[tuple[str, str]],
+    list[tuple[str, str]],
+    list[str],
+    dict[str, list[int]],
+]:
+  """Collects production ``store.commit.before`` hooks across ``tops``.
+
+  Returns:
+    Tuple ``(rs_hooks, rs_callbacks, toml_groups, toml_callbacks,
+    toml_consumes, subprocess_in_hook_files)``.
+  """
+  rs_hooks: list[tuple[str, int]] = []
+  rs_callbacks: list[tuple[str, int]] = []
+  toml_groups: list[tuple[str, str]] = []
+  toml_callbacks: list[tuple[str, str]] = []
+  toml_consumes: list[str] = []
+  subprocess_by_file: dict[str, list[int]] = {}
+  visited: set[str] = set()
+
+  func_on_re = re.compile(r"\bFunc\s*::\s*(?:on|on_priority)\s*\(")
+  cb_spec_re = re.compile(r"\bCallbackSpec\s*\{")
+  subproc_re = re.compile(r"\bCommand\s*::\s*new\s*\(")
+
+  for top in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
+      dp = pathlib.Path(dirpath)
+      for fn in sorted(filenames):
+        fpath = dp / fn
+        rel = fpath.relative_to(root).as_posix()
+        if rel in visited:
+          continue
+        visited.add(rel)
+
+        if fn == "plugin.toml":
+          try:
+            data = tomllib.loads(fpath.read_text(encoding="utf-8"))
+          except (OSError, tomllib.TOMLDecodeError):
+            continue
+          consumes = data.get("consumes")
+          if isinstance(consumes, list) and any(
+              isinstance(t, str) and topic_matches_commit_before(t)
+              for t in consumes
+          ):
+            toml_consumes.append(rel)
+          top_cbs = data.get("callbacks")
+          if isinstance(top_cbs, list):
+            for cb in top_cbs:
+              if (
+                  isinstance(cb, dict)
+                  and isinstance(cb.get("pattern"), str)
+                  and str(cb.get("mode", "blocking")).strip() != "observe"
+              ):
+                if topic_matches_commit_before(cb["pattern"]):
+                  toml_callbacks.append((rel, cb["pattern"]))
+          groups = data.get("groups")
+          if isinstance(groups, list):
+            for grp in groups:
+              if not isinstance(grp, dict):
+                continue
+              gname = str(grp.get("name", "")).strip()
+              on_list = grp.get("on")
+              if isinstance(on_list, list) and any(
+                  isinstance(t, str) and topic_matches_commit_before(t)
+                  for t in on_list
+              ):
+                toml_groups.append((rel, gname))
+              gcbs = grp.get("callbacks")
+              if isinstance(gcbs, list):
+                for cb in gcbs:
+                  if (
+                      isinstance(cb, dict)
+                      and isinstance(cb.get("pattern"), str)
+                      and str(cb.get("mode", "blocking")).strip() != "observe"
+                  ):
+                    if topic_matches_commit_before(cb["pattern"]):
+                      toml_callbacks.append((rel, cb["pattern"]))
+          continue
+
+        if not is_prod_rust_path(rel):
+          continue
+        try:
+          text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+          continue
+        if not _COMMIT_BEFORE_FAST_RE.search(text):
+          continue
+        if "Func" not in text and "CallbackSpec" not in text:
+          continue
+        prod_clean, prod_str = mask_rust_prod_pair(text)
+        cb_idents = _collect_commit_before_idents(prod_str)
+        file_has_hook = False
+
+        for fm in func_on_re.finditer(prod_clean):
+          open_p = fm.end() - 1
+          close_p = _find_matching(prod_clean, open_p, "(", ")")
+          if close_p == -1:
+            continue
+          # Split arguments on prod_clean so strings/commas never mis-split.
+          clean_args = _split_top_level(prod_clean[open_p + 1 : close_p])
+          if len(clean_args) < 2:
+            continue
+          # Compute exact slice for the 2nd argument (`topics`).
+          arg0_len = len(clean_args[0])
+          arg1_start = open_p + 1 + arg0_len + 1
+          arg1_end = arg1_start + len(clean_args[1])
+          topics_expr = prod_str[arg1_start:arg1_end]
+          if _expr_has_commit_before(topics_expr, cb_idents):
+            rs_hooks.append((rel, _line_of(text, fm.start())))
+            file_has_hook = True
+
+        for cm in cb_spec_re.finditer(prod_clean):
+          open_b = cm.end() - 1
+          close_b = _find_matching(prod_clean, open_b, "{", "}")
+          if close_b == -1:
+            continue
+          body_str = prod_str[open_b + 1 : close_b]
+          pm = re.search(r"\bpattern\s*:\s*([^,}]+)", body_str)
+          if pm and _expr_has_commit_before(pm.group(1), cb_idents):
+            rs_callbacks.append((rel, _line_of(text, cm.start())))
+
+        if file_has_hook:
+          lines = [
+              _line_of(text, sm.start())
+              for sm in subproc_re.finditer(prod_clean)
+          ]
+          if lines:
+            subprocess_by_file[rel] = lines
+
+  return (
+      rs_hooks,
+      rs_callbacks,
+      toml_groups,
+      toml_callbacks,
+      toml_consumes,
+      subprocess_by_file,
+  )
+
+
+def scan_commit_before_hooks(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    max_hooks: int = MAX_OSS_COMMIT_BEFORE_HOOKS,
+    approved_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_RS,
+    approved_callbacks_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS,
+    approved_groups: frozenset[tuple[str, str]] = OSS_APPROVED_COMMIT_BEFORE_GROUPS,
+    approved_callback_manifests: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS,
+    approved_consumes_manifests: frozenset[str] = OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS,
+    approved_subprocess_rs: Mapping[str, int] = OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS,
+) -> list[tuple[str, str, str]]:
+  """Enforces subtraction-only ``<=`` ratchet on ``store.commit.before`` hooks."""
+  (
+      rs_hooks,
+      rs_callbacks,
+      toml_groups,
+      toml_callbacks,
+      toml_consumes,
+      subprocess_by_file,
+  ) = collect_commit_before_hooks(root, tops)
+  findings: list[tuple[str, str, str]] = []
+
+  if len(rs_hooks) > max_hooks:
+    findings.append((
+        "commit-before-ratchet",
+        "plugins",
+        (
+            f"`store.commit.before` hook count {len(rs_hooks)} exceeds ratchet"
+            f" ceiling <= {max_hooks} (Axiom 2: pure O(1) commit gates only;"
+            " validate schemas via GraphSchemaRegistry or run side effects"
+            " out-of-band)"
+        ),
+    ))
+
+  per_rs: dict[str, list[int]] = {}
+  for rel, ln in rs_hooks:
+    per_rs.setdefault(rel, []).append(ln)
+  for rel, lines in sorted(per_rs.items()):
+    cap = approved_rs.get(rel, 0)
+    if cap == 0:
+      for ln in lines:
+        findings.append((
+            "commit-before-ratchet",
+            f"{rel}:{ln}",
+            (
+                "unapproved new `store.commit.before` hook registration (Axiom"
+                " 2: register schemas on ProtectedWrites/GraphSchemaRegistry or"
+                " move side effects to `store.commit.after` / background tasks)"
+            ),
+        ))
+    elif len(lines) > cap:
+      for ln in lines[cap:]:
+        findings.append((
+            "commit-before-ratchet",
+            f"{rel}:{ln}",
+            (
+                f"`store.commit.before` hook count in file ({len(lines)})"
+                f" exceeds ratchet ceiling <= {cap}"
+            ),
+        ))
+
+  per_cb_rs: dict[str, list[int]] = {}
+  for rel, ln in rs_callbacks:
+    per_cb_rs.setdefault(rel, []).append(ln)
+  for rel, lines in sorted(per_cb_rs.items()):
+    cap = approved_callbacks_rs.get(rel, 0)
+    if len(lines) > cap:
+      for ln in lines[cap:]:
+        findings.append((
+            "commit-before-ratchet",
+            f"{rel}:{ln}",
+            (
+                "unapproved `store.commit.before` OOP CallbackSpec registration"
+                f" (count {len(lines)} > ceiling {cap}; Axiom 2)"
+            ),
+        ))
+
+  for rel, gname in toml_groups:
+    if (rel, gname) not in approved_groups:
+      findings.append((
+          "commit-before-ratchet",
+          rel,
+          (
+              f"unapproved `store.commit.before` group `{gname}` in plugin"
+              " manifest (Axiom 2 ratchet)"
+          ),
+      ))
+  if len(toml_groups) > len(approved_groups):
+    findings.append((
+        "commit-before-ratchet",
+        "plugins",
+        (
+            f"manifest `store.commit.before` group count {len(toml_groups)}"
+            f" exceeds ratchet ceiling <= {len(approved_groups)}"
+        ),
+    ))
+
+  per_cb_toml: dict[str, list[str]] = {}
+  for rel, pat in toml_callbacks:
+    per_cb_toml.setdefault(rel, []).append(pat)
+  for rel, pats in sorted(per_cb_toml.items()):
+    cap = approved_callback_manifests.get(rel, 0)
+    if len(pats) > cap:
+      findings.append((
+          "commit-before-ratchet",
+          rel,
+          (
+              f"unapproved `store.commit.before` [[callbacks]] entry"
+              f" (count {len(pats)} > ceiling {cap}; Axiom 2)"
+          ),
+      ))
+
+  for rel in toml_consumes:
+    if rel not in approved_consumes_manifests:
+      findings.append((
+          "commit-before-ratchet",
+          rel,
+          "unapproved `store.commit.before` in manifest `consumes` (Axiom 2)",
+      ))
+
+  for rel, lines in sorted(subprocess_by_file.items()):
+    cap = approved_subprocess_rs.get(rel, 0)
+    if len(lines) > cap:
+      for ln in lines[cap:]:
+        findings.append((
+            "commit-before-ratchet",
+            f"{rel}:{ln}",
+            (
+                "subprocess spawn inside a `store.commit.before` gate module is"
+                " forbidden (Axiom 2: run subprocesses out-of-band and verify"
+                " pre-committed receipts in O(1))"
+            ),
+        ))
+
+  return findings
+
+
+def _decode_rust_str_literal(expr: str) -> str | None:
+  """Extracts a string literal value from a simple Rust string/conversion expr."""
+  s = expr.strip()
+  # Unwrap common wrappers: String::from(...), Cow::Borrowed(...), EdgeKind::new(...)
+  for _ in range(3):
+    m_wrap = re.match(
+        r"^(?:(?:std::(?:string::|borrow::))?(?:String::from|Cow::Borrowed)"
+        r"|(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:EdgeKind::(?:new|parse|try_from)|From::from))"
+        r"\s*\((.*)\)\s*(?:\?|\.unwrap\(\)|\.expect\([^)]*\))?$",
+        s,
+        re.S,
+    )
+    if not m_wrap:
+      break
+    s = m_wrap.group(1).strip()
+  # Strip trailing `.into()`, `.to_string()`, `.to_owned()`, `.as_str()`, etc.
+  s = re.sub(
+      r"(?:\s*\.\s*(?:into|to_string|to_owned|as_str|as_ref|trim)\s*\(\s*\))+$",
+      "",
+      s,
+  ).strip()
+  m = re.match(r'^(?:r(#*)"(.*)"\1|"((?:\\.|[^"\\])*)")$', s, re.S)
+  if not m:
+    return None
+  return m.group(2) if m.group(2) is not None else (m.group(3) or "")
+
+
+def _classify_bad_edge_kind_value(val: str) -> str | None:
+  """Returns reason if ``val`` is empty/whitespace or a retired edge alias."""
+  trimmed = val.strip()
+  if not trimmed:
+    return "empty/untyped edge kind `\"\"` is forbidden (use a canonical typed EdgeKind)"
+  if trimmed.lower() in RETIRED_EDGE_WRITE_KINDS:
+    return (
+        f"retired edge kind `\"{trimmed}\"` is forbidden on writes (use"
+        " canonical `\"replies_to\"`)"
+    )
+  return None
+
+
+def _collect_bad_rust_edge_consts(prod_str: str) -> dict[str, str]:
+  """Maps in-file/imported Rust const identifiers to their bad edge value."""
+  bad: dict[str, str] = {
+      "EDGE_REPLY_TO": "reply_to",
+      "LEGACY_EDGE_REPLY_TO": "reply_to",
+      "EDGE_KIND_REPLY_TO": "reply_to",
+  }
+  for m in _RS_CONST_STR_RE.finditer(prod_str):
+    val = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+    if _classify_bad_edge_kind_value(val) is not None:
+      bad[m.group(1)] = val
+  for m in re.finditer(
+      r"\b(?:EDGE_REPLY_TO|LEGACY_EDGE_REPLY_TO|EDGE_KIND_REPLY_TO)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+      prod_str,
+  ):
+    bad[m.group(1)] = "reply_to"
+  changed = True
+  while changed:
+    changed = False
+    for m in _RS_CONST_IDENT_RE.finditer(prod_str):
+      name, rhs = m.group(1), m.group(2).split("::")[-1]
+      if rhs in bad and name not in bad:
+        bad[name] = bad[rhs]
+        changed = True
+  return bad
+
+
+def _check_rust_edge_kind_expr(
+    expr: str,
+    bad_consts: Mapping[str, str],
+) -> str | None:
+  """Returns violation reason if non-Option edge kind ``expr`` is untyped/legacy."""
+  lit = _decode_rust_str_literal(expr)
+  if lit is not None:
+    return _classify_bad_edge_kind_value(lit)
+  # Strip conversions and check empty constructors / `bad_consts` identifiers.
+  core = re.sub(
+      r"(?:\s*\.\s*(?:into|to_string|to_owned|as_str|as_ref|trim)\s*\(\s*\))+$",
+      "",
+      expr.strip(),
+  ).strip()
+  core = core.lstrip("&").strip()
+  compact = re.sub(r"\s+", "", core)
+  if compact in (
+      "String::new()",
+      "std::string::String::new()",
+      "alloc::string::String::new()",
+      "String::default()",
+      "std::string::String::default()",
+      "alloc::string::String::default()",
+      "Default::default()",
+      "std::default::Default::default()",
+      "core::default::Default::default()",
+  ):
+    return _classify_bad_edge_kind_value("")
+  if re.match(r"^[A-Za-z_][A-Za-z0-9_:]*$", core):
+    tail = core.split("::")[-1]
+    if tail in bad_consts:
+      reason = _classify_bad_edge_kind_value(bad_consts[tail])
+      if reason is not None:
+        return f"{reason} (via `{tail}`)"
+  return None
+
+
+def _is_rust_put_edge_pattern_or_def(
+    prod_clean: str,
+    match_start: int,
+    close_b: int,
+    fields: Mapping[str, str],
+    has_rest: bool,
+) -> bool:
+  """Returns True when ``PutEdge { ... }`` is an enum def or match pattern."""
+  if has_rest:
+    return True
+  # Enum variant definition: `kind: Option<String>` (contains `#[...]` or `<String>`).
+  kind_val = fields.get("kind", "").strip()
+  if re.search(r"\bOption\s*<\s*String\s*>", kind_val):
+    return True
+  # Match / if-let / while-let / let destructuring: `PutEdge { ... } =>` or `=`.
+  after = prod_clean[close_b + 1 : close_b + 80].lstrip()
+  if after.startswith(("=>", "|", "if ")):
+    return True
+  if after.startswith("=") and not after.startswith("=="):
+    return True
+  # Shorthand field binding only (`PutEdge { actor, src, dst, kind }`) when all
+  # fields lack `:` and `if let` / `let` precedes it.
+  before = prod_clean[max(0, match_start - 80) : match_start]
+  if re.search(r"\b(?:if\s+let|while\s+let|let)\s+[A-Za-z0-9_:&*\s]*$", before):
+    return True
+  return False
+
+
+def _parse_struct_fields_paired(
+    clean_body: str,
+    str_body: str,
+) -> tuple[dict[str, str], bool]:
+  """Parses Rust struct fields using ``clean_body`` delimiters and ``str_body`` values."""
+  fields: dict[str, str] = {}
+  has_rest = False
+  offset = 0
+  for clean_part in _split_top_level(clean_body):
+    str_part = str_body[offset : offset + len(clean_part)]
+    offset += len(clean_part) + 1
+    p = clean_part.strip()
+    if not p:
+      continue
+    if p.startswith(".."):
+      has_rest = True
+      continue
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!=)", p)
+    if m:
+      lead = len(clean_part) - len(clean_part.lstrip())
+      val_start = lead + m.end()
+      fields[m.group(1)] = str_part[val_start:].strip()
+  return fields, has_rest
+
+
+def _scan_rust_typed_edge_writes_file(
+    rel: str,
+    text: str,
+    *,
+    allowed_untyped_put_edge_rs: Mapping[str, int],
+    allowed_untyped_edge_put_rs: Mapping[str, int],
+    allowed_legacy_edge_put_kind_rs: Mapping[str, int],
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Scans a single production Rust file for untyped/retired edge writes.
+
+  Returns:
+    ``(findings, grandfathered_legacy_write_count)``.
+  """
+  if (
+      "PutEdge" not in text
+      and "edge_put" not in text
+  ):
+    return [], 0
+  prod_clean, prod_str = mask_rust_prod_pair(text)
+  bad_consts = _collect_bad_rust_edge_consts(prod_str)
+  findings: list[tuple[str, str, str]] = []
+  grandfathered = 0
+
+  # 1. `PutEdge { ... }` struct literal constructions.
+  untyped_put_edge_lines: list[tuple[int, str]] = []
+  for pm in re.finditer(r"\bPutEdge\s*\{", prod_clean):
+    open_b = pm.end() - 1
+    close_b = _find_matching(prod_clean, open_b, "{", "}")
+    if close_b == -1:
+      continue
+    fields_str, has_rest = _parse_struct_fields_paired(
+        prod_clean[open_b + 1 : close_b],
+        prod_str[open_b + 1 : close_b],
+    )
+    if _is_rust_put_edge_pattern_or_def(
+        prod_clean, pm.start(), close_b, fields_str, has_rest
+    ):
+      continue
+    ln = _line_of(text, pm.start())
+    if "kind" not in fields_str:
+      # Shorthand `PutEdge { actor, src, dst, kind }`: check nearby `let kind = ...`.
+      raw_body = prod_clean[open_b + 1 : close_b]
+      if re.search(r"\bkind\b", raw_body):
+        window = prod_str[max(0, pm.start() - 320) : pm.start()]
+        let_matches = list(
+            re.finditer(
+                r"\blet\s+(?:mut\s+)?kind(?:\s*:[^=]+)?=\s*([^;]+);", window
+            )
+        )
+        if let_matches:
+          rhs = let_matches[-1].group(1).strip()
+          if re.match(
+              r"^(?:(?:std::option::)?Option::)?None$|^(?:Default::default\(\))$",
+              rhs,
+          ):
+            untyped_put_edge_lines.append(
+                (ln, "PutEdge with `kind = None` is forbidden (Axiom 1)")
+            )
+          else:
+            sm = re.match(
+                r"^(?:(?:std::option::)?Option::)?Some\s*\((.*)\)$", rhs, re.S
+            )
+            if sm:
+              reason = _check_rust_edge_kind_expr(sm.group(1), bad_consts)
+              if reason:
+                findings.append(("typed-edge-writes", f"{rel}:{ln}", f"PutEdge: {reason}"))
+      continue
+
+    kexpr = fields_str["kind"].strip()
+    if re.match(
+        r"^(?:(?:std::option::)?Option::)?None$|^(?:Default::default\(\))$",
+        kexpr,
+    ):
+      untyped_put_edge_lines.append((
+          ln,
+          (
+              "PutEdge with `kind: None` is forbidden in production sources"
+              " (Axiom 1: supply a canonical non-empty `kind: Some(...)`)"
+          ),
+      ))
+      continue
+    sm = re.match(
+        r"^(?:(?:std::option::)?Option::)?Some\s*\((.*)\)$", kexpr, re.S
+    )
+    if sm:
+      reason = _check_rust_edge_kind_expr(sm.group(1), bad_consts)
+      if reason:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{ln}",
+            f"PutEdge: {reason}",
+        ))
+
+  cap_pe = allowed_untyped_put_edge_rs.get(rel, 0)
+  grandfathered += min(len(untyped_put_edge_lines), cap_pe)
+  if len(untyped_put_edge_lines) > cap_pe:
+    for ln, msg in untyped_put_edge_lines[cap_pe:]:
+      findings.append(("typed-edge-writes", f"{rel}:{ln}", msg))
+
+  # 2. Untyped `.edge_put(...)` calls.
+  untyped_call_lines: list[int] = [
+      _line_of(text, em.start())
+      for em in re.finditer(r"\.\s*edge_put\s*\(", prod_clean)
+  ]
+  cap_ep = allowed_untyped_edge_put_rs.get(rel, 0)
+  if len(untyped_call_lines) > cap_ep:
+    for ln in untyped_call_lines[cap_ep:]:
+      findings.append((
+          "typed-edge-writes",
+          f"{rel}:{ln}",
+          (
+              "untyped `.edge_put(...)` is forbidden in production sources"
+              " (Axiom 1: use `link_typed::<E>` or `edge_put_kind` with a"
+              " canonical EdgeKind)"
+          ),
+      ))
+
+  # 3. `.edge_put_kind(caller, src, dst, kind)` / `.edge_put_typed(...)` calls.
+  legacy_epk: list[tuple[int, str]] = []
+  for km in re.finditer(
+      r"\.\s*edge_put_(?:kind|typed)\s*\(", prod_clean
+  ):
+    open_p = km.end() - 1
+    close_p = _find_matching(prod_clean, open_p, "(", ")")
+    if close_p == -1:
+      continue
+    clean_args = _split_top_level(prod_clean[open_p + 1 : close_p])
+    if len(clean_args) < 4:
+      continue
+    offset = open_p + 1 + sum(len(a) + 1 for a in clean_args[:3])
+    kind_arg = prod_str[offset : offset + len(clean_args[3])]
+    reason = _check_rust_edge_kind_expr(kind_arg, bad_consts)
+    if reason:
+      if "retired edge kind" in reason:
+        legacy_epk.append((_line_of(text, km.start()), f"edge_put_kind: {reason}"))
+      else:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{_line_of(text, km.start())}",
+            f"edge_put_kind: {reason}",
+        ))
+
+  cap_epk = allowed_legacy_edge_put_kind_rs.get(rel, 0)
+  grandfathered += min(len(legacy_epk), cap_epk)
+  if len(legacy_epk) > cap_epk:
+    for ln, msg in legacy_epk[cap_epk:]:
+      findings.append(("typed-edge-writes", f"{rel}:{ln}", msg))
+
+  # 4. Serialized JSON `{"PutEdge": { ... }}` payloads with missing/empty/legacy kind.
+  for jm in re.finditer(r'"PutEdge"\s*:\s*\{', prod_str):
+    open_b = jm.end() - 1
+    close_b = _find_matching(prod_clean, open_b, "{", "}")
+    if close_b == -1:
+      continue
+    jbody = prod_str[open_b + 1 : close_b]
+    ln = _line_of(text, jm.start())
+    km = re.search(r'"kind"\s*:\s*([^,}]+)', jbody)
+    if not km:
+      findings.append((
+          "typed-edge-writes",
+          f"{rel}:{ln}",
+          'JSON `PutEdge` missing non-empty canonical `"kind"` (Axiom 1)',
+      ))
+    else:
+      rhs = km.group(1).strip()
+      if rhs == "null":
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{ln}",
+            'JSON `PutEdge` with `"kind": null` is forbidden (Axiom 1)',
+        ))
+      else:
+        reason = _check_rust_edge_kind_expr(rhs, bad_consts)
+        if reason:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{ln}",
+              f"JSON `PutEdge`: {reason}",
+          ))
+
+  return findings, grandfathered
+
+
+def _decode_ts_str_literal(expr: str) -> str | None:
+  s = expr.strip()
+  m = re.match(
+      r'^(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`$]*)`)$', s, re.S
+  )
+  if not m:
+    return None
+  for g in m.groups():
+    if g is not None:
+      return g
+  return None
+
+
+def _check_ts_edge_obj(
+    obj_body: str,
+    bad_consts: Mapping[str, str],
+) -> str | None:
+  """Validates ``kind`` property on a TS/JS edge-write object literal."""
+  km = re.search(r"""(?:^|[,{\s])['"]?kind['"]?\s*:\s*([^,}]+)""", obj_body)
+  if not km:
+    # Reject missing kind unless shorthand `kind` identifier is present.
+    if re.search(r"(?:^|,)\s*kind\s*(?:,|$)", obj_body):
+      return None
+    return "edge write missing canonical non-empty `kind` (Axiom 1)"
+  rhs = km.group(1).strip()
+  if rhs in ("null", "undefined", "void 0"):
+    return f"edge write with `kind: {rhs}` is forbidden (Axiom 1)"
+  lit = _decode_ts_str_literal(rhs)
+  if lit is not None:
+    return _classify_bad_edge_kind_value(lit)
+  if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", rhs) and rhs in bad_consts:
+    reason = _classify_bad_edge_kind_value(bad_consts[rhs])
+    if reason is not None:
+      return f"{reason} (via `{rhs}`)"
+  return None
+
+
+def _scan_ts_typed_edge_writes_file(
+    rel: str,
+    text: str,
+    *,
+    allowed_legacy_put_edge_ts: Mapping[str, int],
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Scans a single production TS/JS file for untyped/retired edge writes."""
+  if (
+      "PutEdge" not in text
+      and "/api/edges" not in text
+      and "edge_put" not in text
+      and "putEdge" not in text
+  ):
+    return [], 0
+  no_comments, no_cs = mask_ts(text)
+  bad_consts: dict[str, str] = {
+      "EDGE_REPLY_TO": "reply_to",
+      "LEGACY_EDGE_REPLY_TO": "reply_to",
+  }
+  for cm in _TS_CONST_STR_RE.finditer(no_comments):
+    val = next((g for g in cm.groups()[1:] if g is not None), "")
+    if _classify_bad_edge_kind_value(val) is not None:
+      bad_consts[cm.group(1)] = val
+
+  findings: list[tuple[str, str, str]] = []
+  put_edge_hits: list[tuple[int, str]] = []
+
+  # 1. `{ PutEdge: { src, dst, kind } }` commit op literals.
+  for pm in re.finditer(r"""['"]?PutEdge['"]?\s*:\s*\{""", no_comments):
+    open_b = pm.end() - 1
+    close_b = _find_matching(no_cs, open_b, "{", "}")
+    if close_b == -1:
+      continue
+    # Skip TypeScript type declarations (`PutEdge: { readonly src: string; ... }`).
+    body = no_comments[open_b + 1 : close_b]
+    if ";" in body or re.search(r"\bsrc\s*:\s*string\b", body):
+      continue
+    reason = _check_ts_edge_obj(body, bad_consts)
+    if reason:
+      if "retired edge kind" in reason:
+        put_edge_hits.append((_line_of(text, pm.start()), f"PutEdge: {reason}"))
+      else:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{_line_of(text, pm.start())}",
+            f"PutEdge: {reason}",
+        ))
+
+  cap_ts = allowed_legacy_put_edge_ts.get(rel, 0)
+  grandfathered = min(len(put_edge_hits), cap_ts)
+  if len(put_edge_hits) > cap_ts:
+    for ln, msg in put_edge_hits[cap_ts:]:
+      findings.append(("typed-edge-writes", f"{rel}:{ln}", msg))
+
+  # 2. POST `/api/edges` requests carrying inline object literals.
+  for am in re.finditer(r"""['"`]/api/edges(?:\?[^'"`]*)?['"`]""", no_comments):
+    # Inspect enclosing call arguments.
+    call_start = no_cs.rfind("(", max(0, am.start() - 80), am.start())
+    if call_start == -1:
+      continue
+    call_end = _find_matching(no_cs, call_start, "(", ")")
+    if call_end == -1:
+      continue
+    call_body = no_comments[am.end() : call_end]
+    # Skip explicit GET / DELETE requests.
+    if re.search(
+        r"""\bmethod\s*:\s*['"](?:GET|DELETE|HEAD)['"]""", call_body, re.I
+    ):
+      continue
+    # Check `JSON.stringify({ ... })` or direct second-arg `{ src: ..., dst: ... }`.
+    sm = re.search(r"JSON\s*\.\s*stringify\s*\(\s*\{", call_body)
+    if sm:
+      ob = am.end() + sm.end() - 1
+      cb = _find_matching(no_cs, ob, "{", "}")
+      if cb != -1:
+        reason = _check_ts_edge_obj(no_comments[ob + 1 : cb], bad_consts)
+        if reason:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, am.start())}",
+              f"POST /api/edges: {reason}",
+          ))
+      continue
+    for om in re.finditer(r"\{", call_body):
+      ob = am.end() + om.start()
+      cb = _find_matching(no_cs, ob, "{", "}")
+      if cb == -1:
+        continue
+      sub = no_comments[ob + 1 : cb]
+      if re.search(r"""['"]?src['"]?\s*:""", sub) and re.search(
+          r"""['"]?dst['"]?\s*:""", sub
+      ):
+        reason = _check_ts_edge_obj(sub, bad_consts)
+        if reason:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, am.start())}",
+              f"POST /api/edges: {reason}",
+          ))
+        break
+
+  # 3. Direct `.putEdge(src, dst, kind)` / `edge_put` tool-arg objects.
+  for tm in re.finditer(
+      r"""['"]edge_put['"]\s*,\s*\{""", no_comments
+  ):
+    ob = tm.end() - 1
+    cb = _find_matching(no_cs, ob, "{", "}")
+    if cb != -1:
+      reason = _check_ts_edge_obj(no_comments[ob + 1 : cb], bad_consts)
+      if reason:
+        findings.append((
+            "typed-edge-writes",
+            f"{rel}:{_line_of(text, tm.start())}",
+            f"edge_put: {reason}",
+        ))
+
+  return findings, grandfathered
+
+
+def scan_typed_edge_writes(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    include_rust: bool = True,
+    include_ts: bool = True,
+    allowed_untyped_put_edge_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
+    allowed_untyped_edge_put_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
+    allowed_legacy_edge_put_kind_rs: Mapping[str, int] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
+    allowed_legacy_put_edge_ts: Mapping[str, int] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
+) -> list[tuple[str, str, str]]:
+  """Scans production sources under ``tops`` for untyped/legacy edge writes."""
+  findings, _ = scan_typed_edge_writes_with_stats(
+      root,
+      tops,
+      include_rust=include_rust,
+      include_ts=include_ts,
+      allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
+      allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
+      allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
+      allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
+  )
+  return findings
+
+
+def scan_typed_edge_writes_with_stats(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    include_rust: bool = True,
+    include_ts: bool = True,
+    allowed_untyped_put_edge_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_PUT_EDGE_RS,
+    allowed_untyped_edge_put_rs: Mapping[str, int] = OSS_ALLOWED_UNTYPED_EDGE_PUT_RS,
+    allowed_legacy_edge_put_kind_rs: Mapping[str, int] = OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS,
+    allowed_legacy_put_edge_ts: Mapping[str, int] = OSS_ALLOWED_LEGACY_PUT_EDGE_TS,
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Returns ``(findings, non_store_grandfathered_count)`` across ``tops``."""
+  out: list[tuple[str, str, str]] = []
+  grandfathered_domain = 0
+  visited: set[str] = set()
+  for top in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
+      dp = pathlib.Path(dirpath)
+      for fn in sorted(filenames):
+        fpath = dp / fn
+        rel = fpath.relative_to(root).as_posix()
+        if rel in visited:
+          continue
+        visited.add(rel)
+        if include_rust and is_prod_rust_path(rel):
+          rs_findings, gf = _scan_rust_typed_edge_writes_file(
+              rel,
+              fpath.read_text(encoding="utf-8", errors="ignore"),
+              allowed_untyped_put_edge_rs=allowed_untyped_put_edge_rs,
+              allowed_untyped_edge_put_rs=allowed_untyped_edge_put_rs,
+              allowed_legacy_edge_put_kind_rs=allowed_legacy_edge_put_kind_rs,
+          )
+          out.extend(rs_findings)
+          if not rel.startswith("plugins/store/"):
+            grandfathered_domain += gf
+        elif include_ts and is_prod_ts_path(rel):
+          ts_findings, gf_ts = _scan_ts_typed_edge_writes_file(
+              rel,
+              fpath.read_text(encoding="utf-8", errors="ignore"),
+              allowed_legacy_put_edge_ts=allowed_legacy_put_edge_ts,
+          )
+          out.extend(ts_findings)
+          grandfathered_domain += gf_ts
+  return out, grandfathered_domain
+
+
+def estimate_prompt_tokens(text: str) -> int:
+  """Deterministic, dependency-free conservative token estimate for prompts."""
+  nbytes = len(text.encode("utf-8"))
+  nwords = len(text.split())
+  return max((nbytes + 3) // 4, (nwords * 4 + 2) // 3)
+
+
+def scan_role_prompt_budgets(
+    root: pathlib.Path,
+    *,
+    max_lines: int = MAX_ROLE_PROMPT_LINES,
+    max_tokens: int = MAX_ROLE_PROMPT_TOKENS,
+    role_overrides: Mapping[str, tuple[int, int]] = OSS_ROLE_PROMPT_OVERRIDES,
+) -> tuple[list[tuple[str, str, str]], int, int]:
+  """Enforces ``agents/*/AGENT.md`` line & token budgets (Axiom 5).
+
+  Returns:
+    ``(findings, max_swarm_role_lines, max_swarm_role_tokens)``.
+  """
+  findings: list[tuple[str, str, str]] = []
+  max_obs_lines = 0
+  max_obs_tokens = 0
+  agents_dir = root / "agents"
+  if not agents_dir.is_dir():
+    return findings, 0, 0
+  for dirpath, dirnames, filenames in os.walk(agents_dir):
+    dirnames[:] = sorted(
+        d
+        for d in dirnames
+        if d not in SKIP_DIRS and not (pathlib.Path(dirpath) / d).is_symlink()
+    )
+    if "AGENT.md" not in filenames:
+      continue
+    fp = pathlib.Path(dirpath) / "AGENT.md"
+    rel = fp.relative_to(root).as_posix()
+    rel_parts = fp.relative_to(agents_dir).parts
+    role = rel_parts[0] if len(rel_parts) >= 2 else ""
+    try:
+      text = fp.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+      continue
+    nlines = len(text.splitlines())
+    ntokens = estimate_prompt_tokens(text)
+    override = role_overrides.get(role)
+    line_cap, tok_cap = override if override is not None else (max_lines, max_tokens)
+    if override is None:
+      max_obs_lines = max(max_obs_lines, nlines)
+      max_obs_tokens = max(max_obs_tokens, ntokens)
+    if nlines > line_cap:
+      findings.append((
+          "role-prompt-budget",
+          rel,
+          (
+              f"role prompt has {nlines} lines, exceeding budget <= {line_cap}"
+              " lines (Axiom 5: keep role prompts judgment-only and move"
+              " procedures into on-demand skills)"
+          ),
+      ))
+    if ntokens > tok_cap:
+      findings.append((
+          "role-prompt-budget",
+          rel,
+          (
+              f"role prompt has ~{ntokens} estimated tokens, exceeding budget"
+              f" <= {tok_cap} tokens (Axiom 5: keep role prompts thin and"
+              " reference skills progressively)"
+          ),
+      ))
+  return findings, max_obs_lines, max_obs_tokens

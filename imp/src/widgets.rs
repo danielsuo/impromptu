@@ -102,6 +102,11 @@ pub trait UiBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Returns true if an explicit UI auth token is configured in the process environment.
+    fn has_env_auth_token(&self) -> bool {
+        false
+    }
+
     async fn run_subcommand(
         &self,
         store: Option<&Path>,

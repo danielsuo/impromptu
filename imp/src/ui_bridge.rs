@@ -24,6 +24,13 @@ impl impromptu::UiBackend for EmbeddedUi {
         vec![impromptu_ui::rpc::widget_action_method_spec()]
     }
 
+    fn has_env_auth_token(&self) -> bool {
+        impromptu_ui::resolve_ui_auth_token(None, Some(Path::new("/dev/null")))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     async fn run_subcommand(
         &self,
         store: Option<&Path>,

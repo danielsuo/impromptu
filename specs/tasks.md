@@ -24,9 +24,13 @@ view, and growing a hybrid, reversible self-organizing DAG.
 
 Unlanded config keys, endpoints, and the two-tab `Global | Explore`, list-detail
 right drawer, and keyboard UI/API refinements below are **proposed**; see §2 for
-the verified baseline. All changes keep `0 LOC` in `core/` and `imp/`. This spec
-update edits only `specs/tasks.md`; `core/`, `imp/`, `plugins/`, `ui/`, and
-`verifiers/` are untouched.
+the verified baseline. All changes keep `0 LOC` in `core/` and `imp/` and obey
+the five coordination axioms codified in
+[`swarm-and-pm.md`](swarm-and-pm.md#coordination-axioms--structural-contracts)
+(Axiom 1 single-owner typed graph, Axiom 2 pure `O(1)` commit gates, Axiom 3
+single lease/wake/landing owners, Axiom 4 unified `waiting:<target>` interrupts
+and capability ACLs, Axiom 5 structure vs. single-namespace `[plugins.tasks]`
+TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
 
 ## 1. Locked-In Decisions & Design Principles
 
@@ -394,17 +398,24 @@ multiple predicates match one item, deterministic precedence is
 
 ### 3.4 Typed Graph Schema, Orthogonal Edges & Atomic Cycle Prevention
 
-`plugins/tasks` defines concrete `TypedNode` (`TaskNode`, `TaskProposalNode`)
-and `TypedEdge` markers implementing `GraphSchemaProvider` over
-`plugins/store`'s domain-agnostic typed graph registry (`NodeKind`, `EdgeKind`,
-`NodeSchema`, `EdgeSchema`, `ActorHandleKind`, and O(1) `GraphSchemaRegistry` in
-`plugins/store/src/orm.rs`; [`store.md`](store.md) §§1–4), enforcing canonical
-edge kinds, allowed endpoint kinds, and single `status:*` tags inside the
-existing `ProtectedWrites` pre-commit pass while keeping `plugins/store` 100%
-domain-free (and preserving opaque sibling body keys via non-denying
-`additionalProperties`). Containment (altitude), dependency (time/frontier),
-assignment/review (`ActorHandleKind`), and `waiting:<target>` tags (who has the
-ball; no `waiting_on` edge) stay strictly separate:
+`plugins/tasks` (`src/schema.rs`, `TasksSchemaProvider`) defines concrete
+`TypedNode` schemas (`TaskGraphNode` -> `task`, `ReviewGraphNode` -> `review`,
+`TaskProposalGraphNode` -> `task_proposal`, plus internal state nodes
+`task_seq`, `task_dag_epoch`, and `defect_rollup`) and thirteen `TypedEdge`
+schemas (`about`, `depends_on`, `blocks`, `subtask_of`, `derived_from`,
+`relates_to`, `superseded_by`, `assigned_to`, `review_by`, `working_on`,
+`claims`, `approves`, `requests_changes`) implementing `GraphSchemaProvider`
+over `plugins/store`'s domain-agnostic typed graph registry (`NodeKind`,
+`EdgeKind`, `NodeSchema`, `EdgeSchema`, `ActorHandleKind`, and O(1)
+`GraphSchemaRegistry` in `plugins/store/src/orm.rs`; [`store.md`](store.md)
+§§1–4). Registration enforces non-empty canonical edge kinds (never untyped `""`
+or retired `reply_to`), allowed endpoint kinds, and single `status:*` tags
+inside `ProtectedWrites` (priority `-100`, zero extra `store.commit.before`
+hooks) while keeping `plugins/store` 100% domain-free (and preserving opaque
+sibling body keys via non-denying `additionalProperties`). Containment
+(altitude), dependency (time/frontier), assignment/review (`ActorHandleKind`),
+and `waiting:<target>` tags (who has the ball; no `waiting_on` edge) stay
+strictly separate:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -417,7 +428,7 @@ ball; no `waiting_on` edge) stay strictly separate:
 | `<task> --derived_from--> node:<origin>` | Provenance to `message`, `feedback`, or intake/signal node. | Many-to-many (`0..N` each side). | **Yes** |
 | `<task> --relates_to--> node:<other>` | Soft non-blocking association (cross-workstream links, follow-ups). | Many-to-many. | No |
 | `<old> --superseded_by--> node:<new>` | Merge or retired-wrapper lineage (reuses `edges.rs` / `dedup.rs`). | `0..=1` outgoing (`task -> task`). | No |
-| `<task> --assigned_to\|review_by--> <actor>` | Principal ownership & requested reviewer (`ActorHandleKind::{Human, Agent, Role}`); paired with `swarm`-owned `working_on`, `approves`, and `requests_changes` edges. | Many-to-many (read in `Global`, `Explore` facets, and detail drawer). | No |
+| `<task> --assigned_to\|review_by--> <actor>` | Principal ownership (`node.owner` stays immutable creator; `assigned_to` is sole current assignee) & requested reviewer (`ActorHandleKind::{Human, Agent, Role}`); paired with typed `working_on`, `claims`, `approves`, `requests_changes`, and `about` edges registered in `TasksSchemaProvider`. | Many-to-many (read in `Global`, `Explore` facets, and detail drawer). | No |
 
 <!-- mdformat on -->
 
@@ -452,6 +463,16 @@ existing plus staged batch edges, it vetoes:
     `archived`; setting or clearing a container's own `waiting:<target>` tags
     via `set_waiting_on` / `waiting_on` remains allowed without changing
     `status`).
+6.  **No prose-only task blockers (`depends_on` DAG invariant):**
+    `validate_reason_task_deps` (`plugins/tasks/src/types.rs`) rejects any
+    `parked_reason` or `blocked_reason` on `task_create` / `task_update` that
+    cites a `task-*` ID without a corresponding typed `depends_on` DAG edge.
+    Task-to-task prerequisites live exclusively in `depends_on` edges so
+    `TaskDag` computes readiness and emits `task.unblocked` deterministically;
+    `parked_reason` and `blocked_reason` are reserved for non-task `human:<id>`
+    and `external:<label>` waits (audited continuously in background by
+    `plugins/flywheel`'s `builtin:coordination_axioms` health sweep and paired
+    with `verifiers/doctor.sh` static edge-write and hook-cap ratchets).
 
 **CAS atomicity across single-node and distributed stores:** Single-node
 backends serialize `store.commit.before` under `commit_gate`
@@ -1494,7 +1515,9 @@ with `0 LOC` in `core/` and `imp/` (`"tasks"` is already wired in
 | `task_update` | `TwoWay` | `task_update`, `goal_upsert` (update) | CAS update (`expected_version`, `claim_if_unassigned`, quiet `active_form`/`steps`, `add_origins`/`remove_origins`, optional `waiting_on` delegating to `swarm`'s `set_waiting_on` hook). |
 | `task_get` | `Read` | `node_get` + `goal_steps` + `goal_timeline` | Fetch task, rollup, children, readiness, provenance, optional timeline, and projected `waiting_on` / `descendant_waiting` (via optional `swarm` hook). |
 | `task_list` | `Read` | ad-hoc `node_query` | Query `global` (staged), `explore` (workstreams, typed edges, and waves), or `needs_you` (4 typed `attention_reason` buckets; with `scope`, `area`, `owner`, `role`, `status`, `q`, cursor, and optional `waiting` delegated to `swarm`'s hook). |
+| `task_review` | `TwoWay` | legacy `swarm` `task_review` | Record structured `approve` / `changes` review nodes and typed `approves` / `requests_changes` edges under single-owner `plugins/tasks`. |
 | `task_link` | `TwoWay` | `goal_upsert` `add_steps`/`remove_steps`, `edge_put` | Atomic CAS reparent/ungroup (`pin_parent`), `depends_on`, `derived_from`, `relates_to`. |
+| `task_decide` | `TwoWay` | — | Structured task decision request/response (converging onto `waiting:<target>` per Axiom 4). |
 | `task_organize` | `TwoWay` | — | Dry-run/run clustering or `accept`/`dismiss` a `task_proposal`. |
 | `task_readiness` | `Read` | `node_readiness` | Compute own + inherited ancestor `BlockingDep` readiness and `unblocks_count`. |
 | `task_migrate` | `TwoWay` | — | Idempotent, resumable legacy `task`/`goal` migration (`dry_run` supported; also `tasks/migrate` RPC). |
@@ -1503,14 +1526,15 @@ with `0 LOC` in `core/` and `imp/` (`"tasks"` is already wired in
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-Every tool accepts optional `store` alias for multi-Store agents such as `cos`.
+Every tool lives under the single canonical `[plugins.tasks]` TOML namespace and
+accepts optional `store` alias for multi-Store agents such as `cos`.
+`plugins/tasks` is the sole owner of the entire `task_*` tool surface (including
+`task_review`), while `ReviewGate` in `plugins/swarm` consumes typed `review`,
+`approves`, and `requests_changes` records as an optional `O(1)` quorum gate.
 `WaitTarget` and `set_waiting_on` (alongside `set_working_on` and optional
 `waiting_on` on `store_reply`) live solely in `plugins/swarm` because
-`waiting:<target>` coordinates principals across any `Store` node, retiring any
-bespoke `task_decide` tool with zero new plugin crates and zero `"waiting:"`
-strings in `plugins/tasks`. `task_review` also stays in `plugins/swarm`
-alongside `ReviewGate` because multi-agent review quorum and
-`approves`/`requests_changes` actor-subject edges are swarm policy.
+`waiting:<target>` coordinates principals across any `Store` node, keeping zero
+`"waiting:"` strings in `plugins/tasks`.
 
 ### 9.2 Optional Vim-Style Cooperation
 

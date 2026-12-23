@@ -33,6 +33,10 @@ name = "cli_ui_test"
 path = "tests/cli_ui_test.rs"
 
 [[test]]
+name = "cli_setup_test"
+path = "tests/cli_setup_test.rs"
+
+[[test]]
 name = "headless_io_test"
 path = "tests/headless_test.rs"
 

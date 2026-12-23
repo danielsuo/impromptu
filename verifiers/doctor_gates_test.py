@@ -1184,6 +1184,209 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(self._run_doctor(), "[mobile-boundary]")
       p.unlink()
 
+  def test_coordination_axiom_commit_before_ratchet(self) -> None:
+    # Subtraction is always rewarded: 0 hooks or a strict subset of approved
+    # hooks (e.g. after removing goal_sync / channel_policy) passes cleanly.
+    _write(
+        self.ws / "plugins/store/src/policy.rs",
+        (
+            '// Func::on("comment", ["store.commit.before"], h)\n'
+            "pub fn reg(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn ok(ctx: &mut Context) {\n"
+            '        ctx.func(Func::on("t", [EVENT_STORE_COMMIT_BEFORE], h));\n'
+            "    }\n"
+            "}\n"
+        ),
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Adding a second before-commit hook even in an approved file fails.
+    _write(
+        self.ws / "plugins/store/src/policy.rs",
+        (
+            "pub fn reg(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            '    ctx.func(Func::on("extra", [EVENT_STORE_COMMIT_BEFORE], h));\n'
+            "}\n"
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
+
+    # Adding a subprocess inside a before-commit gate module fails (Axiom 2).
+    _write(
+        self.ws / "plugins/store/src/policy.rs",
+        (
+            "pub fn reg(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("protected_writes", ["store.commit.before"], h));\n'
+            '    let _ = std::process::Command::new("git");\n'
+            "}\n"
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
+    (self.ws / "plugins/store/src/policy.rs").unlink()
+
+    # Unapproved new before-commit hook (direct, const alias, or wildcard) fails.
+    for body in (
+        (
+            "pub fn bad(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("rogue", [EVENT_STORE_COMMIT_BEFORE], h));\n'
+            "}\n"
+        ),
+        (
+            'const HOOK_TOPIC: &str = "store.commit.before";\n'
+            "pub fn bad(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("alias_rogue", [HOOK_TOPIC], h));\n'
+            "}\n"
+        ),
+        (
+            "pub fn bad(ctx: &mut Context) {\n"
+            '    ctx.func(Func::on("wild_rogue", ["store.commit.*"], h));\n'
+            "}\n"
+        ),
+        (
+            "pub fn bad() -> CallbackSpec {\n"
+            "    CallbackSpec { pattern: EVENT_STORE_COMMIT_BEFORE.into(), mode: Blocking }\n"
+            "}\n"
+        ),
+    ):
+      p = self.ws / "plugins/store/src/rogue_gate.rs"
+      _write(p, body)
+      self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
+      p.unlink()
+
+    # Observe-only wildcard callback in plugin.toml is allowed, while a new
+    # blocking `store.commit.before` callback or group is rejected.
+    _write(
+        self.ws / "plugins/store/plugin.toml",
+        (
+            'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
+            '[[callbacks]]\npattern = "*"\nmode = "observe"\ndelivery = "reliable"\n'
+        ),
+    )
+    self._assert_pass(self._run_doctor())
+
+    _write(
+        self.ws / "plugins/store/plugin.toml",
+        (
+            'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
+            '[[callbacks]]\npattern = "store.commit.before"\nmode = "blocking"\nstate = "read"\n'
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
+    (self.ws / "plugins/store/plugin.toml").unlink()
+
+  def test_coordination_axiom_typed_edge_writes_vs_read_compat(self) -> None:
+    # Read-compat constants, match arms, DeleteEdge cleanups, message body
+    # `"reply_to"` fields, canonical `"replies_to"` writes, and #[cfg(test)]
+    # fixtures all pass with zero false positives.
+    orig_store_lib = (self.ws / "plugins/store/src/lib.rs").read_text()
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        (
+            'const LEGACY_READ_REPLY_TO: &str = "reply_to";\n'
+            'const REPLY_READ_KINDS: &[&str] = &["", "reply_to", "replies_to"];\n'
+            "pub fn is_reply(kind: &str) -> bool {\n"
+            '    matches!(kind, "" | "reply_to" | "replies_to") || kind == LEGACY_READ_REPLY_TO\n'
+            "}\n"
+            "pub fn write_ok(store: &Store, c: &Caller, h: &Handle) {\n"
+            "    let _ = REPLY_READ_KINDS;\n"
+            '    let _ = json!({ "reply_to": "m-1" });\n'
+            '    let _ = CommitOp::DeleteEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: Some("reply_to".into()) };\n'
+            '    let _ = CommitOp::PutEdge { actor: "a".into(), src: "s,1".into(), dst: h.clone(), kind: Some("replies_to".into()) };\n'
+            '    let _ = store.edge_put_kind(c, "s", h, "depends_on");\n'
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn legacy_fixture(store: &Store, c: &Caller, h: &Handle) {\n"
+            '        let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: None };\n'
+            '        let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h.clone(), kind: Some("reply_to".into()) };\n'
+            '        let _ = store.edge_put(c, "s", h);\n'
+            "    }\n"
+            "}\n"
+        ),
+    )
+    _write(
+        self.ws / "ui/core/edges_ok.ts",
+        (
+            "const READ_COMPAT = new Set(['replies_to', 'reply_to', '']);\n"
+            "export const okOp = { PutEdge: { src: 'm2', dst: 'node:m1', kind: 'replies_to' } };\n"
+            "export { READ_COMPAT };\n"
+        ),
+    )
+    self._assert_pass(self._run_doctor())
+    _write(self.ws / "plugins/store/src/lib.rs", orig_store_lib)
+    (self.ws / "ui/core/edges_ok.ts").unlink()
+
+    # Production untyped (`None` / `""`) and retired `"reply_to"` edge writes
+    # across plugins/ and ui/ (Rust + TS) are all rejected.
+    rs_bad_cases = (
+        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: None }; }\n',
+        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some("".into()) }; }\n',
+        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(String::new()) }; }\n',
+        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(Default::default()) }; }\n',
+        'pub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some("reply_to".to_string()) }; }\n',
+        'const BAD_EDGE: &str = "reply_to";\npub fn f(h: Handle) { let _ = CommitOp::PutEdge { actor: "a".into(), src: "s".into(), dst: h, kind: Some(BAD_EDGE.into()) }; }\n',
+        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put(c, "a", h); }\n',
+        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put_kind(c, "a", h, ""); }\n',
+        'pub fn f(s: &Store, c: &Caller, h: &Handle) { let _ = s.edge_put_kind(c, "a", h, "reply_to"); }\n',
+    )
+    for rel, restore in (
+        ("plugins/store/src/lib.rs", orig_store_lib),
+        ("ui/src/bad_edge.rs", None),
+    ):
+      p = self.ws / rel
+      for body in rs_bad_cases:
+        _write(p, body)
+        self._assert_fail(self._run_doctor(), "[typed-edge-writes]")
+      if restore is None:
+        p.unlink()
+      else:
+        _write(p, restore)
+
+    ts_bad_cases = (
+        "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind: '' } };\n",
+        "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind: 'reply_to' } };\n",
+        "const K = 'reply_to';\nexport const op = { PutEdge: { src: 'a', dst: 'node:b', kind: K } };\n",
+        "export const run = () => fetch('/api/edges', { method: 'POST', body: JSON.stringify({ src: 'a', dst: 'node:b', kind: 'reply_to' }) });\n",
+        "export const run = () => fetch('/api/edges', { method: 'POST', body: JSON.stringify({ src: 'a', dst: 'node:b', kind: '' }) });\n",
+    )
+    p_ts = self.ws / "ui/core/bad_edge.ts"
+    for body in ts_bad_cases:
+      _write(p_ts, body)
+      self._assert_fail(self._run_doctor(), "[typed-edge-writes]")
+      self._assert_fail(self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]")
+    p_ts.unlink()
+
+  def test_coordination_axiom_role_prompt_budget(self) -> None:
+    # Lean role prompt (<= 60 lines / <= 800 tokens) and cos overlay pass.
+    _write(
+        self.ws / "agents/worker/AGENT.md",
+        "---\nname: worker\ndescription: Scoped task executor.\n---\n\n# Worker\n\nExecute scoped tasks cleanly.\n",
+    )
+    cos_body = "---\nname: cos\ndescription: Chief of Staff.\n---\n" + ("- concise bullet\n" * 80)
+    _write(self.ws / "agents/cos/AGENT.md", cos_body)
+    self._assert_pass(self._run_doctor())
+
+    # Exceeding 60 lines fails on role prompt.
+    over_lines = "---\nname: worker\ndescription: Bloated.\n---\n" + ("- line\n" * 60)
+    _write(self.ws / "agents/worker/AGENT.md", over_lines)
+    self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
+
+    # Few lines but exceeding 800 estimated tokens also fails.
+    over_tokens = (
+        "---\nname: worker\ndescription: Dense.\n---\n\n"
+        + ("coordination " * 300)
+        + "\n"
+    )
+    _write(self.ws / "agents/worker/AGENT.md", over_tokens)
+    self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
+    (self.ws / "agents/worker/AGENT.md").unlink()
+    (self.ws / "agents/cos/AGENT.md").unlink()
+
 
 if __name__ == "__main__":
   unittest.main()

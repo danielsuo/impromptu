@@ -424,7 +424,9 @@ fn evaluate_ratchet_detailed(
         }
     }
 
-    if report.kind != crate::efficiency::RUNTIME_EFFICIENCY_KIND {
+    if report.kind != crate::efficiency::RUNTIME_EFFICIENCY_KIND
+        && report.kind != crate::coordination_health::COORDINATION_AXIOMS_KIND
+    {
         if let Some(ref rf) = ratchet {
             for key in rf.metrics.keys() {
                 if !seen_ids.contains(key) {
@@ -549,6 +551,16 @@ pub async fn execute_health_suite(
     if suite.check_cmd.is_empty() {
         return SuiteExecOutcome::Err {
             error: format!("health suite '{}' has empty check_cmd", suite.id),
+            duration_ms: duration_ms(),
+        };
+    }
+    if crate::coordination_health::is_builtin_coordination_axioms_cmd(&suite.check_cmd) {
+        return SuiteExecOutcome::Err {
+            error: format!(
+                "health suite '{}' uses in-process {} (run via run_health_suites with a Store)",
+                suite.id,
+                crate::coordination_health::BUILTIN_COORDINATION_AXIOMS_CMD
+            ),
             duration_ms: duration_ms(),
         };
     }
@@ -685,6 +697,80 @@ pub async fn execute_health_suite(
                 duration_ms: duration_ms(),
             }
         }
+    }
+}
+
+/// Executes [`crate::coordination_health::evaluate_coordination_axioms`] off the async reactor via
+/// `spawn_blocking`, applying the same monotonic ratchet evaluation as subprocess health suites.
+async fn execute_builtin_coordination_axioms_suite(
+    suite: &HealthSuiteConfig,
+    store: &Store,
+    default_cwd: Option<&Path>,
+    warn_pct: u8,
+) -> SuiteExecOutcome {
+    let started = std::time::Instant::now();
+    let duration_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+    let opts = match crate::coordination_health::CoordinationAuditOptions::parse_builtin_args(
+        &suite.id,
+        &suite.check_cmd[1..],
+    ) {
+        Ok(o) => o,
+        Err(error) => {
+            return SuiteExecOutcome::Err {
+                error,
+                duration_ms: duration_ms(),
+            };
+        }
+    };
+    let explicit_wd = suite
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref wd) = explicit_wd {
+        if !wd.is_dir() {
+            return SuiteExecOutcome::Err {
+                error: format!(
+                    "health suite '{}' working_dir does not exist: {}",
+                    suite.id,
+                    wd.display()
+                ),
+                duration_ms: duration_ms(),
+            };
+        }
+    }
+    let cwd = explicit_wd.or_else(|| default_cwd.map(Path::to_path_buf));
+    let ratchet_path = resolve_ratchet_path(suite, cwd.as_deref());
+    let store_owned = store.clone();
+    let join = tokio::task::spawn_blocking(move || {
+        let mut report = crate::coordination_health::evaluate_coordination_axioms(
+            &store_owned,
+            cwd.as_deref(),
+            &opts,
+        )?;
+        let (failures, metric_ratchet_failures) =
+            evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref(), warn_pct)?;
+        Ok::<_, String>((report, failures, metric_ratchet_failures))
+    })
+    .await;
+
+    match join {
+        Ok(Ok((report, ratchet_failures, metric_ratchet_failures))) => SuiteExecOutcome::Ok {
+            report,
+            ratchet_failures,
+            metric_ratchet_failures,
+            duration_ms: duration_ms(),
+        },
+        Ok(Err(error)) => SuiteExecOutcome::Err {
+            error,
+            duration_ms: duration_ms(),
+        },
+        Err(join_err) => SuiteExecOutcome::Err {
+            error: format!("health suite '{}' worker failed: {join_err}", suite.id),
+            duration_ms: duration_ms(),
+        },
     }
 }
 
@@ -1562,18 +1648,29 @@ pub async fn run_health_suites(
         }
 
         let default_cwd = resolve_suite_cwd(suite, config);
-        let outcome = match resolve_suite_store_placeholders(suite, store, req) {
-            Ok(resolved_suite) => {
-                execute_health_suite(
-                    &resolved_suite,
+        let outcome =
+            if crate::coordination_health::is_builtin_coordination_axioms_cmd(&suite.check_cmd) {
+                execute_builtin_coordination_axioms_suite(
+                    suite,
+                    store,
                     default_cwd.as_deref(),
-                    None,
                     config.health.ratchet_warn_pct,
                 )
                 .await
-            }
-            Err(error) => SuiteExecOutcome::Err { error, duration_ms: 0 },
-        };
+            } else {
+                match resolve_suite_store_placeholders(suite, store, req) {
+                    Ok(resolved_suite) => {
+                        execute_health_suite(
+                            &resolved_suite,
+                            default_cwd.as_deref(),
+                            None,
+                            config.health.ratchet_warn_pct,
+                        )
+                        .await
+                    }
+                    Err(error) => SuiteExecOutcome::Err { error, duration_ms: 0 },
+                }
+            };
         out.suites_run += 1;
 
         match outcome {
@@ -1936,18 +2033,29 @@ pub async fn run_health_suites(
                 });
                 trim_history(&mut prev.history, config.health.history_limit);
 
+                let mut trace_payload = json!({
+                    "suite_id": suite.id,
+                    "report_kind": report.kind,
+                    "status": effective_status,
+                    "ratchet_ok": ratchet_ok,
+                    "triage_emitted": emitted_count,
+                    "triage_resolved": resolved_count,
+                });
+                if !active_rule_state.is_empty() {
+                    let rule_occ: BTreeMap<&str, u64> = active_rule_state
+                        .iter()
+                        .map(|(rid, (occ, _))| (rid.as_str(), *occ))
+                        .collect();
+                    if let Some(obj) = trace_payload.as_object_mut() {
+                        obj.insert("error_rule_occurrences".into(), json!(rule_occ));
+                    }
+                }
                 commit_snapshot_cas(
                     store,
                     caller,
                     &prev,
                     prev_ver,
-                    Some(json!({
-                        "suite_id": suite.id,
-                        "status": effective_status,
-                        "ratchet_ok": ratchet_ok,
-                        "triage_emitted": emitted_count,
-                        "triage_resolved": resolved_count,
-                    })),
+                    Some(trace_payload),
                 )?;
 
                 out.triage_emitted += emitted_count;

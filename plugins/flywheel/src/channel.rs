@@ -34,7 +34,8 @@ const TAG_GOAL: &str = "goal";
 const TAG_MESSAGE: &str = "message";
 const TAG_POST: &str = "post";
 const TAG_CHANNEL_PREFIX: &str = "channel:";
-pub(crate) const EDGE_REPLY_TO: &str = "reply_to";
+pub(crate) const EDGE_REPLIES_TO: &str = "replies_to";
+const LEGACY_EDGE_REPLY_TO: &str = "reply_to";
 pub(crate) const EDGE_ABOUT: &str = "about";
 const FLYWHEEL_ACTOR: &str = "agent:flywheel";
 const MAX_REPLY_BFS: usize = 2_000;
@@ -619,7 +620,7 @@ fn build_message_channel_commit(
             {
                 continue;
             }
-            for kind in ["replies_to", EDGE_REPLY_TO, "parent"] {
+            for kind in [EDGE_REPLIES_TO, LEGACY_EDGE_REPLY_TO, "parent"] {
                 ops.push(CommitOp::DeleteEdge {
                     actor: actor.to_string(),
                     src: msg.id.clone(),
@@ -632,7 +633,7 @@ fn build_message_channel_commit(
             actor: actor.to_string(),
             src: msg.id.clone(),
             dst: Handle::Node(root_id),
-            kind: Some(EDGE_REPLY_TO.to_string()),
+            kind: Some(EDGE_REPLIES_TO.to_string()),
         });
     }
     Ok(Some(StoreAfterCommit {
@@ -735,7 +736,7 @@ pub fn build_cleanup_reply_commit(
                 actor: actor.to_string(),
                 src: msg_id,
                 dst: Handle::Node(root_id.to_string()),
-                kind: Some(EDGE_REPLY_TO.to_string()),
+                kind: Some(EDGE_REPLIES_TO.to_string()),
             },
         ],
         on_ok_emit: Vec::new(),

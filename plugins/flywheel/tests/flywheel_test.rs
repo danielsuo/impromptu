@@ -2100,7 +2100,8 @@ fn protected_writes_blocks_agent_plugin_channel_spoof_and_allows_human_task_migr
     let det_root_id = task_root_message_id("task-detached");
     let new_edges =
         store.edge_list(Some("msg-det-reply"), Some(&format!("node:{det_root_id}"))).unwrap();
-    assert_eq!(new_edges.len(), 1, "expected reply_to edge to detached root: {new_edges:?}");
+    assert_eq!(new_edges.len(), 1, "expected replies_to edge to detached root: {new_edges:?}");
+    assert_eq!(new_edges[0].kind, "replies_to");
 
     // `agent:rogue` cannot overwrite or delete the registered `channel:imp::flywheel` node.
     let fw_node = store.node_get(FLYWHEEL_CHANNEL_NODE_ID).unwrap().unwrap();

@@ -21,13 +21,18 @@ set -eu
 
 IMP_REPO="danielsuo/impromptu"
 IMP_DEFAULT_BASE_URL="https://github.com/${IMP_REPO}/releases"
+IMP_DEFAULT_GIT_URL="https://github.com/${IMP_REPO}.git"
+IMP_DEFAULT_BRANCH="main"
 IMP_GITHUB_API_BASE="https://api.github.com/repos/${IMP_REPO}"
+IMP_DEFAULT_PORT=7700
 IMP_MIN_GLIBC_MAJOR=2
 IMP_MIN_GLIBC_MINOR=39
 
+IMP_INVOKED_AS="${0:-}"
 IMP_TMP_DIR=""
 IMP_STAGED_BIN=""
 IMP_APT_UPDATED=0
+IMP_ASSUME_YES=0
 
 log() {
   printf '[imp-install] %s\n' "$*"
@@ -53,21 +58,43 @@ cleanup() {
 
 usage() {
   cat <<EOF
-Install the standalone Impromptu (imp) server binary for macOS or Linux.
+Install the standalone Impromptu (imp) server binary and initialize local config/state
+on macOS (arm64/x86_64) or Linux (x86_64/arm64), with strictly opt-in host add-ons.
 
 Usage:
   install.sh [OPTIONS]
 
-Options:
+Core install options:
   --version <TAG>       Install a specific semver tag (e.g. v0.4.0) or "latest"
-  --install-dir <DIR>   Install directory (default: \$HOME/.local/bin)
+  --prefix <DIR>        Install prefix (installs binary to <DIR>/bin/imp; default: \$HOME/.local)
+  --install-dir <DIR>   Exact binary directory (default: \$HOME/.local/bin; mutually exclusive with --prefix)
+  --head                Fetch and build the latest ${IMP_DEFAULT_BRANCH} HEAD from GitHub with Cargo
+                        (works before any release is cut, both piped and locally)
+  --from-source         Build imp from source with Cargo (uses local checkout if run inside one,
+                        otherwise fetches ${IMP_DEFAULT_BRANCH} HEAD or --version <TAG> from GitHub)
+  --port <PORT>         Local loopback port for UI/service/Tailscale (1-65535; default: ${IMP_DEFAULT_PORT})
+  --dry-run             Print planned actions without writing files or running host commands
+  -y, --yes             Run non-interactively (assume yes; never block on interactive prompts)
   --skip-deps           Skip checking/installing host packages via package manager
   --no-modify-path      Do not update shell profile files to add install dir to PATH
   -h, --help            Show this help message
 
+Optional local-hosting add-ons (never enabled unless passed):
+  --with-service        Install & start a user service (systemd --user on Linux, launchd on macOS)
+                        serving imp ui + SQLite imp store on 127.0.0.1:<port>
+  --with-tailscale      Configure private HTTPS access via 'tailscale serve --bg --https=443 http://127.0.0.1:<port>'
+                        (requires an installed, logged-in tailscale CLI; never downloads third-party binaries)
+
 Environment variables:
   IMP_VERSION           Same as --version (default: latest)
+  IMP_PREFIX            Same as --prefix (installs to <DIR>/bin)
   IMP_INSTALL_DIR       Same as --install-dir (default: \$HOME/.local/bin)
+  IMP_HEAD              Set to 1 or true to fetch and build remote ${IMP_DEFAULT_BRANCH} HEAD (same as --head)
+  IMP_FROM_SOURCE       Set to 1 or true to build from source with Cargo (same as --from-source)
+  IMP_SOURCE_DIR        Local Impromptu source checkout for --from-source (auto-detected when run locally)
+  IMP_GIT_URL           Git clone URL when building remote source (default: ${IMP_DEFAULT_GIT_URL})
+  IMP_SOURCE_ARCHIVE_URL  Optional .tar.gz source archive URL (https:// or file://) for --head/--from-source
+  IMP_PORT              Same as --port (default: ${IMP_DEFAULT_PORT})
   IMP_RELEASE_BASE_URL  Override release base URL (default: ${IMP_DEFAULT_BASE_URL})
                         Supports https://, http://, and file:// using the layout:
                         <base>/download/<tag>/<asset> and <base>/latest/download/<asset>
@@ -560,7 +587,11 @@ ensure_prerequisites() {
       die "missing required prerequisites (${ep_req}) with no package mapping for ${ep_mgr}. Install them manually or build from source: cargo build --release -p impromptu --bin imp"
     fi
     ep_hint="$(format_install_hint "${ep_mgr}" "${ep_req_pkgs}")"
-    ep_priv="$(resolve_priv_mode "${ep_mgr}" "1")"
+    ep_allow_prompt=1
+    if [ "${IMP_ASSUME_YES}" = "1" ]; then
+      ep_allow_prompt=0
+    fi
+    ep_priv="$(resolve_priv_mode "${ep_mgr}" "${ep_allow_prompt}")"
     case "${ep_priv}" in
       direct|sudo-n|sudo-tty)
         log "Installing missing required prerequisites via ${ep_mgr}: ${ep_req_pkgs}"
@@ -708,9 +739,9 @@ die_no_release() {
   dnr_ver="$1"
   dnr_repo_url="https://github.com/${IMP_REPO}"
   if [ "${dnr_ver}" = "latest" ]; then
-    die "no published Impromptu release was found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). To install a prerelease or specific tag, set IMP_VERSION=vX.Y.Z. If the repository is private, set GITHUB_TOKEN or GH_TOKEN."
+    die "no published Impromptu release was found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). Install from ${IMP_DEFAULT_BRANCH} HEAD with --head (e.g. '... | sh -s -- --head'), build from source with --from-source, install a specific tag with IMP_VERSION=vX.Y.Z, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
   fi
-  die "release '${dnr_ver}' was not found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). Verify the tag exists and is published (not a draft), or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+  die "release '${dnr_ver}' was not found (releases are cut manually via ${dnr_repo_url}/actions -> Release -> Run workflow). Verify the tag exists and is published (not a draft), pass --from-source to build with Cargo, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
 }
 
 json_extract_tag_name() {
@@ -762,12 +793,13 @@ gh_api_download_asset() {
   gada_cfg="$1"
   gada_url="$2"
   gada_out="$3"
+  gada_accept="${4:-application/octet-stream}"
   gada_hdr="${IMP_TMP_DIR}/gh_asset.hdr"
   gada_err="${IMP_TMP_DIR}/gh_asset.err"
   : > "${gada_hdr}"
   gada_rc=0
   gada_code="$(curl -sS --config "${gada_cfg}" \
-    -H 'Accept: application/octet-stream' \
+    -H "Accept: ${gada_accept}" \
     -H 'X-GitHub-Api-Version: 2022-11-28' \
     -D "${gada_hdr}" -o "${gada_out}" -w '%{http_code}' \
     "${gada_url}" 2>"${gada_err}")" || gada_rc=$?
@@ -969,6 +1001,41 @@ verify_checksum() {
   log "Verified SHA-256 checksum for ${vc_name}."
 }
 
+stage_and_install_bin() {
+  sib_src="$1"
+  sib_install_dir="$2"
+  sib_origin="$3"
+
+  if [ -L "${sib_src}" ] || [ ! -f "${sib_src}" ]; then
+    die "${sib_origin} binary is missing or not a regular file (symlinks rejected): ${sib_src}"
+  fi
+  if ! mkdir -p "${sib_install_dir}"; then
+    die "could not create install directory ${sib_install_dir}"
+  fi
+  # Stage on the same filesystem as the destination so `mv -f` is an atomic
+  # rename(2) and never mutates a running `imp` inode in place.
+  IMP_STAGED_BIN="$(mktemp "${sib_install_dir}/.imp.tmp.XXXXXX")" \
+    || die "could not create temporary file in ${sib_install_dir} (check permissions)"
+  cp "${sib_src}" "${IMP_STAGED_BIN}"
+  chmod 0755 "${IMP_STAGED_BIN}"
+
+  # Verify the new binary executes before replacing any existing installation.
+  sib_ver_err="${IMP_TMP_DIR}/version.err"
+  if ! "${IMP_STAGED_BIN}" --version >/dev/null 2>"${sib_ver_err}"; then
+    sib_detail="$(head -n 1 "${sib_ver_err}" 2>/dev/null || true)"
+    die "${sib_origin} imp binary failed to execute (${sib_detail:-non-zero exit}); existing installation left untouched."
+  fi
+
+  sib_dest="${sib_install_dir}/imp"
+  mv -f "${IMP_STAGED_BIN}" "${sib_dest}"
+  IMP_STAGED_BIN=""
+
+  if ! IMP_INSTALLED_VERSION="$("${sib_dest}" --version 2>"${sib_ver_err}")"; then
+    sib_detail="$(head -n 1 "${sib_ver_err}" 2>/dev/null || true)"
+    die "post-install check '${sib_dest} --version' failed (${sib_detail:-non-zero exit})"
+  fi
+}
+
 extract_and_install() {
   eai_archive="$1"
   eai_pkg="$2"
@@ -988,32 +1055,433 @@ extract_and_install() {
   if [ -L "${eai_src}" ] || [ ! -f "${eai_src}" ]; then
     die "extracted ${eai_member} is missing or not a regular file (symlinks rejected)"
   fi
+  stage_and_install_bin "${eai_src}" "${eai_install_dir}" "downloaded"
+}
 
-  if ! mkdir -p "${eai_install_dir}"; then
-    die "could not create install directory ${eai_install_dir}"
+validate_port() {
+  vp_raw="$1"
+  case "${vp_raw}" in
+    ""|0*|*[!0-9]*)
+      die "invalid port '${vp_raw}' (expected an integer between 1 and 65535)"
+      ;;
+  esac
+  if [ "${vp_raw}" -lt 1 ] || [ "${vp_raw}" -gt 65535 ]; then
+    die "invalid port '${vp_raw}' (expected an integer between 1 and 65535)"
   fi
-  # Stage on the same filesystem as the destination so `mv -f` is an atomic
-  # rename(2) and never mutates a running `imp` inode in place.
-  IMP_STAGED_BIN="$(mktemp "${eai_install_dir}/.imp.tmp.XXXXXX")" \
-    || die "could not create temporary file in ${eai_install_dir} (check permissions)"
-  cp "${eai_src}" "${IMP_STAGED_BIN}"
-  chmod 0755 "${IMP_STAGED_BIN}"
+  printf '%s\n' "${vp_raw}"
+}
 
-  # Verify the new binary executes before replacing any existing installation.
-  eai_ver_err="${IMP_TMP_DIR}/version.err"
-  if ! "${IMP_STAGED_BIN}" --version >/dev/null 2>"${eai_ver_err}"; then
-    eai_detail="$(head -n 1 "${eai_ver_err}" 2>/dev/null || true)"
-    die "downloaded imp binary failed to execute (${eai_detail:-non-zero exit}); existing installation left untouched."
+is_impromptu_source_dir() {
+  iisd_dir="$1"
+  [ -n "${iisd_dir}" ] \
+    && [ -f "${iisd_dir}/Cargo.toml" ] \
+    && [ -f "${iisd_dir}/imp/Cargo.toml" ] \
+    && grep -Eq '^name[[:space:]]*=[[:space:]]*"impromptu"' "${iisd_dir}/imp/Cargo.toml"
+}
+
+detect_local_source_dir() {
+  if [ -n "${IMP_SOURCE_DIR:-}" ]; then
+    is_impromptu_source_dir "${IMP_SOURCE_DIR}" \
+      || die "IMP_SOURCE_DIR '${IMP_SOURCE_DIR}' is not an Impromptu workspace (missing Cargo.toml + imp/Cargo.toml)"
+    (cd "${IMP_SOURCE_DIR}" && pwd)
+    return 0
+  fi
+  case "${IMP_INVOKED_AS}" in
+    */*)
+      dls_dir="$(dirname "${IMP_INVOKED_AS}")"
+      if [ -d "${dls_dir}" ]; then
+        dls_abs="$(cd "${dls_dir}" 2>/dev/null && pwd || true)"
+        if is_impromptu_source_dir "${dls_abs}"; then
+          printf '%s\n' "${dls_abs}"
+          return 0
+        fi
+        dls_parent="$(cd "${dls_dir}/.." 2>/dev/null && pwd || true)"
+        if is_impromptu_source_dir "${dls_parent}"; then
+          printf '%s\n' "${dls_parent}"
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  printf '\n'
+}
+
+extract_source_tarball() {
+  est_tar="$1"
+  est_dest="$2"
+  est_unpack="${IMP_TMP_DIR}/src_unpack"
+
+  has_cmd tar || die "tar is required to extract source archive ${est_tar}"
+  has_cmd gzip || die "gzip is required to extract source archive ${est_tar}"
+
+  est_list="${IMP_TMP_DIR}/src_tar.list"
+  tar -tzf "${est_tar}" > "${est_list}" \
+    || die "downloaded source archive is not a valid .tar.gz archive"
+  if awk '/^\// || /(^|\/)\.\.(\/|$)/ { found=1; exit } END { exit(found ? 0 : 1) }' "${est_list}"; then
+    die "refusing to extract source archive containing unsafe paths"
   fi
 
-  eai_dest="${eai_install_dir}/imp"
-  mv -f "${IMP_STAGED_BIN}" "${eai_dest}"
-  IMP_STAGED_BIN=""
+  rm -rf "${est_unpack}" "${est_dest}"
+  mkdir -p "${est_unpack}"
+  tar -xzf "${est_tar}" -C "${est_unpack}" \
+    || die "failed to extract source archive"
 
-  if ! IMP_INSTALLED_VERSION="$("${eai_dest}" --version 2>"${eai_ver_err}")"; then
-    eai_detail="$(head -n 1 "${eai_ver_err}" 2>/dev/null || true)"
-    die "post-install check '${eai_dest} --version' failed (${eai_detail:-non-zero exit})"
+  if is_impromptu_source_dir "${est_unpack}"; then
+    mv "${est_unpack}" "${est_dest}"
+    return 0
   fi
+
+  est_root=""
+  for est_entry in "${est_unpack}"/*; do
+    [ -e "${est_entry}" ] || [ -L "${est_entry}" ] || continue
+    [ ! -L "${est_entry}" ] || die "refusing symlinked top-level directory in source archive"
+    [ -d "${est_entry}" ] || continue
+    if [ -n "${est_root}" ]; then
+      die "source archive contains multiple top-level directories"
+    fi
+    est_root="${est_entry}"
+  done
+
+  if [ -z "${est_root}" ] || ! is_impromptu_source_dir "${est_root}"; then
+    die "extracted source archive does not contain Cargo.toml and imp/Cargo.toml"
+  fi
+  mv "${est_root}" "${est_dest}"
+  rm -rf "${est_unpack}"
+}
+
+fetch_remote_source() {
+  frs_dest="$1"
+  frs_version="$2"
+  frs_auth_token="$3"
+  frs_archive_url="${IMP_SOURCE_ARCHIVE_URL:-}"
+  frs_git_url="${IMP_GIT_URL:-}"
+
+  if [ "${frs_version}" = "latest" ]; then
+    frs_ref="${IMP_DEFAULT_BRANCH}"
+    frs_is_tag=0
+  else
+    frs_ref="${frs_version}"
+    frs_is_tag=1
+  fi
+
+  if [ -n "${frs_archive_url}" ]; then
+    case "${frs_archive_url}" in
+      https://*|file://*) ;;
+      *) die "unsupported IMP_SOURCE_ARCHIVE_URL '${frs_archive_url}' (expected https:// or file://)" ;;
+    esac
+    frs_tar="${IMP_TMP_DIR}/source.tar.gz"
+    log "Downloading Impromptu source archive (${frs_archive_url})..."
+    fetch_url "${frs_archive_url}" "${frs_tar}" \
+      || die "failed to download source archive from ${frs_archive_url}"
+    extract_source_tarball "${frs_tar}" "${frs_dest}"
+    return 0
+  fi
+
+  if [ -n "${frs_git_url}" ]; then
+    case "${frs_git_url}" in
+      https://*|file://*) ;;
+      *) die "unsupported IMP_GIT_URL '${frs_git_url}' (expected https:// or file://)" ;;
+    esac
+    if ! has_usable_git; then
+      die "git is required to clone ${frs_git_url} (or set IMP_SOURCE_ARCHIVE_URL to a .tar.gz source archive)."
+    fi
+    log "Cloning ${frs_git_url} (${frs_ref})..."
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${frs_ref}" "${frs_git_url}" "${frs_dest}" \
+      || die "git clone failed for ${frs_git_url} (ref ${frs_ref})"
+    is_impromptu_source_dir "${frs_dest}" \
+      || die "cloned repository does not contain Cargo.toml and imp/Cargo.toml"
+    return 0
+  fi
+
+  # Authenticated fetch against the default GitHub repo: use 0600 curl config
+  # (never putting GITHUB_TOKEN/GH_TOKEN in argv or forwarding it across 302 redirects).
+  if [ -n "${frs_auth_token}" ]; then
+    has_cmd curl || die "curl is required for authenticated GitHub source downloads"
+    frs_cfg="${IMP_TMP_DIR}/gh_src_auth.cfg"
+    frs_tar="${IMP_TMP_DIR}/source.tar.gz"
+    frs_api_url="https://api.github.com/repos/${IMP_REPO}/tarball/${frs_ref}"
+    write_curl_auth_config "${frs_auth_token}" "${frs_cfg}"
+    log "Downloading ${IMP_REPO}@${frs_ref} source tarball via GitHub API..."
+    frs_rc=0
+    gh_api_download_asset "${frs_cfg}" "${frs_api_url}" "${frs_tar}" "application/vnd.github+json" \
+      || frs_rc=$?
+    rm -f "${frs_cfg}"
+    if [ "${frs_rc}" -ne 0 ]; then
+      die "source ref '${frs_ref}' was not found on ${IMP_REPO}; verify the ref exists and check GITHUB_TOKEN/GH_TOKEN permissions."
+    fi
+    extract_source_tarball "${frs_tar}" "${frs_dest}"
+    return 0
+  fi
+
+  if has_usable_git; then
+    log "Cloning ${IMP_DEFAULT_GIT_URL} (${frs_ref})..."
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${frs_ref}" "${IMP_DEFAULT_GIT_URL}" "${frs_dest}" \
+      || die "git clone failed for ${IMP_DEFAULT_GIT_URL} (ref ${frs_ref}). Set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+    is_impromptu_source_dir "${frs_dest}" \
+      || die "cloned repository does not contain Cargo.toml and imp/Cargo.toml"
+    return 0
+  fi
+
+  frs_tar="${IMP_TMP_DIR}/source.tar.gz"
+  if [ "${frs_is_tag}" = "1" ]; then
+    frs_tar_url="https://github.com/${IMP_REPO}/archive/refs/tags/${frs_ref}.tar.gz"
+  else
+    frs_tar_url="https://github.com/${IMP_REPO}/archive/refs/heads/${frs_ref}.tar.gz"
+  fi
+  log "Downloading ${IMP_REPO}@${frs_ref} source archive..."
+  fetch_url "${frs_tar_url}" "${frs_tar}" \
+    || die "failed to download ${frs_tar_url} (install git or set GITHUB_TOKEN/GH_TOKEN if the repository is private)"
+  extract_source_tarball "${frs_tar}" "${frs_dest}"
+}
+
+build_from_source_and_install() {
+  bfs_src="$1"
+  bfs_version="$2"
+  bfs_install_dir="$3"
+  bfs_auth_token="$4"
+  bfs_is_remote=0
+
+  if ! has_cmd cargo && [ -n "${HOME:-}" ] && [ -x "${HOME}/.cargo/bin/cargo" ]; then
+    PATH="${HOME}/.cargo/bin:${PATH}"
+    export PATH
+  fi
+  if ! has_cmd cargo; then
+    die "cargo was not found in PATH. Install a Rust toolchain from https://rustup.rs and re-run with --head or --from-source."
+  fi
+  bfs_cc_raw="${CC:-cc}"
+  bfs_cc_bin="${bfs_cc_raw#"${bfs_cc_raw%%[![:space:]]*}"}"
+  bfs_cc_bin="${bfs_cc_bin%%[[:space:]]*}"
+  if [ -z "${bfs_cc_bin}" ] || ! has_cmd "${bfs_cc_bin}"; then
+    if [ "${IMP_OS}" = "darwin" ]; then
+      die "C compiler '${bfs_cc_bin:-cc}' was not found in PATH (required to compile bundled native dependencies). Run 'xcode-select --install' and re-run."
+    fi
+    die "C compiler '${bfs_cc_bin:-cc}' was not found in PATH (required to compile bundled native dependencies). Install a C toolchain (e.g. build-essential on Debian/Ubuntu, gcc on Fedora/Arch, or build-base on Alpine) and re-run."
+  fi
+
+  if [ -z "${bfs_src}" ]; then
+    bfs_is_remote=1
+    bfs_src="${IMP_TMP_DIR}/src"
+    fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+  fi
+
+  log "Building imp from source (${bfs_src})..."
+  if [ -f "${bfs_src}/Cargo.lock" ]; then
+    cargo build --release --locked --manifest-path "${bfs_src}/Cargo.toml" \
+      -p impromptu --features ui --bin imp \
+      || die "cargo build failed in ${bfs_src}"
+  else
+    cargo build --release --manifest-path "${bfs_src}/Cargo.toml" \
+      -p impromptu --features ui --bin imp \
+      || die "cargo build failed in ${bfs_src}"
+  fi
+
+  bfs_target_dir="${CARGO_TARGET_DIR:-${bfs_src}/target}"
+  bfs_target_dir="$(strip_trailing_slashes "${bfs_target_dir}")"
+  bfs_built="${bfs_target_dir}/release/imp"
+  [ -f "${bfs_built}" ] || die "cargo build succeeded but binary was not found at ${bfs_built}"
+
+  stage_and_install_bin "${bfs_built}" "${bfs_install_dir}" "built"
+  if [ "${bfs_is_remote}" = "1" ]; then
+    if [ "${bfs_version}" = "latest" ]; then
+      IMP_RESOLVED_VERSION="${IMP_DEFAULT_BRANCH}-head"
+    else
+      IMP_RESOLVED_VERSION="${bfs_version}-source"
+    fi
+  else
+    IMP_RESOLVED_VERSION="source"
+  fi
+}
+
+resolve_user_paths() {
+  IMP_CFG_BASE=""
+  IMP_CFG_DIR=""
+  IMP_CFG_PATH=""
+  IMP_STATE_DIR=""
+  IMP_STORE_PATH=""
+
+  # Match impromptu_core::config::default_config_path(): XDG_CONFIG_HOME when set,
+  # otherwise ~/Library/Application Support on macOS and ~/.config on Linux.
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    IMP_CFG_BASE="$(strip_trailing_slashes "${XDG_CONFIG_HOME}")"
+  elif [ -n "${HOME:-}" ]; then
+    if [ "${IMP_OS}" = "darwin" ]; then
+      IMP_CFG_BASE="$(strip_trailing_slashes "${HOME}")/Library/Application Support"
+    else
+      IMP_CFG_BASE="$(strip_trailing_slashes "${HOME}")/.config"
+    fi
+  fi
+
+  if [ -n "${IMP_CFG_BASE}" ]; then
+    IMP_CFG_DIR="${IMP_CFG_BASE}/impromptu"
+    IMP_CFG_PATH="${IMP_CFG_DIR}/config.toml"
+  fi
+
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    IMP_STATE_DIR="$(strip_trailing_slashes "${XDG_STATE_HOME}")/impromptu"
+  elif [ -n "${HOME:-}" ]; then
+    IMP_STATE_DIR="$(strip_trailing_slashes "${HOME}")/.local/state/impromptu"
+  fi
+  if [ -n "${IMP_STATE_DIR}" ]; then
+    IMP_STORE_PATH="${IMP_STATE_DIR}/store.db"
+  fi
+}
+
+supports_imp_setup() {
+  sis_bin="$1"
+  "${sis_bin}" setup --help 2>/dev/null | grep -q 'tailscale'
+}
+
+toml_escape_basic() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+read_configured_ui_port() {
+  rcp_cfg="$1"
+  [ -n "${rcp_cfg}" ] && [ -f "${rcp_cfg}" ] && has_cmd awk || return 0
+  awk '
+    {
+      line = $0
+      sub(/[[:space:]]*#.*/, "", line)
+      if (line ~ /^[[:space:]]*\[ui\][[:space:]]*$/) { in_ui = 1; next }
+      if (line ~ /^[[:space:]]*\[/) { in_ui = 0; next }
+      if (in_ui && line ~ /^[[:space:]]*port[[:space:]]*=[[:space:]]*[0-9]+[[:space:]]*$/) {
+        sub(/^[^=]*=[[:space:]]*/, "", line)
+        sub(/[[:space:]]*$/, "", line)
+        p = line + 0
+        if (p >= 1 && p <= 65535) { print p; exit }
+      }
+    }
+  ' "${rcp_cfg}" 2>/dev/null || true
+}
+
+init_user_config_state() {
+  ics_imp_bin="$1"
+  ics_port="$2"
+  ics_port_set="$3"
+
+  if supports_imp_setup "${ics_imp_bin}"; then
+    if [ "${ics_port_set}" = "1" ]; then
+      "${ics_imp_bin}" setup init --port "${ics_port}"
+    else
+      "${ics_imp_bin}" setup init
+    fi
+    return 0
+  fi
+
+  resolve_user_paths
+  if [ -z "${IMP_CFG_DIR}" ] || [ -z "${IMP_STATE_DIR}" ]; then
+    warn "HOME is unset; skipping config/state directory initialization."
+    return 0
+  fi
+
+  if [ ! -d "${IMP_CFG_DIR}" ]; then
+    (umask 077 && mkdir -p "${IMP_CFG_DIR}") \
+      || die "could not create config directory ${IMP_CFG_DIR}"
+  fi
+  if [ ! -d "${IMP_STATE_DIR}" ]; then
+    (umask 077 && mkdir -p "${IMP_STATE_DIR}") \
+      || die "could not create state directory ${IMP_STATE_DIR}"
+  fi
+
+  if [ -e "${IMP_CFG_PATH}" ] || [ -L "${IMP_CFG_PATH}" ]; then
+    log "Preserved existing config: ${IMP_CFG_PATH}"
+  else
+    ics_store_esc="$(toml_escape_basic "${IMP_STORE_PATH}")"
+    if (
+      umask 077
+      set -C
+      cat > "${IMP_CFG_PATH}" <<EOF
+# Impromptu local configuration.
+# Edit directly or re-run install.sh safely (existing files are never overwritten).
+
+[store]
+path = "${ics_store_esc}"
+
+[ui]
+bind = "127.0.0.1"
+port = ${ics_port}
+# For private Tailscale HTTPS + mobile/PWA pairing, run 'imp setup tailscale'
+# (populates auth_token, device_auth, public_url, and trusted_proxies).
+EOF
+    ) 2>/dev/null; then
+      log "Initialized starter config: ${IMP_CFG_PATH}"
+    elif [ -e "${IMP_CFG_PATH}" ] || [ -L "${IMP_CFG_PATH}" ]; then
+      log "Preserved existing config: ${IMP_CFG_PATH}"
+    else
+      die "could not create starter config ${IMP_CFG_PATH}"
+    fi
+  fi
+
+  if [ -e "${IMP_STORE_PATH}" ] || [ -L "${IMP_STORE_PATH}" ]; then
+    log "Preserved existing SQLite store: ${IMP_STORE_PATH}"
+  else
+    log "State directory ready: ${IMP_STATE_DIR}"
+  fi
+}
+
+print_dry_run_plan() {
+  pdr_install_dir="$1"
+  pdr_from_source="$2"
+  pdr_local_src="$3"
+  pdr_version="$4"
+  pdr_base_url="$5"
+  pdr_port="$6"
+  pdr_with_service="$7"
+  pdr_with_tailscale="$8"
+  pdr_no_modify_path="$9"
+
+  resolve_user_paths
+  log "[dry-run] Target platform: ${IMP_TARGET}"
+  if [ "${pdr_from_source}" = "1" ]; then
+    if [ -n "${pdr_local_src}" ]; then
+      log "[dry-run] Install source: cargo build --release --manifest-path ${pdr_local_src}/Cargo.toml -p impromptu --features ui --bin imp"
+    else
+      pdr_ref="${pdr_version}"
+      [ "${pdr_ref}" = "latest" ] && pdr_ref="${IMP_DEFAULT_BRANCH}"
+      if [ -n "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
+        log "[dry-run] Install source: fetch ${IMP_SOURCE_ARCHIVE_URL} + cargo build --release -p impromptu --features ui --bin imp"
+      else
+        log "[dry-run] Install source: fetch ${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}} (${pdr_ref} HEAD) + cargo build --release -p impromptu --features ui --bin imp"
+      fi
+    fi
+  else
+    log "[dry-run] Install source: prebuilt release (${pdr_version}) from ${pdr_base_url}"
+  fi
+  log "[dry-run] Binary destination: ${pdr_install_dir}/imp (verify with '${pdr_install_dir}/imp --version')"
+
+  if [ -n "${IMP_CFG_PATH}" ]; then
+    if [ -e "${IMP_CFG_PATH}" ] || [ -L "${IMP_CFG_PATH}" ]; then
+      log "[dry-run] Config: preserve existing ${IMP_CFG_PATH}"
+    else
+      log "[dry-run] Config: create ${IMP_CFG_PATH} (port ${pdr_port})"
+    fi
+  fi
+  if [ -n "${IMP_STORE_PATH}" ]; then
+    if [ -e "${IMP_STORE_PATH}" ] || [ -L "${IMP_STORE_PATH}" ]; then
+      log "[dry-run] State: preserve existing ${IMP_STORE_PATH}"
+    else
+      log "[dry-run] State: ensure directory ${IMP_STATE_DIR} (SQLite path ${IMP_STORE_PATH})"
+    fi
+  fi
+  if [ "${pdr_no_modify_path}" = "1" ] || dir_in_path "${pdr_install_dir}"; then
+    log "[dry-run] PATH: leave shell profile unchanged"
+  else
+    log "[dry-run] PATH: add ${pdr_install_dir} to shell profile if missing"
+  fi
+
+  if [ "${pdr_with_service}" = "1" ]; then
+    if [ "${IMP_OS}" = "darwin" ]; then
+      pdr_unit="${HOME:-~}/Library/LaunchAgents/dev.impromptu.server.plist"
+      log "[dry-run] Optional add-on (service): install launchd LaunchAgent ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp setup service --port ${pdr_port}')"
+    else
+      pdr_unit="${IMP_CFG_BASE:-${HOME:-~}/.config}/systemd/user/impromptu.service"
+      log "[dry-run] Optional add-on (service): install systemd --user unit ${pdr_unit} -> http://127.0.0.1:${pdr_port} ('${pdr_install_dir}/imp setup service --port ${pdr_port}')"
+    fi
+  fi
+  if [ "${pdr_with_tailscale}" = "1" ]; then
+    log "[dry-run] Optional add-on (tailscale): configure 'tailscale serve --bg --https=443 http://127.0.0.1:${pdr_port}' -> https://<host>.<tailnet>.ts.net"
+  fi
+  log "[dry-run] No files or host services were modified."
 }
 
 sh_single_quote() {
@@ -1135,11 +1603,45 @@ configure_path() {
 
 main() {
   m_version="${IMP_VERSION:-latest}"
+  m_prefix="${IMP_PREFIX:-}"
   m_install_dir="${IMP_INSTALL_DIR:-}"
   m_base_url="${IMP_RELEASE_BASE_URL:-}"
+  m_port="${IMP_PORT:-${IMP_DEFAULT_PORT}}"
+  m_port_set=0
+  m_version_set=0
+  m_prefix_set=0
+  m_install_dir_set=0
+  m_head=0
+  m_from_source=0
+  m_with_service=0
+  m_with_tailscale=0
+  m_dry_run=0
   m_skip_deps=0
   m_no_modify_path=0
 
+  [ -n "${IMP_VERSION:-}" ] && m_version_set=1
+  [ -n "${IMP_PORT:-}" ] && m_port_set=1
+  [ -n "${m_prefix}" ] && m_prefix_set=1
+  [ -n "${m_install_dir}" ] && m_install_dir_set=1
+  if is_truthy "${IMP_HEAD:-}"; then
+    m_head=1
+    m_from_source=1
+  fi
+  if is_truthy "${IMP_FROM_SOURCE:-}"; then
+    m_from_source=1
+  fi
+  if is_truthy "${IMP_WITH_SERVICE:-}"; then
+    m_with_service=1
+  fi
+  if is_truthy "${IMP_WITH_TAILSCALE:-}"; then
+    m_with_tailscale=1
+  fi
+  if is_truthy "${IMP_DRY_RUN:-}"; then
+    m_dry_run=1
+  fi
+  if is_truthy "${IMP_YES:-}"; then
+    IMP_ASSUME_YES=1
+  fi
   if is_truthy "${IMP_SKIP_DEPS:-}"; then
     m_skip_deps=1
   fi
@@ -1152,12 +1654,75 @@ main() {
       --version)
         [ $# -ge 2 ] || die "--version requires a value"
         m_version="$2"
+        m_version_set=1
         shift 2
+        ;;
+      --version=*)
+        m_version="${1#*=}"
+        m_version_set=1
+        shift
+        ;;
+      --prefix)
+        [ $# -ge 2 ] || die "--prefix requires a value"
+        [ -n "$2" ] || die "--prefix requires a non-empty path"
+        m_prefix="$2"
+        m_prefix_set=1
+        shift 2
+        ;;
+      --prefix=*)
+        m_prefix="${1#*=}"
+        [ -n "${m_prefix}" ] || die "--prefix requires a non-empty path"
+        m_prefix_set=1
+        shift
         ;;
       --install-dir)
         [ $# -ge 2 ] || die "--install-dir requires a value"
+        [ -n "$2" ] || die "--install-dir requires a non-empty path"
         m_install_dir="$2"
+        m_install_dir_set=1
         shift 2
+        ;;
+      --install-dir=*)
+        m_install_dir="${1#*=}"
+        [ -n "${m_install_dir}" ] || die "--install-dir requires a non-empty path"
+        m_install_dir_set=1
+        shift
+        ;;
+      --head)
+        m_head=1
+        m_from_source=1
+        shift
+        ;;
+      --from-source)
+        m_from_source=1
+        shift
+        ;;
+      --with-service)
+        m_with_service=1
+        shift
+        ;;
+      --with-tailscale)
+        m_with_tailscale=1
+        shift
+        ;;
+      --port)
+        [ $# -ge 2 ] || die "--port requires a value"
+        m_port="$2"
+        m_port_set=1
+        shift 2
+        ;;
+      --port=*)
+        m_port="${1#*=}"
+        m_port_set=1
+        shift
+        ;;
+      --dry-run)
+        m_dry_run=1
+        shift
+        ;;
+      -y|--yes)
+        IMP_ASSUME_YES=1
+        shift
         ;;
       --skip-deps)
         m_skip_deps=1
@@ -1177,18 +1742,39 @@ main() {
     esac
   done
 
-  m_version="$(normalize_version "${m_version}")"
+  if [ "${m_prefix_set}" = "1" ] && [ "${m_install_dir_set}" = "1" ]; then
+    die "--prefix and --install-dir are mutually exclusive (choose one)"
+  fi
+  if [ "${m_head}" = "1" ] && [ "${m_version_set}" = "1" ] && [ "${m_version}" != "latest" ]; then
+    die "--head and --version are mutually exclusive (use --from-source --version <TAG> to build a tag)"
+  fi
 
-  if [ -z "${m_install_dir}" ]; then
-    [ -n "${HOME:-}" ] || die "HOME is unset; set IMP_INSTALL_DIR or pass --install-dir"
+  m_version="$(normalize_version "${m_version}")"
+  m_port="$(validate_port "${m_port}")"
+
+  if [ "${m_prefix_set}" = "1" ]; then
+    m_prefix="$(strip_trailing_slashes "${m_prefix}")"
+    if [ "${m_prefix}" = "/" ]; then
+      m_install_dir="/bin"
+    else
+      m_install_dir="${m_prefix}/bin"
+    fi
+  elif [ -z "${m_install_dir}" ]; then
+    [ -n "${HOME:-}" ] || die "HOME is unset; set --prefix, --install-dir, or IMP_INSTALL_DIR"
     m_install_dir="${HOME}/.local/bin"
   fi
   m_install_dir="$(strip_trailing_slashes "${m_install_dir}")"
 
   # Only send GITHUB_TOKEN/GH_TOKEN to api.github.com when using the default repo.
   m_auth_token=""
+  m_src_auth_token=""
   m_use_gh_api=0
-  if [ -z "${m_base_url}" ]; then
+  if [ "${m_from_source}" = "1" ]; then
+    if [ -z "${IMP_GIT_URL:-}" ] && [ -z "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
+      m_src_auth_token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+    fi
+    m_base_url="${m_base_url:-${IMP_DEFAULT_BASE_URL}}"
+  elif [ -z "${m_base_url}" ]; then
     m_auth_token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
     if [ -n "${m_auth_token}" ]; then
       m_use_gh_api=1
@@ -1198,22 +1784,41 @@ main() {
     m_base_url="$(strip_trailing_slashes "${m_base_url}")"
   fi
 
-  m_need_http=1
+  m_need_http=0
   m_need_curl=0
-  if [ "${m_use_gh_api}" = "1" ]; then
-    m_need_curl=1
-  else
-    case "${m_base_url}" in
-      file://*) m_need_http=0 ;;
-      https://*|http://*) m_need_http=1 ;;
-      *) die "unsupported IMP_RELEASE_BASE_URL '${m_base_url}' (expected https://, http://, or file://)" ;;
-    esac
+  if [ "${m_from_source}" = "0" ]; then
+    m_need_http=1
+    if [ "${m_use_gh_api}" = "1" ]; then
+      m_need_curl=1
+    else
+      case "${m_base_url}" in
+        file://*) m_need_http=0 ;;
+        https://*|http://*) m_need_http=1 ;;
+        *) die "unsupported IMP_RELEASE_BASE_URL '${m_base_url}' (expected https://, http://, or file://)" ;;
+      esac
+    fi
+  fi
+
+  m_local_src=""
+  if [ "${m_from_source}" = "1" ] && [ "${m_head}" = "0" ]; then
+    m_local_src="$(detect_local_source_dir)"
   fi
 
   detect_platform
+
+  if [ "${m_dry_run}" = "1" ]; then
+    print_dry_run_plan \
+      "${m_install_dir}" "${m_from_source}" "${m_local_src}" \
+      "${m_version}" "${m_base_url}" "${m_port}" \
+      "${m_with_service}" "${m_with_tailscale}" "${m_no_modify_path}"
+    return 0
+  fi
+
   log "Target platform: ${IMP_TARGET}"
 
-  ensure_prerequisites "${m_need_http}" "${m_need_curl}" "${m_skip_deps}"
+  if [ "${m_from_source}" = "0" ]; then
+    ensure_prerequisites "${m_need_http}" "${m_need_curl}" "${m_skip_deps}"
+  fi
 
   m_tmp_base="${TMPDIR:-/tmp}"
   m_tmp_base="$(strip_trailing_slashes "${m_tmp_base}")"
@@ -1223,25 +1828,70 @@ main() {
   trap 'cleanup; exit 130' INT
   trap 'cleanup; exit 143' TERM
 
-  m_sums_path="${IMP_TMP_DIR}/SHA256SUMS"
-  if [ "${m_use_gh_api}" = "1" ]; then
-    download_release_via_github_api "${m_version}" "${m_auth_token}" "${m_sums_path}"
+  if [ "${m_from_source}" = "1" ]; then
+    build_from_source_and_install "${m_local_src}" "${m_version}" "${m_install_dir}" "${m_src_auth_token}"
   else
-    download_release_via_base_url "${m_base_url}" "${m_version}" "${m_sums_path}"
+    m_sums_path="${IMP_TMP_DIR}/SHA256SUMS"
+    if [ "${m_use_gh_api}" = "1" ]; then
+      download_release_via_github_api "${m_version}" "${m_auth_token}" "${m_sums_path}"
+    else
+      download_release_via_base_url "${m_base_url}" "${m_version}" "${m_sums_path}"
+    fi
+    verify_checksum "${m_sums_path}" "${IMP_ARCHIVE_NAME}" "${IMP_ARCHIVE_PATH}"
+    extract_and_install "${IMP_ARCHIVE_PATH}" "${IMP_PKG_NAME}" "${m_install_dir}"
   fi
 
-  verify_checksum "${m_sums_path}" "${IMP_ARCHIVE_NAME}" "${IMP_ARCHIVE_PATH}"
-  extract_and_install "${IMP_ARCHIVE_PATH}" "${IMP_PKG_NAME}" "${m_install_dir}"
   m_install_dir="$(cd "${m_install_dir}" && pwd)"
+  m_imp_bin="${m_install_dir}/imp"
 
-  log "Installed ${IMP_INSTALLED_VERSION} (${IMP_RESOLVED_VERSION}, ${IMP_TARGET}) to ${m_install_dir}/imp"
+  log "Installed ${IMP_INSTALLED_VERSION} (${IMP_RESOLVED_VERSION}, ${IMP_TARGET}) to ${m_imp_bin}"
+  init_user_config_state "${m_imp_bin}" "${m_port}" "${m_port_set}"
   configure_path "${m_install_dir}" "${m_no_modify_path}"
 
-  printf '\nStart the Impromptu server (embedded web UI + Store on http://127.0.0.1:7700):\n'
-  printf '  imp ui\n'
-  printf '\nFor remote binding or headless event serving, run:\n'
-  printf '  imp ui --help\n'
-  printf '  imp serve --help\n'
+  # Run `setup tailscale` before `setup service` so `[ui]` auth_token, device_auth,
+  # public_url, and trusted_proxies are persisted (0600) before the daemon starts.
+  if [ "${m_with_tailscale}" = "1" ]; then
+    if ! supports_imp_setup "${m_imp_bin}"; then
+      die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup tailscale'; install a newer release or re-run with --head or --from-source."
+    fi
+    if [ "${m_port_set}" = "1" ]; then
+      "${m_imp_bin}" setup tailscale --port "${m_port}"
+    else
+      "${m_imp_bin}" setup tailscale
+    fi
+  fi
+
+  if [ "${m_with_service}" = "1" ]; then
+    if ! supports_imp_setup "${m_imp_bin}"; then
+      die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup service'; install a newer release or re-run with --head or --from-source."
+    fi
+    if [ "${m_port_set}" = "1" ]; then
+      "${m_imp_bin}" setup service --port "${m_port}" --imp-bin "${m_imp_bin}"
+    else
+      "${m_imp_bin}" setup service --imp-bin "${m_imp_bin}"
+    fi
+  fi
+
+  if [ "${m_with_service}" = "0" ]; then
+    m_banner_port="${m_port}"
+    if [ "${m_port_set}" = "0" ]; then
+      resolve_user_paths
+      m_cfg_port="$(read_configured_ui_port "${IMP_CFG_PATH}")"
+      [ -n "${m_cfg_port}" ] && m_banner_port="${m_cfg_port}"
+    fi
+    printf '\nStart the Impromptu server (embedded web UI + Store on http://127.0.0.1:%s):\n' "${m_banner_port}"
+    if [ "${m_port_set}" = "1" ] && [ "${m_port}" != "${IMP_DEFAULT_PORT}" ]; then
+      printf '  imp ui --port %s\n' "${m_port}"
+      printf '\nOptional local-hosting add-ons (run anytime):\n'
+      printf '  imp setup service --port %s\n' "${m_port}"
+      printf '  imp setup tailscale --port %s\n' "${m_port}"
+    else
+      printf '  imp ui\n'
+      printf '\nOptional local-hosting add-ons (run anytime):\n'
+      printf '  imp setup service\n'
+      printf '  imp setup tailscale\n'
+    fi
+  fi
 }
 
 main "$@"

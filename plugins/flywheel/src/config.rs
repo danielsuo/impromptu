@@ -640,6 +640,19 @@ impl HealthSuiteConfig {
             &format!("flywheel.health.suites['{id}'].check_cmd"),
             Some(&self.check_cmd),
         )?;
+        if crate::coordination_health::is_builtin_coordination_axioms_cmd(&self.check_cmd) {
+            if self.gate == HealthGateMode::Blocking {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].gate: {} is a background-only suite and cannot use gate = 'blocking' (use 'triage' or 'advisory')",
+                    crate::coordination_health::BUILTIN_COORDINATION_AXIOMS_CMD
+                ));
+            }
+            crate::coordination_health::CoordinationAuditOptions::parse_builtin_args(
+                id,
+                &self.check_cmd[1..],
+            )
+            .map_err(|e| format!("invalid flywheel.health.suites['{id}'].check_cmd: {e}"))?;
+        }
         if let Some(ref rf) = self.ratchet_file {
             if rf.trim().is_empty() {
                 return Err(format!(

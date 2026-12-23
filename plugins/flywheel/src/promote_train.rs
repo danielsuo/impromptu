@@ -15,7 +15,7 @@
 //!
 //! All rules stay strictly scoped to tasks matching [`FlywheelConfig::is_task_in_scope`].
 
-use crate::channel::{EDGE_ABOUT, EDGE_REPLY_TO, FLYWHEEL_CHANNEL_TAG, collect_all_nodes_by_tag};
+use crate::channel::{EDGE_ABOUT, EDGE_REPLIES_TO, FLYWHEEL_CHANNEL_TAG, collect_all_nodes_by_tag};
 use crate::config::FlywheelConfig;
 use crate::landing_gate::{
     extract_cl_token, has_tag, is_done_status, is_exempt_from_landing_gate, parse_cl_number,
@@ -3429,7 +3429,7 @@ impl PromoteTrain {
             actor: self.caller.principal.clone(),
             src: msg_id.clone(),
             dst,
-            kind: Some(EDGE_REPLY_TO.to_string()),
+            kind: Some(EDGE_REPLIES_TO.to_string()),
         });
         ops.push(CommitOp::PutEdge {
             actor: self.caller.principal.clone(),

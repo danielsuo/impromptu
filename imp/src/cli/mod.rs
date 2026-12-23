@@ -11,10 +11,12 @@ mod plugin_git;
 pub mod plugin_registry;
 mod plugin_share;
 mod plugin_toml;
+pub mod setup;
 pub mod ui;
 pub mod upgrade;
 
 pub use inspect::{InspectArgs, InspectCommand};
+pub use setup::SetupCommand;
 pub use ui::UiCommand;
 
 use crate::widgets::UiCliArgs;
@@ -157,6 +159,11 @@ pub enum EngineCommand {
     },
     /// Inspect live plugins, hooks, tools, MethodSpecs, config provenance, trace, and dry-run calls.
     Inspect(InspectArgs),
+    /// Initialize local config/state or configure optional service (`systemd`/`launchd`) & Tailscale HTTPS.
+    Setup {
+        #[command(subcommand)]
+        command: SetupCommand,
+    },
     /// Check, sync, auto-update, or roll back binaries using the `[upgrade]` pipeline.
     Upgrade {
         #[command(subcommand)]
@@ -503,6 +510,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
         EngineCommand::Emit { stdio: true, .. }
             | EngineCommand::Serve { .. }
             | EngineCommand::Store { .. }
+            | EngineCommand::Setup { .. }
             | EngineCommand::Flywheel { .. }
     ) || fmt != OutputFormat::Text
 }
@@ -577,6 +585,13 @@ pub async fn dispatch_cli_command(
             ),
             None => None,
         },
+        EngineCommand::Setup { command } => Some(setup::run_setup_command(
+            command,
+            cli.opts.config.as_deref(),
+            cli.opts.store.as_deref(),
+            cli.opts.output_format,
+            ui.is_some_and(crate::UiBackend::has_env_auth_token),
+        )),
         EngineCommand::Upgrade { command } => {
             Some(upgrade::run_upgrade_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
         }

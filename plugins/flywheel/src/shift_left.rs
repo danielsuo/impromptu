@@ -61,6 +61,7 @@ pub enum ShiftLeftSourceKind {
     CanaryRollback,
     LandingBlocked,
     HumanFeedbackIncident,
+    HealthAxiomDrift,
 }
 
 impl ShiftLeftSourceKind {
@@ -72,6 +73,7 @@ impl ShiftLeftSourceKind {
             Self::CanaryRollback => "canary_rollback",
             Self::LandingBlocked => "landing_blocked",
             Self::HumanFeedbackIncident => "human_feedback_incident",
+            Self::HealthAxiomDrift => "health_axiom_drift",
         }
     }
 }
@@ -797,7 +799,12 @@ fn classify_error_body(body: &str) -> Option<String> {
     if first_line.contains("pre_push_audit.sh") || low.contains("[oss-denylist]") {
         return Some("gate_pre_push_audit".to_string());
     }
-    if first_line.contains("doctor.sh") {
+    if first_line.contains("doctor.sh")
+        || low.contains("[commit-before-ratchet]")
+        || low.contains("[typed-edge-writes]")
+        || low.contains("[role-prompt-budget]")
+        || low.contains("[stock-prompt-ban]")
+    {
         return Some("gate_doctor".to_string());
     }
     if first_line.contains("build_frontend.sh") {
@@ -1031,6 +1038,68 @@ fn parse_landing_blocked(
             .or_else(|| opt_trimmed_str(p.get("reason").and_then(Value::as_str)))
             .map(str::to_string),
     })
+}
+
+/// Promotes recurring (`>= 2` distinct close-and-reintroduce occurrences) coordination-axiom,
+/// typed-DAG, and skill/prompt health regressions from `trace.flywheel_health` into deduplicated
+/// shift-left verifier-guard proposals. Emits one signal per violated rule keyed by
+/// `(suite_id, rule_id, occurrence)` so concurrent failing rules never shadow each other and
+/// repeated polls while a single occurrence remains open never emit duplicate noise.
+fn parse_health_axiom_drift(ev: &StoreEvent, fallback_ts_ms: i64) -> Vec<ShiftLeftSignal> {
+    let p = &ev.payload;
+    if p.get("report_kind").and_then(Value::as_str)
+        != Some(crate::coordination_health::COORDINATION_AXIOMS_KIND)
+        || p.get("status").and_then(Value::as_str) != Some("fail")
+    {
+        return Vec::new();
+    }
+    let suite_raw = opt_trimmed_str(p.get("suite_id").and_then(Value::as_str))
+        .unwrap_or(crate::coordination_health::COORDINATION_AXIOMS_SUITE_ID);
+    let suite_slug = {
+        let s = slugify_token(suite_raw);
+        if s.is_empty() {
+            "coordination_axioms".to_string()
+        } else {
+            s
+        }
+    };
+    let Some(rule_map) = p.get("error_rule_occurrences").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let actor = opt_trimmed_str(Some(ev.actor.as_str())).map(str::to_string);
+    let mut entries: Vec<(&str, String, u64)> = rule_map
+        .iter()
+        .filter_map(|(k, v)| {
+            let occ = v.as_u64().filter(|&n| n >= 1)?;
+            let slug = slugify_token(k);
+            if slug.is_empty() {
+                return None;
+            }
+            Some((k.as_str(), slug, occ))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    entries
+        .into_iter()
+        .map(|(rule_raw, rule_slug, occ)| ShiftLeftSignal {
+            fingerprint: format!("health_axiom:{suite_slug}:{rule_slug}"),
+            defect_class: format!("axiom_drift_{rule_slug}"),
+            source_kind: ShiftLeftSourceKind::HealthAxiomDrift,
+            occurrences: vec![ShiftLeftOccurrence {
+                key: format!("health-drift:{suite_slug}:{rule_slug}:occ-{occ}"),
+                task_id: None,
+                review_id: None,
+                actor: actor.clone(),
+                ts_ms: fallback_ts_ms,
+            }],
+            signal_min_threshold: 2,
+            reported_count: None,
+            explicit_shift_left_flag: None,
+            detail_summary: Some(format!(
+                "suite '{suite_raw}' rule '{rule_raw}' regressed (occurrence #{occ})"
+            )),
+        })
+        .collect()
 }
 
 fn is_task_resolved(node: &Node) -> bool {
@@ -1374,6 +1443,11 @@ impl ShiftLeftSubscriber {
             return Ok(Output::default());
         }
         let ev_ts = normalize_ts_ms(Some(ev.created_at), now_ms);
+        if ev.kind.as_str() == crate::health::EVENT_TRACE_FLYWHEEL_HEALTH {
+            return self
+                .apply_signals(parse_health_axiom_drift(&ev, ev_ts), sf, ev_ts)
+                .await;
+        }
         let signal = match ev.kind.as_str() {
             EVENT_REVIEW_SHIFT_LEFT => {
                 parse_direct_review_shift_left(&ev.payload, &ev.target, ev_ts)
@@ -1464,21 +1538,56 @@ impl ShiftLeftSubscriber {
         sf: &StateFn,
         now_ms: i64,
     ) -> Result<Output, String> {
-        let min_threshold = self
-            .config
-            .shift_left
-            .min_occurrences
-            .max(signal.signal_min_threshold)
-            .max(2);
+        self.apply_signals(vec![signal], sf, now_ms).await
+    }
+
+    async fn apply_signals(
+        &self,
+        signals: Vec<ShiftLeftSignal>,
+        sf: &StateFn,
+        now_ms: i64,
+    ) -> Result<Output, String> {
+        if signals.is_empty() {
+            return Ok(Output::default());
+        }
         let window_ms = self.config.shift_left.window_ms.max(1);
         let cutoff_ms = now_ms.saturating_sub(window_ms);
 
         let state_node = read_node_state(sf, SHIFT_LEFT_STATE_NODE_ID).await?;
-        let (state_ver, mut ledger) = load_ledger_from_node(state_node.as_ref())?;
-
-        if !ledger.entries.contains_key(&signal.fingerprint) {
-            evict_oldest_ledger_entry_if_needed(&mut ledger);
+        let (state_ver, ledger) = load_ledger_from_node(state_node.as_ref())?;
+        struct BatchCommit {
+            ledger: ShiftLeftLedger,
+            pre: Vec<Precondition>,
+            ops: Vec<CommitOp>,
+            on_ok_emit: Vec<impromptu_core::Event>,
+            any_changed: bool,
         }
+        let mut batch = BatchCommit {
+            ledger,
+            pre: vec![Precondition::NodeVersion {
+                id: SHIFT_LEFT_STATE_NODE_ID.to_string(),
+                expected: state_ver,
+            }],
+            ops: Vec::new(),
+            on_ok_emit: Vec::new(),
+            any_changed: false,
+        };
+
+        for signal in signals {
+            let min_threshold = self
+                .config
+                .shift_left
+                .min_occurrences
+                .max(signal.signal_min_threshold)
+                .max(2);
+            if !batch.ledger.entries.contains_key(&signal.fingerprint) {
+                evict_oldest_ledger_entry_if_needed(&mut batch.ledger);
+            }
+            let ledger = &mut batch.ledger;
+            let pre = &mut batch.pre;
+            let ops = &mut batch.ops;
+            let on_ok_emit = &mut batch.on_ok_emit;
+            let any_changed = &mut batch.any_changed;
 
         let entry = ledger
             .entries
@@ -1577,15 +1686,9 @@ impl ShiftLeftSubscriber {
 
         let should_propose = threshold_met && !in_cooldown && !open_exists;
         if !ledger_changed && !should_propose {
-            return Ok(Output::default());
+            continue;
         }
-
-        let mut pre = vec![Precondition::NodeVersion {
-            id: SHIFT_LEFT_STATE_NODE_ID.to_string(),
-            expected: state_ver,
-        }];
-        let mut ops = Vec::new();
-        let mut on_ok_emit = Vec::new();
+        *any_changed = true;
 
         if should_propose {
             let item = build_shift_left_source_item(
@@ -1686,11 +1789,14 @@ impl ShiftLeftSubscriber {
                 prop_val,
             ));
         }
-
+        }
+        if !batch.any_changed {
+            return Ok(Output::default());
+        }
         let state_tags = normalize_tags(["state", SHIFT_LEFT_STATE_TAG])?;
-        let state_body = serde_json::to_value(&ledger)
+        let state_body = serde_json::to_value(&batch.ledger)
             .map_err(|e| format!("serialize shift-left ledger: {e}"))?;
-        ops.insert(
+        batch.ops.insert(
             0,
             CommitOp::PutNode {
                 id: Some(SHIFT_LEFT_STATE_NODE_ID.to_string()),
@@ -1699,11 +1805,10 @@ impl ShiftLeftSubscriber {
                 body: state_body,
             },
         );
-
         let commit = StoreAfterCommit {
-            preconditions: pre,
-            ops,
-            on_ok_emit,
+            preconditions: batch.pre,
+            ops: batch.ops,
+            on_ok_emit: batch.on_ok_emit,
         };
         Ok(Output::default().with_emit(commit.into_event()))
     }

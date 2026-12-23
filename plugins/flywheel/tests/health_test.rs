@@ -1699,3 +1699,511 @@ async fn triage_health_suite_ignores_info_warn_groups_error_by_rule_and_surfaces
     assert_eq!(r9.triage_resolved, 2);
     assert!(open_bindings().is_empty());
 }
+
+fn coord_metric(report: &impromptu_flywheel::HealthReport, id: &str) -> f64 {
+    report
+        .metrics
+        .iter()
+        .find(|m| m.id == id)
+        .unwrap_or_else(|| panic!("missing metric '{id}' in {:?}", report.metrics))
+        .value
+}
+
+fn make_coord_store() -> (Store, Caller) {
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let hooks = StoreHooks::with_default_policy(
+        "default",
+        backend.clone(),
+        impromptu_store::ProtectedWrites::default(),
+    )
+    .unwrap();
+    hooks
+        .install_plugin(&LandingGate::new(FlywheelConfig::default()))
+        .unwrap();
+    (
+        Store::from_backend_unhooked(backend).with_hooks(hooks),
+        Caller::human("owner").unwrap(),
+    )
+}
+
+fn write_text(path: &std::path::Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn coordination_axioms_clean_on_repo_and_rewards_before_commit_subtraction() {
+    use impromptu_flywheel::{
+        evaluate_coordination_axioms, CoordinationAuditOptions, HealthStatus,
+        DEFAULT_MAX_BEFORE_COMMIT_HOOKS, DEFAULT_MAX_ROLE_PROMPT_LINES,
+        DEFAULT_MAX_ROLE_PROMPT_TOKENS, DEFAULT_MAX_SKILL_LINES,
+    };
+
+    let (store, _human) = make_coord_store();
+
+    // If running against the full Impromptu checkout (Cargo or IMPROMPTU_COORD_AUDIT_ROOT),
+    // assert zero false positives and exact metric invariants on HEAD.
+    let env_root = std::env::var_os("IMPROMPTU_COORD_AUDIT_ROOT").map(std::path::PathBuf::from);
+    let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf);
+    let repo_root = env_root.or(manifest_root);
+    if let Some(ref root) =
+        repo_root.filter(|r| r.join("agents").is_dir() && r.join("plugins").is_dir())
+    {
+        let rep =
+            evaluate_coordination_axioms(&store, Some(root), &CoordinationAuditOptions::default())
+                .unwrap();
+        assert_eq!(
+            rep.status,
+            HealthStatus::Pass,
+            "HEAD must pass with zero violations: {:?}",
+            rep.violations
+        );
+        assert!(rep.violations.is_empty());
+        let hooks = coord_metric(&rep, "before_commit_hooks");
+        assert!(
+            (4.0..=DEFAULT_MAX_BEFORE_COMMIT_HOOKS as f64).contains(&hooks),
+            "unexpected HEAD before_commit_hooks={hooks}"
+        );
+        assert_eq!(coord_metric(&rep, "duplicate_toml_namespaces"), 0.0);
+        assert_eq!(coord_metric(&rep, "stale_coordination_rules"), 0.0);
+        assert_eq!(coord_metric(&rep, "bloated_prompt_surfaces"), 0.0);
+        assert!(coord_metric(&rep, "role_prompt_max_lines") <= DEFAULT_MAX_ROLE_PROMPT_LINES as f64);
+        assert!(
+            coord_metric(&rep, "role_prompt_max_tokens") <= DEFAULT_MAX_ROLE_PROMPT_TOKENS as f64
+        );
+        assert!(coord_metric(&rep, "skill_max_lines") <= DEFAULT_MAX_SKILL_LINES as f64);
+    }
+
+    // Post-subtraction workspace with only 4 `store.commit.before` hooks (plus inline `#[cfg(test)]`
+    // hooks, comments, and `b'"'` char literals) passes cleanly (`<=` ratchet rewards subtraction).
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    for (idx, name) in ["store", "rbac", "tasks", "flywheel"].iter().enumerate() {
+        write_text(
+            &ws.join(format!("plugins/{name}/plugin.toml")),
+            &format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\n\n[config_schema]\n\"x-section\" = \"plugins.{name}\"\n\n[[groups]]\nname = \"gate_{idx}\"\nkind = \"policy\"\non = [\"store.commit.before\"]\n\n[[tools]]\nname = \"{name}_op\"\ndescription = \"d\"\n"
+            ),
+        );
+        write_text(
+            &ws.join(format!("plugins/{name}/src/lib.rs")),
+            "const Q: u8 = b'\"';\n// Func::on(\"commented\", [\"store.commit.before\"], h)\npub fn reg(ctx: &mut Ctx) {\n    let _ = Q;\n    ctx.func(Func::on(\"g\", [EVENT_STORE_COMMIT_BEFORE], |_, _| {}));\n}\n#[cfg(test)]\nmod tests {\n    fn t(ctx: &mut Ctx) { ctx.func(Func::on(\"t\", [\"store.commit.before\"], |_, _| {})); }\n}\n",
+        );
+    }
+    // Same-plugin dual alias (`github` + `plugins.github`) is explicitly permitted.
+    write_text(
+        &ws.join("plugins/github/plugin.toml"),
+        "name = \"github\"\nversion = \"0.1.0\"\n\n[config_schema]\n\"x-section\" = \"plugins.github\"\n\n[[config_schema.\"x-sections\"]]\n\"x-section\" = \"github\"\n",
+    );
+    write_text(
+        &ws.join("config.toml"),
+        "[github]\nrepo = \"o/r\"\n[plugins.github]\nenabled = true\n[plugins.tasks]\nenabled = true\n",
+    );
+    write_text(
+        &ws.join("agents/worker/AGENT.md"),
+        "---\nname: worker\ndescription: Focused worker role.\n---\n- Execute assigned tasks via typed `depends_on` edges; never write legacy `kind: \"reply_to\"`.\n",
+    );
+    write_text(
+        &ws.join("skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Code review checklist.\n---\n- Ban retired `[swarm.tasks]` and untyped `kind: \"\"` edges; do not set `parked_reason = \"waiting on task-42\"` without `depends_on`.\n",
+    );
+
+    let rep =
+        evaluate_coordination_axioms(&store, Some(ws), &CoordinationAuditOptions::default())
+            .unwrap();
+    assert_eq!(rep.status, HealthStatus::Pass, "{:?}", rep.violations);
+    assert_eq!(coord_metric(&rep, "before_commit_hooks"), 4.0);
+    assert_eq!(coord_metric(&rep, "duplicate_toml_namespaces"), 0.0);
+    assert_eq!(coord_metric(&rep, "stale_coordination_rules"), 0.0);
+    assert_eq!(coord_metric(&rep, "bloated_prompt_surfaces"), 0.0);
+}
+
+#[test]
+fn coordination_axioms_detects_axiom_drift_and_skill_hygiene_violations() {
+    use impromptu_flywheel::{
+        evaluate_coordination_axioms, CoordinationAuditOptions, HealthStatus,
+        RULE_BEFORE_COMMIT_CAP, RULE_DUPLICATE_TOML_NAMESPACE, RULE_ROLE_PROMPT_BUDGET,
+        RULE_SKILL_LINE_BUDGET, RULE_SKILL_STALE_RULE,
+    };
+    use std::collections::BTreeSet;
+
+    let (store, _human) = make_coord_store();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+
+    // 3 before-commit hooks > configured cap 2, plus cross-plugin `tasks` vs `plugins.tasks`
+    // overlap and duplicate `task_create` tool declaration.
+    write_text(
+        &ws.join("plugins/tasks/plugin.toml"),
+        "name = \"tasks\"\nversion = \"0.1.0\"\n\n[config_schema]\n\"x-section\" = \"plugins.tasks\"\n\n[[groups]]\nname = \"task_dag\"\non = [\"store.commit.before\"]\n\n[[tools]]\nname = \"task_create\"\ndescription = \"d\"\n",
+    );
+    write_text(
+        &ws.join("plugins/swarm/plugin.toml"),
+        "name = \"swarm\"\nversion = \"0.1.0\"\n\n[config_schema]\n\"x-section\" = \"tasks\"\n\n[[tools]]\nname = \"task_create\"\ndescription = \"dup\"\n",
+    );
+    write_text(
+        &ws.join("plugins/swarm/src/lib.rs"),
+        "pub fn r(ctx: &mut Ctx) {\n  ctx.func(Func::on(\"a\", [EVENT_STORE_COMMIT_BEFORE], |_, _| {}));\n  ctx.func(Func::on(\"b\", [\"store.commit.before\"], |_, _| {}));\n}\n",
+    );
+    // Workspace config with both `[tasks]` and `[plugins.tasks]` plus retired `[swarm.tasks]`.
+    write_text(
+        &ws.join("config.toml"),
+        "[tasks]\nenabled = true\n[plugins.tasks]\nenabled = true\n[swarm.tasks]\nlegacy = true\n",
+    );
+    // Role prompt > 60 lines, and a second role prompt <= 60 lines but > 800 est tokens (> 3200 B).
+    let long_lines = (0..61).map(|i| format!("- line {i}")).collect::<Vec<_>>().join("\n");
+    write_text(
+        &ws.join("agents/lead/AGENT.md"),
+        &format!("---\nname: lead\ndescription: Lead role.\n---\n{long_lines}\n"),
+    );
+    write_text(
+        &ws.join("agents/reviewer/AGENT.md"),
+        &format!(
+            "---\nname: reviewer\ndescription: Reviewer role.\n---\n{}\n",
+            "x".repeat(3220)
+        ),
+    );
+    // Skill over line budget + skill with stale coordination rules (reply_to, untyped edge,
+    // [swarm.tasks], and prose-only parked_reason).
+    let skill_lines = (0..45).map(|i| format!("- step {i}")).collect::<Vec<_>>().join("\n");
+    write_text(
+        &ws.join("skills/bloated/SKILL.md"),
+        &format!("---\nname: bloated\ndescription: Too long.\n---\n{skill_lines}\n"),
+    );
+    write_text(
+        &ws.join("plugins/swarm/skills/stale/SKILL.md"),
+        "---\nname: stale\ndescription: Outdated guidance.\n---\n- Post replies with `kind: \"reply_to\"`.\n- Link artifacts via `store.edge_put(&c, a, b)`.\n- Configure `[swarm.tasks]` in TOML.\n- Set `parked_reason = \"waiting on task-99\"` when stalled.\n",
+    );
+
+    let opts = CoordinationAuditOptions {
+        max_before_commit_hooks: 2,
+        max_skill_lines: 40,
+        scan_store: false,
+        ..Default::default()
+    };
+    let rep = evaluate_coordination_axioms(&store, Some(ws), &opts).unwrap();
+    assert_eq!(rep.status, HealthStatus::Fail);
+    assert_eq!(coord_metric(&rep, "before_commit_hooks"), 3.0);
+    assert_eq!(coord_metric(&rep, "duplicate_toml_namespaces"), 4.0);
+    assert_eq!(coord_metric(&rep, "bloated_prompt_surfaces"), 3.0);
+    assert_eq!(coord_metric(&rep, "stale_coordination_rules"), 4.0);
+
+    let rules: BTreeSet<&str> = rep.violations.iter().map(|v| v.gate_id.as_str()).collect();
+    assert_eq!(
+        rules,
+        BTreeSet::from([
+            RULE_BEFORE_COMMIT_CAP,
+            RULE_DUPLICATE_TOML_NAMESPACE,
+            RULE_ROLE_PROMPT_BUDGET,
+            RULE_SKILL_LINE_BUDGET,
+            RULE_SKILL_STALE_RULE,
+        ])
+    );
+}
+
+#[tokio::test]
+async fn coordination_axioms_store_dag_hygiene_dedups_and_auto_resolves() {
+    use impromptu_flywheel::{
+        coordination_axioms_suite_config, evaluate_coordination_axioms, query_shift_left_status,
+        CoordinationAuditOptions, HealthSeverity, HealthStatus, ShiftLeftSourceKind,
+        ShiftLeftSubscriber, BUILTIN_COORDINATION_AXIOMS_CMD, RULE_DAG_PROSE_ONLY_BLOCKER,
+        RULE_GRAPH_LEGACY_EDGE, RULE_GRAPH_UNTYPED_EDGE,
+    };
+    use impromptu_store::{Handle, NodePutReq};
+
+    let (store, human) = make_coord_store();
+    let put_task = |id: &str, status: &str, body: serde_json::Value| {
+        store
+            .node_put(
+                &human,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), format!("status:{status}")],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // Valid tasks: prerequisite backed by `depends_on`, prerequisite backed by reverse `blocks`,
+    // external/human/filename/hyphenated non-task reasons, and a terminal `done` task.
+    put_task("task-100", "in_progress", json!({"title": "prereq"}));
+    put_task("task-101", "in_progress", json!({"title": "blocker"}));
+    put_task(
+        "task-200",
+        "todo",
+        json!({"title": "ok dep", "parked_reason": "waiting on task-100"}),
+    );
+    store
+        .edge_put_kind(&human, "task-200", &Handle::Node("task-100".into()), "depends_on")
+        .unwrap();
+    put_task(
+        "task-201",
+        "blocked",
+        json!({"title": "ok rev blocks", "blocked_reason": "blocked by task-101"}),
+    );
+    store
+        .edge_put_kind(&human, "task-101", &Handle::Node("task-201".into()), "blocks")
+        .unwrap();
+    put_task(
+        "task-202",
+        "todo",
+        json!({
+            "title": "ok external",
+            "parked_reason": "external:ci-outage + task-force review of task-dag.rs (task-202)"
+        }),
+    );
+    put_task(
+        "task-203",
+        "done",
+        json!({"title": "closed", "status": "done", "parked_reason": "task-100"}),
+    );
+
+    // Seed pre-backfill untyped `""` and legacy `"reply_to"` edges: warning-only before strict flip
+    // (0 triage cards), escalating automatically to `error` when strict mode is enabled.
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-1".into()),
+                tags: vec!["message".into()],
+                body: json!({"text": "root"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-2".into()),
+                tags: vec!["message".into()],
+                body: json!({"text": "reply"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .edge_put(&human, "msg-2", &Handle::Node("msg-1".into()))
+        .unwrap();
+    store
+        .edge_put_kind(&human, "msg-2", &Handle::Node("msg-1".into()), "reply_to")
+        .unwrap();
+
+    let pre_strict = evaluate_coordination_axioms(
+        &store,
+        None,
+        &CoordinationAuditOptions {
+            scan_workspace: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pre_strict.status, HealthStatus::Warn);
+    assert_eq!(coord_metric(&pre_strict, "store_untyped_edges"), 1.0);
+    assert_eq!(coord_metric(&pre_strict, "store_legacy_edges"), 1.0);
+    assert_eq!(coord_metric(&pre_strict, "prose_only_task_blockers"), 0.0);
+    assert!(pre_strict
+        .violations
+        .iter()
+        .all(|v| v.severity == HealthSeverity::Warning));
+
+    let strict = evaluate_coordination_axioms(
+        &store,
+        None,
+        &CoordinationAuditOptions {
+            scan_workspace: false,
+            strict_store_edges: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(strict.status, HealthStatus::Fail);
+    assert!(strict
+        .violations
+        .iter()
+        .any(|v| v.gate_id == RULE_GRAPH_UNTYPED_EDGE && v.severity == HealthSeverity::Error));
+    assert!(strict
+        .violations
+        .iter()
+        .any(|v| v.gate_id == RULE_GRAPH_LEGACY_EDGE && v.severity == HealthSeverity::Error));
+
+    // Enabling `GraphSchemaRegistry::require_non_empty_edge_kinds` (without `--strict-store-edges`)
+    // also auto-escalates untyped/legacy Store edges from Warning -> Error.
+    store.set_require_non_empty_edge_kinds(true).unwrap();
+    let reg_strict = evaluate_coordination_axioms(
+        &store,
+        None,
+        &CoordinationAuditOptions {
+            scan_workspace: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(reg_strict.status, HealthStatus::Fail);
+    assert!(reg_strict
+        .violations
+        .iter()
+        .all(|v| v.severity == HealthSeverity::Error));
+
+    // Clean up legacy edges; validate fail-closed config rejection on unknown builtin flags.
+    store
+        .edge_delete_kind(&human, "msg-2", &Handle::Node("msg-1".into()), "")
+        .unwrap();
+    store
+        .edge_delete_kind(&human, "msg-2", &Handle::Node("msg-1".into()), "reply_to")
+        .unwrap();
+    store
+        .edge_put_kind(&human, "msg-2", &Handle::Node("msg-1".into()), "replies_to")
+        .unwrap();
+
+    let mut bad_suite = coordination_axioms_suite_config(None, HealthGateMode::Triage);
+    bad_suite.check_cmd.push("--bogus".into());
+    assert!(bad_suite.validate().is_err());
+
+    // Configure end-to-end `builtin:coordination_axioms` triage suite + `ShiftLeftSubscriber`.
+    let mut suite = coordination_axioms_suite_config(None, HealthGateMode::Triage);
+    suite.check_cmd = vec![
+        BUILTIN_COORDINATION_AXIOMS_CMD.into(),
+        "--no-workspace".into(),
+        "--max-task-scan".into(),
+        "64".into(),
+    ];
+    suite.validate().unwrap();
+    let mut cfg = FlywheelConfig::default();
+    cfg.health.suites = vec![suite];
+    let shift_left = ShiftLeftSubscriber::new(cfg.clone());
+    let mut seen_seq = store.head_seq().unwrap();
+    let drain_shift_left = |store: &Store, seen: &mut u64, now_ms: i64| {
+        let events = store.events_since(*seen, Some(64)).unwrap();
+        if let Some(last) = events.last() {
+            *seen = last.seq;
+        }
+        let sl = shift_left.clone();
+        let st = store.clone();
+        let caller = Caller::store();
+        async move {
+            let mut proposals = Vec::new();
+            for ev in events {
+                if let Some(p) = sl.process_store_event(&st, &caller, &ev, now_ms).await.unwrap() {
+                    proposals.push(p);
+                }
+            }
+            proposals
+        }
+    };
+
+    // Inject 3 prose-only parked tasks -> tick 1 emits strictly 1 grouped triage binding and 0
+    // shift-left proposals; tick 2 (same open occurrence) emits 0 new bindings and 0 shift-left.
+    for n in [301, 302, 303] {
+        put_task(
+            &format!("task-{n}"),
+            "todo",
+            json!({"title": "prose parked", "parked_reason": "waiting on task-100"}),
+        );
+    }
+    let t0 = 1_700_500_000_000i64;
+    let r1 = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0)
+        .await
+        .unwrap();
+    assert_eq!(r1.failures, 1);
+    assert_eq!(r1.triage_emitted, 1);
+    assert!(drain_shift_left(&store, &mut seen_seq, t0).await.is_empty());
+
+    let r2 = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 60_000)
+        .await
+        .unwrap();
+    assert_eq!(r2.triage_emitted, 0, "repeated poll must not duplicate triage");
+    assert!(
+        drain_shift_left(&store, &mut seen_seq, t0 + 60_000)
+            .await
+            .is_empty(),
+        "repeated poll of same open occurrence must not spam shift-left"
+    );
+
+    // Fix all 3 by adding typed `depends_on` edges -> tick 3 auto-resolves the grouped binding.
+    for n in [301, 302, 303] {
+        store
+            .edge_put_kind(
+                &human,
+                &format!("task-{n}"),
+                &Handle::Node("task-100".into()),
+                "depends_on",
+            )
+            .unwrap();
+    }
+    let r3 = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 120_000)
+        .await
+        .unwrap();
+    assert_eq!(r3.failures, 0);
+    assert_eq!(r3.triage_resolved, 1);
+    assert!(drain_shift_left(&store, &mut seen_seq, t0 + 120_000)
+        .await
+        .is_empty());
+
+    // Re-introduce rule violation (occurrence #2) -> crosses 2x shift-left threshold cleanly once.
+    put_task(
+        "task-304",
+        "todo",
+        json!({"title": "reintroduced", "parked_reason": "blocked on task-100"}),
+    );
+    let r4 = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 180_000)
+        .await
+        .unwrap();
+    assert_eq!(r4.triage_emitted, 1);
+    let proposals = drain_shift_left(&store, &mut seen_seq, t0 + 180_000).await;
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].source_kind, ShiftLeftSourceKind::HealthAxiomDrift);
+    assert!(proposals[0]
+        .defect_class
+        .contains(&RULE_DAG_PROSE_ONLY_BLOCKER.replace('-', "_")));
+    let sl_status = query_shift_left_status(&store, &cfg, t0 + 180_000).unwrap();
+    assert_eq!(sl_status.total_proposals_emitted, 1);
+
+    // Concurrent multi-rule regressions never shadow each other, and `gate = blocking` fails fast.
+    let ws = tempfile::TempDir::new().unwrap();
+    assert!(coordination_axioms_suite_config(
+        Some(ws.path().display().to_string()),
+        HealthGateMode::Blocking,
+    )
+    .validate()
+    .is_err());
+    cfg.health.suites[0].working_dir = Some(ws.path().display().to_string());
+    cfg.health.suites[0].check_cmd = vec![BUILTIN_COORDINATION_AXIOMS_CMD.into()];
+    fs::create_dir_all(ws.path().join("agents/worker")).unwrap();
+    let bloated = format!(
+        "---\nname: worker\ndescription: Worker.\n---\n{}",
+        "- rule\n".repeat(62)
+    );
+    fs::write(ws.path().join("agents/worker/AGENT.md"), &bloated).unwrap();
+    let _ = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 240_000)
+        .await
+        .unwrap();
+    assert!(drain_shift_left(&store, &mut seen_seq, t0 + 240_000).await.is_empty());
+    fs::write(
+        ws.path().join("agents/worker/AGENT.md"),
+        "---\nname: worker\ndescription: Worker.\n---\n- lean\n",
+    )
+    .unwrap();
+    let _ = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 300_000)
+        .await
+        .unwrap();
+    assert!(drain_shift_left(&store, &mut seen_seq, t0 + 300_000).await.is_empty());
+    // `task-304` (occ #2) is still open while `axiom-role-prompt-budget` recurs at occ #2.
+    fs::write(ws.path().join("agents/worker/AGENT.md"), &bloated).unwrap();
+    let _ = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 360_000)
+        .await
+        .unwrap();
+    let multi = drain_shift_left(&store, &mut seen_seq, t0 + 360_000).await;
+    assert_eq!(multi.len(), 1);
+    assert!(multi[0].defect_class.contains(
+        &impromptu_flywheel::RULE_ROLE_PROMPT_BUDGET.replace('-', "_")
+    ));
+}
+

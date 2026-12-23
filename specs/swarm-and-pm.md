@@ -7,10 +7,98 @@ updated: 2026-12-22
 
 # Swarm Coordination, Proactive Pulse, Flywheel & Project Management
 
-Human-gated roadmap items covering multi-agent `Store` coordination, maintenance
-flywheels, proactive pulse loops, and project-management boundaries
-(`plugins/swarm/`, `plugins/store/`, `plugins/flywheel/`, `plugins/workspace/`,
+Normative coordination axioms and human-gated roadmap items covering multi-agent
+`Store` coordination, single-owner task lifecycle, maintenance flywheels,
+proactive pulse loops, and project-management boundaries (`plugins/store/`,
+`plugins/tasks/`, `plugins/swarm/`, `plugins/flywheel/`, `plugins/workspace/`,
 `plugins/cron/`, `plugins/services/`, `ui/`).
+
+--------------------------------------------------------------------------------
+
+## Coordination Axioms & Structural Contracts
+
+All coordination across `plugins/{store,tasks,swarm,flywheel,feedback,services}`,
+`agents/*/AGENT.md`, and skills obeys five structural axioms (`0 LOC` in `core/`
+and `imp/`, keeping `plugins/store` 100% domain-free; see [`store.md`](store.md)
+and [`tasks.md`](tasks.md)):
+
+1.  **Axiom 1 — One Fact, One Owner, Typed Nodes & Edges (Data Model):** Every
+    coordination fact has one canonical representation and one owning plugin;
+    never mirror one fact across `node.owner`, `body.*`, tags, and inverse
+    edges. `plugins/tasks` is the single owner of the recursive `task`
+    lifecycle, all `task_*` tools (including `task_review`), and the
+    `depends_on` DAG (`node.owner` is immutable creator; `assigned_to` is sole
+    current assignee; a single `status:<s>` tag is sole lifecycle state; a goal
+    is a container `task` with `subtask_of` children). Every `Node` and `Edge`
+    writes a non-empty `NodeKind` / `EdgeKind` registered in
+    `GraphSchemaRegistry` via `GraphSchemaProvider` — never untyped `kind: ""`
+    or retired `reply_to` (retained strictly for pre-backfill reads and
+    idempotent `backfill_typed_edges` migration).
+2.  **Axiom 2 — Fast Pure `O(1)` Commit Gates, Out-of-Band Side Effects (Store
+    Boundary):** `store.commit.before` runs only fast, deterministic, in-Store
+    safety and state-machine checks (ratchet target `<= 4` gates:
+    `ProtectedWrites` + `Rbac`, `TaskDag`, `ReviewGate`, `LandingGate`), with
+    zero subprocesses, zero filesystem/VCS or network I/O, and zero extra hooks
+    for schema validation (`GraphSchemaRegistry` executes inside
+    `ProtectedWrites` at priority `-100`). External checks (`diff-stat`, build,
+    test, stage, canary, submit, promote, health sweeps) run out-of-band and
+    record `ProtectedWrites`-guarded receipts or snapshots checked in `O(1)`.
+3.  **Axiom 3 — One Execution Pool, One Wake Bus, One Landing Owner (Runtime):**
+    Agents run on one `[deploy.<role>]` lease runtime (`standing` or `scoped`
+    over Store-free `Spawn` with a single heartbeat/lease sweeper) and wake via
+    one cursor-tracked `WakeRouter` (`MentionsOnly` default: explicit
+    `to`/`@mention` plus typed lifecycle transitions; zero English keyword
+    heuristics, zero shadow watchers). `plugins/flywheel` (`MergeTrain` +
+    `PromoteTrain`) solely owns submit, stage, canary, promote, and
+    feedback-to-task intake.
+4.  **Axiom 4 — One Human-Interrupt Primitive & One Access Model (Trust):**
+    Questions, prompts, waits, and time-boxed permission requests converge on
+    canonical `waiting:<target>` tags (`WaitTarget::{Human, Agent, Role,
+    External}`, solely owned by `plugins/swarm`) paired with `wait.opened` /
+    `wait.resolved` events. Capability enforcement is uniform across Store
+    writes (`ProtectedWrites` + `Rbac`), tools (`DoorClass` + time-boxed AoD
+    grants), and peer communication (fail-closed `allowed_peers` on `agent_send`
+    and `store_reply`, blocking spoofed control/lifecycle events).
+5.  **Axiom 5 — Structure Enforces Invariants; Config Picks Policy; Prompts
+    Carry Only Judgment (Code vs. Prompt):** State and trust invariants live in
+    Rust types and gates; thresholds, caps, and mode switches live in one
+    canonical TOML section per plugin (`[plugins.tasks]` for tasks, never split
+    into `[swarm.tasks]` or duplicated across `[x]` and `[plugins.x]`); always-on
+    role intent lives in versioned `agents/<role>/AGENT.md` (`<= 60` lines and
+    `<= 800` estimated tokens at `ceil(bytes / 4)`, targeting `<= 40` lines /
+    `<= 550` tokens; non-swarm `agents/cos/AGENT.md` capped at `<= 120` lines /
+    `<= 1500` tokens), with detailed procedures loaded progressively from
+    `SKILL.md` (`<= 300` lines each).
+
+### Typed `GraphSchemaRegistry` & `depends_on` DAG Contract
+
+-   **`TasksSchemaProvider` (`plugins/tasks/src/schema.rs`):** Registers typed
+    nodes `task`, `review`, `task_proposal`, `task_seq`, `task_dag_epoch`, and
+    `defect_rollup`, and typed edges `about`, `depends_on`, `blocks`,
+    `subtask_of`, `derived_from`, `relates_to`, `superseded_by`, `assigned_to`,
+    `review_by`, `working_on`, `claims`, `approves`, and `requests_changes`.
+-   **`SwarmSchemaProvider` (`plugins/swarm/src/schema.rs`):** Registers typed
+    nodes `message`, `branch`, `note`, and `goal` (legacy read/migration), and
+    typed edges `replies_to` (sole canonical reply edge), `about`,
+    `forked_from`, `step_of`, `blocks`, `claims`, `derived_from`, `relates_to`,
+    `superseded_by`, `child_of`, `subscribes`, `leads`, `proposes`, and
+    `dismisses`.
+-   **`depends_on` DAG invariant:** Every task-to-task prerequisite must be
+    declared as a typed `<dep> --depends_on--> node:<prereq>` edge enforced
+    fail-closed by `plugins/tasks`'s `TaskDag` (vetoing cycles, missing/non-task
+    endpoints, and premature start; auto-unblocking dependents in
+    `store.commit.after`). `validate_reason_task_deps` rejects prose-only
+    `task-*` references in `parked_reason` and `blocked_reason`, reserving those
+    fields strictly for non-task `human:<id>` and `external:<label>` waits.
+-   **Permanent shift-left ratchets:** `verifiers/doctor.sh` fails fast on
+    unapproved `store.commit.before` hook additions (monotonic `<=` ratchet),
+    new untyped `""` or retired `reply_to` edge writes across `plugins/` and
+    `ui/`, and `agents/*/AGENT.md` budget breaches. In `plugins/flywheel`,
+    `builtin:coordination_axioms` (`src/coordination_health.rs`) runs bounded,
+    background-only, zero-before-hook sweeps over axiom drift, untyped/legacy
+    Store edges, prose-only `task-*` blockers, and `AGENT.md`/`SKILL.md`
+    hygiene, grouping findings per `(suite_id, rule_id)` and promoting `>= 2`
+    distinct recurrences via `ShiftLeftSubscriber`.
 
 --------------------------------------------------------------------------------
 

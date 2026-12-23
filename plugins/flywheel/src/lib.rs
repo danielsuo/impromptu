@@ -6,6 +6,7 @@
 pub mod channel;
 pub mod cleanup;
 pub mod config;
+pub mod coordination_health;
 pub mod diff_stat;
 pub mod efficiency;
 pub mod executor;
@@ -60,6 +61,17 @@ pub use config::{
     DEFAULT_TMP_GRACE_SECS, DEFAULT_TMP_PREFIXES,
 };
 pub use executor::{build_executor, CommandExecutor, FlywheelExecutor, ImpromptuExecutor};
+pub use coordination_health::{
+    coordination_axioms_suite_config, evaluate_coordination_axioms,
+    is_builtin_coordination_axioms_cmd, CoordinationAuditOptions, BUILTIN_COORDINATION_AXIOMS_CMD,
+    COORDINATION_AXIOMS_KIND, COORDINATION_AXIOMS_SUITE_ID, DEFAULT_MAX_BEFORE_COMMIT_HOOKS,
+    DEFAULT_MAX_EDGE_SCAN, DEFAULT_MAX_ROLE_PROMPT_LINES, DEFAULT_MAX_ROLE_PROMPT_TOKENS,
+    DEFAULT_MAX_SKILL_LINES, DEFAULT_MAX_TASK_SCAN, RULE_BEFORE_COMMIT_CAP,
+    RULE_DAG_PROSE_ONLY_BLOCKER, RULE_DUPLICATE_TOML_NAMESPACE, RULE_GRAPH_LEGACY_EDGE,
+    RULE_GRAPH_UNTYPED_EDGE, RULE_ROLE_PROMPT_BUDGET, RULE_SKILL_LINE_BUDGET,
+    RULE_SKILL_STALE_RULE,
+};
+
 pub use efficiency::{
     evaluate_runtime_efficiency, render_efficiency_text, EfficiencyAuditOptions,
     DEFAULT_EFFICIENCY_WINDOW_HOURS, DEFAULT_MIN_CALL_SAMPLES, DEFAULT_MIN_TASK_SAMPLES,
